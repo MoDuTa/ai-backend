@@ -83,7 +83,7 @@ def test_fieldops_shared_contract():
     data = json.loads(
         (
             Path(__file__).resolve().parents[2]
-            / "docs/reinforcement/fieldops-cases.json"
+            / "docs/simulation/fieldops-cases.json"
         ).read_bytes()
     )
     at = datetime.fromisoformat(data["at"])

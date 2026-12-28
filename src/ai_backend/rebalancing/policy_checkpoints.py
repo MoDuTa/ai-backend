@@ -12,9 +12,11 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import torch
 
+from ai_backend.core.settings import drive_root
 from ai_backend.features.publish_directory import publish_directory
 
-from .date_split import DateSplit, check_resume_dates, load_registered_split
+from .date_split import DateSplit, check_resume_dates
+from .date_split_sharing import verify_registered_split
 from .gym_env import DATE_SAMPLING, RebalancingEnv, policy_spec
 from .joint_policy import ActionSpace
 from .mileage_model import JointModel, MileageModel, StationPolicy
@@ -172,6 +174,7 @@ class CheckpointRun:
     region: str = SEOUL
     purpose: str = DEVELOPMENT
     date_split: DateSplit | None = None
+    drive: Path | None = None
 
     def __post_init__(self):
         check_purpose(self.purpose)
@@ -190,7 +193,18 @@ class CheckpointRun:
                 "체크포인트 용도와 관측 열이 다릅니다. 개발은 56열, 본 학습은 77열입니다."
             )
         assumptions = get_region(self.region).assumptions
-        split = self.date_split or load_registered_split(self.region)
+        # 화면에서 고른 날짜표도 학습 준비 중에 공유본이 바뀔 수 있다.
+        drive = drive_root(self.drive)
+        if drive is None:
+            raise ValueError(
+                "공유 날짜표 확인을 위해 drive 또는 MODUTA_DRIVE_ROOT를 지정하세요."
+            )
+        if self.date_split is None:
+            split = verify_registered_split(drive, self.region)
+        else:
+            split = verify_registered_split(drive, self.region, self.date_split.version)
+            if split != self.date_split:
+                raise ValueError("선택한 날짜표와 공유 날짜표의 내용이 다릅니다.")
         split.require_training_days(env.days)
         spec = {
             "run_id": self.run_id,

@@ -95,6 +95,59 @@ def test_job_guard_failure_and_retry(monkeypatch, tmp_path):
     asyncio.run(check())
 
 
+def test_legacy_policy_is_viewable_but_cannot_resume(tmp_path, monkeypatch):
+    from ai_backend.rebalancing.date_split import load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+    from ai_backend.rebalancing.version import execution_version
+    from ai_backend.ui.rl_runs import SavedRun
+
+    monkeypatch.chdir(tmp_path)
+    split = load_registered_split("seoul")
+    publish_date_split(tmp_path, split)
+    spec = {
+        "purpose": "development",
+        "seed": 42,
+        "policy": {"policy": "E", "station_ids": ["1"]},
+        "inputs": {
+            "days": {str(DAY): {"limits": {"city_monthly": 100}}},
+            "max_steps": 144,
+        },
+        "ppo": {"rollout_steps": 10, "learning_rate": 0.001},
+        "predictor_version": "average",
+        "mapping_version": "v1",
+        "input_version": "v1",
+        "code_sha256": "a" * 64,
+        "execution": execution_version("seoul", "development", "average", "E"),
+        "rewards": {},
+    }
+    updates = [{"steps": 10, "policy_loss": 1, "value_loss": 1}]
+    old = SavedRun("old", 10, spec, updates, "b" * 64, 1.0)
+    current = replace(old, run_id="new", spec={**spec, "date_split": split.identity()})
+    monkeypatch.setattr(rl_workspace, "available", lambda: True)
+    monkeypatch.setattr(rl_workspace, "list_runs", lambda region: ([old, current], []))
+    with pytest.raises(TypeError, match="날짜표"):
+        old.request(20)
+
+    def page():
+        rl_workspace.rl_workspace(TrainingJob(), lambda: tmp_path, lambda: True)
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            warning = "날짜표 판본이 없어 이어서 학습할 수 없습니다"
+            await user.should_see(warning, retries=100)
+            await user.should_see("월 예산 100P")
+            [button] = user.find(kind=ui.button, content="이어서 학습").elements
+            [picker] = user.find(kind=ui.select, content="로컬 실행 · 최신 저장 단계").elements
+            assert not button.enabled
+            with user:
+                picker.set_value("new")
+            await user.should_not_see(warning)
+            assert button.enabled
+
+    asyncio.run(check())
+
+
 def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
     from ai_backend.rebalancing.date_split import load_registered_split
     from ai_backend.rebalancing.date_split_sharing import publish_date_split

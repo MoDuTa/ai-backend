@@ -15,7 +15,7 @@ from ai_backend.features.regions import SEOUL
 from ai_backend.features.registry import STATION_SNAPSHOTS
 from ai_backend.preprocessing.rental_10min import csv_streams, read_chunks, source_month
 from ai_backend.preprocessing.station_transit_map import Snapshot, bike_snapshots
-from ai_backend.simulation import DAY, EPOCH
+from ai_backend.simulation import DAY, EPOCH, MissingTripMonth
 from ai_backend.simulation.return_policy import PolicyTrace
 from ai_backend.storage.inputs import input_path
 
@@ -164,7 +164,7 @@ def daily_trips(
     month = day.strftime("%Y-%m")
     current = source_for(month)
     if current is None:
-        raise ValueError(f"{month} 서울 대여 이력 원본이 없습니다.")
+        raise MissingTripMonth(f"{month} 서울 대여 이력 원본이 없습니다.")
     first = day.replace(day=1)
     following = (first + timedelta(days=32)).replace(day=1)
     previous = (first - timedelta(days=1)).strftime("%Y-%m")

@@ -299,7 +299,7 @@ def _ranges(groups):
     }
 
 
-def compare(rows, *, budget, registration=None):
+def compare(rows, *, budget, registration=None, evidence=None):
     """같은 날짜 × 학습 시드 × 시민 시드의 완전한 조합만 비교한다."""
     axes = ("date", "training_seed", "citizen_seed")
     keys = [tuple(r[k] for k in axes) for r in rows]
@@ -361,6 +361,8 @@ def compare(rows, *, budget, registration=None):
         from .p68 import Criteria, judge
 
         report["p68_registration"] = registration
+        report["p68_checks"] = evidence
+        candidates = evidence["candidates"] if evidence else {}
         criteria = Criteria(**registration["criteria"]) if registration else None
         report["p68"] = {
             name + "-D": judge(
@@ -368,7 +370,7 @@ def compare(rows, *, budget, registration=None):
                 rows,
                 name,
                 criteria,
-                registration["checks"],
+                candidates.get(name, {}).get("checks"),
             )
             if criteria
             else {"verdict": "보류", "reason": "D 기준선과 허용치 미등록"}

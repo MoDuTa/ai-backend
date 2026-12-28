@@ -1,7 +1,9 @@
 """타슈의 전월 기준판과 기록 기반 정답에 NASA 고도와 SD·OD·DC 피처를 연결한다."""
 
+import json
 import shutil
 from datetime import timedelta
+from hashlib import sha256
 
 import duckdb
 
@@ -43,8 +45,11 @@ def source_path(root, key, month):
 def manifest(path, *, snapshot=None):
     if (path.parent / PENDING).exists():
         raise ValueError("대전 정제 결과를 게시 중입니다. 완료 후 다시 확인하세요.")
-    info = read_report(snapshot or path, preserve_io=True)
-    if info.get("region") != DAEJEON:
+    return _daejeon_report(path, read_report(snapshot or path, preserve_io=True))
+
+
+def _daejeon_report(path, info):
+    if not isinstance(info, dict) or info.get("region") != DAEJEON:
         raise ValueError(
             f"대전 자료의 지역과 manifest를 확인하세요. {path.parent.name}"
         )
@@ -60,6 +65,12 @@ def mapping(record, key):
 
 def rekey_manifest(root, release, *, boundary=None):
     """보정 명세 파일만 Drive 내부 연결을 허용하고 검증한 실제 판본을 후속 단계에 넘긴다."""
+    source, report, _ = rekey_snapshot(root, release, boundary=boundary)
+    return source, report
+
+
+def rekey_snapshot(root, release, *, boundary=None):
+    """생성과 평가에서 같은 경로를 검증하고, 읽은 명세와 그 바이트의 해시를 반환한다."""
     boundary = boundary or root.resolve(strict=True)
     if release.parent.resolve(strict=True) != boundary / release.parent.relative_to(root):
         raise ValueError("대전 보정 폴더에 연결 경로를 사용할 수 없습니다.")
@@ -68,12 +79,14 @@ def rekey_manifest(root, release, *, boundary=None):
         raise ValueError("대전 보정 명세는 공유 가능한 Drive 내부 파일이어야 합니다.")
     source = root / resolved.relative_to(boundary)
     snapshot = CheckedFile.capture(source, resolved)
-    if (release.parent / PENDING).exists():
+    if (release.parent / PENDING).exists() or (source.parent / PENDING).exists():
         raise ValueError("대전 보정 결과를 게시 중입니다. 완료 후 다시 확인하세요.")
-    report = manifest(source, snapshot=snapshot)
+    with snapshot.open() as stream:
+        raw = stream.read()
+    report = _daejeon_report(source, json.loads(raw.decode("utf-8")))
     if release.resolve(strict=True) != resolved:
         raise ValueError("조회 도중 대전 보정 명세의 연결 대상이 변경됐습니다.")
-    return source, report
+    return source, report, sha256(raw).hexdigest()
 
 
 def identity_version(root, month, station_meta, station_info):

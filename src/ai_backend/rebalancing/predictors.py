@@ -87,17 +87,19 @@ class HistoricalAveragePredictor:
                 )
             profile[slot] = demand
 
-    def covered_slots(self, stations: set[str]) -> tuple[int, int]:
+    def covered_slots(self, stations: set[str], *, lead_minutes=0) -> tuple[int, int]:
         """실제 예측을 144번 반복하지 않고 연속된 6칸과 전체 계획의 12칸을 센다."""
+        # 월초 첫 마감만 전월에 걸친다. 이후 칸의 연속성은 그대로 유지한다.
+        skip_first = self.day.day == 1 and lead_minutes > 0
         short = full = 0
         for key in stations:
             consecutive = 0
             for end, value in enumerate(self._profiles.get(key, ()), 1):
                 consecutive = 0 if value is None else consecutive + 1
                 if consecutive >= 6 and end <= SLOTS_PER_DAY + 5:
-                    short += 1
+                    short += int(not skip_first or end != 6)
                 if consecutive >= 12 and end % 12 == 0:
-                    full += 1
+                    full += int(not skip_first or end != 12)
         return short, full
 
     @property

@@ -15,6 +15,7 @@ from ai_backend.training.tuning_space import TuningSpace, build_tuning_space
 
 
 class CopiedSettings(NamedTuple):
+    algorithm: str
     version: str
     validation_months: tuple[str, ...]
     local_only: bool
@@ -184,8 +185,13 @@ class TrainingSettingsState:
         )
 
     @property
+    def copied_draft(self) -> CopiedSettings | None:
+        """모드를 잠시 바꿔도 현재 알고리즘의 사용자 정의 초안은 유지한다."""
+        return self._copied.get(self.algorithm)
+
+    @property
     def copied_model(self) -> CopiedSettings | None:
-        return self._copied.get(self.algorithm) if self.mode == "custom" else None
+        return self.copied_draft if self.mode == "custom" else None
 
     @property
     def training_features(self) -> tuple[str, ...] | None:
@@ -204,6 +210,7 @@ class TrainingSettingsState:
         )
         self.load_trial(item.algorithm, values)
         self._copied[item.algorithm] = CopiedSettings(
+            item.algorithm,
             item.version,
             months,
             run_local_only(item.manifest) or local_profile(item.profile),

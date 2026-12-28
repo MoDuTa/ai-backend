@@ -2,6 +2,7 @@
 
 import json
 from collections import Counter
+from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 from itertools import product
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from ai_backend.rebalancing.contracts import (
     StationState,
 )
 from ai_backend.rebalancing.engine import MileageLimits, Trip
+from ai_backend.rebalancing.evaluation import p68
 from ai_backend.rebalancing.evaluation.comparison import compare, summarize_case
 from ai_backend.rebalancing.evaluation.dispatch import mock_network
 from ai_backend.rebalancing.evaluation.fleet import routed_engine
@@ -104,6 +106,22 @@ def test_seven_cases_share_state_and_reuse_e():
     assert report["matched"]["F-D"]["rental"]["count"] == 1
     assert report["matched"]["F-D"]["by_center"]["mock-2"]["return"]["count"] == 1
     assert report["p68"]["F-D"]["verdict"] == "보류"
+    checks = {"no_leakage": True, "legal_actions": True, "payment_integrity": True}
+    criteria = asdict(p68.Criteria(1, 0.8, 0.8, 0.5, 10, 1, 1100, 2))
+    # 구판 공통값을 포함한 등록 파일만으로는 검증·최종 시험 어느 쪽도 통과할 수 없다.
+    registration = {"criteria": criteria, "checks": checks}
+    legacy = compare([row], budget=110, registration=registration)
+    assert all(v["verdict"] == "보류" for v in legacy["p68"].values())
+    scoped = compare(
+        [row],
+        budget=110,
+        registration=registration,
+        evidence={"candidates": {"E": {"checks": checks}}},
+    )
+    assert "근거 없음" not in scoped["p68"]["E-D"].get("reason", "")
+    assert "근거 없음" in scoped["p68"]["F-D"]["reason"]
+    assert "근거 없음" in scoped["p68"]["G-D"]["reason"]
+    assert scoped["decision"] == legacy["decision"] == report["decision"]
     assert runs["A"]["station_attempts"]["A"]["return_failure_rate"] is None
     assert runs["A"]["by_district"]["동"]["rental_failure_rate"] == 0
     assert runs["A"]["by_center"]["mock-2"]["return_failure_rate"] == 0
@@ -255,7 +273,8 @@ def test_offline_model_c_timing_and_duplicate_keys(tmp_path):
             fixed_forecasts(db, features, AT.date(), scorer, targets)
 
 
-def test_reserve_final_dates_and_require_matched_policies():
+def test_reserve_final_dates_and_require_matched_policies(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     with pytest.raises(ValueError, match="최종 시험"):
         experiments.run_batch(
             None, None, [AT.date()], [1], [], [], 0, test_days=[AT.date()]
@@ -332,9 +351,10 @@ def test_batch_checked_dates_use_registered_weeks_before_loading_model(
         )
 
 
-def test_batch_publishes_only_complete_results(tmp_path, monkeypatch, monthly_inputs):
-    pytest.importorskip("torch")
-    pytest.importorskip("gymnasium")
+@pytest.mark.parametrize("registered", [False, True])
+def test_batch_publishes_only_complete_results(
+    tmp_path, monkeypatch, monthly_inputs, monthly_model, registered, capsys
+):
     monkeypatch.chdir(tmp_path)
     data = city()
     versions = monthly_inputs(tmp_path, [AT.date()])
@@ -342,6 +362,9 @@ def test_batch_publishes_only_complete_results(tmp_path, monkeypatch, monthly_in
 
     class Source:
         source = datasets / "features-test"
+        model = monthly_model
+        region = experiments.get_region("seoul")
+        columns = monthly_model.columns
 
         def __init__(self):
             self.metadata = {
@@ -385,7 +408,85 @@ def test_batch_publishes_only_complete_results(tmp_path, monkeypatch, monthly_in
     with pytest.raises(ValueError, match="튜닝"):
         experiments.run_batch(*args)
     fake.metadata["tuning_months"] = []
-    output, summary = experiments.run_batch(*args, datasets=datasets)
+    # 실제 입력 접근을 시작했다면 결과 게시에 실패해도 해당 이력은 유지한다.
+    from ai_backend.rebalancing.evaluation import holdout
+
+    def fail_read(*args):
+        raise OSError("입력 읽기 중단")
+
+    with monkeypatch.context() as patch:
+        # 개발 실행에서는 시각 근거 누락만으로 입력 접근을 막지 않는다.
+        patch.setattr(fake, "columns", ("temperature_c",))
+        patch.setattr("ai_backend.rebalancing.adapters.seoul.load_seoul_day", fail_read)
+        with pytest.raises(OSError, match="입력 읽기 중단"):
+            experiments.run_batch(*args, datasets=datasets)
+    assert holdout._usage(holdout._claims())[AT.date().isoformat()] == ["batch"]
+    config = evidence = None
+    if registered:
+        fake.metadata["model"] = "model-id"
+        conditions = {
+            "purpose": "development",
+            "experiment": asdict(experiments.Experiment()),
+            "budget": 0,
+            "intercept": -1.5,
+            "code_sha256": experiments.code_hash(),
+            "model": fake.metadata["model"],
+        }
+        monkeypatch.setattr(p68, "baseline", lambda ids: {"conditions": conditions})
+        config = tmp_path / "p68.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "baseline_ids": ["d1", "d2"],
+                    "criteria": asdict(p68.Criteria(1, 0.8, 0.8, 0.5, 10, 1, 1100, 2)),
+                    "checks": {
+                        "no_leakage": True,
+                        "legal_actions": True,
+                        "payment_integrity": True,
+                    },
+                }
+            )
+        )
+        records[42]["F"] = {
+            "run_id": "f",
+            "steps": 144,
+            "sha256": {"policy.pt": "weights"},
+        }
+        evidence = tmp_path / "checks.json"
+        evidence.write_text(
+            json.dumps(
+                {
+                    "phase": "validation",
+                    "validation_id": None,
+                    "dates": [AT.date().isoformat()],
+                    "citizen_seeds": [1, 2],
+                    "monthly_budget": 0,
+                    "purpose": "development",
+                    "model": fake.metadata["model"],
+                    "code_sha256": conditions["code_sha256"],
+                    "candidates": {
+                        "F": {
+                            "reference": "audit-F",
+                            "policies": {
+                                "42": {
+                                    "run_id": "f",
+                                    "steps": 144,
+                                    "policy_sha256": "weights",
+                                }
+                            },
+                            "checks": {
+                                "no_leakage": True,
+                                "legal_actions": True,
+                                "payment_integrity": True,
+                            },
+                        }
+                    },
+                }
+            )
+        )
+    output, summary = experiments.run_batch(
+        *args, datasets=datasets, p68=config, p68_checks=evidence
+    )
     saved = json.loads((output / "summary.json").read_bytes())
     assert saved["input_versions"] == versions
     assert len(saved["condition_cases"]) == 2
@@ -396,7 +497,21 @@ def test_batch_publishes_only_complete_results(tmp_path, monkeypatch, monthly_in
     assert audit["forecasts"]["model_c"]["full_120m"]["count"] == 24
     assert saved["local_only"] and len(saved["files"]) == 2
     assert saved["matched"]["E-D"]["rental"]["count"] == 2
-    assert saved["p68_registration"] is None
+    assert saved["matched"]["G-D"]["rental"]["count"] == 2
+    assert set(saved["p68"]) == {"E-D", "F-D", "G-D"}
+    if registered:
+        assert "checks" not in saved["p68_registration"]
+        assert saved["p68_checks"] == json.loads(evidence.read_bytes())
+        assert "근거 없음" in saved["p68"]["E-D"]["reason"]
+        assert "근거 없음" not in saved["p68"]["F-D"].get("reason", "")
+        assert (
+            saved["p68_registration"]["baseline"]["conditions"]["code_sha256"]
+            == saved["code_sha256"]
+        )
+    else:
+        assert saved["p68_registration"] is None
+    experiments.print_summary(output, saved)
+    assert "G-D 공통 대여·반납" in capsys.readouterr().out
     assert all(
         experiments.digest(output / name) == sha
         for name, sha in summary["files"].items()

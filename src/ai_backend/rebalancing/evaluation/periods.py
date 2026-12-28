@@ -4,8 +4,20 @@ from collections.abc import Collection
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
+from ai_backend.features.regions import SEOUL
+from ai_backend.features.registry import (
+    DAEJEON_PROFILE,
+    GROUP_OUTPUT_COLUMNS,
+    RL_SUPPLY,
+)
+
 from ..contracts.state import check_lead
-from ..date_split import DateRole
+from ..date_split import DateRole, DateSplit, load_registered_split
+from ..version import DEVELOPMENT
+
+PROFILE_COLUMNS = frozenset(
+    column for group in DAEJEON_PROFILE for column in GROUP_OUTPUT_COLUMNS[group]
+) | {"avg_rental_10min", "avg_return_10min", "commute_net_inflow"}
 
 KST = timezone(timedelta(hours=9))
 
@@ -13,9 +25,17 @@ KST = timezone(timedelta(hours=9))
 class PeriodConflict(ValueError):
     """이미 사용한 기간 또는 실제 마감을 넘긴 근거."""
 
+    def __init__(self, message, *, days=()):
+        super().__init__(message)
+        self.days = tuple(days)
+
 
 class InsufficientInput(ValueError):
     """유출을 확인한 경우와 달리 표본 또는 시각 근거가 부족하다."""
+
+    def __init__(self, message, *, days=()):
+        super().__init__(message)
+        self.days = tuple(days)
 
 
 def check_policy_dates(
@@ -29,10 +49,51 @@ def check_policy_dates(
         raise PeriodConflict("검증일 또는 최종 시험일이 중복되었습니다.")
     overlap = training & validation
     if overlap:
-        raise PeriodConflict(f"정책 학습일과 검증일이 겹칩니다. {min(overlap)}")
+        raise PeriodConflict(
+            f"정책 학습일과 검증일이 겹칩니다. {min(overlap)}", days=sorted(overlap)
+        )
     prior = training | validation
     if test_days and prior and min(test_days) <= max(prior):
-        raise PeriodConflict("최종 시험일은 모든 학습일과 검증일 이후여야 합니다.")
+        raise PeriodConflict(
+            "최종 시험일은 모든 학습일과 검증일 이후여야 합니다.",
+            days=[day for day in test_days if day <= max(prior)],
+        )
+
+
+def _check_role(split: DateSplit, days: Collection[date], role: DateRole) -> None:
+    """사전 검사에서 역할을 어긴 날짜만 제외하고, 미검사일은 대기로 남긴다."""
+    try:
+        split.require_days(days, role)
+    except ValueError as exc:
+        invalid = set(days).difference(split.dates(role))
+        raise PeriodConflict(str(exc), days=sorted(invalid)) from exc
+
+
+def _exclude_registered_tests(split: DateSplit, days: Collection[date]) -> None:
+    """공유 날짜표 없이 순차 검증할 때도 지역별 독립 시험일은 남겨 둔다."""
+    reserved = sorted(set(days).intersection(split.dates(DateRole.TEST)))
+    if reserved:
+        raise PeriodConflict(
+            f"{reserved[0]}은 등록된 최종 시험일이므로 검증에 사용할 수 없습니다.",
+            days=reserved,
+        )
+
+
+def check_baseline_validation(
+    drive: Path, region: str, day: date, purpose: str
+) -> dict | None:
+    """규칙·미지급 정책에는 체크포인트가 없으므로 지역 기본 날짜표를 쓴다."""
+    from ..date_split_sharing import ROOT, verify_registered_split
+
+    registered = load_registered_split(region)
+    folder = drive / ROOT / region / registered.version
+    if purpose == DEVELOPMENT and not folder.exists():
+        # 날짜표를 게시하기 전의 자유 개발도 독립 시험일을 소모할 수 없다.
+        _exclude_registered_tests(registered, (day,))
+        return None
+    split = verify_registered_split(drive, region, registered.version)
+    _check_role(split, (day,), DateRole.VALIDATION)
+    return split.identity()
 
 
 def check_policy_evaluation(
@@ -49,36 +110,55 @@ def check_policy_evaluation(
         raise InsufficientInput("저장 정책에 학습일이 없습니다.")
     check_policy_dates(training_days, validation_days, test_days)
     if "date_split" not in spec:
-        # 날짜표 도입 전에 저장된 정책은 당시 순차 검증 규칙을 유지한다.
-        if validation_days and max(training_days) >= min(validation_days).isoformat():
+        # 구판은 순차 검증만 허용한다. 시험일 확인 없이 예약·개봉하지 않는다.
+        if test_days:
             raise PeriodConflict(
-                "이전 정책은 학습 마지막 날 이후에만 검증할 수 있습니다."
+                "최종 시험에는 등록된 날짜표로 학습한 정책이 필요합니다.",
+                days=test_days,
+            )
+        _exclude_registered_tests(load_registered_split(region), validation_days)
+        last = date.fromisoformat(max(training_days))
+        invalid = [day for day in validation_days if day <= last]
+        if invalid:
+            raise PeriodConflict(
+                "이전 정책은 학습 마지막 날 이후에만 검증할 수 있습니다.", days=invalid
             )
         return None
 
     from ..date_split_sharing import verify_registered_split
 
     identity = spec["date_split"]
-    if not isinstance(identity, dict) or identity.get("region") != region:
+    if (
+        not isinstance(identity, dict)
+        or identity.get("region") != region
+        or not isinstance(identity.get("version"), str)
+    ):
         raise PeriodConflict("저장 정책의 날짜표 지역 또는 판본이 올바르지 않습니다.")
     split = verify_registered_split(drive, region, identity["version"])
     if split.identity() != identity:
         raise PeriodConflict("공유 날짜표가 저장 정책의 판본 또는 내용과 다릅니다.")
-    split.require_training_days(tuple(date.fromisoformat(day) for day in training_days))
+    _check_role(
+        split, tuple(date.fromisoformat(day) for day in training_days), DateRole.TRAIN
+    )
     if validation_days:
-        split.require_days(validation_days, DateRole.VALIDATION)
+        _check_role(split, validation_days, DateRole.VALIDATION)
     if test_days:
-        split.require_days(test_days, DateRole.TEST)
+        _check_role(split, test_days, DateRole.TEST)
     return identity
 
 
-def _at(value):
-    if not isinstance(value, str) or len(value) <= 10:
-        raise InsufficientInput("시각과 시간대가 필요합니다.")
-    stamp = datetime.fromisoformat(value)
-    if stamp.tzinfo is None:
-        raise InsufficientInput("시간대가 없는 시각입니다.")
-    return stamp.astimezone(KST)
+def _at(value, missing, label):
+    """불완전한 시각은 기록하되, 같은 행의 다른 시각도 독립적으로 검사한다."""
+    if isinstance(value, str) and len(value) > 10:
+        try:
+            stamp = datetime.fromisoformat(value)
+        except ValueError:
+            pass
+        else:
+            if stamp.tzinfo is not None:
+                return stamp.astimezone(KST)
+    missing.append(label)
+    return None
 
 
 def check_target(
@@ -94,29 +174,29 @@ def check_target(
 
 def check_evidence(row, cutoff: datetime):
     """실적·발표·관계 생성 등 입력의 마지막 근거를 관측 마감과 대조한다."""
-    event = _at(row.get("event_time"))
+    missing = []
     source = row.get("source", "정답")
-    estimated = row.get("quality_flag") == "estimated_zero"
-    if event > cutoff:
+    event = _at(row.get("event_time"), missing, f"{source} 관측 시각")
+    available = _at(row.get("available_at"), missing, f"{source} 확인 가능 시각")
+    if event and event > cutoff:
         raise PeriodConflict(f"{source} 관측 시각이 {cutoff} 이후입니다.")
-    if row.get("quality_flag") == "missing":
-        raise InsufficientInput(f"{source} 결측")
-    # 28일 전체를 요구하는 방법에만 최소 대기일을 적용한다. 지연 발표도 반영한다.
+    if available and available > cutoff:
+        raise PeriodConflict(
+            f"{source} 확인 가능 시각 {available}이 {cutoff} 이후입니다."
+        )
     if (
-        estimated
+        event
+        and row.get("quality_flag") == "estimated_zero"
         and row.get("estimation_method") == "future_28d"
         and event + timedelta(days=28) > cutoff
     ):
         raise PeriodConflict(f"{source} 추정 0건 확인 가능 시각이 {cutoff} 이후입니다.")
-    if not row.get("available_at"):
-        raise InsufficientInput(f"{source} 확인 가능 시각 누락")
-    available = _at(row["available_at"])
-    if available < event:
+    if event and available and available < event:
         raise ValueError(f"{source} 확인 가능 시각이 관측보다 빠릅니다.")
-    if available > cutoff:
-        raise PeriodConflict(
-            f"{source} 확인 가능 시각 {available}이 {cutoff} 이후입니다."
-        )
+    if row.get("quality_flag") == "missing":
+        missing.append(f"{source} 결측")
+    if missing:
+        raise InsufficientInput(" · ".join(missing))
 
 
 def check_model_period(
@@ -143,36 +223,40 @@ def check_model_period(
         )
     evidence = model.get("period_evidence") or {}
     cutoff = datetime.combine(first_day, time(), KST) - timedelta(minutes=lead_minutes)
-    available = _at(evidence["available_at"]) if evidence.get("available_at") else None
+    missing = []
+    available = _at(evidence.get("available_at"), missing, "모델 사용 가능 시각")
     if available and available > cutoff:
         raise PeriodConflict(f"{purpose} 시작 후에 사용 가능한 모델 C입니다.")
-    missing = []
-    if not evidence.get("available_at"):
-        missing.append("모델 사용 가능 시각")
     # 각 분할·정답 종류별 마지막 학습 표본과 가장 늦게 확인된 추정 근거를 검사한다.
     checked = set()
-    for row in evidence.get("targets", []):
-        at = _at(row["prediction_at"])
-        boundary = _at(row["split_end"])
-        month = at.strftime("%Y-%m")
-        end_of_month = (at.replace(day=1) + timedelta(days=32)).replace(
-            day=1, hour=0, minute=0, second=0, microsecond=0
-        )
-        if boundary > cutoff or month not in months:
+    for index, row in enumerate(evidence.get("targets", [])):
+        at = _at(row.get("prediction_at"), missing, f"targets[{index}].prediction_at")
+        split = _at(row.get("split_end"), missing, f"targets[{index}].split_end")
+        if split and split > cutoff:
             raise PeriodConflict("모델 정답 기간이 기록된 사용 범위를 벗어났습니다.")
-        # 마지막 사용 월 뒤의 임의로 넓은 split_end로 경계 침범을 숨기지 않는다.
-        if any(
-            group and month == max(group)
-            for group in (training, validation, tuning, refit, selection)
-        ):
-            boundary = min(boundary, end_of_month)
-        if available:
-            boundary = min(boundary, available)
-        if row["kind"] not in ("inventory", "transactions"):
-            raise ValueError("잘못된 정답 종류입니다.")
-        check_target(at, boundary, row["minutes"], inventory=row["kind"] == "inventory")
-        if row["minutes"] == 120 and row["kind"] == "transactions":
-            checked.add(at.strftime("%Y-%m"))
+        # 증빙이 빠져도 알려진 가장 늦은 마감으로 확정 가능한 침범을 검사한다.
+        boundary = min(split or cutoff, available or cutoff)
+        if at:
+            month = at.strftime("%Y-%m")
+            if month not in months:
+                raise PeriodConflict(
+                    "모델 정답 기간이 기록된 사용 범위를 벗어났습니다."
+                )
+            if any(
+                group and month == max(group)
+                for group in (training, validation, tuning, refit, selection)
+            ):
+                next_month = (at.replace(day=1) + timedelta(days=32)).replace(
+                    day=1, hour=0, minute=0, second=0, microsecond=0
+                )
+                boundary = min(boundary, next_month)
+            if row["kind"] not in ("inventory", "transactions"):
+                raise ValueError("잘못된 정답 종류입니다.")
+            check_target(
+                at, boundary, row["minutes"], inventory=row["kind"] == "inventory"
+            )
+            if split and row["minutes"] == 120 and row["kind"] == "transactions":
+                checked.add(month)
         if row.get("include_estimated_zeros") and not row.get("estimated_zero"):
             missing.append("추정 0건 근거")
         if row.get("estimated_zero"):
@@ -185,7 +269,8 @@ def check_model_period(
                 missing.append(str(exc))
     for group, name in (
         (training, "학습"),
-        (selected, "선정"),
+        (validation, "검증"),
+        (tuning, "튜닝"),
         (refit, "재학습"),
         (selection, "피처 선정"),
     ):
@@ -207,7 +292,7 @@ def feature_period(manifest, day, columns, *, lead_minutes=0):
     for name, fields in (
         (
             "rental_profile",
-            {"avg_rental_10min", "avg_return_10min", "commute_net_inflow"},
+            PROFILE_COLUMNS,
         ),
         ("usual_pf", {"pf_avg_rental_10min", "pf_avg_return_10min"}),
     ):
@@ -219,17 +304,33 @@ def feature_period(manifest, day, columns, *, lead_minutes=0):
                 raise PeriodConflict(f"{name} 이용량 마감이 첫 관측 이후입니다.")
             else:
                 checks[name] = end
-    required = set()
-    if columns & {
-        "temperature_c",
-        "relative_humidity_pct",
-        "precipitation_1h_mm",
-        "wind_speed_ms",
-        "precipitation_type",
-    }:
-        required.add("weather")
-    if "sea_level_pressure_hpa" in columns:
-        required.add("pressure")
+    # 외부 자료마다 실제 선택한 열의 발표 시각만 검사한다. 강수형태와 날씨는
+    # 동일한 기상 관측 근거를 사용하며, 사용자 자료는 정의 ID로 구분한다.
+    external = {
+        key
+        for key, role in RL_SUPPLY[manifest.get("region", SEOUL)].items()
+        if role == "external" and columns.intersection(GROUP_OUTPUT_COLUMNS[key])
+    }
+    required = {"weather" if key == "precipitation" else key for key in external}
+    required.update(
+        key
+        for key in manifest.get("custom_features", {})
+        if any(name.startswith(key + "_") for name in columns)
+    )
+    # 승하차 평균은 적용 월 직전까지, S-DoT는 정제 당시 검증한 기준일까지다.
+    if external & {"bus", "subway"} and manifest.get("transit_history_days"):
+        month = date.fromisoformat(manifest["month"] + "-01")
+        if datetime.combine(month, time(), KST) > start - lead:
+            raise PeriodConflict("교통 이용량 마감이 첫 관측 이후입니다.")
+        checks["transit_end_exclusive"] = month.isoformat()
+    if "population_sdot" in external and (
+        end := manifest.get("sdot_history_end_exclusive")
+    ):
+        if datetime.combine(date.fromisoformat(end), time(), KST) > start - lead:
+            raise PeriodConflict("유동인구 마감이 첫 관측 이후입니다.")
+        checks["sdot_end_exclusive"] = end
+    if "events" in external and manifest.get("events_retrospective"):
+        missing.append("문화행사 공개 시각 미확인 · 회고 자료")
     for name in ("sd", "od", "dc"):
         if any(col.startswith((name + "_", "nd_" + name + "_")) for col in columns):
             required.add(name)
@@ -247,17 +348,31 @@ def feature_period(manifest, day, columns, *, lead_minutes=0):
         source = row["source"]
         if source not in required:
             continue
-        at = _at(row["decision_at"]) if row.get("decision_at") else start
-        if at.date() != day or at.minute % 10 or at.second or at.microsecond:
+        static = "decision_at" not in row and source in (
+            "sd",
+            "od",
+            "dc",
+            "bus",
+            "subway",
+            "events",
+            "population_sdot",
+        )
+        at = (
+            start
+            if static
+            else _at(row.get("decision_at"), missing, f"{source} decision_at")
+        )
+        if at and (at.date() != day or at.minute % 10 or at.second or at.microsecond):
             raise ValueError("입력 근거의 회차가 실행일과 다릅니다.")
         try:
-            check_evidence(row, at - lead)
+            # 회차가 불명확해도 하루 마지막 회차보다 늦은 정보는 확실한 유출이다.
+            check_evidence(row, (at or start.replace(hour=23, minute=50)) - lead)
         except InsufficientInput as exc:
             missing.append(str(exc))
             continue
-        if not row.get("decision_at") and source in ("sd", "od", "dc"):
+        if static:
             verified[source].update(range(144))
-        elif row.get("decision_at"):
+        elif at:
             verified[source].add(at.hour * 6 + at.minute // 10)
     for key, slots in sorted(verified.items()):
         checks[key] = len(slots)

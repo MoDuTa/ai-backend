@@ -79,7 +79,10 @@ def _write_conditions(drive, region, days):
     path = drive / HOLIDAY_FILES.format(year=year)
     path.parent.mkdir(parents=True)
     body = {
-        "items": {"item": [{"locdate": days[0].strftime("%Y%m%d"), "isHoliday": "Y"}]}
+        "totalCount": 1,
+        "pageNo": 1,
+        "numOfRows": 100,
+        "items": {"item": [{"locdate": days[0].strftime("%Y%m%d"), "isHoliday": "Y"}]},
     }
     path.write_text(json.dumps({"response": {"body": body}}), encoding="utf-8")
 

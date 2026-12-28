@@ -2,7 +2,7 @@
 
 import json
 import logging
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
@@ -117,7 +117,7 @@ class ModelArtifacts:
         self._previous: dict[Path, tuple[int, int, int]] = {}
         self._published = False
 
-    def resume(self, threads: int, *, boundary=None) -> None:
+    def resume(self, threads: int, *, boundary=None, telemetry=None) -> None:
         """이전 시도에서 검증한 파일만 한 개씩 현재 실행에 다시 저장한다."""
         identity = fit_identity(self.manifest)
         root = self.folder.parent
@@ -172,62 +172,65 @@ class ModelArtifacts:
                     continue
                 if boundary:
                     boundary()
-                name = target + _SUFFIX[self.manifest["algorithm"]]
-                path = marker.parent / "bundle" / name
-                try:
-                    entry = state["completed"][target]
-                    if (
-                        not direct_path(root, path)
-                        or entry["filename"] != name
-                        or path.resolve() != resolved_marker.parent / "bundle" / name
-                        or path.stat().st_size != entry["size_bytes"]
-                        or checksum(path) != entry["sha256"]
-                    ):
-                        continue
-                    # Random Forest 파일에는 실행 ID가 내장된다. 새 실행의 계약으로 재저장한다.
-                    model = read_model(path, target, old, threads)
-                except OSError:
-                    self._previous.pop(marker, None)
-                    logging.getLogger(__name__).warning(
-                        "이전 모델 복구 파일 접근 실패: %s", path, exc_info=True
-                    )
+                if target not in state["completed"]:
                     continue
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if old.get("run_id") == self.manifest["run_id"]:
-                    # Re-serialization (especially skops) can change the scoring identity.
+                with telemetry.restoring(target) if telemetry is not None else nullcontext():
+                    name = target + _SUFFIX[self.manifest["algorithm"]]
+                    path = marker.parent / "bundle" / name
                     try:
-                        src = path.open("rb")
+                        entry = state["completed"][target]
+                        if (
+                            not direct_path(root, path)
+                            or entry["filename"] != name
+                            or path.resolve() != resolved_marker.parent / "bundle" / name
+                            or path.stat().st_size != entry["size_bytes"]
+                            or checksum(path) != entry["sha256"]
+                        ):
+                            continue
+                        # Random Forest 파일에는 실행 ID가 내장된다. 새 실행의 계약으로 재저장한다.
+                        model = read_model(path, target, old, threads)
                     except OSError:
                         self._previous.pop(marker, None)
                         logging.getLogger(__name__).warning(
                             "이전 모델 복구 파일 접근 실패: %s", path, exc_info=True
                         )
                         continue
-                    try:
-                        with src, self.stage(target) as pending:
-                            with pending.open("wb") as dst:
-                                while True:
-                                    try:
-                                        chunk = src.read(1024 * 1024)
-                                    except OSError as exc:
-                                        raise _SourceReadError from exc
-                                    if not chunk:
-                                        break
-                                    dst.write(chunk)
-                            if checksum(pending) != entry["sha256"]:
-                                raise _SourceReadError(
-                                    "복원 도중 모델 파일이 변경되었습니다."
-                                )
-                    except _SourceReadError:
-                        self._previous.pop(marker, None)
-                        logging.getLogger(__name__).warning(
-                            "이전 모델 복구 파일 접근 실패: %s", path, exc_info=True
-                        )
+                    except (KeyError, TypeError, ValueError):
                         continue
-                else:
-                    self.save(target, model)
-                del model
+                    if old.get("run_id") == self.manifest["run_id"]:
+                        # Re-serialization (especially skops) can change the scoring identity.
+                        try:
+                            src = path.open("rb")
+                        except OSError:
+                            self._previous.pop(marker, None)
+                            logging.getLogger(__name__).warning(
+                                "이전 모델 복구 파일 접근 실패: %s", path, exc_info=True
+                            )
+                            continue
+                        try:
+                            with src, self.stage(target) as pending:
+                                with pending.open("wb") as dst:
+                                    while True:
+                                        try:
+                                            chunk = src.read(1024 * 1024)
+                                        except OSError as exc:
+                                            raise _SourceReadError from exc
+                                        if not chunk:
+                                            break
+                                        dst.write(chunk)
+                                if checksum(pending) != entry["sha256"]:
+                                    raise _SourceReadError(
+                                        "복원 도중 모델 파일이 변경되었습니다."
+                                    )
+                        except _SourceReadError:
+                            self._previous.pop(marker, None)
+                            logging.getLogger(__name__).warning(
+                                "이전 모델 복구 파일 접근 실패: %s", path, exc_info=True
+                            )
+                            continue
+                    else:
+                        self.save(target, model)
+                    del model
             if len(self.completed) == len(self.targets):
                 break
 

@@ -169,7 +169,14 @@ def _totals(groups, costs, city_label):
             ui.label(f"{label}  {x[key]:{fmt}} → {y[key]:{fmt}}{unit}")
 
 
+def _purpose_label(entry):
+    return {"main": "본 실험", "development": "개발용 · 참고 전용"}.get(
+        entry.get("purpose"), "용도 미기록 · 참고 전용"
+    )
+
+
 def _decision(entry):
+    ui.label(_purpose_label(entry)).classes("font-bold")
     decision = entry["decision"]
     delta = entry["differences"]["F-E"]
     if entry.get("return_limit") == "unlimited":
@@ -278,7 +285,7 @@ def comparison_workspace(mode, city, renderer, colors, get_drive=lambda: None):
             records.update({e["run_id"]: e for e in entries})
             refresh_conditions(records)
             labels = {
-                k: f"{'일괄 검증' if e['phase'] == 'validation' else '최종 시험'} · {e['decision']['verdict']} · {k[:8]}"
+                k: f"{_purpose_label(e)} · {'일괄 검증' if e['phase'] == 'validation' else '최종 시험'} · {e['decision']['verdict']} · {k[:8]}"
                 for k, e in records.items()
             }
             batch.set_options(labels, value=next(iter(labels), None))
@@ -457,7 +464,7 @@ def comparison_workspace(mode, city, renderer, colors, get_drive=lambda: None):
                 {}, label="일괄 검증 또는 최종 시험", on_change=show_decision
             ).classes("w-full")
             verdict = ui.column().classes("w-full gap-2")
-    refresh_conditions = condition_workspace(city.region, get_drive)
+    refresh_conditions, clear_conditions = condition_workspace(city.region, get_drive)
     mode.on_value_change(enter)
     ui.timer(0.6, tick)
-    return pause
+    return pause, clear_conditions
