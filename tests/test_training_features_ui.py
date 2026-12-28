@@ -229,8 +229,54 @@ def test_copied_feature_edits_survive_algorithm_switch(tmp_path, missing_before_
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("change", ["same", "path", "profile", "recopy"])
+def test_reconnect_rechecks_paused_features_only_for_same_copy(tmp_path, change):
+    state = TrainingSettingsState()
+    model = SimpleNamespace(
+        version="original", algorithm=state.algorithm, validation_months=("2024-02",),
+        tuning_validation_months=(), profile="features-month-season",
+        manifest={"training_settings": state.resolved()}, training_features=("month",),
+    )
+
+    def page():
+        picker = TrainingFeaturePicker(lambda: picker.summarize(state))
+        shared = tmp_path / "shared"
+        picker.configure("seoul", shared, model.profile, ("month", "season"), {})
+        state.load_model(model)
+        picker.summarize(state)
+        picker.groups.set_value(["season"])
+        state.set_algorithm("xgboost")
+        picker.summarize(state)
+        saved = picker.shared_draft()
+        picker.configure("seoul", tmp_path / "local", None, (), {})
+        if change == "recopy":
+            state.load_model(model)
+            state.set_algorithm("xgboost")
+
+        # 복구된 기간에는 계절 피처를 사용할 수 없다.
+        root = tmp_path / "other" if change == "path" else shared
+        profile = "features-month" if change == "profile" else model.profile
+        picker.configure("seoul", root, profile, ("month",), {}, restored=saved)
+        picker.summarize(state)
+        state.set_algorithm("lightgbm")
+        picker.summarize(state)
+        if change == "same":
+            assert picker.accept.visible and not picker.allowed(state)
+            assert picker.selected(state) == ()
+        else:
+            assert not picker.accept.visible and picker.allowed(state)
+            assert picker.selected(state) == ("month",)
+
+    async def exercise():
+        async with user_simulation(page) as user:
+            await user.open("/")
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("switch_algorithm", [False, True])
 @pytest.mark.parametrize("original", [None, ("dc", "month"), ("season",)])
-def test_shared_copy_survives_drive_reconnect(tmp_path, monkeypatch, original):
+def test_shared_copy_survives_drive_reconnect(tmp_path, monkeypatch, original, switch_algorithm):
     from test_target_bundle import seoul_plan
 
     from ai_backend.training.feature_coverage import period_report
@@ -310,6 +356,9 @@ def test_shared_copy_survives_drive_reconnect(tmp_path, monkeypatch, original):
                     groups.set_value([])
                 expected = ()
             assert estimates[-1] == (expected,)
+            if switch_algorithm:
+                user.find(marker="algorithm-xgboost").click()
+                assert settings.algorithm == "xgboost"
             user.find(kind=ui.tab, content="데이터 목록·생성").click()
             refresh = user.find(kind=ui.button, content="목록 새로고침")
             outage = True
@@ -319,6 +368,9 @@ def test_shared_copy_survives_drive_reconnect(tmp_path, monkeypatch, original):
             refresh.click()
             await user.should_see("Drive 연결됨", retries=100)
             user.find(kind=ui.tab, content="학습").click()
+            if switch_algorithm:
+                user.find(marker="algorithm-lightgbm").click()
+                assert settings.algorithm == "lightgbm"
             await user.should_see(marker="restore-model-features")
             await user.should_not_see(marker="accept-available-features")
             assert estimates[-1] == (expected,)

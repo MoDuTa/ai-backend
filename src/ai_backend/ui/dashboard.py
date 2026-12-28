@@ -59,7 +59,7 @@ from ai_backend.ui.resource_preview import ResourcePreview
 from ai_backend.ui.rl_workspace import rl_workspace
 from ai_backend.ui.simulation_workspace import simulation_workspace
 from ai_backend.ui.tab_state import TabState
-from ai_backend.ui.training_features import CopiedFeatureDraft, TrainingFeaturePicker
+from ai_backend.ui.training_features import SharedFeatureDraft, TrainingFeaturePicker
 from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob, TrainingStatus
 from ai_backend.ui.training_months import (
     MonthDraft,
@@ -346,7 +346,7 @@ def dashboard(
             ):
                 pending_shared = (
                     selected_dataset_root, selected_profile, month_draft,
-                    feature_picker.recovery_draft(),
+                    feature_picker.shared_draft(),
                 )
             elif source_root and state and current is None:
                 # 장애 중 페이지까지 다시 열면 공유 목록이 처음부터 비어 있을 수 있다.
@@ -576,13 +576,10 @@ def dashboard(
             if previous_groups != available or coverage or error or feature_picker.error or feature_picker.coverage:
                 previous_groups = available
                 group_count = 1 + len(available)
-                if (
-                    isinstance(restored_features, CopiedFeatureDraft)
-                    and restored_features.source is not settings.copied_draft
-                ):
-                    # 장애 중 다른 모델을 불러왔거나 원본 연결을 해제한 경우.
-                    restored_features = None
-                feature_picker.configure(region, root, profile, available, labels, restored_features, coverage, error)
+                feature_picker.configure(
+                    region, root, profile, available, labels, restored_features, coverage, error,
+                    copied_draft=settings.copied_draft,
+                )
                 if not error:
                     restored_features = None
                 display_profile = profile_names.get(profile, "미선택")
@@ -1407,7 +1404,7 @@ def dashboard(
                 feature_picker.draft,
             )
             # 페이지 재접속용 기록에는 원본 설정 객체를 저장하지 않는다.
-            if isinstance(features, CopiedFeatureDraft):
+            if isinstance(features, SharedFeatureDraft):
                 features = features.groups
             try:
                 inputs = settings.tab_snapshot()

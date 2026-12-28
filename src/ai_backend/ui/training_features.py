@@ -58,6 +58,19 @@ class CopiedFeatureDraft:
     automatic: bool = False
 
 
+@dataclass(frozen=True)
+class SharedFeatureDraft:
+    """일시적인 Drive 장애 동안 같은 화면에서만 보관하는 피처 선택."""
+
+    scope: tuple[str, Path, str | None]
+    current: CopiedFeatureDraft | tuple[str, ...] | None
+    paused: tuple[CopiedFeatureDraft, ...]
+
+    @property
+    def groups(self) -> tuple[str, ...] | None:
+        return self.current.groups if isinstance(self.current, CopiedFeatureDraft) else self.current
+
+
 class TrainingFeaturePicker:
     def __init__(self, on_change: Callable[[], None]):
         self._scope = None
@@ -151,6 +164,8 @@ class TrainingFeaturePicker:
         restored: object = None,
         coverage=None,
         error="",
+        *,
+        copied_draft: CopiedSettings | None = None,
     ) -> None:
         scope = (region, root, profile)
         self.details.clear()
@@ -176,14 +191,25 @@ class TrainingFeaturePicker:
         except ValueError:
             # 이전 형식의 알 수 없는 조합은 기존 전체 열 학습만 제공한다.
             available = ()
-        recovery = restored if isinstance(restored, CopiedFeatureDraft) else None
-        if recovery:
-            restored = None
         changed = self._scope != scope or tuple(self.groups.options) != available
         if self._scope != scope:
             self._paused.clear()
             self._source = None
             self._missing = ()
+        if isinstance(restored, SharedFeatureDraft):
+            shared = restored
+            restored = None
+            if shared.scope == scope:
+                self._paused = {item.source.algorithm: item for item in shared.paused}
+                restored = shared.current
+        recovery = None
+        if isinstance(restored, CopiedFeatureDraft):
+            if restored.source is copied_draft:
+                recovery = restored
+            else:
+                # 장애 중 알고리즘을 바꿨다면 복귀할 때 원본 객체가 같은지 다시 확인한다.
+                self._paused[restored.source.algorithm] = restored
+            restored = None
         if (
             changed
             and self._scope == scope
@@ -251,6 +277,12 @@ class TrainingFeaturePicker:
         if self.mode.value != "subset":
             return None
         return tuple(sorted(self.groups.value or []))
+
+    def shared_draft(self) -> SharedFeatureDraft | None:
+        if self._scope is None:
+            return None
+        # 임시 로컬 학습셋을 표시하면 _paused가 비워지므로 값만 따로 보관한다.
+        return SharedFeatureDraft(self._scope, self.recovery_draft(), tuple(self._paused.values()))
 
     def recovery_draft(self) -> CopiedFeatureDraft | tuple[str, ...] | None:
         if self._source is None:
