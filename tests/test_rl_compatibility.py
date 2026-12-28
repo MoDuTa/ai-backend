@@ -27,15 +27,19 @@ def test_fixed_picker(tmp_path):
             picker.show_compatibility(state, period, "seoul", ("2025-12",))
 
         picker = TrainingFeaturePicker(change)
-        picker.configure("seoul", tmp_path, "profile", ("month", "recent_t4"), {})
+        picker.configure("seoul", tmp_path, "profile", ("month", "bus"), {})
         change()
 
     async def exercise():
         async with user_simulation(page) as user:
             await user.open("/")
-            user.find(marker="rl-fixed-only").click()
+            await user.should_not_see(marker="rl-fixed-only")
+            await user.should_see("외부 자료 1묶음")
             await user.should_see("2026-01")
+            [mode] = user.find(marker="training-feature-mode").elements
+            with user:
+                mode.set_value("subset")
             [selected] = user.find(marker="training-features").elements
-            assert selected.value == ["month"]
+            assert selected.value == ["month", "bus"]
 
     asyncio.run(exercise())

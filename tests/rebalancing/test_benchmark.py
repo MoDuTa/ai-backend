@@ -34,7 +34,7 @@ def _engine(initial=CITY, bounds=BOUNDS, trips=()):
     return SimulationEngine(
         mock,
         trips,
-        dispatcher=MockDispatcher(mock),
+        dispatcher=MockDispatcher(mock, emergency_percent=100),
         operating_ranges=lambda _: {"1": bounds, "2": bounds},
     )
 
@@ -46,6 +46,17 @@ def test_at_least_three_beyond_range(stock, expected):
     assert schedule_visits(engine) == expected
     result = engine.step()
     assert result.snapshot.by_station["1"].inventory == (5 if expected else stock)
+
+
+def test_mock_seoul_rack_full_is_not_an_emergency():
+    mock = mock_network(CITY, LOCATIONS, 1)
+    engine = SimulationEngine(
+        mock,
+        [],
+        dispatcher=MockDispatcher(mock),
+        operating_ranges=lambda _: {"1": BOUNDS, "2": BOUNDS},
+    )
+    assert schedule_visits(engine) == 0
 
 
 def test_full_and_empty_override_threshold_only_change_on_completion():
@@ -81,7 +92,7 @@ def test_each_mock_center_has_its_own_truck_and_missing_ranges_block_visits():
         NetworkSnapshot(AT, (A, replace(B, inventory=10))), LOCATIONS, 2
     )
     assert mock.by_station["2"].center_id == "mock-1"
-    dispatcher = MockDispatcher(mock)
+    dispatcher = MockDispatcher(mock, emergency_percent=100)
     assert schedule_visits(SimulationEngine(mock, [], dispatcher=dispatcher)) == 0
     engine = SimulationEngine(
         mock,

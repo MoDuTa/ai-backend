@@ -77,10 +77,13 @@ def _balance(balance: BikeBalance) -> dict:
 
 
 def _attempts(outcomes: Counter) -> dict:
-    attempts = outcomes.total()
+    unknown = outcomes[Outcome.UNKNOWN_INVENTORY]
+    attempts = outcomes.total() - unknown
     failed = attempts - outcomes[Outcome.APPLIED]
     return {
         "attempts": attempts,
+        "unknown_attempts": unknown,
+        "unknown_rate": ratio(unknown, outcomes.total()),
         "failures": failed,
         "failure_rate": ratio(failed, attempts),
         "outcomes": dict(outcomes),
@@ -101,8 +104,11 @@ def _reward_report(
     steps: list[StepReward], failures: Counter, mock: bool, weights
 ) -> dict:
     # 하루 동안 센터 소속은 고정된다. 소속이 없는 지점도 서울 합계에 포함한다.
+    city = RewardTerms.total(step.seoul for step in steps)
     return {
-        "seoul": _scores(RewardTerms.total(step.seoul for step in steps), weights),
+        "weights": dict(weights),
+        "losses": city.losses(weights=weights),
+        "seoul": _scores(city, weights),
         "by_center": [
             {
                 "center_id": key,
@@ -117,6 +123,7 @@ def _reward_report(
             for key in sorted(failures, key=lambda k: (-failures[k], k))[:10]
         ],
         "distance_measured": not mock,
+        "handling_measured": not mock,
     }
 
 
@@ -128,12 +135,9 @@ def run_day(
     include_stations: bool = False,
     on_step: Callable | None = None,
     weights=REWARD_WEIGHTS,
+    terminal: bool = True,
 ) -> dict:
-    """최초 요청일 기준으로 대여·반납을 평가한다.
-
-    자정 미완료(midnight_pending)는 시도와 실패에 각각 1건, 보상에 실패 1건을
-    반영한다. 이미 최초 실패를 기록한 재탐색은 미완료여도 추가 감점하지 않는다.
-    """
+    """on_step은 당일 재생 전용이다. 연속 실행은 마지막 날에만 terminal을 켠다."""
     start = engine.snapshot
     if start.at.hour or start.at.minute:
         raise ValueError("하루 실행은 한국 시간 자정부터 시작합니다.")
@@ -150,6 +154,7 @@ def run_day(
         _travel(responses[choice.kind], choice, start.at, midnight)
     ranges = Counter()
     controls = Counter()
+    fieldops = Counter()
     reward_steps = []
     station_failures = Counter()
     overflow_returns = Counter()
@@ -179,6 +184,17 @@ def run_day(
                 len(tasks) for tasks in result.midpoint_plan.by_center.values()
             )
         if not mock:
+            # Q·잔량·미배정은 매 점검의 표본 합계다. 실제 작업 실적과 합치지 않는다.
+            for check in result.dispatch_checks:
+                if check.requested_quantity:
+                    fieldops[f"requested_{check.direction}"] += check.requested_quantity
+                fieldops["retained"] += check.retained_quantity
+                fieldops["cancelled"] += check.cancelled_quantity
+                fieldops["unassigned"] += check.unassigned_quantity
+                fieldops["emergency"] += int("emergency" in check.override_reason)
+                fieldops["waiting"] += int(
+                    "wait_for_completion" in check.override_reason
+                )
             for task in result.new_assignments:
                 controls["assigned_pickup"] += task.pickup
                 controls["assigned_delivery"] += task.delivery
@@ -240,13 +256,7 @@ def run_day(
             if choice.accepted:
                 _travel(counts, choice, start.at, midnight)
         for move in result.midnight_pending:
-            first = rentals if move.kind is EventKind.RENTAL else returns
-            first["midnight_pending"] += 1
-            station_failures[move.original] += 1
-            if include_stations:
-                key = move.kind.name.lower()
-                attempts[move.original][key] += 1
-                attempts[move.original][key + "_failed"] += 1
+            controls[move.kind.name.lower() + "_pending"] += 1
         for event in result.events:
             if (
                 event.kind is EventKind.RETURN
@@ -272,38 +282,31 @@ def run_day(
                     )
                     counts["walk_seconds"] += seconds
                     counts["walk_m"] += seconds / SECONDS_PER_METER
-            if event.carried_over:
-                continue
-            if include_stations and event.kind is not EventKind.TRUCK:
-                key = event.kind.name.lower() + ("_retry" if event.retry else "")
-                row = attempts[event.station_no]
-                row[key] += 1
-                if event.outcome is not Outcome.APPLIED:
-                    row[key + "_failed"] += 1
-            if (
-                event.kind is not EventKind.TRUCK
-                and not event.retry
-                and event.outcome is not Outcome.APPLIED
-            ):
-                station_failures[event.station_no] += 1
             if event.kind is EventKind.TRUCK:
                 trucks[event.outcome] += 1
                 if event.outcome is Outcome.APPLIED:
                     change = (event.after or 0) - (event.before or 0)
                     controls["delivered"] += max(0, change)
                     controls["picked_up"] += max(0, -change)
-            elif event.kind is EventKind.RENTAL and event.retry:
-                rental_retry[event.outcome] += 1
-            elif event.kind is EventKind.RENTAL:
-                rentals[event.outcome] += 1
-            elif event.retry:
-                retry[event.outcome] += 1
+                continue
+            if event.kind is EventKind.RENTAL:
+                outcomes = rental_retry if event.retry else rentals
             else:
-                returns[event.outcome] += 1
+                outcomes = retry if event.retry else returns
+            outcomes[event.outcome] += 1
+            if event.outcome is Outcome.UNKNOWN_INVENTORY:
+                continue
+            if include_stations:
+                key = event.kind.name.lower() + ("_retry" if event.retry else "")
+                row = attempts[event.station_no]
+                row[key] += 1
+                if event.outcome is not Outcome.APPLIED:
+                    row[key + "_failed"] += 1
+            if not event.retry and event.outcome is not Outcome.APPLIED:
+                station_failures[event.station_no] += 1
         if progress and (index + 1) % 36 == 0:
             progress(index + 1)
 
-    elapsed = perf_counter() - begin
     if engine.snapshot.at != start.at + timedelta(days=1):
         raise RuntimeError("다음 날 자정까지 실행하지 못했습니다.")
     if mock and trucks.total() != controls["visits"]:
@@ -319,6 +322,7 @@ def run_day(
         dispatch.update(
             planned_at_5min=controls["midpoint_visits"],
             planned_total=controls["visits"] + controls["midpoint_visits"],
+            fieldops_checks=dict(fieldops),
             assigned_pickup=controls["assigned_pickup"],
             assigned_delivery=controls["assigned_delivery"],
         )
@@ -339,12 +343,28 @@ def run_day(
             "utilization": ratio(closing.limit - closing.remaining, closing.limit),
             "offer_unavailable_at": stopped_at.isoformat() if stopped_at else None,
         }
+    # 자정 상태와 당일 원장은 실제 시각 기준으로 동결한다. 정산분은 마지막 보상에만 합친다.
+    counts_at_midnight = engine.mileage_counts
+    balance = engine.balance
+    pending = Counter(c.kind for c in engine.pending_choices.values())
+    settlement = None
+    extra_points = 0
+    if terminal:
+        before = perf_counter()
+        closing_day = engine.settle_day()
+        settlement = closing_day.summary(weights)
+        reward_steps[-1] = reward_steps[-1].with_settlement(closing_day.reward)
+        extra_points = closing_day.reward.seoul.approved_points
+        execution += perf_counter() - before
+    elapsed = perf_counter() - begin
     return {
+        "settlement": settlement,
         "scenario": "mock_dispatch" if mock else "no_truck",
         "lead_minutes": engine.lead_minutes,
         **({"station_attempts": attempts} if include_stations else {}),
         "steps": STEPS,
         "reward": _reward_report(reward_steps, station_failures, mock, weights),
+        "excess_percent": engine.excess_percent,
         "stations": len(start.stations),
         "centers": len(start.centers),
         "trucks": sum(c.active_trucks or 0 for c in start.centers),
@@ -365,8 +385,8 @@ def run_day(
             "range_status_all_stations": dict(ranges),
             "range_calculations": engine.range_statistics,
         },
-        "first_rental": _attempts(rentals),
-        "first_return": _attempts(returns),
+        "first_rental": {**_attempts(rentals), "pending": controls["rental_pending"]},
+        "first_return": {**_attempts(returns), "pending": controls["return_pending"]},
         "return_capacity": {
             "limit": engine.return_limit.value,
             "accepted_above_racks": overflow_returns.total(),
@@ -379,7 +399,8 @@ def run_day(
         "retry": _attempts(retry),
         "mileage": {
             "assumptions": engine.mileage_assumptions,
-            "counts": engine.mileage_counts,
+            "counts": counts_at_midnight,
+            "episode_approved_points": approved_points + extra_points,
             "approved_points": approved_points,
             "potential_points": sum(c["potential_points"] for c in mileage.values()),
             "budget": budget_report,
@@ -402,16 +423,16 @@ def run_day(
         "citizens": {
             kind.name.lower(): {
                 **_citizen_stats(counts),
-                "pending": sum(c.kind is kind for c in engine.pending_choices.values()),
+                "pending": pending[kind],
             }
             for kind, counts in responses.items()
         },
         "dispatch": dispatch,
         "initial": _balance(initial),
-        "final": _balance(engine.balance),
-        "balance_error": engine.balance.total
+        "final": _balance(balance),
+        "balance_error": balance.total
         - initial.total
-        - engine.balance.net_inflow
+        - balance.net_inflow
         + initial.net_inflow,
     }
 

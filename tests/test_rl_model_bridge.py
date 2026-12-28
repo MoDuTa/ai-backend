@@ -21,7 +21,8 @@ from ai_backend.ui.rl_runs import RunRequest, list_runs, prediction_models
 from ai_backend.ui.rl_training import train_region
 
 
-def test_real_boosters_to_mileage_policy(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mixed", [False, True])
+def test_real_boosters_to_mileage_policy(tmp_path, monkeypatch, mixed):
     pytest.importorskip("gymnasium")
     pytest.importorskip("torch")
     monkeypatch.chdir(tmp_path)
@@ -32,8 +33,20 @@ def test_real_boosters_to_mileage_policy(tmp_path, monkeypatch):
     models = tmp_path / "models"
     horizon = PredictionHorizon(120)
     root = horizon.dataset_root(shared_training_dir(drive))
+
+    def add_inputs(path):
+        if mixed:
+            table = pq.read_table(path)
+            # 월별 교통 평균은 고정하고, 직전 실적은 시뮬레이터에서 다시 만든다.
+            table = table.append_column(
+                "bus_avg_boardings", pa.array([4.0] * len(table))
+            )
+            table = table.append_column("rental_last_10m", pa.array([1.0] * len(table)))
+            pq.write_table(table, path)
+
     for month, last in [(1, 31), (2, 29)]:
-        make_month(root, datetime(2024, month, last, 21), horizon.targets)
+        path, _ = make_month(root, datetime(2024, month, last, 21), horizon.targets)
+        add_inputs(path)
     train_model_c(
         root,
         models,
@@ -71,6 +84,8 @@ def test_real_boosters_to_mileage_policy(tmp_path, monkeypatch):
         ),
         march / "features.parquet",
     )
+
+    add_inputs(march / "features.parquet")
 
     def load_day(drive, day, cache):
         initial = NetworkSnapshot(

@@ -213,6 +213,7 @@ class RequestBase(Round):
                         c.normal_load,
                         c.damaged_load,
                         c.free_capacity,
+                        operations_at=c.snapshot_at,
                     )
                 )
             else:

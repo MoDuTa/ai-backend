@@ -2,6 +2,7 @@
 
 import json
 from collections import Counter
+from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 from itertools import product
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from ai_backend.rebalancing.contracts import (
     StationState,
 )
 from ai_backend.rebalancing.engine import MileageLimits, Trip
+from ai_backend.rebalancing.evaluation import p68
 from ai_backend.rebalancing.evaluation.comparison import compare, summarize_case
 from ai_backend.rebalancing.evaluation.dispatch import mock_network
 from ai_backend.rebalancing.evaluation.fleet import routed_engine
@@ -79,13 +81,17 @@ def test_seven_cases_share_state_and_reuse_e():
     assert e.decisions == 288 and f.decisions == 144
     assert [r["operations"]["dispatch_checks"] for r in runs.values()] == [
         0,
-        144,
-        144,
-        144,
-        144,
-        144,
-        288,
+        90,
+        90,
+        90,
+        90,
+        90,
+        180,
     ]
+    for name in "BCDEFG":
+        shifts = runs[name]["operations"]["shifts"]
+        assert shifts["active_steps"] == 90 and shifts["inactive_steps"] == 54
+        assert shifts["midpoint_checks"] == (90 if name == "G" else 0)
     assert all(r["balance_error"] == 0 for r in runs.values())
     assert len({s["trips_sha256"] for s in case["signatures"].values()}) == 1
     assert case["signatures"]["E"] == case["signatures"]["F"] == case["signatures"]["G"]
@@ -95,6 +101,27 @@ def test_seven_cases_share_state_and_reuse_e():
     assert row["return_limit"] == "100%"
     assert row["totals"]["A"]["accepted_above_racks"] == 0
     assert row["totals"]["A"]["rental"] == 1
+    report = compare([row], budget=110)
+    assert report["metrics"]["D"]["requests"]["return"]["coverage"] == 1
+    assert report["matched"]["F-D"]["rental"]["count"] == 1
+    assert report["matched"]["F-D"]["by_center"]["mock-2"]["return"]["count"] == 1
+    assert report["p68"]["F-D"]["verdict"] == "보류"
+    checks = {"no_leakage": True, "legal_actions": True, "payment_integrity": True}
+    criteria = asdict(p68.Criteria(1, 0.8, 0.8, 0.5, 10, 1, 1100, 2))
+    # 구판 공통값을 포함한 등록 파일만으로는 검증·최종 시험 어느 쪽도 통과할 수 없다.
+    registration = {"criteria": criteria, "checks": checks}
+    legacy = compare([row], budget=110, registration=registration)
+    assert all(v["verdict"] == "보류" for v in legacy["p68"].values())
+    scoped = compare(
+        [row],
+        budget=110,
+        registration=registration,
+        evidence={"candidates": {"E": {"checks": checks}}},
+    )
+    assert "근거 없음" not in scoped["p68"]["E-D"].get("reason", "")
+    assert "근거 없음" in scoped["p68"]["F-D"]["reason"]
+    assert "근거 없음" in scoped["p68"]["G-D"]["reason"]
+    assert scoped["decision"] == legacy["decision"] == report["decision"]
     assert runs["A"]["station_attempts"]["A"]["return_failure_rate"] is None
     assert runs["A"]["by_district"]["동"]["rental_failure_rate"] == 0
     assert runs["A"]["by_center"]["mock-2"]["return_failure_rate"] == 0
@@ -102,10 +129,19 @@ def test_seven_cases_share_state_and_reuse_e():
     json.dumps(case, allow_nan=False)
 
 
-def test_midpoint_sees_first_half_only_and_keeps_one_history_slot(monkeypatch):
+@pytest.mark.parametrize("hour", [0, 7])
+def test_midpoint_sees_first_half_only_and_keeps_one_history_slot(monkeypatch, hour):
     from dataclasses import replace
 
     data = city()
+    delta = timedelta(hours=hour)
+    data = replace(
+        data,
+        initial=replace(data.initial, at=AT + delta),
+        trips=tuple(
+            replace(t, start=t.start + delta, end=t.end + delta) for t in data.trips
+        ),
+    )
     routed = replace(data, initial=mock_network(data.initial, data.locations, 2))
     policy = Policy()
     engine, fleet = routed_engine(
@@ -122,7 +158,7 @@ def test_midpoint_sees_first_half_only_and_keeps_one_history_slot(monkeypatch):
 
     monkeypatch.setattr(fleet, "dispatch", check)
     engine.step()
-    assert observations == [[2, 2], [1, 2]]
+    assert observations == ([[2, 2], [1, 2]] if hour else [[2, 2]])
     assert [s.inventory for s in engine.snapshot.stations] == [1, 3]
     assert policy.decisions == 1
     assert [s.recent_10m.rentals for s in engine.snapshot.stations] == [1, 0]
@@ -274,8 +310,9 @@ def test_reserve_final_dates_and_require_matched_policies(tmp_path, monkeypatch)
         experiments._check_pair(e, f, [AT.date()])
 
 
+@pytest.mark.parametrize("registered", [False, True])
 def test_batch_publishes_only_complete_results(
-    tmp_path, monkeypatch, monthly_inputs, monthly_model
+    tmp_path, monkeypatch, monthly_inputs, monthly_model, registered, capsys
 ):
     monkeypatch.chdir(tmp_path)
     data = city()
@@ -343,13 +380,94 @@ def test_batch_publishes_only_complete_results(
         with pytest.raises(OSError, match="입력 읽기 중단"):
             experiments.run_batch(*args, datasets=datasets)
     assert holdout._usage(holdout._claims())[AT.date().isoformat()] == ["batch"]
-    output, summary = experiments.run_batch(*args, datasets=datasets)
+    config = evidence = None
+    if registered:
+        fake.metadata["model"] = "model-id"
+        conditions = {
+            "purpose": "development",
+            "experiment": asdict(experiments.Experiment()),
+            "budget": 0,
+            "intercept": -1.5,
+            "code_sha256": experiments.code_hash(),
+            "model": fake.metadata["model"],
+        }
+        monkeypatch.setattr(p68, "baseline", lambda ids: {"conditions": conditions})
+        config = tmp_path / "p68.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "baseline_ids": ["d1", "d2"],
+                    "criteria": asdict(p68.Criteria(1, 0.8, 0.8, 0.5, 10, 1, 1100, 2)),
+                    "checks": {
+                        "no_leakage": True,
+                        "legal_actions": True,
+                        "payment_integrity": True,
+                    },
+                }
+            )
+        )
+        records[42]["F"] = {
+            "run_id": "f",
+            "steps": 144,
+            "sha256": {"policy.pt": "weights"},
+        }
+        evidence = tmp_path / "checks.json"
+        evidence.write_text(
+            json.dumps(
+                {
+                    "phase": "validation",
+                    "validation_id": None,
+                    "dates": [AT.date().isoformat()],
+                    "citizen_seeds": [1, 2],
+                    "monthly_budget": 0,
+                    "purpose": "development",
+                    "model": fake.metadata["model"],
+                    "code_sha256": conditions["code_sha256"],
+                    "candidates": {
+                        "F": {
+                            "reference": "audit-F",
+                            "policies": {
+                                "42": {
+                                    "run_id": "f",
+                                    "steps": 144,
+                                    "policy_sha256": "weights",
+                                }
+                            },
+                            "checks": {
+                                "no_leakage": True,
+                                "legal_actions": True,
+                                "payment_integrity": True,
+                            },
+                        }
+                    },
+                }
+            )
+        )
+    output, summary = experiments.run_batch(
+        *args, datasets=datasets, p68=config, p68_checks=evidence
+    )
     saved = json.loads((output / "summary.json").read_bytes())
     assert saved["input_versions"] == versions
     audit = saved["preflight"]["2025-07"]["2025-07-02"]
     assert audit["status"] == "warning"
     assert audit["forecasts"]["model_c"]["full_120m"]["count"] == 24
     assert saved["local_only"] and len(saved["files"]) == 2
+    assert saved["matched"]["E-D"]["rental"]["count"] == 2
+    assert saved["matched"]["G-D"]["rental"]["count"] == 2
+    assert set(saved["p68"]) == {"E-D", "F-D", "G-D"}
+    if registered:
+        assert "checks" not in saved["p68_registration"]
+        assert saved["p68_checks"] == json.loads(evidence.read_bytes())
+        assert "근거 없음" in saved["p68"]["E-D"]["reason"]
+        assert "근거 없음" not in saved["p68"]["F-D"].get("reason", "")
+        assert (
+            saved["p68_registration"]["baseline"]["conditions"]["code_sha256"]
+            == saved["code_sha256"]
+        )
+    else:
+        assert saved["p68_registration"] is None
+    experiments.print_summary(output, saved)
+    assert "G-D 공통 대여·반납" in capsys.readouterr().out
     assert all(
         experiments.digest(output / name) == sha
         for name, sha in summary["files"].items()

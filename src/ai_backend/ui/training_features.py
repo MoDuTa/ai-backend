@@ -9,7 +9,7 @@ from nicegui import ui
 from ai_backend.features.regions import DAEJEON
 from ai_backend.features.registry import DAEJEON_LABELS, FEATURE_LABELS
 from ai_backend.training.feature_selection import training_groups
-from ai_backend.ui.rl_compatibility import incompatible, preview
+from ai_backend.ui.rl_compatibility import preview
 from ai_backend.ui.training_settings_state import CopiedSettings, TrainingSettingsState
 
 
@@ -107,10 +107,6 @@ class TrainingFeaturePicker:
 
         with self.card:
             self.rl_hint = ui.label().classes("subtle break-words").mark("rl-feature-hint")
-            self.rl_button = ui.button(
-                "강화학습 호환 피처만 선택", on_click=self.keep_fixed
-            ).props("outline no-caps").mark("rl-fixed-only")
-            self.rl_button.set_visibility(False)
             self.details = ui.column().classes("w-full gap-1 max-h-96 overflow-auto")
 
         def changed():
@@ -122,37 +118,20 @@ class TrainingFeaturePicker:
         self.groups.on_value_change(changed)
         self.card.set_visibility(False)
         self._on_change = on_change
-        self._fixed = ()
-
-    def keep_fixed(self):
-        if not self.rl_button.visible:
-            return
-        self._updating = True
-        try:
-            self.mode.set_value("subset")
-            self.groups.set_value(list(self._fixed))
-        finally:
-            self._updating = False
-        self._on_change()
 
     def show_compatibility(self, settings, selection, region, prior_months):
-        self.rl_button.set_visibility(False)
         self.rl_hint.set_text("")
         if not selection or not self.allowed(settings):
             return
         groups = self.selected(settings)
         if groups is None:
-            groups = tuple(self.coverage.groups if self.coverage else self.groups.options) or None
+            groups = tuple(self.coverage.groups if self.coverage else self.groups.options)
+            if not groups and (not self._scope or self._scope[2] != "features-base"):
+                groups = None
         self.rl_hint.set_text(preview(
             region, selection.max_minutes, groups,
             max((selection.validation_end, *prior_months)), self._labels,
         ))
-        if selection.max_minutes == 120 and groups and not (
-            settings.recommendation or settings.copied_model
-        ):
-            blocked = set(incompatible(region, groups))
-            self._fixed = tuple(k for k in groups if k not in blocked)
-            self.rl_button.set_visibility(bool(blocked))
 
     def configure(
         self,
@@ -376,9 +355,9 @@ class TrainingFeaturePicker:
         self.accept.set_visibility(bool(missing))
         groups = self.selected(settings)
         self.card.set_visibility(
-            bool(self.groups.options or self.error or self.coverage)
+            bool(self.groups.options or self.error or self.coverage or (self._scope and self._scope[2]))
         )
-        self.mode.set_visibility(not locked)
+        self.mode.set_visibility(not locked and bool(self.groups.options or self.coverage))
         self.groups.set_visibility(not locked and self.mode.value == "subset")
         summary = "원본 전체 피처" if self.mode.value == "original" and not locked else None
         if groups is not None:

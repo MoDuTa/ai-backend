@@ -5,6 +5,7 @@ from datetime import date
 from pathlib import Path
 
 from ..adapters.seoul_average import profile_path
+from .feature_supply import validate_supply
 from .periods import InsufficientInput, PeriodConflict, feature_period
 from .supervised import (
     checked_feature_digest,
@@ -72,6 +73,8 @@ def check_feature_periods(source, days, purpose, *, label):
             source.region.check(manifest)
             if manifest["month"] != month or manifest.get("max_minutes") != 120:
                 raise ValueError(f"{month}의 120분 피처 명세를 확인하세요.")
+            if getattr(source, "dynamic", False):
+                validate_supply(manifest, source.region.id, source.columns)
             manifests[month] = manifest
         try:
             period = feature_period(

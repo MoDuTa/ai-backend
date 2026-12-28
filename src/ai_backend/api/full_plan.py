@@ -16,6 +16,7 @@ from ai_backend.rebalancing.contracts import (
     PolicyInput,
 )
 from ai_backend.rebalancing.engine import EventKind
+from ai_backend.rebalancing.engine.citizens import OfferNetwork
 from ai_backend.rebalancing.engine.inventory import InventoryPlanner
 from ai_backend.rebalancing.engine.mileage import policy_points
 from ai_backend.rebalancing.fieldops.goals import policy_goals
@@ -32,6 +33,7 @@ class JointPolicy:
     # 검증된 대여소와 담당 센터의 쌍. 학습 슬롯만으로 운영 적용을 허용하지 않는다.
     validated_centers: Mapping[str, str]
     neighbors: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    offer_network: OfferNetwork | None = None
 
 
 @dataclass(frozen=True)
@@ -71,6 +73,7 @@ def _policy_view(obs: PolicyInput, policy: JointPolicy) -> PolicyInput:
         snapshot.at,
         stations,
         tuple(c for c in snapshot.centers if c.center_id in centers),
+        lead_minutes=snapshot.lead_minutes,
     )
 
     def select(values):
@@ -83,12 +86,15 @@ def _policy_view(obs: PolicyInput, policy: JointPolicy) -> PolicyInput:
         for s in stations
         if inactive_reason(s, obs, ready) is None
     }
-    return PolicyInput(
-        subset,
-        select(obs.forecasts),
-        eligible,
-        select(obs.projections),
-        select(obs.range_status),
+    return replace(
+        obs,
+        snapshot=subset,
+        offer_network=policy.offer_network,
+        range_plans=select(obs.range_plans),
+        forecasts=select(obs.forecasts),
+        ranges=eligible,
+        projections=select(obs.projections),
+        range_status=select(obs.range_status),
     )
 
 
@@ -99,7 +105,16 @@ def _joint_decision(obs, policy):
     if not view.ranges:
         return PolicyDecision(view, {})
     # 마일리지와 목표를 함께 제공한다. 현황이 미수신된 센터에는 NONE도 만들지 않는다.
-    actions = policy.model.decide(view)
+    # 본 학습 관측에는 배차 정보 누락으로 행동을 보류한 지점의 유효 재고 범위도 포함한다.
+    inputs = view
+    if getattr(policy.model, "width", None) == 77:
+        inputs = replace(
+            view,
+            ranges={
+                k: v for k, v in obs.ranges.items() if k in view.snapshot.by_station
+            },
+        )
+    actions = policy.model.decide(inputs)
     decision = PolicyDecision(view, actions)
     for key, action in decision.actions.items():
         if key not in view.ranges or action.intervention is None:
@@ -107,7 +122,7 @@ def _joint_decision(obs, policy):
     return decision
 
 
-def _predictions(obs, key):
+def _predictions(obs, key, *, full):
     forecast = obs.forecasts[key]
     projection = obs.projections[key]
     rentals, returns = [], []
@@ -117,7 +132,9 @@ def _predictions(obs, key):
         ("60", forecast.next_30m, projection.after_60m),
         ("120", forecast.last_60m, projection.after_120m),
     ):
-        if demand is None:  # 갱신 회차에는 60~120분 구간을 노출하지 않는다.
+        if demand is None or (
+            minutes == "120" and not full
+        ):  # 갱신 회차에는 60~120분 구간을 노출하지 않는다.
             break
         rentals.append(demand.rentals)
         returns.append(demand.returns)
@@ -154,7 +171,8 @@ def _identifier(prefix, *values):
 def _infer(request: PredictRequest, models: TenantModels):
     snapshot = request.snapshot()
     full = isinstance(request, FullRequest)
-    raw = models.predictor.predict(snapshot, full_plan=full)
+    internal_120m = getattr(models.predictor, "internal_120m", False)
+    raw = models.predictor.predict(snapshot, full_plan=full or internal_120m)
     forecasts = {
         s.station_no: raw[s.station_no]
         for s in snapshot.stations
@@ -166,7 +184,13 @@ def _infer(request: PredictRequest, models: TenantModels):
     # 전체 계획과 복구는 새 기준을 만들고 갱신은 요청의 기준만 사용한다.
     provider = request.current_ranges if isinstance(request, TargetsRequest) else None
     planner = InventoryPlanner(2, 2, provider)
-    obs = planner.observe(snapshot, forecasts, full_plan=full)
+    obs = planner.observe(
+        snapshot,
+        forecasts,
+        full_plan=full,
+        region=models.region,
+        internal_120m=internal_120m,
+    )
     decision = _joint_decision(obs, models.joint)
     stations = []
     for s in snapshot.stations:
@@ -179,7 +203,7 @@ def _infer(request: PredictRequest, models: TenantModels):
                 "centerId": s.center_id,
                 "predictionAvailable": available,
                 "rlAvailable": action is not None,
-                "predictions": _predictions(obs, key) if available else None,
+                "predictions": _predictions(obs, key, full=full) if available else None,
                 "mileage": _mileage(action) if action else None,
             }
         )

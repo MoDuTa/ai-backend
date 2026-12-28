@@ -2,7 +2,12 @@
 
 from datetime import date, datetime, time, timedelta, timezone
 
-from ai_backend.features.registry import DAEJEON_PROFILE, GROUP_OUTPUT_COLUMNS
+from ai_backend.features.regions import SEOUL
+from ai_backend.features.registry import (
+    DAEJEON_PROFILE,
+    GROUP_OUTPUT_COLUMNS,
+    RL_SUPPLY,
+)
 
 from ..contracts.state import check_lead
 
@@ -186,17 +191,33 @@ def feature_period(manifest, day, columns, *, lead_minutes=0):
                 raise PeriodConflict(f"{name} 이용량 마감이 첫 관측 이후입니다.")
             else:
                 checks[name] = end
-    required = set()
-    if columns & {
-        "temperature_c",
-        "relative_humidity_pct",
-        "precipitation_1h_mm",
-        "wind_speed_ms",
-        "precipitation_type",
-    }:
-        required.add("weather")
-    if "sea_level_pressure_hpa" in columns:
-        required.add("pressure")
+    # 외부 자료마다 실제 선택한 열의 발표 시각만 검사한다. 강수형태와 날씨는
+    # 동일한 기상 관측 근거를 사용하며, 사용자 자료는 정의 ID로 구분한다.
+    external = {
+        key
+        for key, role in RL_SUPPLY[manifest.get("region", SEOUL)].items()
+        if role == "external" and columns.intersection(GROUP_OUTPUT_COLUMNS[key])
+    }
+    required = {"weather" if key == "precipitation" else key for key in external}
+    required.update(
+        key
+        for key in manifest.get("custom_features", {})
+        if any(name.startswith(key + "_") for name in columns)
+    )
+    # 승하차 평균은 적용 월 직전까지, S-DoT는 정제 당시 검증한 기준일까지다.
+    if external & {"bus", "subway"} and manifest.get("transit_history_days"):
+        month = date.fromisoformat(manifest["month"] + "-01")
+        if datetime.combine(month, time(), KST) > start - lead:
+            raise PeriodConflict("교통 이용량 마감이 첫 관측 이후입니다.")
+        checks["transit_end_exclusive"] = month.isoformat()
+    if "population_sdot" in external and (
+        end := manifest.get("sdot_history_end_exclusive")
+    ):
+        if datetime.combine(date.fromisoformat(end), time(), KST) > start - lead:
+            raise PeriodConflict("유동인구 마감이 첫 관측 이후입니다.")
+        checks["sdot_end_exclusive"] = end
+    if "events" in external and manifest.get("events_retrospective"):
+        missing.append("문화행사 공개 시각 미확인 · 회고 자료")
     for name in ("sd", "od", "dc"):
         if any(col.startswith((name + "_", "nd_" + name + "_")) for col in columns):
             required.add(name)
@@ -214,7 +235,15 @@ def feature_period(manifest, day, columns, *, lead_minutes=0):
         source = row["source"]
         if source not in required:
             continue
-        static = "decision_at" not in row and source in ("sd", "od", "dc")
+        static = "decision_at" not in row and source in (
+            "sd",
+            "od",
+            "dc",
+            "bus",
+            "subway",
+            "events",
+            "population_sdot",
+        )
         at = (
             start
             if static

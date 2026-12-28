@@ -62,7 +62,9 @@ def _costs(report):
     score = report["reward"]["seoul"]
     return {
         "distance": score["distance_km"],
-        "points": report["mileage"]["approved_points"],
+        "points": report["mileage"].get(
+            "episode_approved_points", report["mileage"]["approved_points"]
+        ),
         "detour": score["detour_minutes"],
         "moves": sum(report["citizens"][k]["completed"] for k in DIRECTIONS),
         "above_racks": report.get("return_capacity", {}).get("accepted_above_racks"),
@@ -89,11 +91,8 @@ def compare_replays(left, right, region=SEOUL):
         "execution", {}
     ).get("environment_version"):
         raise ValueError("정책의 환경·행동 판본이 다릅니다.")
-    from ..experiment_settings import Experiment
-
-    if Experiment(**first.get("experiment", {})) != Experiment(
-        **second.get("experiment", {})
-    ):
+    # 구판은 당시 저장한 계수를 그대로 비교한다. 새 보상식으로 보충하지 않는다.
+    if first.get("experiment", {}) != second.get("experiment", {}):
         raise ValueError("차량 조건과 보상 가중치가 같은 두 기록을 선택하세요.")
     if any(first[k] != second[k] for k in ("day", "seed", "intercept", "budget")):
         raise ValueError("날짜·시민 시드·반응 강도·예산이 같은 기록을 선택하세요.")
@@ -103,6 +102,8 @@ def compare_replays(left, right, region=SEOUL):
     ):
         raise ValueError("타슈 초기 조건 또는 수요 예측 입력이 다릅니다.")
     sig1, sig2 = first["signature"], second["signature"]
+    if sig1.get("settlement_minutes") != sig2.get("settlement_minutes"):
+        raise ValueError("종료 정산 시한이 다른 기록입니다.")
     if sig1.get("citizen_response") != sig2.get("citizen_response"):
         raise ValueError("시민 반응 모형이 다른 재생 기록입니다.")
     if sig1.get("opening_sha256") != sig2.get("opening_sha256"):

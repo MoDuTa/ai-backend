@@ -18,7 +18,7 @@ from ai_backend.rebalancing.contracts import (
     StationState,
     Usage,
 )
-from ai_backend.rebalancing.engine import SimulationEngine, Trip
+from ai_backend.rebalancing.engine import ReturnOption, SimulationEngine, Trip
 from ai_backend.rebalancing.joint_policy import ActionSpace
 from ai_backend.rebalancing.observations import SlotLayout
 from ai_backend.rebalancing.predictors import FixedDemandPredictor
@@ -55,11 +55,13 @@ def environment(
     *,
     center="C",
     limit=4,
+    state_width=56,
     holidays=(DAY,),
     rider=None,
     history=None,
     routed=False,
     predictor=None,
+    days=(DAY, DAY + timedelta(days=1)),
 ):
     def build(day, seed):
         at = datetime.combine(day, datetime.min.time(), timezone(timedelta(hours=9)))
@@ -77,6 +79,20 @@ def environment(
         snapshot = NetworkSnapshot(
             at, (station, other), tuple(CenterState(i, 0, 0, 0, 0) for i in ("C", "D"))
         )
+        offers = None
+        if state_width == 77:
+            # 본 학습의 모든 선택 열에 적어도 하나의 관측 근거가 있어야 한다.
+            offers = {"A": (ReturnOption.from_meters("B", 100),)}
+            snapshot = replace(
+                snapshot,
+                stations=(
+                    replace(
+                        station, next_eta=at + timedelta(minutes=5), pending_delivery=1
+                    ),
+                    other,
+                ),
+                centers=(CenterState("C", 1, 1, 0, 2), CenterState("D", 0, 0, 0, 0)),
+            )
         fleet = None
         if routed:
             from ai_backend.rebalancing.fieldops.routing import RoutingSettings, Truck
@@ -103,6 +119,7 @@ def environment(
             snapshot,
             [Trip("t", at, at + timedelta(minutes=5), "A", "B")],
             vehicles=fleet,
+            offer_options=offers,
             mileage_seed=seed,
             rider_ids={"t": rider} if rider is not None else None,
             predictor=predictor
@@ -113,11 +130,12 @@ def environment(
         )
 
     return RebalancingEnv(
-        [DAY, DAY + timedelta(days=1)],
+        days,
         SlotLayout(("A", "B", "absent"), ("C", "D")),
         build,
         space=space,
         max_steps=limit,
+        state_width=state_width,
         holidays=holidays,
     )
 
@@ -149,27 +167,80 @@ def test_waits_for_first_active_station_before_saving(run):
     "space,train",
     [(ActionSpace.MILEAGE, train_mileage), (ActionSpace.JOINT, train_joint)],
 )
-@pytest.mark.parametrize("limit", [3, 4])
-def test_resume_and_inference_match_uninterrupted(run, space, train, limit):
-    args = {"steps": 12, "settings": SETTINGS, "seed": 17}
-    expected, updates = train(environment(space, limit=limit), **args)
+@pytest.mark.parametrize(
+    "limit,rollout_steps,expected_rollouts",
+    [(3, 3, [3, 3, 3, 3, 2]), (4, 3, [3, 3, 3, 3, 2]), (144, 144, [144, 2])],
+)
+def test_resume_and_inference_match_uninterrupted(
+    run, space, train, limit, rollout_steps, expected_rollouts
+):
+    steps = sum(expected_rollouts)
+    settings = replace(SETTINGS, rollout_steps=rollout_steps, batch_size=rollout_steps)
+    args = {"steps": steps, "settings": settings, "seed": 17}
+    days = [DAY + timedelta(days=i) for i in range(3)]
+
+    def tracked(trace):
+        env = environment(space, limit=limit, days=days)
+        reset = env.reset
+
+        def record(**kwargs):
+            obs, info = reset(**kwargs)
+            if not kwargs.get("options"):
+                trace.append((info["day"], info["episode_seed"]))
+            return obs, info
+
+        env.reset = record
+        return env
+
+    expected_days = []
+    uninterrupted = replace(run, run_id="uninterrupted")
+    expected, updates = train(tracked(expected_days), checkpoint=uninterrupted, **args)
+    assert [r.steps for r in updates] == expected_rollouts
+    assert len({day for day, _ in expected_days[:3]}) == min(3, len(expected_days))
+    before = []
+    interrupted = tracked(before)
 
     def interrupt(_):
         raise InterruptedError
 
     with pytest.raises(InterruptedError):
-        train(
-            environment(space, limit=limit), checkpoint=run, on_update=interrupt, **args
-        )
+        train(interrupted, checkpoint=run, on_update=interrupt, **args)
     (ROOT / ".pending-crash").mkdir()
-    env = environment(space, limit=limit)
+    if limit == 4:
+        restored_env = environment(space, limit=limit, days=days)
+        restored_model, _ = train(
+            restored_env, checkpoint=run, resume=True, **{**args, "steps": 3}
+        )
+        saved_model = load_policy(uninterrupted.run_id, step=3)
+        with torch.no_grad():
+            expected_logs = saved_model.log_probs(
+                saved_model.active_rows(interrupted.current)
+            )
+            restored_logs = restored_model.log_probs(
+                restored_model.active_rows(restored_env.current)
+            )
+        assert torch.equal(expected_logs, restored_logs)
+        assert restored_env.date_schedule() == interrupted.date_schedule()
+    after = []
+    env = tracked(after)
     callbacks = []
     actual, reports = train(
         env, checkpoint=run, resume=True, on_update=callbacks.append, **args
     )
     assert reports == updates and callbacks == reports[1:]
-    assert len(list(ROOT.glob("step-*"))) == 4
-    assert load_policy(run.run_id, step=3).layout == env.layout
+    assert before + (after[1:] if limit == 4 else after) == expected_days
+    assert len(list(ROOT.glob("step-*"))) == len(expected_rollouts)
+    last = f"step-{steps:09d}"
+    saved = torch.load(ROOT / last / "resume.pt", weights_only=True)
+    reference = torch.load(
+        ROOT.with_name(uninterrupted.run_id) / last / "resume.pt", weights_only=True
+    )
+    assert torch.equal(saved["rng"], reference["rng"])
+    assert saved["optimizer"]["param_groups"] == reference["optimizer"]["param_groups"]
+    for key, entry in reference["optimizer"]["state"].items():
+        for name, value in entry.items():
+            assert torch.equal(saved["optimizer"]["state"][key][name], value)
+    assert load_policy(run.run_id, step=rollout_steps).layout == env.layout
     state = torch.random.get_rng_state()
     restored = load_policy(run.run_id, env=env)
     assert torch.equal(state, torch.random.get_rng_state())
@@ -178,16 +249,18 @@ def test_resume_and_inference_match_uninterrupted(run, space, train, limit):
         assert torch.equal(v, actual.state_dict()[k])
         assert torch.equal(v, restored.state_dict()[k])
     env.reset(seed=31)
-    for _ in range(limit):
+    for _ in range(min(limit, 4)):
         a = actual.predict(env.current)
         np.testing.assert_array_equal(a, restored.predict(env.current))
         assert a[-1] == 0
         assert env.step(a)[-1]["blocked_actions"] == 0
-    manifest = json.loads((ROOT / "step-000000012/manifest.json").read_bytes())
+    manifest = json.loads((ROOT / last / "manifest.json").read_bytes())
+    assert len(manifest["date_schedule"]["order"]) == len(days)
     assert manifest["local_only"] and manifest["spec"]["seed"] == 17
     assert manifest["normalization"]["mean"] == actual.mean.tolist()
     assert manifest["spec"]["inputs"]["days"][str(DAY)]["center_mapping_sha256"]
-    assert manifest["spec"]["rewards"]["failures"] == 5
+    assert manifest["spec"]["rewards"] == env.experiment.weights
+    assert manifest["spec"]["rewards"]["failures"] == 1
 
 
 def test_auto_falls_back_and_explicit_cuda_stops_before_collection(run, monkeypatch):
@@ -280,11 +353,66 @@ def test_changed_training_inputs_rejected(run):
             train_mileage(environment(), resume=True, **{**args, **change})
 
 
+@pytest.mark.parametrize(
+    "space,train",
+    [(ActionSpace.MILEAGE, train_mileage), (ActionSpace.JOINT, train_joint)],
+)
+def test_main_state_checkpoint_preserves_input_statistics_and_actions(
+    run, space, train
+):
+    from ai_backend.rebalancing.evaluation.recording import _event_version
+    from ai_backend.rebalancing.observations import MAIN_COLUMNS
+    from ai_backend.rebalancing.policy_checkpoints import load_recorded_policy
+
+    main = replace(run, purpose="main")
+    env = environment(space, state_width=77)
+    model, _ = train(env, checkpoint=main, steps=3, settings=SETTINGS)
+    restored, record = load_recorded_policy(run.run_id, purpose="main", env=env)
+    spec = record["spec"]
+    assert spec["policy"]["columns"] == list(MAIN_COLUMNS)
+    assert spec["execution"]["observation_schema_version"] == "station-center-77-v1"
+    assert spec["policy"]["critic"] == env.policy_spec()["critic"]
+    for key in (
+        "mean",
+        "scale",
+        "valid_count",
+        "city_mean",
+        "city_scale",
+        "city_count",
+    ):
+        assert torch.equal(getattr(model, key), getattr(restored, key))
+    obs = env._make_engine(DAY, 0).observe()
+    assert model.decide(obs) == restored.decide(obs)
+    env.reset(seed=13)
+    rows = model.active_rows(env.current)
+    torch.testing.assert_close(model.value(rows), restored.value(rows))
+    old = {**spec["execution"], "policy_version": "shared-mlp-v2"}
+    assert _event_version(spec["execution"], old) == old
+    from ai_backend.rebalancing.version import check_checkpoint
+
+    with pytest.raises(ValueError, match="실행 판본"):
+        check_checkpoint(
+            {**record, "spec": {**spec, "execution": old}}, spec["region"], "main"
+        )
+    with pytest.raises(ValueError, match="관측 열"):
+        load_policy(run.run_id, purpose="main", env=environment(space))
+    legacy = dict(
+        spec["execution"],
+        observation_schema_version="station-center-56-v4",
+        normalization_version="training-log-valid-v4",
+    )
+    assert _event_version(spec["execution"], legacy) == legacy
+
+
 def test_purpose_is_explicit_for_inference_resume_and_catalog(run):
     from ai_backend.ui.rl_runs import read_latest
 
     main = replace(run, purpose="main")
-    train_mileage(environment(), checkpoint=main, steps=3, settings=SETTINGS)
+    with pytest.raises(ValueError, match="관측 열"):
+        train_mileage(environment(), checkpoint=main, steps=3, settings=SETTINGS)
+    train_mileage(
+        environment(state_width=77), checkpoint=main, steps=3, settings=SETTINGS
+    )
     assert read_latest(ROOT.resolve()).spec["purpose"] == "main"
     assert not load_policy(run.run_id, purpose="main").training
     with pytest.raises(ValueError, match="용도"):
@@ -294,7 +422,11 @@ def test_purpose_is_explicit_for_inference_resume_and_catalog(run):
             environment(), checkpoint=run, resume=True, steps=6, settings=SETTINGS
         )
     train_mileage(
-        environment(), checkpoint=main, resume=True, steps=6, settings=SETTINGS
+        environment(state_width=77),
+        checkpoint=main,
+        resume=True,
+        steps=6,
+        settings=SETTINGS,
     )
     with pytest.raises(ValueError, match="용도"):
         replace(run, purpose="unknown")
