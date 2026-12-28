@@ -230,6 +230,7 @@ def _replay_workspace(
         nonlocal generation, ready, comparison, loaded_day, updates
         if validation:
             reset_validation()
+            clear_conditions()
         saved_controls(False)
         trucks.set_visibility(False)
         generation += 1
@@ -685,7 +686,7 @@ def _replay_workspace(
                 .classes("w-full")
                 .bind_visibility_from(mode, "value", value="비교·판정")
             ):
-                pause_pair = comparison_workspace(
+                pause_pair, clear_conditions = comparison_workspace(
                     mode, city, RENDERER, MAP_COLORS, get_drive
                 )
             mode.on_value_change(pause_pair)

@@ -464,7 +464,7 @@ def comparison_workspace(mode, city, renderer, colors, get_drive=lambda: None):
                 {}, label="일괄 검증 또는 최종 시험", on_change=show_decision
             ).classes("w-full")
             verdict = ui.column().classes("w-full gap-2")
-    refresh_conditions = condition_workspace(city.region, get_drive)
+    refresh_conditions, clear_conditions = condition_workspace(city.region, get_drive)
     mode.on_value_change(enter)
     ui.timer(0.6, tick)
-    return pause
+    return pause, clear_conditions

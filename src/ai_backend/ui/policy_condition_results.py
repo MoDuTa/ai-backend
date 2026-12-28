@@ -139,7 +139,7 @@ def condition_workspace(region, get_drive):
                     for reason in skipped:
                         ui.label(reason).classes("text-xs break-all")
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            if current == revisions:
+            if current == revisions and drive == get_drive():
                 status.set_text(f"조건별 비교를 읽을 수 없습니다. {exc}")
         finally:
             button.enable()
@@ -192,4 +192,4 @@ def condition_workspace(region, get_drive):
     source.on_value_change(clear_result)
     records.on_value_change(clear_result)
     direction.on_value_change(render)
-    return refresh
+    return refresh, clear_result
