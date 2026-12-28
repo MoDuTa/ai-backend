@@ -218,11 +218,12 @@ def test_reward_matches_direct_engine_and_early_truncation_keeps_next_state(
         env.step([0, 0, 0])
 
 
-def test_last_action_pays_after_midnight_once_without_extending_episode():
+@pytest.mark.parametrize("start,spent", [(AT, 0), (AT.replace(day=28), 100)])
+def test_last_action_pays_after_midnight_once_without_extending_episode(start, spent):
     def late(day, seed):
-        end = AT + timedelta(days=1)
+        end = start + timedelta(days=1)
         return SimulationEngine(
-            DAYS[day],
+            replace(DAYS[FIRST], at=start),
             [
                 Trip(
                     "late",
@@ -236,17 +237,21 @@ def test_last_action_pays_after_midnight_once_without_extending_episode():
             operating_ranges=lambda s: dict.fromkeys(
                 s.by_station, InventoryRange(5, 10, 15)
             ),
-            mileage_opening=MileageState(AT, {}),
+            mileage_opening=MileageState(start, {}, city_spent=spent),
+            mileage_limits=experiment_limits(500),
         )
 
-    env = RebalancingEnv([FIRST], LAYOUT, late, space=ActionSpace.MILEAGE)
+    env = RebalancingEnv([start.date()], LAYOUT, late, space=ActionSpace.MILEAGE)
     env.reset(seed=42)
     for _ in range(143):
         _, _, _, _, info = env.step([0, 0, 0])
         assert "settlement" not in info
+    assert env.last_monthly_remaining == 500 - spent
     _, score, terminated, truncated, info = env.step([2, 0, 0])
+    assert env.last_monthly_remaining == 300
+    assert "budget_remaining" not in info
     assert terminated and not truncated and info["step"] == 144
-    assert info["at"] == (AT + timedelta(days=1)).isoformat()
+    assert info["at"] == (start + timedelta(days=1)).isoformat()
     assert info["settlement"]["reward"]["score"] == pytest.approx(-0.04)
     assert info["seoul"] == info["by_center"]["west"]
     assert info["seoul"]["approved_points"] == 200

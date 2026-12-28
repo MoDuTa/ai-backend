@@ -257,6 +257,11 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         if terminated:
             # 144번째 전이에만 추가한다. 중단·Rollout 경계에는 원장과 차량을 그대로 둔다.
             settlement = self._engine.settle_day()
+            # 월말에는 정산 중 월이 바뀔 수 있으므로 지급액을 직접 차감하지 않는다.
+            budget = self._engine.budget
+            self.last_monthly_remaining = (
+                budget.remaining if budget is not None else None
+            )
             reward = reward.with_settlement(settlement.reward)
             info["settlement"] = settlement.summary(self.experiment.weights)
             work = TruckWork.total(

@@ -100,6 +100,7 @@ from ai_backend.training.training_settings import (
     training_schema,
     validate_run_title,
 )
+from ai_backend.training.training_telemetry import TrainingTelemetry
 from ai_backend.training.tuning_origin import origin_tags, tuning_validation_periods
 from ai_backend.training.worker_process import run_worker
 from ai_backend.training.xgboost_adapter import (
@@ -213,6 +214,7 @@ def _fit_targets(
     report: Callable[[Progress], None],
     boundary: Callable[[], None] | None = None,
     sink: ModelArtifacts | Callable[[str, ModelCRegressor], None],
+    telemetry: TrainingTelemetry | None = None,
     checkpoints: CatBoostCheckpoints | None = None,
     rounds: int | None = None,
     threads: int | None = None,
@@ -262,6 +264,8 @@ def _fit_targets(
                 )
             )
             continue
+        if telemetry is not None:
+            telemetry.stage(target)
         if (
             checkpoints is not None
             and (restored := checkpoints.restore(target)) is not None
@@ -404,6 +408,7 @@ def score_model_c(
         drive_root=drive_root,
         selection_metric=selection_metric,
         include_inventory=include_inventory and data.region == SEOUL,
+        demand_region=data.region if include_inventory else None,
         checkpoint=checkpoint,
         horizon=data.horizon,
     )
@@ -434,6 +439,7 @@ def train_model_c(
     operator: Operator | None = None,
     tracking_dir: Path | None = None,
     share_drive: Path | None = None,
+    demand_drive: Path | None = None,
     run_id: str | None = None,
     run_title: str | None = None,
     resume: bool = False,
@@ -586,6 +592,7 @@ def train_model_c(
                     ",".join(validation),
                     synchronous=True,
                 )
+        telemetry = temporary.enter_context(TrainingTelemetry(scratch_root()))
         with prepare_model_c_data(
             dataset_dir,
             selection.profile,
@@ -756,9 +763,10 @@ def train_model_c(
             }
             artifacts = ModelArtifacts(models_dir, manifest, data.horizon)
             if resume:
-                artifacts.resume(threads, boundary=boundary)
+                artifacts.resume(threads, boundary=boundary, telemetry=telemetry)
             restored_targets = _fit_targets(
                 data,
+                telemetry=telemetry,
                 algorithm=algorithm,
                 settings=training_settings,
                 report=report,
@@ -768,6 +776,7 @@ def train_model_c(
             )
             if boundary:
                 boundary()
+            telemetry.stage("score")
             if tracking is not None:
                 tracking.stage = "score"
             count = data.horizon.model_count
@@ -792,7 +801,7 @@ def train_model_c(
                 threads=threads,
                 inventory_dir=inventory_dir,
                 rental_dir=rental_dir,
-                drive_root=share_drive,
+                drive_root=demand_drive if demand_drive is not None else share_drive,
                 selection_metric=selection_metric,
                 progress=lambda month: report(
                     Progress(
@@ -808,6 +817,7 @@ def train_model_c(
             boundary()
         if tracking is not None:
             tracking.stage = "save"
+        telemetry.stage("verify")
         report(Progress("save", "저장 모델 확인 및 검증 결과 저장 중", count, 1))
         manifest = artifacts.verified_manifest()
         manifest["resumed_targets"] = restored_targets
@@ -837,6 +847,8 @@ def train_model_c(
                 inputs=data.inputs,
             ),
         }
+        # 완료 결과에만 붙인다. 재개 판정과 검증 체크포인트 키에는 측정값을 넣지 않는다.
+        manifest["training_telemetry"] = telemetry.finish(horizon.targets)
         for name, content in (("manifest", manifest), ("metrics", metrics)):
             (saved / f"{name}.json").write_text(
                 json.dumps(content, ensure_ascii=False, indent=2, allow_nan=False),

@@ -239,14 +239,12 @@ def read_latest(folder: Path, *, region: str = SEOUL) -> SavedRun | None:
 
 
 def prediction_models(models_dir, drive, region):
-    from ai_backend.rebalancing.evaluation.supervised import supported_columns
     from ai_backend.training.model_catalog import list_model_runs, model_labels
 
+    from .rl_compatibility import saved_model
+
     rows, _ = list_model_runs(models_dir, drive, region=region)
-    allowed = supported_columns(region)
-    rows = [
-        r for r in rows if r.horizon.max_minutes == 120 and not set(r.columns) - allowed
-    ]
+    rows = [row for row in rows if saved_model(row).compatible]
     return model_labels(rows), {r.identity: r.folder for r in rows}
 
 

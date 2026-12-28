@@ -42,9 +42,21 @@ class Coverage:
 
 
 @dataclass(frozen=True)
+class MonthQuality:
+    month: str
+    role: str
+    policy: str
+    rows: int
+    missing_days: tuple[str, ...]
+    groups: dict[str, int]
+    targets: dict[str, int]
+
+
+@dataclass(frozen=True)
 class PeriodReport:
     groups: dict[str, Coverage]
     datasets: dict[str, str]
+    monthly: tuple[MonthQuality, ...] = ()
 
     @property
     def automatic(self):
@@ -63,6 +75,7 @@ def period_report(folder, training, validation, policy=None):
     from ai_backend.features import target_bundle
     bases = set()
     reports, datasets = {}, {}
+    monthly = []
     if not training or not validation:
         raise ValueError("학습·검증 기간을 선택하세요.")
     for month in (*training, *validation):
@@ -77,6 +90,16 @@ def period_report(folder, training, validation, policy=None):
                 (path / selected["target_file"]).stat()
                 bases.add(selected["target_basis"])
             datasets[month] = selected["dataset_id"]
+            target = quality
+            if target_bundle.is_bundle(info):
+                target = quality["target_files"][selected["target_file"]]
+            monthly.append(MonthQuality(
+                month, "학습" if month in training else "검증",
+                selected.get("selected_policy") or "단일 정답",
+                quality["feature_rows"], tuple(quality["missing_feature_days"]),
+                {k: v["valid"] for k, v in quality["group_coverage"].items()},
+                {k: v["count"] for k, v in target["target_coverage"].items()},
+            ))
         except (ValueError, TypeError, KeyError, OSError) as exc:
             raise ValueError(
                 f"{month} 품질 미확인 · 월별 학습셋을 다시 검사하세요. {exc}"
@@ -107,6 +130,7 @@ def period_report(folder, training, validation, policy=None):
             for key in info["feature_groups"]
         },
         datasets,
+        tuple(monthly),
     )
 
 

@@ -14,7 +14,7 @@ from ai_backend.preprocessing.output_lock import output_lock
 
 from ..regions import SEOUL, get_region
 from .periods import PeriodConflict, check_model_period, check_policy_dates
-from .recording import checksum, read_manifest, root
+from .recording import checksum, read_replay_day, root
 
 
 def batches(region=SEOUL):
@@ -54,9 +54,16 @@ def check_unused(days, region=SEOUL):
                 for path in claims.iterdir()
                 if re.fullmatch("[a-f0-9]{32}", path.name)
             )
-    for day in days:
-        if any((folder / f"{day.isoformat()}.lock").exists() for folder in folders):
-            raise PeriodConflict(f"{day}은 이미 최종 시험에 사용한 날짜입니다.")
+    locked = [
+        day
+        for day in days
+        if any((folder / f"{day.isoformat()}.lock").exists() for folder in folders)
+    ]
+    if locked:
+        raise PeriodConflict(
+            f"{', '.join(map(str, locked))}은 이미 최종 시험에 사용한 날짜입니다.",
+            days=locked,
+        )
 
 
 def _usage(claims):
@@ -134,6 +141,12 @@ def blockers(entry):
     if entry["phase"] != "validation":
         return ["최종 시험은 재선정에 사용할 수 없습니다."]
     reasons = []
+    if entry.get("purpose") != "main" or any(
+        pair[kind]["spec"].get("purpose") != "main"
+        for pair in entry["policies"].values()
+        for kind in "EF"
+    ):
+        reasons.append("본 실험용 E·F 정책과 본 실험 검증 기록 필요")
     decision = entry["decision"]
     if "monthly_budget" not in entry:
         reasons.append("월 원장 적용 전 검증입니다. 새로 검증하세요.")
@@ -205,7 +218,7 @@ def exclusion_reasons(region, excluded):
     if root(region).exists():
         for p in root(region).iterdir():
             if not p.name.startswith("."):
-                used[read_manifest(p.name, region)["day"]].add("재생")
+                used[read_replay_day(p.name, region)].add("재생")
     return {day: sorted(reasons) for day, reasons in used.items()}
 
 
@@ -313,7 +326,7 @@ class Trial:
                 stage.rename(folder)
                 self._claimed = True
 
-    def run(self, drive, model_c, *, datasets=None):
+    def run(self, drive, model_c, *, datasets=None, p68_checks: Path | None = None):
         from ..experiments import run_batch
 
         frozen = self.entry["input_versions"]
@@ -336,6 +349,7 @@ class Trial:
                 self.entry["monthly_budget"],
                 datasets=expected,
                 _trial=self,
+                p68_checks=p68_checks,
                 region=self.region,
             )
         except BaseException as exc:
@@ -360,6 +374,9 @@ def main():
     parser.add_argument(
         "--exclude-dates", nargs="*", type=date.fromisoformat, default=[]
     )
+    parser.add_argument(
+        "--p68-checks", type=Path, help="최종 시험용 후보별 P68 무결성 확인 JSON"
+    )
     args = parser.parse_args()
     if not args.drive_root:
         parser.error("공유 Drive의 bike-ai 경로가 필요합니다.")
@@ -369,7 +386,10 @@ def main():
 
         torch.set_num_threads(2)
         path, result = candidate.run(
-            args.drive_root, args.model_c, datasets=args.datasets
+            args.drive_root,
+            args.model_c,
+            datasets=args.datasets,
+            p68_checks=args.p68_checks,
         )
     except (OSError, ValueError, KeyError, ImportError) as exc:
         parser.error(str(exc))

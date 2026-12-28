@@ -5,6 +5,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol
 
@@ -23,21 +24,35 @@ from ..contracts import (
     TruckTask,
 )
 from ..contracts.state import PendingWork, check_lead
-from .balance import BikeBalance, ConservationError, Fleet
+from .balance import BikeBalance, ConservationError, Fleet, _RedirectedReturn
 from .citizens import (
     CitizenChoice,
     CitizenResponse,
     OfferNetwork,
     Opportunity,
+    RentalWalk,
     ReturnOption,
 )
 from .cutoff import LEAD, CutoffWindow, Opening
 from .dispatch_history import DispatchHistory
-from .events import EventQueue, EventResult, Outcome, Trip, TruckCompletion
+from .events import EventKind, EventQueue, EventResult, Outcome, Trip, TruckCompletion
 from .inventory import InventoryPlanner, RangeProvider, planning_period
-from .mileage import MileageLedger, MileageLimits, MileageState, Payment, policy_points
+from .mileage import (
+    UNSCHEDULED_STATUSES,
+    MileageLedger,
+    MileageLimits,
+    MileageState,
+    Payment,
+    policy_points,
+)
 from .network import EMPTY_WORK, Interval, ReturnLimit, with_work
-from .rewards import EXCESS_PERCENT, RewardState, StepReward, score_interval
+from .rewards import (
+    EXCESS_PERCENT,
+    RewardState,
+    StepReward,
+    WalkOpening,
+    score_interval,
+)
 from .settlement import DEFAULT_SETTLEMENT_MINUTES, ClosingState, DaySettlement
 
 STEP = timedelta(minutes=10)
@@ -142,6 +157,7 @@ class SimulationEngine:
         response: CitizenResponse | None = None,
         mileage_limits: MileageLimits | None = None,
         mileage_opening: MileageState | None = None,
+        walk_opening: WalkOpening | None = None,
         rider_ids: Mapping[str, str] | None = None,
         mileage_seed: int = 0,
         midpoint_dispatch: bool = False,
@@ -203,15 +219,50 @@ class SimulationEngine:
         # Fleet은 외부 출발 건을 반납 큐로 옮긴다. 그 전에 정렬·중복 제거된 전체 입력을 고정한다.
         self._input_trips = tuple(self._queue.trips)
         carry_in = tuple(carry_in)
+        if mileage_opening and mileage_opening.pending:
+            # 반납까지 끝나 심사만 보류된 건에는 새 반납 예약이 필요 없다.
+            arrivals = {trip.trip_id: trip for trip in carry_in}
+            for key, claim in mileage_opening.pending.items():
+                if claim.returned is not None:
+                    continue
+                if claim.status in UNSCHEDULED_STATUSES:
+                    if key in arrivals:
+                        raise ValueError(
+                            "반납 보류·외부 유출 운행에 이월 반납 예약이 있습니다."
+                        )
+                    continue
+                trip = arrivals.get(key)
+                if (
+                    trip is None
+                    or trip.start != claim.rental.at
+                    or trip.origin != claim.rental.station_no
+                ):
+                    raise ValueError(
+                        "미결 대여와 일치하는 이월 반납 예약이 필요합니다."
+                    )
         if mileage_limits is None:
             mileage_limits = MileageLimits()
         response = response or CitizenResponse()
-        self._reward_state = RewardState()
+        self._reward_state = RewardState(
+            walks=walk_opening.restore(initial) if walk_opening is not None else []
+        )
+        rentals = walk_opening.rentals if walk_opening else ()
+        if mileage_opening and any(
+            w.trip.trip_id in mileage_opening.pending
+            or w.trip.trip_id in mileage_opening.finished
+            for w in rentals
+        ):
+            raise ValueError("이미 거래된 운행에 이월 대여 예약이 있습니다.")
         self._region = response.region
         self._excess_percent = EXCESS_PERCENT[response.region]
         self._ledger = MileageLedger(
             initial.at,
-            (trip.trip_id for group in (self._queue.trips, carry_in) for trip in group),
+            (
+                trip.trip_id
+                for trip in chain(
+                    self._queue.trips, carry_in, (w.trip for w in rentals)
+                )
+            ),
             limits=mileage_limits,
             rider_ids=rider_ids,
             opening=mileage_opening,
@@ -236,7 +287,18 @@ class SimulationEngine:
             return_options or {},
             response,
             offer_options,
+            rentals,
         )
+        for walk in rentals:
+            if walk.retry_context is not None:
+                self._reward_state.retries[EventKind.RENTAL, walk.trip.trip_id] = (
+                    walk.retry_context
+                )
+        for trip in carry_in:
+            if isinstance(trip, _RedirectedReturn) and trip.retry_context is not None:
+                self._reward_state.retries[EventKind.RETURN, trip.trip_id] = (
+                    trip.retry_context
+                )
         self._offer_network = OfferNetwork(
             self._fleet.offer_options, self.return_limit, frozenset(missing_locations)
         )
@@ -341,10 +403,14 @@ class SimulationEngine:
             "network_sha256": digest((*snapshot.stations, *snapshot.centers)),
             "trips_sha256": digest(self._input_trips),
             "carry_in_sha256": digest(self.in_transit.values()),
+            "walks_sha256": digest(
+                (*sorted(self._reward_state.walks), *self.walk_opening.rentals)
+            ),
             "external_sha256": digest(sorted(self._fleet.external)),
             "returns_sha256": digest(sorted(self._fleet.options.items())),
             "offers_sha256": digest(sorted(self._fleet.offer_options.items())),
             "predictor": type(self._predictor).__qualname__,
+            "forecast_inference": getattr(self._predictor, "inference_mode", None),
             "forecast_model": getattr(self._predictor, "metadata", {}).get("model"),
             "profiles_sha256": getattr(self._predictor, "profiles_sha256", None),
             "initial_forecast_sha256": digest(sorted(observation.forecasts.items())),
@@ -370,6 +436,19 @@ class SimulationEngine:
     def budget(self) -> CityBudget | None:
         """예측을 실행하거나 개인 원장을 복사하지 않고 현재 도시 잔액을 확인한다."""
         return self._ledger.budget
+
+    @property
+    def walk_opening(self) -> WalkOpening:
+        """다음 구간에 반영할 보행을 현재 엔진의 가변 목록과 분리한다."""
+        rentals = tuple(
+            RentalWalk(
+                trip,
+                self._fleet.pending[trip.trip_id],
+                self._reward_state.retries.get((EventKind.RENTAL, trip.trip_id)),
+            )
+            for trip in self._queue.pending_rentals()
+        )
+        return WalkOpening(self.snapshot.at, tuple(self._reward_state.walks), rentals)
 
     @property
     def mileage_state(self) -> MileageState:
@@ -605,6 +684,15 @@ class SimulationEngine:
                         origin=event.origin,
                     )
                 )
+                # Fleet이 재탐색 여부까지 결정한 후에만 미결 대여의 상태를 바꾼다.
+                if kind is EventKind.RETURN and event.trip_id in self._fleet.held:
+                    self._ledger.mark_unscheduled(event.trip_id, "held")
+                elif (
+                    kind is EventKind.RENTAL
+                    and result.outcome is Outcome.APPLIED
+                    and event.destination in self._fleet.external
+                ):
+                    self._ledger.mark_unscheduled(event.trip_id, "outgoing")
             else:
                 if result.outcome is Outcome.APPLIED:
                     completed.append(event.task)
@@ -622,6 +710,7 @@ class SimulationEngine:
             tuple(self.pending_choices.values()),
             self._vehicles.closing_work() if self._vehicles is not None else {},
             self._queue.pending_trucks(),
+            self.walk_opening,
         )
 
     def settle_day(self) -> DaySettlement:

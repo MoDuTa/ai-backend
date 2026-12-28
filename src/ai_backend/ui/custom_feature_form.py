@@ -119,6 +119,14 @@ def custom_feature_button(
             ui.label("예측 시각까지 실제 이용할 수 있었던 최신 값을 사용해요.").classes(
                 "subtle"
             )
+            external = ui.checkbox(
+                "강화학습용 외부 자료로 등록 · 자전거 이용·재고·정책과 독립된 자료만",
+                value=False,
+            ).mark("custom-rl-external")
+            ui.label(
+                "선택하면 학습셋에서도 예측 2분 전까지 확인된 값만 사용합니다. "
+                "사용 가능 시각에는 실제 공개·수신 시각을 지정하세요."
+            ).classes("subtle")
             feedback = (
                 ui.label()
                 .props('role="status" aria-live="polite"')
@@ -201,6 +209,7 @@ def custom_feature_button(
                     tuple(column for column, box in checked.items() if box.value),
                     int(age.value or 0),
                     region=region,
+                    rl_external=external.value,
                 )
                 key = await run.io_bound(register_custom_feature, root, recipe)
             except (OSError, ValueError, duckdb.Error) as exc:

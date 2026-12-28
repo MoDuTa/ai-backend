@@ -308,51 +308,61 @@ coverage = "partition-month"
 preprocess = "ai_backend.preprocessing.daejeon_dc_mapping"
 
 [features.month]
+rl_supply = "static"
 label = "월"
 columns = ["month_of_year"]
 sources = []
 
 [features.season]
+rl_supply = "static"
 label = "계절"
 columns = ["season"]
 sources = []
 
 [features.weekend]
+rl_supply = "static"
 label = "주말 여부"
 columns = ["is_weekend"]
 sources = []
 
 [features.holidays]
+rl_supply = "static"
 label = "공휴일·대체공휴일"
 columns = ["is_holiday", "holiday_name", "is_substitute_holiday"]
 sources = ["holidays"]
 
 [features.weather]
+rl_supply = "external"
 label = "대전 격자 날씨 실황 (보완본 · 1시간 지연)"
 columns = ["temperature_c", "precipitation_1h_mm", "relative_humidity_pct", "wind_speed_ms"]
 sources = ["weather_filled"]
 
 [features.precipitation]
+rl_supply = "external"
 label = "대전 강수형태 (1시간 지연)"
 columns = ["precipitation_type"]
 sources = ["weather_filled"]
 
 [features.pressure]
+rl_supply = "external"
 label = "대전 해면기압 (ASOS 133 · 1시간 지연)"
 columns = ["sea_level_pressure_hpa"]
 sources = ["asos_pressure_hourly"]
 
 [features.profile_avg]
+rl_supply = "static"
 label = "타슈 평소 10분 대여·반납량"
 columns = ["avg_rental_10min", "avg_return_10min"]
 sources = ["profile_b_v2"]
 
 [features.commute]
+rl_supply = "static"
 label = "타슈 출퇴근 순유입량"
 columns = ["commute_net_inflow"]
 sources = ["profile_b_v2"]
 
 [features.profile_windows]
+rl_supply = "static"
 label = "타슈 평소 구간별 대여·반납·순유입량 (60~120분 포함)"
 columns = [
     "avg_rental_0_30", "avg_return_0_30", "avg_net_inflow_0_30",
@@ -363,6 +373,7 @@ columns = [
 sources = ["profile_b_v2"]
 
 [features.profile_quality]
+rl_supply = "static"
 label = "타슈 평소 이용량 표본 수·추정 0건 비율"
 columns = [
     "sample_count", "estimated_zero_ratio_10min",
@@ -374,16 +385,19 @@ columns = [
 sources = ["profile_b_v2"]
 
 [features.recent_usage]
+rl_supply = "dynamic"
 label = "타슈 최근 10·30·60분 대여·반납량"
 columns = ["rental_last_10m", "return_last_10m", "rental_last_30m", "return_last_30m", "rental_last_60m", "return_last_60m"]
 sources = ["recent"]
 
 [features.srtm_elevation]
+rl_supply = "static"
 label = "타슈 NASA SRTM 대여소 고도 (m)"
 sources = ["daejeon_station_srtm", "daejeon_srtm_raw"]
 columns = ["srtm_elevation_m"]
 
 [features.sd]
+rl_supply = "dynamic"
 label = "SD · 타슈 거리 기반 이웃 대여·반납량 (직전 10·30·60분)"
 sources = ["recent", "station_neighbors_sd"]
 columns = [
@@ -392,6 +406,7 @@ columns = [
 ]
 
 [features.od]
+rl_supply = "dynamic"
 label = "OD · 타슈 이동 이력 기반 이웃 대여·반납량 (직전 10·30·60분)"
 sources = ["recent", "station_neighbors_od"]
 columns = [
@@ -400,6 +415,7 @@ columns = [
 ]
 
 [features.dc]
+rl_supply = "dynamic"
 label = "DC 19번 · 타슈 이웃 대여·반납량 (직전 10·30·60분)"
 sources = ["recent", "station_neighbors_dc"]
 columns = [
