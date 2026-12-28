@@ -408,6 +408,7 @@ def score_model_c(
         drive_root=drive_root,
         selection_metric=selection_metric,
         include_inventory=include_inventory and data.region == SEOUL,
+        demand_region=data.region if include_inventory else None,
         checkpoint=checkpoint,
         horizon=data.horizon,
     )
@@ -438,6 +439,7 @@ def train_model_c(
     operator: Operator | None = None,
     tracking_dir: Path | None = None,
     share_drive: Path | None = None,
+    demand_drive: Path | None = None,
     run_id: str | None = None,
     run_title: str | None = None,
     resume: bool = False,
@@ -799,7 +801,7 @@ def train_model_c(
                 threads=threads,
                 inventory_dir=inventory_dir,
                 rental_dir=rental_dir,
-                drive_root=share_drive,
+                drive_root=demand_drive if demand_drive is not None else share_drive,
                 selection_metric=selection_metric,
                 progress=lambda month: report(
                     Progress(

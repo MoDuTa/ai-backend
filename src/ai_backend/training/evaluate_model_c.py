@@ -490,6 +490,7 @@ def evaluate_saved_model(
             drive_root=share_drive,
             # Drive의 기본 재고·대여 집계 경로는 서울 전용이다.
             include_inventory=run.region == SEOUL,
+            demand_region=run.region,
             selection_metric=metric,
             horizon=model.horizon,
         )
