@@ -302,3 +302,38 @@ def test_daejeon_profile_columns_require_cutoff(column):
         feature_period(
             {"rental_profile": {"end_exclusive": "2025-04-02"}}, DAY, [column]
         )
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("issue", ["overlap", "reserved", "legacy"])
+def test_calendar_conflict_audits_only_invalid_days(
+    tmp_path, monkeypatch, region, issue
+):
+    from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+    from ai_backend.rebalancing.evaluation.periods import check_policy_evaluation
+
+    monkeypatch.chdir(tmp_path)
+    split = load_registered_split(region)
+    publish_date_split(tmp_path, split)
+    first, *_, last = split.dates(DateRole.VALIDATION)
+    training = next(d for d in split.dates(DateRole.TRAIN) if first < d < last)
+    spec = {"inputs": {"days": [str(training)]}}
+    if issue != "legacy":
+        spec["date_split"] = split.identity()
+    invalid = {
+        "overlap": training,
+        "reserved": split.dates(DateRole.TEST)[0],
+        "legacy": first,
+    }[issue]
+    days = (invalid, last)
+    audit = Preflight(get_region(region), days, "validation", "main", "calendar")
+    with pytest.raises(PeriodConflict), audit:
+        check_policy_evaluation(tmp_path, region, spec, validation_days=days)
+
+    report = json.loads(audit.path.read_bytes())
+    assert report["failure"]["status"] == "conflict"
+    assert {d for month in report["dates"].values() for d in month["excluded"]} == {
+        str(invalid)
+    }
+    assert report["dates"][last.strftime("%Y-%m")]["pending"] == [str(last)]

@@ -12,7 +12,7 @@ from ai_backend.features.registry import (
 )
 
 from ..contracts.state import check_lead
-from ..date_split import DateRole
+from ..date_split import DateRole, DateSplit
 
 PROFILE_COLUMNS = frozenset(
     column for group in DAEJEON_PROFILE for column in GROUP_OUTPUT_COLUMNS[group]
@@ -48,10 +48,24 @@ def check_policy_dates(
         raise PeriodConflict("검증일 또는 최종 시험일이 중복되었습니다.")
     overlap = training & validation
     if overlap:
-        raise PeriodConflict(f"정책 학습일과 검증일이 겹칩니다. {min(overlap)}")
+        raise PeriodConflict(
+            f"정책 학습일과 검증일이 겹칩니다. {min(overlap)}", days=sorted(overlap)
+        )
     prior = training | validation
     if test_days and prior and min(test_days) <= max(prior):
-        raise PeriodConflict("최종 시험일은 모든 학습일과 검증일 이후여야 합니다.")
+        raise PeriodConflict(
+            "최종 시험일은 모든 학습일과 검증일 이후여야 합니다.",
+            days=[day for day in test_days if day <= max(prior)],
+        )
+
+
+def _check_role(split: DateSplit, days: Collection[date], role: DateRole) -> None:
+    """사전 검사에서 역할을 어긴 날짜만 제외하고, 미검사일은 대기로 남긴다."""
+    try:
+        split.require_days(days, role)
+    except ValueError as exc:
+        invalid = set(days).difference(split.dates(role))
+        raise PeriodConflict(str(exc), days=sorted(invalid)) from exc
 
 
 def check_policy_evaluation(
@@ -69,25 +83,33 @@ def check_policy_evaluation(
     check_policy_dates(training_days, validation_days, test_days)
     if "date_split" not in spec:
         # 날짜표 도입 전에 저장된 정책은 당시 순차 검증 규칙을 유지한다.
-        if validation_days and max(training_days) >= min(validation_days).isoformat():
+        last = date.fromisoformat(max(training_days))
+        invalid = [day for day in validation_days if day <= last]
+        if invalid:
             raise PeriodConflict(
-                "이전 정책은 학습 마지막 날 이후에만 검증할 수 있습니다."
+                "이전 정책은 학습 마지막 날 이후에만 검증할 수 있습니다.", days=invalid
             )
         return None
 
     from ..date_split_sharing import verify_registered_split
 
     identity = spec["date_split"]
-    if not isinstance(identity, dict) or identity.get("region") != region:
+    if (
+        not isinstance(identity, dict)
+        or identity.get("region") != region
+        or not isinstance(identity.get("version"), str)
+    ):
         raise PeriodConflict("저장 정책의 날짜표 지역 또는 판본이 올바르지 않습니다.")
     split = verify_registered_split(drive, region, identity["version"])
     if split.identity() != identity:
         raise PeriodConflict("공유 날짜표가 저장 정책의 판본 또는 내용과 다릅니다.")
-    split.require_training_days(tuple(date.fromisoformat(day) for day in training_days))
+    _check_role(
+        split, tuple(date.fromisoformat(day) for day in training_days), DateRole.TRAIN
+    )
     if validation_days:
-        split.require_days(validation_days, DateRole.VALIDATION)
+        _check_role(split, validation_days, DateRole.VALIDATION)
     if test_days:
-        split.require_days(test_days, DateRole.TEST)
+        _check_role(split, test_days, DateRole.TEST)
     return identity
 
 

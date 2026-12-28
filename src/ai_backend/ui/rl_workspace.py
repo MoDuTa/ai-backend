@@ -131,10 +131,17 @@ def rl_workspace(
         status = job.status
         return status if status and status.request.region == get_region_id() else None
 
+    async def model_scope():
+        # 첫 타이머보다 먼저 누른 조회도 지역 초기화로 결과가 사라지지 않게 한다.
+        drive, region = get_drive(), get_region_id()
+        if displayed_region != region and supported(region):
+            await refresh()
+        return drive, region, revision
+
     async def show_exclusions():
         from .rl_compatibility import excluded_models
 
-        drive, region, current = get_drive(), get_region_id(), revision
+        drive, region, current = await model_scope()
         if not drive:
             ui.notify("공유 Drive를 먼저 연결하세요.", type="warning")
             return
@@ -173,7 +180,7 @@ def rl_workspace(
                 ui.label(reason).classes("subtle break-all")
 
     async def load_predictors():
-        drive, region, current = get_drive(), get_region_id(), revision
+        drive, region, current = await model_scope()
         if not drive:
             ui.notify("공유 Drive를 먼저 연결하세요.", type="warning")
             return
