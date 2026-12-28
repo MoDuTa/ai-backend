@@ -49,6 +49,10 @@ class MileageLimits:
         ):
             raise ValueError("배정 대기와 개인 잔액 반영 여부를 확인하세요.")
 
+    def valid_saved_amount(self, amount: int) -> bool:
+        # 원장에는 최소 제안액을 검사한 뒤 방향별 상한을 적용한 결과가 저장된다.
+        return amount in (0, self.per_event) or MIN_POINTS <= amount <= self.per_event
+
     def safe(self, points: float | None) -> int:
         if points is None:
             return 0
@@ -355,7 +359,7 @@ class MileageLedger:
                 or c.returned
                 and not c.rental.at <= c.returned.at <= self.at
                 or any(
-                    t and self.limits.safe(t.points) != t.points
+                    t and not self.limits.valid_saved_amount(t.points)
                     for t in (c.rental, c.returned)
                 )
             ):

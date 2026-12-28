@@ -411,3 +411,64 @@ def test_invalid_limits_and_history_are_refused():
         MileageLedger(AT, ["ride"], rider_ids={})
     with pytest.raises(ValueError):
         MileageLedger(AT, ["ride"], opening=MileageState(AT - M, {}))
+
+
+def test_restore_capped_terms_below_minimum_and_reject_invalid_amount():
+    limits = MileageLimits(per_event=5)
+    sim = engine(limits=limits)
+    sim.step(ACTIONS)
+    state = MileageState.from_dict(json.loads(json.dumps(sim.mileage_state.to_dict())))
+    claim = state.pending["ride"]
+    assert claim.rental.points == 5
+
+    def resume(opening):
+        return SimulationEngine(
+            sim.snapshot,
+            [],
+            carry_in=[RIDE],
+            rider_ids={"ride": "r"},
+            mileage_opening=opening,
+            mileage_limits=limits,
+        )
+
+    restored = resume(state)
+    restored.step()
+    assert [p.approved for p in restored.step(ACTIONS).payments] == [5, 5]
+    for invalid in (4, 6):
+        bad = replace(claim, rental=replace(claim.rental, points=invalid))
+        with pytest.raises(ValueError, match="이월 중"):
+            resume(replace(state, pending={"ride": bad}))
+
+
+def test_midnight_pending_rental_needs_matching_simulated_return():
+    start = AT - 10 * M
+    ride = replace(RIDE, start=AT - 7 * M, end=AT - timedelta(seconds=5))
+    before = SimulationEngine(
+        city(start),
+        [ride],
+        rider_ids={"ride": "r"},
+        response=CitizenResponse(intercept=100, awareness=1),
+        return_options={"A": [ReturnOption.from_meters("C", 100)]},
+    )
+    before.step({"C": RENT})
+    opening = MileageState.from_dict(before.mileage_state.to_dict())
+    # 대여 자체가 자정 전에 끝나되 도착만 다음 날로 넘어가는 조건을 검증한다.
+    assert opening.pending["ride"].returned is None
+    for carry in ([], [replace(ride, end=AT + M)]):
+        with pytest.raises(ValueError, match="이월 반납 예약"):
+            SimulationEngine(
+                city(),
+                [],
+                carry_in=carry,
+                rider_ids={"ride": "r"},
+                mileage_opening=opening,
+            )
+    restored = SimulationEngine(
+        before.snapshot,
+        [],
+        carry_in=before.in_transit.values(),
+        rider_ids={"ride": "r"},
+        mileage_opening=opening,
+    )
+    restored.step()
+    assert not restored.mileage_state.pending

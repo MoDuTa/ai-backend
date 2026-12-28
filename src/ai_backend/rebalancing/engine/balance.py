@@ -78,6 +78,7 @@ class Fleet:
         self.riding: dict[str, Trip] = {}
         self.held: dict[str, Trip] = {}
         self.pending: dict[str, CitizenChoice] = {}
+        self._retry_walk: dict[str, float] = {}
         self.incoming = self.outgoing = 0
         self.failed = False
         ids = {trip.trip_id for trip in queue.trips}
@@ -153,6 +154,19 @@ class Fleet:
     def _moving_net(self) -> int:
         return len(self.riding) + len(self.held) - self.incoming + self.outgoing
 
+    def _walk_after_retry(self, offer: CitizenChoice, retry: CitizenChoice) -> float:
+        """재탐색으로 반납한 지점에서 최초 목적지까지 걸어가는 거리."""
+        start, end = retry.alternative.station_no, offer.original
+        if start == end:
+            return 0.0
+        for options in (self.options, self.offer_options):
+            for source, target in ((start, end), (end, start)):
+                for option in options.get(source, ()):
+                    if option.station_no == target:
+                        return option.meters
+        # 직접 연결이 없으면 실제 두 이동 구간을 거꾸로 따라가는 거리로 근사한다.
+        return retry.alternative.meters + offer.alternative.meters
+
     def _redirect(self, trip: Trip, choice: CitizenChoice) -> None:
         """원래 사건은 소비하고 같은 ID로 도착 후의 사건만 한 번 예약한다."""
         self.pending[trip.trip_id] = choice
@@ -219,11 +233,12 @@ class Fleet:
         result = interval.apply(kind, event)
         if isinstance(event, Trip):
             if arrival is not None:
+                walk = self._retry_walk.pop(key, arrival.alternative.meters)
                 result = replace(
                     result,
                     retry=arrival.retry,
                     diverted=not arrival.retry,
-                    post_walk_m=arrival.alternative.meters
+                    post_walk_m=walk
                     if kind is EventKind.RETURN and result.outcome is Outcome.APPLIED
                     else 0.0,
                     carried_over=not arrival.retry
@@ -242,6 +257,8 @@ class Fleet:
                     )
                 )
                 if retry is not None:
+                    if kind is EventKind.RETURN and arrival is not None:
+                        self._retry_walk[key] = self._walk_after_retry(arrival, retry)
                     choices.append(retry)
                     self._redirect(event, retry)
                 elif kind is EventKind.RETURN:

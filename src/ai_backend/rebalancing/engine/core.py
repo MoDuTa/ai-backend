@@ -163,6 +163,21 @@ class SimulationEngine:
         # Fleet은 외부 출발 건을 반납 큐로 옮긴다. 그 전에 정렬·중복 제거된 전체 입력을 고정한다.
         self._input_trips = tuple(self._queue.trips)
         carry_in = tuple(carry_in)
+        if mileage_opening and mileage_opening.pending:
+            # 반납까지 끝나 심사만 보류된 건에는 새 반납 예약이 필요 없다.
+            arrivals = {trip.trip_id: trip for trip in carry_in}
+            for key, claim in mileage_opening.pending.items():
+                if claim.returned is not None:
+                    continue
+                trip = arrivals.get(key)
+                if (
+                    trip is None
+                    or trip.start != claim.rental.at
+                    or trip.origin != claim.rental.station_no
+                ):
+                    raise ValueError(
+                        "미결 대여와 일치하는 이월 반납 예약이 필요합니다."
+                    )
         if mileage_limits is None:
             mileage_limits = MileageLimits()
         response = response or CitizenResponse()

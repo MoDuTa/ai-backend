@@ -498,3 +498,23 @@ def test_expected_points_can_be_fractional_and_utility_is_directional():
         engine(response=model).input_signature()["citizen_response"]
         != engine(response=utility).input_signature()["citizen_response"]
     )
+
+
+@pytest.mark.parametrize(
+    "target, direct, expected", [("B", False, 0), ("C", True, 80), ("C", False, 200)]
+)
+def test_detour_then_retry_walks_to_original_destination(target, direct, expected):
+    # B 대신 D로 이동하는 사이 다른 시민이 D의 마지막 자리를 쓴다.
+    other = Trip("other", AT + M, RIDE.end + timedelta(seconds=1), "C", "D")
+    options = {
+        "B": [ReturnOption.from_meters("D", 100)],
+        "D": [ReturnOption.from_meters(target, 100)],
+    }
+    if direct:
+        options[target] = [ReturnOption.from_meters("B", 80)]
+    result = engine(trips=(RIDE, other), options=options, D=2).step({"D": RETURN})
+    final = [e for e in result.events if e.event_id == "ride"][-1]
+    assert (
+        final.retry and final.station_no == target and final.outcome is Outcome.APPLIED
+    )
+    assert final.post_walk_m == expected
