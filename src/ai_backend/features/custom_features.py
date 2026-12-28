@@ -44,8 +44,11 @@ class CustomFeature:
     values: tuple[str, ...]
     max_age_minutes: int
     region: str = SEOUL
+    rl_external: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.rl_external) is not bool:
+            raise ValueError("강화학습 외부 자료 여부를 확인하세요.")
         if not isinstance(self.region, str) or not REGION_ID.fullmatch(self.region):
             raise ValueError("피처 정의의 지역 ID 형식을 확인하세요.")
         if (
@@ -70,6 +73,8 @@ class CustomFeature:
             or not 1 <= self.max_age_minutes <= 2_147_483_647
         ):
             raise ValueError("최대 유지 시간을 분 단위 양의 정수로 입력하세요.")
+        if self.rl_external and self.max_age_minutes < 2:
+            raise ValueError("강화학습 외부 자료는 최소 2분 유지해야 합니다.")
         if not self.files or not all(isinstance(name, str) for name in self.files):
             raise ValueError("사용할 파일을 선택하세요.")
         if any(restricted_file(PurePosixPath(name)) for name in self.files) or any(
@@ -92,8 +97,12 @@ class CustomFeature:
 
     @property
     def content(self) -> str:
+        # 기존 등록 파일의 해시와 출력 열 이름은 그대로 유지한다.
+        data = asdict(self)
+        if not self.rl_external:
+            del data["rl_external"]
         return (
-            json.dumps(asdict(self), ensure_ascii=False, sort_keys=True, indent=2)
+            json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2)
             + "\n"
         )
 
@@ -351,7 +360,11 @@ def stage_custom_feature(
             f"{recipe.label} · 같은 키·사용 가능 시각의 행이 중복됩니다. 원본을 집계하세요."
         )
     matches = "".join(f" AND s.{key}={alias}.{key}" for key in SCOPES[recipe.scope])
-    join = f"ASOF LEFT JOIN {alias} ON t.prediction_at_kst >= {alias}.available_at{matches}"
+    # 정책과 무관한 외부 입력은 학습셋을 만들 때부터 두 관측 모드의 이른 마감에 맞춘다.
+    cutoff = "t.prediction_at_kst"
+    if recipe.rl_external:
+        cutoff += " - INTERVAL '2 minutes'"
+    join = f"ASOF LEFT JOIN {alias} ON {cutoff} >= {alias}.available_at{matches}"
     columns = tuple(
         f"CASE WHEN {alias}.available_at >= t.prediction_at_kst - {age} "
         f"THEN {alias}.{quote_column(name)} END AS {quote_column(name)}"

@@ -23,7 +23,7 @@ from ai_backend.training.model_catalog import read_model_run
 from ..contracts import Demand, StationForecast
 from ..regions import DAEJEON, SEOUL, get_region
 from .dynamic import DynamicForecast
-from .dynamic_features import dynamic_columns
+from .feature_supply import unsupported_columns, validate_supply
 from .periods import InsufficientInput, PeriodConflict, feature_period
 
 # 실제 당일 이용량 등 정책에 따라 달라질 수 있는 입력은 고정 재생하지 않는다.
@@ -69,10 +69,6 @@ def fixed_columns(region):
             }
         )
     return FIXED
-
-
-def supported_columns(region):
-    return fixed_columns(region) | dynamic_columns(region)
 
 
 def digest(path):
@@ -225,8 +221,12 @@ class ModelCSource:
         self.region = get_region(region)
         selected = read_model_run(folder, "local")
         self.region.check(selected.manifest)
-        allowed = supported_columns(region) if dynamic else fixed_columns(region)
-        unsupported = set(selected.columns) - allowed
+        # 운영 API·고정 재생의 입력 계약은 별도다. 정책 실험만 등록된 공급원을 쓴다.
+        unsupported = (
+            unsupported_columns(region, selected.columns)
+            if dynamic
+            else set(selected.columns) - fixed_columns(region)
+        )
         if selected.horizon.max_minutes != 120 or unsupported:
             raise ValueError(
                 f"지원 피처로 학습한 120분 모델 C가 필요합니다. 미지원 열 {sorted(unsupported)}"
@@ -295,6 +295,8 @@ class ModelCSource:
             )
             self.manifest = manifest
             self.month = month
+        if self.dynamic:
+            validate_supply(self.manifest, self.region.id, self.columns)
         period = feature_period(
             self.manifest, day, self.columns, lead_minutes=self.lead_minutes
         )

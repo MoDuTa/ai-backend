@@ -16,6 +16,7 @@ from .dynamic_features import (
     simulated_values,
     station_key,
 )
+from .feature_supply import column_sources
 from .periods import InsufficientInput, PeriodConflict
 
 
@@ -81,6 +82,18 @@ class DynamicForecast:
         self.static = rows.select(
             [name for name in columns if name not in self.dynamic]
         )
+        # 시뮬레이션에서 생성하는 열의 초기 결측과 외부 자료 하루 전체 누락을 구분한다.
+        sources = column_sources(region)
+        external = [
+            name
+            for name in self.static.column_names
+            if sources.get(name, "external") == "external"
+        ]
+        missing = [
+            name for name in external if self.static[name].null_count == len(rows)
+        ]
+        if missing:
+            raise InsufficientInput(f"{day} 외부 피처 전체 결측 · {', '.join(missing)}")
         self.relations, versions, self.available = load_relations(
             db, drive, manifest, day, region, columns, index
         )
@@ -90,6 +103,7 @@ class DynamicForecast:
             "inference": self.inference_mode,
             "columns": list(self.columns),
             "dynamic_columns": sorted(self.dynamic),
+            "external_columns": external,
             "relation_versions": versions,
         }
         self.profiles_sha256 = sha256(
