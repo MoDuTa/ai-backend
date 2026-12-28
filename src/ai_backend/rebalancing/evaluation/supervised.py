@@ -138,6 +138,8 @@ def checked_feature_digest(path: Path, source: "ModelCSource", manifest: dict) -
 
 
 class DailyForecast:
+    inference_mode = "fixed-v1"
+
     def __init__(self, day, slots, metadata):
         self.day = day
         self.slots = slots

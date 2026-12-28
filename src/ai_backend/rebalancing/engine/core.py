@@ -306,6 +306,7 @@ class SimulationEngine:
             "returns_sha256": digest(sorted(self._fleet.options.items())),
             "offers_sha256": digest(sorted(self._fleet.offer_options.items())),
             "predictor": type(self._predictor).__qualname__,
+            "forecast_inference": getattr(self._predictor, "inference_mode", None),
             "forecast_model": getattr(self._predictor, "metadata", {}).get("model"),
             "profiles_sha256": getattr(self._predictor, "profiles_sha256", None),
             "initial_forecast_sha256": digest(sorted(observation.forecasts.items())),

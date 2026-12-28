@@ -20,6 +20,7 @@ from .periods import InsufficientInput, PeriodConflict
 
 
 class DynamicForecast:
+    inference_mode = "dynamic-v1"
     internal_120m = True
 
     def __init__(
@@ -86,7 +87,7 @@ class DynamicForecast:
         self.numbers = tuple(index)
         self.metadata = {
             **metadata,
-            "inference": "dynamic-v1",
+            "inference": self.inference_mode,
             "columns": list(self.columns),
             "dynamic_columns": sorted(self.dynamic),
             "relation_versions": versions,
