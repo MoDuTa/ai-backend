@@ -13,7 +13,7 @@
 | 모델 | [지도학습](models/supervised.md) · [강화학습](models/reinforcement.md) | 정답·알고리즘·관측·행동·보상·정규화 변경 |
 | 시뮬레이션 | [재배치 엔진과 배차](simulation/rebalancing.md) | 시민 반응·원장·차량·재고 가정 변경 |
 | 플랫폼 | [구조와 개발 기준](platform/architecture.md) · [실행 가이드](platform/guide.md) | 저장 경로·공유·재개·화면·명령 변경 |
-| 평가 | [실험 및 평가 계획](experiments/plan.md) | 실험 전 비교군·기간·지표·판정 기준 확정 |
+| 평가 | [실험 및 평가 계획](experiments/plan.md) · [학습 전략과 월별 검증일](experiments/training-strategy.md) | 실험 전 비교군·기간·지표·판정 기준 확정 |
 | 추론 | [서버 아키텍처](inference/architecture.md) · [API 명세](inference/api.md) · [OpenAPI](inference/openapi.json) · [예시](inference/examples.json) | 계약이나 배포 방식 변경 |
 | 운영 | [모델 버전 이력](operations/model-versions.md) · [장애 대응](operations/runbook.md) | 승인·교체·롤백 또는 복구 절차 변경 |
 
