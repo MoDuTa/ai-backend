@@ -205,6 +205,7 @@ def test_p68_registers_distinct_verified_rule_days_before_test(tmp_path, monkeyp
     assert record["baseline"]["spread"]["rental"]["std"] == pytest.approx(0.005)
     assert record["baseline"]["rows"][0]["sha256"] == "digest"
     assert record["criteria"] == asdict(RULES)
+    assert "checks" not in record  # 구형 공통값은 확인 근거로 승격하지 않는다.
     with pytest.raises(ValueError, match="중복"):
         p68.baseline(["1", "1"])
     with pytest.raises(ValueError, match="기간"):
@@ -266,3 +267,68 @@ def test_p68_service_efficiency_and_guardrails():
         assert evaluate(**change)["verdict"] == "미통과"
     assert evaluate(resolved=799)["verdict"] == "보류"
     assert evaluate(failures=0, base=0, points=1000)["verdict"] == "보류"
+
+
+def test_p68_checks_bind_policy_and_exact_phase_before_trial(tmp_path):
+    path = tmp_path / "checks.json"
+    conditions = {
+        "model": "model-id",
+        "code_sha256": "version",
+        "purpose": "main",
+        "budget": 1000,
+    }
+    registration = {"baseline": {"conditions": conditions}}
+    records = {
+        7: {"E": {"run_id": "e1", "steps": 144, "sha256": {"policy.pt": "weights"}}}
+    }
+    kwargs = {"days": [AT.date()], "seeds": [11, 10], "records": records}
+    spec = {
+        **conditions,
+        "phase": "validation",
+        "validation_id": None,
+        "dates": [AT.date().isoformat()],
+        "citizen_seeds": [10, 11],
+        "candidates": {
+            "G": {
+                "reference": "audit-1",
+                "policies": {
+                    "7": {"run_id": "e1", "steps": 144, "policy_sha256": "weights"}
+                },
+                "checks": CHECKS,
+            }
+        },
+    }
+
+    spec["monthly_budget"] = spec.pop("budget")
+
+    def read(data, trial=None):
+        path.write_text(json.dumps(data))
+        return p68.read_checks(path, registration, validation_id=trial, **kwargs)
+
+    assert read(spec) == spec
+    with pytest.raises(ValueError, match="실행 범위"):
+        read(spec, "trial")
+    final = dict(spec, phase="final", validation_id="trial")
+    assert read(final, "trial") == final
+    for change in (
+        {"validation_id": "wrong"},
+        {"monthly_budget": 500},
+        {"purpose": "development"},
+        {"dates": []},
+        {"citizen_seeds": [10]},
+        {"model": "other"},
+        {"code_sha256": "old"},
+    ):
+        with pytest.raises(ValueError, match="실행 범위"):
+            read({**final, **change}, "trial")
+    candidate = spec["candidates"]["G"]
+    for change in (
+        {"policies": {}},
+        {"reference": " "},
+        {"checks": dict(CHECKS, legal_actions=1)},
+    ):
+        with pytest.raises(ValueError, match="P68"):
+            read(dict(spec, candidates={"G": {**candidate, **change}}))
+    records[7]["E"]["sha256"]["policy.pt"] = "different"
+    with pytest.raises(ValueError, match="정책 판본"):
+        read(spec)

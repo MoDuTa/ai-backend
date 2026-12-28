@@ -311,6 +311,16 @@ def test_frozen_batch_uses_only_reserved_dates_once(
     from ai_backend.rebalancing import experiments
 
     entry, save = candidate
+    entry["p68_registration"] = {
+        "baseline": {
+            "conditions": {
+                "model": "model-id",
+                "code_sha256": "v1",
+                "budget": entry["monthly_budget"],
+                "purpose": "main",
+            }
+        }
+    }
     trial = holdout.Trial(save())
     executed = []
 
@@ -394,6 +404,12 @@ def test_frozen_batch_uses_only_reserved_dates_once(
     datasets = Path(entry["input_versions"]["datasets"])
     with pytest.raises(ValueError, match="경로"):
         trial.run(drive, None, datasets=drive)
+    # 검증 단계 확인 파일은 최종 시험에 쓸 수 없고, 오류로 시험이 개봉되어서도 안 된다.
+    wrong = drive / "wrong-checks.json"
+    wrong.write_text(json.dumps({"phase": "validation", "candidates": {}}))
+    with pytest.raises(ValueError, match="P68 검증 근거의 실행 범위"):
+        trial.run(drive, None, p68_checks=wrong)
+    assert not executed and not (holdout._claims() / trial.key).exists()
     folder = datasets / "features-test"
     for path in (
         folder / "2025-03" / "features.parquet",

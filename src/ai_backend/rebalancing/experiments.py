@@ -123,6 +123,7 @@ def run_batch(
     log=print,
     _trial=None,
     p68: Path | None = None,
+    p68_checks: Path | None = None,
     region=SEOUL,
     purpose=DEVELOPMENT,
 ):
@@ -236,6 +237,9 @@ def run_batch(
             )
         # 후보 정책을 실행하기 전에 한 번만 읽고 최종 시험에서는 검증 당시 판정표를 재사용한다.
         registration = _trial.entry.get("p68_registration") if _trial else None
+        if registration is not None:
+            # 최종 시험에는 과거 공통 확인값을 넘기지 않는다.
+            registration = {k: v for k, v in registration.items() if k != "checks"}
         if p68 is not None:
             from .evaluation.p68 import register
 
@@ -250,6 +254,19 @@ def run_batch(
                     "model": source.metadata["model"],
                 },
                 test_days,
+            )
+        evidence = None
+        if p68_checks is not None:
+            from .evaluation.p68 import read_checks
+
+            # 잘못된 확인 파일 때문에 일회성 최종 시험 기회를 소진하지 않는다.
+            evidence = read_checks(
+                p68_checks,
+                registration,
+                validation_id=_trial.key if _trial else None,
+                days=days,
+                seeds=seeds,
+                records=records,
             )
         if _trial:
             validation = [
@@ -302,7 +319,9 @@ def run_batch(
                     files[filename] = _save(stage / filename, case)
                     del case
             del predictions
-        summary = compare(rows, budget=budget, registration=registration)
+        summary = compare(
+            rows, budget=budget, registration=registration, evidence=evidence
+        )
         summary.update(
             schema=2,
             region=region,
@@ -353,6 +372,9 @@ def main():
     parser.add_argument("--policy-f", nargs="+", required=True)
     parser.add_argument("--budget", type=int, required=True)
     parser.add_argument("--p68", type=Path, help="검증용 규칙 D 기록 ID와 허용치 JSON")
+    parser.add_argument(
+        "--p68-checks", type=Path, help="검증일·후보별 P68 무결성 확인 JSON"
+    )
     args = parser.parse_args()
     if not args.drive_root:
         parser.error("--drive-root 또는 MODUTA_DRIVE_ROOT가 필요합니다.")
@@ -370,6 +392,7 @@ def main():
             args.budget,
             test_days=args.test_days,
             p68=args.p68,
+            p68_checks=args.p68_checks,
             datasets=args.datasets,
             region=args.region,
             purpose=args.purpose,

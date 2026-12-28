@@ -695,7 +695,7 @@ CLI는 A~C를 실행합니다. [비교 함수](../../src/ai_backend/rebalancing/
 uv run --locked --group rl python -m ai_backend.rebalancing.evaluation.p68 "검증ID1" "검증ID2"
 ```
 
-실패율·포기율·추가 시간·P·km의 범위와 표준편차를 검토한 뒤, 학습 정책 결과를 열기 전에 아래 형식의 로컬 JSON을 작성합니다. 숫자는 형식 예시입니다. 누수·금지 행동·지급 무결성은 별도 검증 근거가 있을 때만 해당 값을 true로 바꿉니다.
+실패율·포기율·추가 시간·P·km의 범위와 표준편차를 검토한 뒤, 학습 정책 결과를 열기 전에 아래 형식의 로컬 JSON을 작성합니다. 숫자는 형식 예시입니다. 기준선과 허용치는 한 번 등록하고 후보별 확인 결과는 별도 파일로 관리합니다.
 
 ```json
 {
@@ -707,12 +707,39 @@ uv run --locked --group rl python -m ai_backend.rebalancing.evaluation.p68 "검�
     "max_points_per_day": 30000, "max_km_per_day": 200,
     "rental_reduction": 0.05, "tolerance_pp": 0.1,
     "cost_growth": 0.1, "cost_reduction": 0.1
-  },
-  "checks": {"no_leakage": false, "legal_actions": false, "payment_integrity": false}
+  }
 }
 ```
 
 기존 `ai_backend.rebalancing.experiments` 명령에 `--p68 data/p68.json`을 추가합니다. 비교 전에 D 보고서 체크섬·모델·코드·실험 조건·시험 경계를 확인합니다. `p68_registration`에 측정값과 기준을 남기고 해당 검증에서 이어지는 최종 시험은 같은 판정표를 사용합니다. 이전에 다른 실행 결과를 열어 봤는지는 자동으로 확인할 수 없습니다.
+
+**후보별 무결성 근거**는 아래 형식으로 작성합니다. 검증에서는 `--p68 data/p68.json --p68-checks data/checks-validation.json`을 사용합니다. 아래는 F 한 건의 형식 예시입니다. 실제 검사가 끝난 후보만 넣고, `reference`에는 팀에서 확인할 수 있는 검사 기록 ID를 적습니다. 프로그램은 입력 범위와 판본을 대조합니다. 외부 기록의 내용과 참·거짓 판단은 검증자가 확인합니다.
+
+```json
+{
+  "phase": "validation",
+  "validation_id": null,
+  "dates": ["2025-07-02"],
+  "citizen_seeds": [101, 202],
+  "purpose": "main",
+  "monthly_budget": 900000,
+  "model": "모델 C 식별자",
+  "code_sha256": "D 기준선의 코드 해시",
+  "candidates": {
+    "F": {
+      "reference": "검사기록-F-01",
+      "policies": {
+        "42": {"run_id": "F 실행 ID", "steps": 50400, "policy_sha256": "policy.pt의 SHA-256"}
+      },
+      "checks": {"no_leakage": true, "legal_actions": true, "payment_integrity": true}
+    }
+  }
+}
+```
+
+- 날짜와 시민 시드는 오름차순으로 전체를 적습니다. 모델과 코드 값은 D 기준선의 `conditions`를 따릅니다. `policies`에는 학습 시드별로 체크포인트의 `run_id`, `steps`, `sha256["policy.pt"]`를 넣습니다. G는 E 가중치를 사용하지만 5분 배차를 따로 검증해야 합니다.
+- 누수 없음·행동 허용·지급 무결성 중 하나라도 검사에 실패하면 해당 값을 `false`로 씁니다. 확인하지 못한 후보는 제외합니다. 후보나 근거 파일이 없으면 해당 판정은 보류합니다. 구판 등록 파일의 공통 `checks`는 통과 근거로 쓰지 않습니다. 판정 결과와 근거는 새 실행의 `summary.json`에서 `p68`과 `p68_checks`로 확인합니다.
+- 최종 시험은 `ai_backend.rebalancing.evaluation.holdout`에 `--p68-checks data/checks-final.json`을 추가합니다. `phase`는 `final`, `validation_id`는 `--validation`에 준 검증 실행 ID, `dates`는 예약한 시험일로 지정합니다. 최종 시험용 사전 검사 근거만 넣습니다. 검증용 확인 결과는 승계하지 않습니다. 입력 형식이나 실행 범위가 틀리면 시험 개봉 전에 중단합니다. 검증 이후 코드가 바뀌면 같은 코드로 기준선과 검증 기록부터 다시 준비합니다.
 
 - 기준 미등록, 공통 표본 수·비율, 센터 근거, 재고 확보율 또는 정책 적용률 부족 시 `p68` 판정을 보류합니다. 0인 기준값에서 상대 감소를 주장하지 않습니다.
 - 공통 조건은 사전 검사 통과, 예측 준비, 운행당 추가 시간 증가·센터 악화·일별 P와 km 제한 준수, 반납 실패율 악화 허용치 준수와 포기율 비증가입니다.

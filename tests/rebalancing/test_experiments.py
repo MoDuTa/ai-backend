@@ -106,6 +106,22 @@ def test_seven_cases_share_state_and_reuse_e():
     assert report["matched"]["F-D"]["rental"]["count"] == 1
     assert report["matched"]["F-D"]["by_center"]["mock-2"]["return"]["count"] == 1
     assert report["p68"]["F-D"]["verdict"] == "보류"
+    checks = {"no_leakage": True, "legal_actions": True, "payment_integrity": True}
+    criteria = asdict(p68.Criteria(1, 0.8, 0.8, 0.5, 10, 1, 1100, 2))
+    # 구판 공통값을 포함한 등록 파일만으로는 검증·최종 시험 어느 쪽도 통과할 수 없다.
+    registration = {"criteria": criteria, "checks": checks}
+    legacy = compare([row], budget=110, registration=registration)
+    assert all(v["verdict"] == "보류" for v in legacy["p68"].values())
+    scoped = compare(
+        [row],
+        budget=110,
+        registration=registration,
+        evidence={"candidates": {"E": {"checks": checks}}},
+    )
+    assert "근거 없음" not in scoped["p68"]["E-D"].get("reason", "")
+    assert "근거 없음" in scoped["p68"]["F-D"]["reason"]
+    assert "근거 없음" in scoped["p68"]["G-D"]["reason"]
+    assert scoped["decision"] == legacy["decision"] == report["decision"]
     assert runs["A"]["station_attempts"]["A"]["return_failure_rate"] is None
     assert runs["A"]["by_district"]["동"]["rental_failure_rate"] == 0
     assert runs["A"]["by_center"]["mock-2"]["return_failure_rate"] == 0
@@ -364,7 +380,7 @@ def test_batch_publishes_only_complete_results(
         with pytest.raises(OSError, match="입력 읽기 중단"):
             experiments.run_batch(*args, datasets=datasets)
     assert holdout._usage(holdout._claims())[AT.date().isoformat()] == ["batch"]
-    config = None
+    config = evidence = None
     if registered:
         fake.metadata["model"] = "model-id"
         conditions = {
@@ -390,7 +406,46 @@ def test_batch_publishes_only_complete_results(
                 }
             )
         )
-    output, summary = experiments.run_batch(*args, datasets=datasets, p68=config)
+        records[42]["F"] = {
+            "run_id": "f",
+            "steps": 144,
+            "sha256": {"policy.pt": "weights"},
+        }
+        evidence = tmp_path / "checks.json"
+        evidence.write_text(
+            json.dumps(
+                {
+                    "phase": "validation",
+                    "validation_id": None,
+                    "dates": [AT.date().isoformat()],
+                    "citizen_seeds": [1, 2],
+                    "monthly_budget": 0,
+                    "purpose": "development",
+                    "model": fake.metadata["model"],
+                    "code_sha256": conditions["code_sha256"],
+                    "candidates": {
+                        "F": {
+                            "reference": "audit-F",
+                            "policies": {
+                                "42": {
+                                    "run_id": "f",
+                                    "steps": 144,
+                                    "policy_sha256": "weights",
+                                }
+                            },
+                            "checks": {
+                                "no_leakage": True,
+                                "legal_actions": True,
+                                "payment_integrity": True,
+                            },
+                        }
+                    },
+                }
+            )
+        )
+    output, summary = experiments.run_batch(
+        *args, datasets=datasets, p68=config, p68_checks=evidence
+    )
     saved = json.loads((output / "summary.json").read_bytes())
     assert saved["input_versions"] == versions
     audit = saved["preflight"]["2025-07"]["2025-07-02"]
@@ -401,6 +456,10 @@ def test_batch_publishes_only_complete_results(
     assert saved["matched"]["G-D"]["rental"]["count"] == 2
     assert set(saved["p68"]) == {"E-D", "F-D", "G-D"}
     if registered:
+        assert "checks" not in saved["p68_registration"]
+        assert saved["p68_checks"] == json.loads(evidence.read_bytes())
+        assert "근거 없음" in saved["p68"]["E-D"]["reason"]
+        assert "근거 없음" not in saved["p68"]["F-D"].get("reason", "")
         assert (
             saved["p68_registration"]["baseline"]["conditions"]["code_sha256"]
             == saved["code_sha256"]
