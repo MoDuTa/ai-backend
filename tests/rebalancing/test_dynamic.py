@@ -227,7 +227,13 @@ def test_neighbor_mapping_t4_direction_missing_and_versions(tmp_path):
     link = {"station_no": "001", "neighbor_station_no": "002", "is_default": True}
     save(
         root / "mappings/sd/2024-12.parquet",
-        [dict(link, snapshot_month="2024-12", available_from=AT.date())],
+        [
+            dict(
+                link,
+                snapshot_month="2024-12",
+                available_from=AT.replace(month=6).date(),
+            )
+        ],
     )
     save(root / "mappings/od/2025-07.parquet", [dict(link, apply_month="2025-07")])
     dc = root / "mappings/dc/2025-07/neighbors.parquet"
@@ -263,6 +269,23 @@ def test_neighbor_mapping_t4_direction_missing_and_versions(tmp_path):
     )
     with duckdb.connect() as db:
         forecast = predictor(db, path, columns, tmp_path, versions=versions)
+        from ai_backend.rebalancing.evaluation.dynamic_features import load_relations
+
+        first = AT.replace(day=1)
+        for group, expected in [
+            (("sd_return_sum_10m",), AT.replace(month=6)),
+            (columns, first),
+        ]:
+            _, _, available = load_relations(
+                db,
+                tmp_path,
+                {"source_versions": versions},
+                first.date(),
+                "seoul",
+                group,
+                {"1": 0},
+            )
+            assert available == expected
         dc.write_bytes(b"changed")
         with pytest.raises(ValueError, match="변경"):
             predictor(db, path, columns, tmp_path, versions=versions)

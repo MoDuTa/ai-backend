@@ -101,12 +101,26 @@ class CutoffWindow:
             ),
             lead_minutes=2,
         )
+        self._first_stop = initial.at + WINDOW
+        self._mixed_start = boundary
+        self._simulated = {}
         self.tail = {key: usage(key, 6) for key in initial.by_station}
 
     def capture(self, interval, stop):
         """큐가 stop−2분을 넘기 전에 재고·센터·실적을 함께 고정한다."""
         self.snapshot = interval.finish(stop, previous=self.snapshot, prefix=self.tail)
         if self._late:
+            if stop == self._first_stop:
+                # 전날 꼬리가 미확인이면 합계도 미확인이다. 지연 수신 후 복원할
+                # 자정~00:08의 모의 성공 건수만 관측과 별도로 남겨 둔다.
+                for trade in self._late:
+                    key = trade.station_no
+                    if trade.at >= self._mixed_start and key in self.tail:
+                        row = self.snapshot.by_station[key]
+                        if row.operating and row.inventory is not None:
+                            self._simulated[key] = Usage(
+                                interval.rentals[key], interval.returns[key]
+                            )
             self._apply_received(stop - LEAD)
         self._rentals = interval.rentals.copy()
         self._returns = interval.returns.copy()
@@ -126,9 +140,16 @@ class CutoffWindow:
             history = updates.setdefault(trade.station_no, list(row.usage_history))
             index = (trade.at - start) // WINDOW
             previous = history[index]
+            if previous == Usage():
+                if trade.at >= self._mixed_start:
+                    if trade.station_no not in self._simulated:
+                        continue
+                    previous = self._simulated[trade.station_no]
+                else:
+                    previous = Usage(0, 0)
             history[index] = Usage(
-                (previous.rentals or 0) + int(trade.kind == EventKind.RENTAL),
-                (previous.returns or 0) + int(trade.kind == EventKind.RETURN),
+                previous.rentals + int(trade.kind == EventKind.RENTAL),
+                previous.returns + int(trade.kind == EventKind.RETURN),
             )
         self._late = waiting
         if updates:
