@@ -241,6 +241,7 @@ def _train(drive, request, report, stop, store):
         region.id,
         purpose=request.purpose,
         date_split=split,
+        drive=drive,
     )
     with Preflight(
         region,

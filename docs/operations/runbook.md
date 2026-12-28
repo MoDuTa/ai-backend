@@ -397,11 +397,16 @@ uv run --no-sync python -c "from ai_backend.rebalancing.version import code_hash
 
 #### 체크포인트 생성과 검사
 
+Python으로 체크포인트를 만들거나 재개할 때도 대시보드처럼 공유 Drive의 날짜표를 저장소 등록본과 대조합니다. `drive`에는 동기화된 `bike-ai` 루트를 지정합니다. 생략하면 환경변수 `MODUTA_DRIVE_ROOT`를 읽습니다. 기본 판본은 `v001`이며, `date_split`을 전달하면 해당 판본과 선택 당시 내용까지 확인합니다. 공유본이 없거나 다르면 학습을 중단합니다. 동기화와 판본을 확인한 뒤 다시 실행하세요.
+
 [강화학습 탭 사용법](../platform/guide.md#서울-강화학습-관리)에서 E·F를 실행할 수 있습니다. 아래 Python 예제도 같은 로컬 폴더를 사용합니다. 화면에서 생성한 실행은 연속된 날짜, 하루 144단계, CPU 스레드 2개와 선택한 예측기를 사용합니다. 서울은 모의 센터 6곳, 대전은 1곳으로 시작합니다. 다른 조건의 Python 실행은 생성 당시의 코드와 설정으로 재개하세요.
 
 프로젝트 루트에서 [Gymnasium 환경](../models/reinforcement.md#gymnasium-환경)의 `days`, `layout`, `build`를 준비합니다. 다음 예시는 E를 288단계까지 학습하고 새 환경에서 총 1,440단계까지 이어갑니다. F는 새 실행 ID와 `ActionSpace.JOINT`, `train_joint`를 사용합니다. 입력·예측기·매핑 판본은 실험에 맞게 정하고 외부 함수나 원본이 바뀌면 갱신합니다.
 
 ```python
+import os
+from pathlib import Path
+
 import torch
 from ai_backend.rebalancing.mileage_training import train_mileage
 from ai_backend.rebalancing.policy_checkpoints import CheckpointRun, load_policy
@@ -410,6 +415,7 @@ torch.set_num_threads(2)
 run = CheckpointRun(
     run_id="seoul-e-001", input_version="seoul-20250212-v1",
     predictor_version="past-avg-202502", mapping_version="mock-6-v1",
+    drive=Path(os.environ["MODUTA_DRIVE_ROOT"]),
 )
 with RebalancingEnv(days, layout, build, space=ActionSpace.MILEAGE) as env:
     train_mileage(env, steps=288, seed=42, checkpoint=run)

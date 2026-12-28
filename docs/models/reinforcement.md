@@ -994,6 +994,8 @@ env.close()
 
 ### 모델 E 학습
 
+아래 E·F 예제는 메모리에서 동작을 확인합니다. `checkpoint`를 생략하면 공유 날짜표 검증과 정책 저장을 수행하지 않습니다. 평가에 쓸 정책은 [체크포인트 생성과 검사](../operations/runbook.md#체크포인트-생성과-검사)에 따라 공유 날짜표를 검증하면서 학습하세요.
+
 선택 그룹 `rl`에 Gymnasium과 PyTorch가 포함됩니다. Windows와 Linux에서는 CPU용 PyTorch를 설치합니다. [학습 함수](../../src/ai_backend/rebalancing/mileage_training.py)는 마일리지 전용 환경을 받아 [모델 E](../../src/ai_backend/rebalancing/mileage_model.py)와 갱신별 기록을 반환합니다. 파일로 남기려면 [정책 저장과 재개](../operations/runbook.md#정책-저장과-재개)의 `checkpoint`를 지정하세요.
 
 위 Gymnasium 예제에서 `layout`을 만든 다음 아래 코드로 학습합니다. `days`에는 **학습 날짜만** 넣습니다. 선택한 각 날짜를 미지급으로 한 번씩 실행해 활성 지점의 입력 평균·표준편차와 서울 보상의 제곱평균제곱근을 구합니다. 이 준비 단계는 학습 횟수에서 제외합니다. 입력과 예측기를 날짜별로 메모리에 보관하는 예제이므로 처음에는 하루만 사용하세요.
