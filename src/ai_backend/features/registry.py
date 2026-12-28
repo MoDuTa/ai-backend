@@ -56,6 +56,15 @@ CATALOG_SOURCES = {
     "daejeon": {**_sources(_daejeon), "holidays": SOURCES["holidays"]},
 }
 CATALOG_METADATA = {"daejeon": _daejeon["metadata_patterns"]}
+# 시뮬레이션에 공급하는 방식은 지역별 학습 피처와 함께 등록한다.
+RL_SUPPLY = {
+    region: {
+        key: spec["rl_supply"]
+        for key, spec in catalog["features"].items()
+        if "rl_supply" in spec
+    }
+    for region, catalog in (("seoul", _registry), ("daejeon", _daejeon))
+}
 GROUP_OUTPUT_COLUMNS = {
     key: tuple(values["columns"]) for key, values in _registry["features"].items()
 }

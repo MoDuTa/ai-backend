@@ -3,15 +3,8 @@
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-from ai_backend.features.registry import GROUP_OUTPUT_COLUMNS
-
-
-def predictor_columns(region):
-    # 고정 예측기와 동적 추론을 지원하는 판본에 각각 등록된 열을 사용한다.
-    from ai_backend.rebalancing.evaluation import supervised
-
-    columns = getattr(supervised, "supported_columns", supervised.fixed_columns)
-    return columns(region)
+from ai_backend.features.registry import RL_SUPPLY
+from ai_backend.rebalancing.evaluation.feature_supply import unsupported_columns
 
 
 @dataclass(frozen=True)
@@ -40,17 +33,7 @@ class Compatibility:
 
 
 def incompatible(region, groups):
-    """기본 식별자·시각과 정답은 선택 묶음에 포함되지 않는다.
-
-    사용자 정의 열은 묶음 ID로 시작하며 예측기에 등록되어 있지 않다.
-    """
-    allowed = predictor_columns(region)
-    return tuple(
-        key
-        for key in groups
-        if not GROUP_OUTPUT_COLUMNS.get(key)
-        or not set(GROUP_OUTPUT_COLUMNS[key]).issubset(allowed)
-    )
+    return tuple(key for key in groups if key not in RL_SUPPLY[region])
 
 
 def preview(region, minutes, groups, last_month, labels):
@@ -67,7 +50,7 @@ def preview(region, minutes, groups, last_month, labels):
 
 def saved_model(item):
     # V3 학습셋에는 선택하지 않은 열도 남는다. 실제 학습에 사용한 열만 검사한다.
-    unsupported = set(item.columns) - predictor_columns(item.region)
+    unsupported = unsupported_columns(item.region, item.columns)
     return Compatibility(item.horizon.max_minutes, tuple(sorted(unsupported)))
 
 
