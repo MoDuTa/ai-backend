@@ -996,7 +996,7 @@ env.close()
 
 아래 E·F 예제는 메모리에서 동작을 확인합니다. `checkpoint`를 생략하면 공유 날짜표 검증과 정책 저장을 수행하지 않습니다.
 
-**본 실험용 정책**은 [체크포인트 생성과 검사](../operations/runbook.md#체크포인트-생성과-검사)에 따라 전날 23:58 재고와 거래 수신 시각을 먼저 확인합니다. `CheckpointRun`에 `purpose="main"`을, `RebalancingEnv`에 `state_width=77`을 지정하세요. `Experiment(lead_minutes=2)`를 학습·재개 환경과 `routed_engine`에 함께 전달하고 검증에서도 같은 관측 선행 시간을 사용합니다. 개발용 56열 정책이나 0분 선행으로 학습한 정책은 본 실험 검증과 최종 시험에 사용할 수 없습니다.
+과거 평균 예측기를 쓰는 [체크포인트 예제](../operations/runbook.md#체크포인트-생성과-검사)는 개발용 학습과 복원을 확인합니다. 서울 일괄 비교에는 정책 학습에 사용한 동일한 모델 C가 필요합니다. 현재 기본 로더에는 첫 관측에 필요한 실측 자료가 없어 본 실험 하루 검증이 중단됩니다. 자세한 조건은 [서울 본 실험 요건과 현재 제한](../operations/runbook.md#서울-본-실험-요건과-현재-제한)을 확인하세요.
 
 선택 그룹 `rl`에 Gymnasium과 PyTorch가 포함됩니다. Windows와 Linux에서는 CPU용 PyTorch를 설치합니다. [학습 함수](../../src/ai_backend/rebalancing/mileage_training.py)는 마일리지 전용 환경을 받아 [모델 E](../../src/ai_backend/rebalancing/mileage_model.py)와 갱신별 기록을 반환합니다. 파일로 남기려면 [정책 저장과 재개](../operations/runbook.md#정책-저장과-재개)의 `checkpoint`를 지정하세요.
 
