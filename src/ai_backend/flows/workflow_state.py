@@ -33,7 +33,7 @@ from ai_backend.training.training_settings import (
     resolve_training_settings,
     validate_run_title,
 )
-from ai_backend.training.tuning_space import tuning_space_from_config
+from ai_backend.training.tuning_options import resolve_tuning_options
 
 DEFAULT_WORKFLOWS_DIR = storage_settings.WORKFLOWS
 JOB_ID = re.compile(r"workflow-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}")
@@ -111,10 +111,16 @@ class WorkflowRequest:
     pinned_datasets: dict[str, str] | None = None
     unified_profile: str | None = None
     pinned_policy: dict | None = None
+    tuning_options: dict | None = None
 
     def __post_init__(self):
         PredictionHorizon(self.max_minutes)
         training_region(self.region)
+        if self.tuning_options is not None:
+            controls = resolve_tuning_options(self.algorithm, self.tuning_options)
+            object.__setattr__(self, "tuning_options", controls.to_dict())
+            if self.tuning_trials is None:
+                object.__setattr__(self, "tuning_trials", controls.default_trials)
         if self.unified_revision is not None:
             if self.unified_profile is None:
                 plan = self.monthly
@@ -165,6 +171,8 @@ class WorkflowRequest:
     def to_record(self) -> dict:
         """서울 요청은 지역 구분 이전의 실행기도 읽을 수 있는 형식으로 저장한다."""
         record = asdict(self)
+        if self.tuning_options is None:
+            del record["tuning_options"]
         for key in ("unified_revision", "pinned_datasets", "unified_profile", "pinned_policy"):
             if record[key] is None:
                 del record[key]
@@ -474,8 +482,11 @@ def prepare_workflow_request(request: WorkflowRequest) -> WorkflowRequest:
             raise ValueError("튜닝 Trial 횟수는 1 이상의 정수여야 합니다.")
         if request.settings is not None or request.rounds is not None:
             raise ValueError("튜닝 시 고정값과 반복 횟수는 탐색 공간에 지정하세요.")
-        space = tuning_space_from_config(request.algorithm, request.tuning_space)
-        request = replace(request, tuning_space=space.to_dict())
+        controls = resolve_tuning_options(request.algorithm, request.tuning_options)
+        space = controls.space(request.algorithm, request.tuning_space)
+        request = replace(
+            request, tuning_space=space.to_dict(), tuning_options=controls.to_dict()
+        )
     elif request.tuning_space is not None:
         raise ValueError("탐색 공간을 사용하려면 튜닝 Trial 횟수를 지정하세요.")
     training, validation = request.months()
