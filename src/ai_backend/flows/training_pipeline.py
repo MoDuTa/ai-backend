@@ -90,6 +90,7 @@ from ai_backend.training.study_sharing import publish_study
 from ai_backend.training.train_model_c import (
     DEFAULT_MODELS_DIR,
     Selection,
+    ensure_model_publication,
     train_model_c,
 )
 from ai_backend.training.training_settings import (
@@ -404,7 +405,8 @@ def _verify_model_checksums(run) -> None:
 
 
 def checked_model(
-    job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
+    job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str],
+    *, recover_publication: bool = False,
 ) -> Path:
     folder = request.model_root / job.model_id
     run = read_model_run(folder, "워크플로우")
@@ -477,6 +479,9 @@ def checked_model(
     ):
         raise ValueError("저장 모델의 요청 설정 또는 데이터 버전이 일치하지 않습니다.")
     _verify_model_checksums(run)
+    ensure_model_publication(
+        folder, run.manifest, Path(request.tracking), recover=recover_publication
+    )
     return folder
 
 
@@ -509,7 +514,7 @@ def train_workflow_model(
 
     def work() -> tuple[bool, str]:
         if folder.exists():
-            return True, checked_model(job, request, datasets).name
+            return True, checked_model(job, request, datasets, recover_publication=True).name
         training, _ = request.months()
         drive = Path(request.drive)
         origin = _workflow_origin(job, request)

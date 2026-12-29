@@ -6,6 +6,7 @@ from typing import NamedTuple
 
 from ai_backend.features.local_data import local_profile
 from ai_backend.features.sharing_policy import run_local_only
+from ai_backend.training.period_evidence import saved_optuna_evidence
 from ai_backend.training.settings_schema import NumericSetting, SettingsSchema
 from ai_backend.training.training_settings import (
     resolve_training_settings,
@@ -20,6 +21,8 @@ class CopiedSettings(NamedTuple):
     validation_months: tuple[str, ...]
     local_only: bool
     training_features: tuple[str, ...] | None = None
+    optuna_months: tuple[str, ...] = ()
+    optuna_evidence: dict | None = None
 
 
 def _number_input(value: object, rule: NumericSetting) -> object:
@@ -208,6 +211,11 @@ class TrainingSettingsState:
         months = tuple(
             sorted(set(item.validation_months) | set(item.tuning_validation_months))
         )
+        # 구판은 출처가 불분명한 선정 월도 계속 튜닝 월로 검사한다.
+        optuna_months = set(item.tuning_validation_months).difference(
+            item.manifest.get("copied_validation_months", ())
+        )
+        evidence = saved_optuna_evidence(item.manifest)
         self.load_trial(item.algorithm, values)
         self._copied[item.algorithm] = CopiedSettings(
             item.algorithm,
@@ -215,6 +223,8 @@ class TrainingSettingsState:
             months,
             run_local_only(item.manifest) or local_profile(item.profile),
             getattr(item, "training_features", None),
+            tuple(sorted(optuna_months)),
+            evidence,
         )
 
     def load_trial(

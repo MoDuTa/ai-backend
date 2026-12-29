@@ -24,6 +24,7 @@ from ai_backend.features.regions import (
 )
 from ai_backend.features.sharing_policy import input_local_only, restricted
 from ai_backend.scratch import scratch_root
+from ai_backend.training.build_targets import ESTIMATED_TARGET_BASIS
 from ai_backend.training.daejeon_policy import BASES, LABELS
 from ai_backend.training.feature_coverage import check_target_samples, period_report
 from ai_backend.training.feature_selection import training_columns, training_groups
@@ -39,6 +40,7 @@ from ai_backend.training.model_c_data import (
     validate_target_basis,
     validation_months,
 )
+from ai_backend.training.period_evidence import target_boundaries
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 from ai_backend.training.queue_staging import staging_for
 from ai_backend.training.run_history import dataset_reference, dataset_version
@@ -54,6 +56,7 @@ class PreparedModelCData(TargetData):
     validation_rows: dict[str, int]
     inputs: list[DatasetInput]
     local_only: bool
+    target_boundaries: list[dict]
     region: str = SEOUL
 
     @cached_property
@@ -292,6 +295,21 @@ def prepare_model_c_data(
                 training_rows=total_rows(training),
                 validation_rows=total_rows(validation),
                 target_basis=target_basis,
+                target_boundaries=(
+                    target_boundaries(
+                        db,
+                        staged,
+                        cutoffs,
+                        training,
+                        horizon.intervals,
+                        estimates=(
+                            "seoul" if target_basis == ESTIMATED_TARGET_BASIS
+                            else "daejeon" if target_basis in LABELS else None
+                        ),
+                    )
+                    if horizon.max_minutes == 120
+                    else []
+                ),
                 inputs=inputs,
                 encoding=encoding,
                 categorical=[

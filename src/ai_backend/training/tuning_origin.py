@@ -68,6 +68,8 @@ def trial_origin(report: dict, number: int) -> dict:
         origin.update(study_inputs(report))
         if "max_minutes" in report:
             origin["max_minutes"] = report["max_minutes"]
+        if "target_boundaries" in report:
+            origin["target_boundaries"] = deepcopy(report["target_boundaries"])
         origin.update(
             trial_number=number,
             score=score,

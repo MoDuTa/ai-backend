@@ -73,6 +73,15 @@ from ai_backend.training.model_c_preparation import (
 )
 from ai_backend.training.model_diagnostics import TrainingDiagnostics
 from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+from ai_backend.training.period_evidence import (
+    KST,
+    add_optuna_boundaries,
+    check_optuna_months,
+    optuna_period_evidence,
+)
+from ai_backend.training.period_evidence import (
+    SCHEMA_VERSION as PERIOD_SCHEMA_VERSION,
+)
 from ai_backend.training.prediction_horizons import (
     DEFAULT_HORIZON,
     SUPPORTED_HORIZONS,
@@ -83,13 +92,20 @@ from ai_backend.training.random_forest_adapter import (
     random_forest_scoring,
 )
 from ai_backend.training.run_history import (
+    FAILURE_STAGE_TAG,
+    FAILURE_SUMMARY_TAG,
     HISTORY_ERRORS,
     RUN_DESCRIPTION_LIMIT,
+    RUN_KIND_TAG,
+    RUN_TAG,
     Operator,
+    TrackedRun,
     dataset_reference,
     local_tracking_dir,
     publish_run,
+    read_run_export,
     tracked_run,
+    tracking_client,
     validate_run_description,
 )
 from ai_backend.training.study_sharing import save_model_study
@@ -422,6 +438,101 @@ def score_model_c(
     return report
 
 
+def _record_publication(destination: Path, manifest: dict, published_at: datetime) -> None:
+    """게시 직후에도 완전한 명세만 읽히게 하고, 기록 실패 시 가용 시각은 비워 둔다."""
+    path = destination / "manifest.json"
+    evidence = manifest["period_evidence"]
+    final = {
+        **manifest,
+        "period_evidence": {
+            **evidence,
+            "artifact_available_at": published_at.isoformat(),
+        },
+    }
+    content = json.dumps(final, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+    with TemporaryDirectory(dir=destination.parent, prefix=".publication-") as temp:
+        staged = Path(temp) / path.name
+        staged.write_bytes(content)
+        if staged.read_bytes() != content:
+            raise ValueError("게시 시각을 기록한 모델 명세가 손상됐습니다.")
+        if json.loads(path.read_bytes()) != json.loads(json.dumps(manifest)):
+            raise ValueError("게시한 모델 명세가 변경됐습니다.")
+        staged.replace(path)
+
+
+def ensure_model_publication(
+    folder: Path, manifest: dict, tracking_dir: Path, *, recover: bool
+) -> None:
+    """워크플로우에서 검증한 모델의 게시 기록만 복구한다. 구판에 기간 근거를 만들지 않는다."""
+    if "period_evidence" not in manifest:
+        return
+    evidence = manifest["period_evidence"]
+    run_id = manifest.get("mlflow_run_id")
+    if (
+        not isinstance(evidence, dict)
+        or evidence.get("schema_version") != PERIOD_SCHEMA_VERSION
+        or not run_id
+    ):
+        raise ValueError("게시 기록의 기간 근거 또는 MLflow 실행 ID를 확인하세요.")
+    client = tracking_client(tracking_dir)
+    run = client.get_run(run_id)
+    tags = run.data.tags
+    if (
+        run.info.lifecycle_stage != "active"
+        or tags.get(RUN_TAG) != folder.name
+        or tags.get(RUN_KIND_TAG) != "training"
+    ):
+        raise ValueError("게시할 모델과 MLflow 학습 실행이 일치하지 않습니다.")
+
+    export = folder / "run.json"
+    stamp = evidence.get("artifact_available_at")
+    if stamp is not None:
+        try:
+            published = datetime.fromisoformat(stamp)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("모델 게시 시각의 형식이 잘못됐습니다.") from exc
+        if published.tzinfo is None:
+            raise ValueError("모델 게시 시각에 시간대가 없습니다.")
+    # 이전 버전은 실제 업로드가 끝나기 전에도 FINISHED 사본을 만들었다.
+    archived_path = Path(client.download_artifacts(run_id, "manifest.json"))
+    archived = json.loads(archived_path.read_bytes())
+    if export.is_file():
+        info = read_run_export(folder)["info"]
+        if info["run_id"] != run_id or info["status"] != "FINISHED":
+            raise ValueError("게시할 모델과 내보낸 MLflow 실행 기록이 다릅니다.")
+        if stamp and run.info.status == "FINISHED" and archived == manifest:
+            return
+    if not recover:
+        raise ValueError("모델 게시 기록이 미완료입니다. 학습 워크플로우를 재개하세요.")
+
+    # 구판은 명세 교체와 재업로드 실패를 각각 save와 tracking으로 기록했다.
+    if run.info.status not in {"RUNNING", "FINISHED"} and not (
+        run.info.status == "FAILED"
+        and tags.get(FAILURE_STAGE_TAG) in {"publication", "save", "tracking"}
+    ):
+        raise ValueError("게시 단계에서 중단된 MLflow 실행만 복구할 수 있습니다.")
+    # 게시 전에 저장한 원본과 가용 시각 외의 값이 다르면 덮어쓰지 않는다.
+    before = {**manifest, "period_evidence": evidence.copy()}
+    before["period_evidence"].pop("artifact_available_at", None)
+    if archived != before and archived != manifest:
+        raise ValueError("MLflow와 로컬 모델의 게시 명세가 일치하지 않습니다.")
+
+    tracking = TrackedRun(client, run_id, stage="publication")
+    try:
+        # 구판의 선행 완료 사본은 복구 중이나 재실패 시 공유되지 않도록 제거한다.
+        export.unlink(missing_ok=True)
+        if not stamp:
+            # 실제 게시 시각을 모르면 복구 시각보다 일찍 사용할 수 있었다고 가정하지 않는다.
+            _record_publication(folder, manifest, datetime.now(KST))
+        for key in (FAILURE_STAGE_TAG, FAILURE_SUMMARY_TAG):
+            if key in tags:
+                client.delete_tag(run_id, key)
+        tracking.finish_publication(folder)
+    except Exception as exc:
+        tracking.fail(exc)
+        raise
+
+
 @local_job()
 def train_model_c(
     dataset_dir: Path,
@@ -453,6 +564,8 @@ def train_model_c(
     require_tracking: bool = False,
     tuning_origin: dict | None = None,
     tuning_validation_months: tuple[str, ...] = (),
+    copied_validation_months: tuple[str, ...] = (),
+    copied_optuna_evidence: dict | None = None,
     tuning_local_only: bool = False,
     source_study: dict | None = None,
 ) -> Path:
@@ -492,10 +605,15 @@ def train_model_c(
     study_months = tuning_validation_periods(
         list(tuning_validation_months), tuning_origin
     )
+    # 독립 평가에서는 모든 선정 월을 제외하되 Study의 정답 경계는 원래 월로 검사한다.
+    copied_only = sorted(
+        set(parse_months(list(copied_validation_months))) - set(study_months)
+    )
+    selection_months = tuple(sorted(set(study_months).union(copied_only)))
     if region == DAEJEON:
         check_training_periods(
             training,
-            (selection.validation_start, selection.validation_end, *study_months),
+            (selection.validation_start, selection.validation_end, *selection_months),
         )
     created_at = datetime.now(timezone(timedelta(hours=9)))
     # 제목은 표시용이며 중복될 수 있다. 경로와 이력 연결은 실행 ID만 사용한다.
@@ -531,8 +649,8 @@ def train_model_c(
         "evaluation_kind": "training_validation",
         **versions,
     }
-    if study_months:
-        params["tuning_validation_months"] = ",".join(study_months)
+    if selection_months:
+        params["tuning_validation_months"] = ",".join(selection_months)
     warning = None
     tracking = None
 
@@ -609,6 +727,16 @@ def train_model_c(
             ),
         ) as data:
             references = [dataset_reference(item) for item in data.inputs]
+            period_evidence = None
+            if horizon.max_minutes == 120:
+                optuna_evidence = (
+                    optuna_period_evidence(tuning_origin)
+                    if tuning_origin is not None
+                    else copied_optuna_evidence
+                )
+                period_evidence = add_optuna_boundaries(
+                    data.target_boundaries, optuna_evidence, study_months
+                )
             policy = (
                 daejeon_policy.metadata(data.target_basis) if region == DAEJEON else {}
             )
@@ -754,7 +882,11 @@ def train_model_c(
                 "training_rows": data.training_rows,
                 "datasets": references,
                 "default_training_settings": resolve_training_settings(algorithm),
-                **({"tuning_validation_months": study_months} if study_months else {}),
+                **(
+                    {"tuning_validation_months": selection_months}
+                    if selection_months else {}
+                ),
+                **({"copied_validation_months": copied_only} if copied_only else {}),
                 **(
                     {"tuning_origin": tuning_origin}
                     if tuning_origin is not None
@@ -821,6 +953,9 @@ def train_model_c(
         report(Progress("save", "저장 모델 확인 및 검증 결과 저장 중", count, 1))
         manifest = artifacts.verified_manifest()
         manifest["resumed_targets"] = restored_targets
+        if period_evidence is not None:
+            # 게시 전에는 정답 경계만 기록한다. 가용 시각이 없으면 본 실험 근거가 부족하다.
+            manifest["period_evidence"] = period_evidence
         saved = artifacts.bundle
         if (
             source_study is not None
@@ -862,12 +997,24 @@ def train_model_c(
         if tracking is not None:
             tracking.stage = "tracking"
             with record_history():
-                tracking.finish(saved, metrics, data.training_rows)
+                tracking.finish(
+                    saved, metrics, data.training_rows,
+                    defer_completion=period_evidence is not None,
+                )
             if tracking is not None:
                 tracking.stage = "save"
             else:
                 (saved / "run.json").unlink(missing_ok=True)
         artifacts.publish(destination)
+        if period_evidence is not None:
+            if tracking is not None:
+                tracking.stage = "publication"
+            _record_publication(destination, manifest, datetime.now(created_at.tzinfo))
+            if tracking is not None:
+                with record_history():
+                    tracking.finish_publication(destination)
+                if tracking is not None:
+                    tracking.stage = "save"
         if resume:
             artifacts.cleanup_previous()
             if checkpoint:
@@ -938,6 +1085,7 @@ def _parse_refit_config(payload: dict, region: str):
     if "target_choice" in payload and payload.pop("target_choice") not in policies(region):
         raise ValueError("추천 설정의 정답 정책과 지역이 다릅니다.")
     groups = training_groups(payload.pop("training_features", None), region)
+    evidence = payload.pop("optuna_period_evidence", None)
     local_only = payload.pop("local_only", False)
     if type(local_only) is not bool:
         raise ValueError("추천 설정의 local_only는 불리언이어야 합니다.")
@@ -949,6 +1097,7 @@ def _parse_refit_config(payload: dict, region: str):
             "추천 설정 JSON에는 training_settings 객체와 tuning_validation_months 배열이 필요합니다."
         )
     months = parse_months(payload["tuning_validation_months"])
+    check_optuna_months(evidence, months)
     if not months:
         raise ValueError("추천 설정의 튜닝 검증 월이 비어 있습니다.")
     return payload["training_settings"], months, local_only, groups
@@ -1013,6 +1162,7 @@ def main() -> None:
         # 추천 피처와 정책은 같은 설정 파일 사본에서 복원한다.
         payload = load_training_settings(args.settings) if args.settings else None
         choice = payload.get("target_choice") if payload is not None else None
+        optuna_evidence = payload.get("optuna_period_evidence") if payload else None
         settings, study_months, tuning_local_only, groups = (
             _parse_refit_config(payload, args.region)
             if payload is not None
@@ -1043,6 +1193,7 @@ def main() -> None:
             selection_metric=args.selection_metric,
             settings=settings,
             tuning_validation_months=study_months,
+            copied_optuna_evidence=optuna_evidence,
             training_features=groups,
             tuning_local_only=tuning_local_only,
             progress=lambda event: print(event.message, flush=True),
