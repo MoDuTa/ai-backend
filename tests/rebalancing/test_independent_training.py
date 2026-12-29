@@ -39,7 +39,7 @@ def fixture_inputs(monkeypatch, drive, region):
             locations,
             (
                 Trip(
-                    "success",
+                    f"{d}-success",
                     at + timedelta(minutes=15),
                     at + timedelta(minutes=23),
                     "0",
@@ -73,7 +73,7 @@ def fixture_inputs(monkeypatch, drive, region):
     monkeypatch.setattr(
         independent_run, "_holidays", lambda root, y: ({date(y, 1, 1)}, True)
     )
-    for month in (1, 2):
+    for month in (1, 2, 8, 9):
         at = datetime(year, month, 1, tzinfo=KST)
         save_plan(
             drive / "config" / "rebalancing" / "budgets",
@@ -189,3 +189,60 @@ def test_extended_independent_training(tmp_path, monkeypatch, region):
         for key, value in final.items()
         if "weight" in key
     )
+
+
+@pytest.mark.parametrize("region", ["daejeon", "seoul"])
+def test_independent_comparison_and_replay(tmp_path, monkeypatch, region):
+    import os
+
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    from ai_backend.rebalancing.evaluation import independent_comparison as compare
+    from ai_backend.rebalancing.evaluation.recording import read_replay, root
+    from ai_backend.rebalancing.regions import get_region
+
+    monkeypatch.chdir(tmp_path)
+    req = fixture_inputs(monkeypatch, tmp_path, region)
+    train_region(tmp_path, req, lambda **row: None, Event())
+    run = get_region(region).run_path(req.run_id)
+    saved = read_latest(run, region=region)
+    days = compare.validation_days(region)
+    assert len(set(days)) == 14
+    extended = os.environ.get("MODUTA_EXTENDED_RL_TEST") == "1"
+    if not extended:
+        if region == "seoul":
+            return
+        monkeypatch.setattr(compare, "validation_days", lambda area: days[:2])
+    key = compare.compare_independent(
+        tmp_path,
+        region,
+        req.run_id,
+        req.steps,
+        saved.checksum,
+        purpose="development",
+        stress=extended,
+    )
+    assert key in compare.list_batches(region)
+    batch = compare.read_batch(region, key)
+    assert len(batch["rows"]) == (
+        {"seoul": 126, "daejeon": 98}[region] if extended else 6
+    )
+    assert batch["sensitivity"]["complete"] == extended
+    assert batch["reports"]["baseline"]["judgment"]["verdict"] == "보류"
+    assert batch["costs"]
+    from ai_backend.rebalancing.evaluation.replay_comparison import compare_replays
+
+    pairs = {
+        r["policy"]: r["replay_id"]
+        for r in batch["rows"]
+        if r["day"] == days[1].isoformat() and r["condition"] == "baseline"
+    }
+    assert len(compare_replays(pairs["C"], pairs["E0-A"], region)["maps"]) == 2
+    for item in batch["rows"]:
+        replay = item["replay_id"]
+        meta, report, _, output = read_replay(replay, region)
+        assert meta["scenario"] == item["policy"] and output["region"] == region
+        assert report["mileage"]["episode_approved_points"] == item["approved_points"]
+    (root(region) / replay / "report.json").write_text("{}", encoding="utf8")
+    with pytest.raises(ValueError, match="지도 기록"):
+        compare.read_batch(region, key)
