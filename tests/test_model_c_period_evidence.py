@@ -187,6 +187,8 @@ def test_seoul_attests_only_estimates_retained_after_masking(tmp_path):
         threads=1,
         horizon=HORIZON,
     ) as prepared:
+        # 추정 시각은 정답 근거 집계에만 쓰고 모델 입력에는 노출하지 않는다.
+        assert not any(name.startswith("last_estimate_") for name in prepared.columns)
         rows = [row for row in prepared.target_boundaries if row["minutes"] == 120]
     assert "include_estimated_zeros" not in rows[0]
     assert rows[1]["include_estimated_zeros"]
