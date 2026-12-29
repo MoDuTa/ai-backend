@@ -78,6 +78,9 @@ def _report(batch, open_saved):
     ui.label(
         f"{batch['model_id']} · {batch['model_steps']:,}단계 · 시드 {batch['seed']} · {len(batch['rows'])} 정책·일"
     ).classes("font-semibold")
+    with ui.row().classes("items-center gap-2"):
+        ui.label("비교 ID").classes("subtle")
+        ui.label(uid).classes("font-mono select-all")
     ui.label(f"규칙 C 대비 E0-A   {decision['verdict']} · {decision['reason']}")
     if "candidate_service" in decision and decision["verdict"] == "보류":
         service = "충족" if decision["candidate_service"] else "미달"
@@ -229,9 +232,11 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                 status.set_text(text)
 
     def reset():
-        nonlocal version
+        nonlocal version, queue
         version += 1
         stop.set()
+        # 이전 작업이 중단 신호를 늦게 확인해도 다음 화면으로 진행 문구가 넘어가지 않는다.
+        queue = SimpleQueue()
         models.clear()
         model.set_options({}, value=None)
         history.set_options({}, value=None)
@@ -239,9 +244,10 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         status.set_text("목록을 갱신하세요.")
 
     async def action(kind):
-        nonlocal busy
+        nonlocal busy, queue
         if busy:
             return
+        queue = SimpleQueue()
         current = version
         busy = True
         output.clear()

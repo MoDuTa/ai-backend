@@ -242,9 +242,68 @@ def test_independent_comparison_and_replay(tmp_path, monkeypatch, region):
         meta, report, _, output = read_replay(replay, region)
         assert meta["scenario"] == item["policy"] and output["region"] == region
         assert report["mileage"]["episode_approved_points"] == item["approved_points"]
+    timeline = root(region) / replay / "timeline.jsonl.gz"
+    original = timeline.read_bytes()
+    timeline.write_bytes(original[:-1])
+    assert key in compare.list_batches(region)
+    with pytest.raises(ValueError, match="지도 기록"):
+        compare.read_batch(region, key)
+    timeline.write_bytes(original)
     (root(region) / replay / "report.json").write_text("{}", encoding="utf8")
     with pytest.raises(ValueError, match="지도 기록"):
         compare.read_batch(region, key)
+
+
+def test_reset_discards_late_comparison_progress(monkeypatch):
+    import asyncio
+    from queue import SimpleQueue
+    from threading import Lock
+
+    from nicegui import ui
+    from nicegui.testing import user_simulation
+
+    from ai_backend.ui import independent_workspace as workspace
+
+    queues = []
+    timers = []
+    resets = []
+
+    def new_queue():
+        queues.append(SimpleQueue())
+        return queues[-1]
+
+    def page():
+        resets.append(
+            workspace.independent_workspace("seoul", lambda: None, None, Lock(), None)
+        )
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            previous = queues[-1]
+            resets[-1]()
+            previous.put("이전 작업의 늦은 진행 메시지")
+            waiting = asyncio.Event()
+            resume = asyncio.Event()
+
+            async def pause_refresh(fn, *args):
+                waiting.set()
+                await resume.wait()
+                return ([], []) if fn is workspace.list_runs else {}
+
+            monkeypatch.setattr(workspace.run, "io_bound", pause_refresh)
+            user.find(kind=ui.button, content="독립 정책·결과 불러오기").click()
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+            try:
+                timers[-1]()
+                await user.should_see("지역별 E0-A 기록 확인 중")
+            finally:
+                resume.set()
+            await user.should_see("정책 0개")
+
+    monkeypatch.setattr(workspace, "SimpleQueue", new_queue)
+    monkeypatch.setattr(ui, "timer", lambda interval, callback: timers.append(callback))
+    asyncio.run(check())
 
 
 def check_table(batch, region):
@@ -273,6 +332,7 @@ def check_table(batch, region):
             await user.should_see("비교 1건", retries=50)
             user.find(kind=ui.button, content="비교표 열기").click()
             await user.should_see("선택한 하루 지도 재생", retries=60)
+            await user.should_see(batch["batch_id"])
             user.find(kind=ui.button, content="선택한 하루 지도 재생").click()
             await asyncio.sleep(0.05)
             assert replay_ids == [batch["rows"][0]["replay_id"]]

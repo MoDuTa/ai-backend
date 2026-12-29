@@ -305,6 +305,7 @@ def read_batch(region, key, *, verify=True):
                 raise ValueError("비용 CSV와 비교표가 다릅니다.")
         for row in batch["rows"]:
             record = read_manifest(row["replay_id"], region)
+            replay_dir = root(region) / row["replay_id"]
             if (
                 record["independent_batch"] != key
                 or record["block_input_hash"] != row["input_hash"]
@@ -315,8 +316,9 @@ def read_batch(region, key, *, verify=True):
                 or record["day"] != row["day"]
                 or record["seed"] != row["seed"]
                 or record["files"]["report.json"] != row["source_hash"]
-                or checksum(root(region) / row["replay_id"] / "report.json")
-                != row["source_hash"]
+                or checksum(replay_dir / "report.json") != row["source_hash"]
+                or checksum(replay_dir / "timeline.jsonl.gz")
+                != record["files"]["timeline.jsonl.gz"]
             ):
                 raise ValueError("지도 기록과 비교표의 조건이 다릅니다.")
     return batch

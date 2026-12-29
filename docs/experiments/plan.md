@@ -875,7 +875,7 @@ uv run --locked --group rl python -m ai_backend.rebalancing.experiments `
 
 ### 안전 조건 검토
 
-자동 비교표는 검토 근거가 없을 때 서비스·효율 수치 충족 여부와 정식 판정을 분리해 보류한다. 본 실험에서 민감도까지 완료한 뒤 아래 명령으로 검토 양식을 생성한다. `$batch`에는 전체 비교 ID를 넣는다. 대전은 `daejeon`을 지정한다.
+자동 비교표는 검토 근거가 없을 때 서비스·효율 수치 충족 여부와 정식 판정을 분리해 보류한다. 본 실험에서 민감도까지 완료한 뒤 아래 명령으로 검토 양식을 생성한다. **E0-A · 14일 정책 비교 → 비교표 열기**에서 상단의 **비교 ID** 32자 전체를 복사해 PowerShell에서 `$batch = '복사한 비교 ID'`로 지정한다. 같은 값은 **일별 표와 중복 대응 → 일별 CSV**로 내려받은 `days-<비교 ID>.csv` 파일명에서도 확인할 수 있다. 완료 문구에는 앞 8자만 표시된다. 대전은 `daejeon`을 지정한다.
 
 ```powershell
 uv run --locked --group rl python -m ai_backend.rebalancing.evaluation.independent_review seoul $batch | Set-Content -Encoding utf8 ./review.json
