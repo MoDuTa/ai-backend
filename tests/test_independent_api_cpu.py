@@ -72,6 +72,54 @@ def _local(tenant, region):
     return files
 
 
+@pytest.mark.parametrize("missing", ["forecast", "average"])
+def test_incomplete_rollout_keeps_ready_bundle_for_next_slot(missing):
+    files = _local("001", "seoul")
+    pointer = "models/seoul/active.json"
+    now = AT
+    resolver = BundleResolver(lambda key, limit: files[key], clock=lambda: now)
+    old = resolver("001")
+    assert old.missing_at(AT + STEP) == []
+    candidate = json.loads(files[pointer]) | {"version": "v2"}
+    if missing == "forecast":
+        partial = _files("001", "seoul")
+        files.update(
+            {key: value for key, value in partial.items() if "/forecast/c/" in key}
+        )
+        candidate["forecast"] = json.loads(partial[pointer])["forecast"]
+    else:
+        path = "models/seoul/forecast/a/average.parquet"
+        files[path] = _parquet(
+            {
+                "sourceStationId": ["0001"],
+                "slot": [48],
+                "isoWeekday": [1],
+                "rentals": [1],
+                "returns": [0],
+            },
+            region="seoul",
+            month="2025-04",
+            history_through="2025-03-31",
+        )
+        candidate["average"]["sha256"] = sha256(files[path]).hexdigest()
+    files[pointer] = _dump(candidate)
+    now += STEP
+    # 손상된 파일이 아니라 해당 시각의 자료만 부족한 후보임을 확인한다.
+    fresh = BundleResolver(lambda key, limit: files[key], clock=lambda: now)
+    assert fresh("001").missing_at(now) == [missing]
+    token = secrets.token_hex()
+    app = create_independent_app(resolver, token=token, clock=lambda: now)
+    with TestClient(app, headers={"Authorization": "Bearer " + token}) as client:
+        status = client.get("/readyz/001")
+        assert status.status_code == 200 and status.json()["bundleVersion"] == "v1"
+        assert resolver("001") is old
+        payload = _request("001", 2, now)
+        payload["bundleVersion"] = "v1"
+        response = client.post("/api/v2/tenants/001/predict", json=payload)
+        assert response.status_code == 200
+        assert response.json()["stations"][0]["forecast"]["available"]
+
+
 def _request(tenant, seq, slot):
     payload = _body(tenant)
     times = {

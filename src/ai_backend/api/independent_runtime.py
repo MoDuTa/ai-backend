@@ -51,6 +51,16 @@ class IndependentRuntime:
     station_day: date | None = None
     stations_changed_at: datetime | None = None
 
+    def missing_at(self, slot: datetime) -> list[str]:
+        """배포 전환과 준비 상태 조회는 같은 회차·같은 항목으로 판단한다."""
+        required = ("forecast", "average", "mileage", "offer_network")
+        missing = [name for name in required if getattr(self, name) is None]
+        for name in ("forecast", "average"):
+            ready = getattr(getattr(self, name), "ready_at", None)
+            if ready is not None and not ready(slot):
+                missing.append(name)
+        return missing
+
     def supports_cutoff(self, cutoff: datetime) -> bool:
         """활성 묶음이 다음 회차로 넘어가도 이전 요청의 마감 시각을 지킨다."""
         return (self.station_day is None or self.station_day <= cutoff.date()) and (

@@ -103,6 +103,12 @@ class BundleResolver:
                     raise ValueError("게시 완료한 판본 번호를 재사용할 수 없습니다.")
                 if not zone.active or zone.active.version != candidate.version:
                     prepared = load_release(self.read, tenant, candidate, slot=slot)
+                    # 첫 기동의 부분 제공은 허용하되, 기존에 가능했던 기능을 잃는 교체는 보류한다.
+                    missing = set(prepared.missing_at(slot))
+                    if zone.active and missing.difference(zone.active.missing_at(slot)):
+                        raise ValueError(
+                            "후보가 현재 회차의 기존 추론 기능을 제공하지 못합니다."
+                        )
                     # 대용량 모델을 받는 사이 운영자가 포인터를 되돌렸을 수 있다.
                     if self._slot() != slot or candidate != Release.model_validate_json(
                         self.read(key, 65536)

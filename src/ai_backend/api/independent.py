@@ -84,14 +84,9 @@ def _status(resolve: Resolver, tenant: str, now: datetime):
         if exc.status_code != 503:
             raise
         return {"ready": False, "reason": "BUNDLE_UNAVAILABLE"}
-    required = ("forecast", "average", "mileage", "offer_network")
-    missing = [name for name in required if getattr(runtime, name) is None]
     at = now.astimezone(KST) + LEAD
     slot = at.replace(minute=at.minute // 10 * 10, second=0, microsecond=0)
-    for name in ("forecast", "average"):
-        ready = getattr(getattr(runtime, name), "ready_at", None)
-        if ready is not None and not ready(slot):
-            missing.append(name)
+    missing = runtime.missing_at(slot)
     return {
         "ready": not missing,
         "missing": missing,
