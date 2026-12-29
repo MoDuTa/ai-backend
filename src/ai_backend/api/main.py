@@ -143,8 +143,9 @@ def create_app(
             return _error(
                 503, request.request_id, "추론 서비스를 일시적으로 사용할 수 없습니다."
             )
-        except Exception:
-            logger.exception("지자체 추론 또는 응답 검증 실패")
+        except Exception as exc:  # noqa: BLE001 - HTTP 경계에서 내부 오류를 500으로 변환
+            # 검증 예외에는 요청 내용이나 내부 모델 출력이 포함될 수 있다.
+            logger.error("지자체 추론 또는 응답 검증 실패 error=%s", type(exc).__name__)
             return _error(500, request.request_id, "추론 결과를 제공할 수 없습니다.")
 
     if prediction_router is not None:

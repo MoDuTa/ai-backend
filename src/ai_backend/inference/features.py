@@ -1,5 +1,6 @@
 """번호 변환을 마친 Prediction 요청과 관측 마감까지 확보한 자료로 모델 C 입력을 만든다."""
 
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
@@ -177,7 +178,7 @@ def _encode(name, values, manifest):
         pa.types.is_floating(array.type)
         and pc.any(pc.invert(pc.is_finite(array))).as_py()
     ):
-        raise MissingFeatures(f"유한하지 않은 입력 · {name}")
+        raise ValueError(f"유한하지 않은 입력 · {name}")
     return array
 
 
@@ -242,7 +243,7 @@ def build_features(
     version = sources.version if sources else None
     if not observed.stations:
         if all(reason == "not_operating" for reason in excluded.values()):
-            return ForecastBatch((), _batch(columns, [], manifest), excluded, version)
+            return _batch(columns, [], manifest, excluded, version)
         raise MissingFeatures("마감 시점까지 사용할 수 있는 대여소 실적이 없습니다.")
     if selected & HOLIDAY:
         if sources is None or at.date() not in sources.holidays:
@@ -302,18 +303,45 @@ def build_features(
         rows.append(row)
     if not rows:
         raise MissingFeatures("모델 피처를 구성할 수 있는 대여소가 없습니다.")
+    if "model_station_id" in selected:
+        counts = Counter(r["model_station_id"] for r in rows)
+        for row in rows:
+            if counts[row["model_station_id"]] > 1:
+                excluded[row["station_no"]] = "duplicate_model_station_id"
+        rows = [r for r in rows if r["station_no"] not in excluded]
+        if not rows:
+            raise MissingFeatures("대전 학습용 대여소 ID가 중복됩니다.")
+    return _batch(columns, rows, manifest, excluded, version)
+
+
+def _batch(columns, rows, manifest, excluded, version):
+    """정상 열은 한 번만 변환하고, 값 오류가 난 열에서만 잘못된 행을 찾는다."""
     keys = tuple(r["station_no"] for r in rows)
-    if "model_station_id" in selected and len(
-        {r["model_station_id"] for r in rows}
-    ) != len(rows):
-        raise MissingFeatures("대전 학습용 대여소 ID가 중복됩니다.")
-    return ForecastBatch(keys, _batch(columns, rows, manifest), excluded, version)
-
-
-def _batch(columns, rows, manifest):
-    try:
-        return pa.RecordBatch.from_arrays(
-            [_encode(c, [r[c] for r in rows], manifest) for c in columns], names=columns
-        )
-    except (ValueError, TypeError, OverflowError) as exc:
-        raise MissingFeatures("모델 입력 자료형이 학습 명세와 다릅니다.") from exc
+    arrays = []
+    bad = set()
+    for name in columns:
+        values = [row[name] for row in rows]
+        try:
+            arrays.append(_encode(name, values, manifest))
+        except (ValueError, TypeError, OverflowError) as exc:
+            # 공통 입력·범주 사전 오류나 변환 규칙 미지원은 지점 누락으로 숨기지 않는다.
+            invalid = set()
+            for i, value in enumerate(values):
+                try:
+                    _encode(name, [value], manifest)
+                except (ValueError, TypeError, OverflowError):
+                    invalid.add(i)
+                    excluded[keys[i]] = f"invalid:{name}"
+                    values[i] = None
+            bad.update(invalid)
+            if not invalid or len(bad) == len(keys):
+                raise MissingFeatures(
+                    "모델 입력 자료형이 학습 명세와 다릅니다."
+                ) from exc
+            arrays.append(_encode(name, values, manifest))
+    batch = pa.RecordBatch.from_arrays(arrays, names=columns)
+    if bad:
+        keep = [i for i in range(len(keys)) if i not in bad]
+        keys = tuple(keys[i] for i in keep)
+        batch = batch.take(keep)
+    return ForecastBatch(keys, batch, excluded, version)

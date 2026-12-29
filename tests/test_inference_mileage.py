@@ -1,5 +1,6 @@
 """운영 E0-A의 관측, 행동표와 정책 단독 장애를 합성 회차로 확인한다."""
 
+import asyncio
 import json
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -9,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import httpx
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
@@ -17,6 +19,7 @@ from pydantic import TypeAdapter
 from ai_backend.api.full_plan import RoundPolicy, TenantModels, truck_targets
 from ai_backend.api.prediction_input import PredictRequest
 from ai_backend.api.prediction_output import checked_response
+from ai_backend.api.probe import PredictionProbe
 from ai_backend.inference import releases
 from ai_backend.inference.artifacts import HORIZON, Component, Reference
 from ai_backend.inference.mileage import MileageInputs, _observations, predict_mileage
@@ -235,13 +238,36 @@ def test_center_mean_only_uses_active_stations_and_masked_inputs():
     }
 
 
-def _install_models(monkeypatch, bundle):
+def test_invalid_action_score_is_withheld_not_zero(monkeypatch):
+    req, bundle, inputs = sample()
+    component = bundle.mileage
+    weights = actor()
+    component.models.update(weights)
+    component.manifest["spec"]["policy"] = policy_schema(["101", "102"], ["C01"])
+    req.stations.append(req.stations[0].model_copy(update={"station_id": "102"}))
+    from torch.nn import functional
+
+    linear = functional.linear
+
+    def corrupt_one_row(x, weight, bias):
+        output = linear(x, weight, bias)
+        if weight is weights["actor.2.weight"]:
+            output[0, 1] = float("nan")
+        return output
+
+    monkeypatch.setattr(functional, "linear", corrupt_one_row)
+    result = predict_mileage(req, bundle, lambda *_: inputs)
+    assert set(result.offers) == {"102"}
+    assert result.offers["102"].display.rental_mileage == 0
+
+
+def _install_models(monkeypatch, bundle, predict=None):
     bundle.mileage.models.update(actor())
     bundle.mileage.models["actor.2.bias"][4] = 1
     scorer = Mock()
-    scorer.predict.side_effect = lambda batch: {
-        k: [1.0] * len(batch) for k in HORIZON.targets
-    }
+    scorer.predict.side_effect = predict or (
+        lambda batch: {k: [1.0] * len(batch) for k in HORIZON.targets}
+    )
     forecast = replace(
         bundle.forecast,
         scorer=scorer,
@@ -321,7 +347,7 @@ def _averages(request, bundle):
     )
 
 
-def _mixed_request(monkeypatch, region, kind):
+def _mixed_request(monkeypatch, region, kind, predict=None):
     req, bundle, inputs = sample(region, kind)
     tenant, key = req.tenant_id, req.stations[0].station_id
     other = "102" if region == "seoul" else "ST0004"
@@ -346,7 +372,7 @@ def _mixed_request(monkeypatch, region, kind):
         ),
     )
     inputs = replace(inputs, station_sha256=table.digest)
-    _install_models(monkeypatch, bundle)
+    _install_models(monkeypatch, bundle, predict)
     body = json.loads(
         req.model_dump_json(by_alias=True)
         .replace(f'"{key}"', '"svc"')
@@ -447,6 +473,121 @@ def test_combined_response_matches_service_ids_and_horizons(monkeypatch, region,
             )
         else:
             assert missing["centers"] == []
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("kind", ["full", "targets"])
+def test_broken_forecast_only_removes_affected_station_and_policy(
+    monkeypatch, region, kind
+):
+    # 예측 배치의 공개 번호 순서와 서비스 요청의 지점 순서는 서로 반대다.
+    values = [1.0, float("nan")]
+
+    def predict(batch):
+        return {
+            key: values if i == 1 else [1.0] * len(batch)
+            for i, key in enumerate(HORIZON.targets)
+        }
+
+    _, body, inputs = _mixed_request(monkeypatch, region, kind, predict)
+    with TestClient(
+        create_server(mileage_provider=lambda *_: inputs, truck_provider=_averages)
+    ) as client:
+        partial = _post(client, body)
+        failed, ready = partial["stations"]
+        assert failed["stationId"] == "svc2" and not failed["predictionAvailable"]
+        assert (
+            failed["predictions"] is failed["mileage"] is None
+            and not failed["rlAvailable"]
+        )
+        assert ready["stationId"] == "svc" and ready["rlAvailable"]
+        assert [s["stationId"] for s in partial["centers"][0]["stations"]] == ["svc"]
+        values = [float("inf"), 2.0]
+        remaining = _post(client, body)
+        assert remaining["stations"][0]["predictionAvailable"]
+        assert not remaining["stations"][1]["predictionAvailable"]
+        assert remaining["policyVersion"] is None
+        assert all(not row["rlAvailable"] for row in remaining["stations"])
+        values = [float("inf"), float("nan")]
+        failure = _post(client, body, status=503)
+        assert failure["retryable"] and failure["requestId"] == body["requestId"]
+
+
+@pytest.mark.parametrize("failure", ["lost", "503", "500", "invalid"])
+def test_authenticated_probe_retries_without_duplicate_policy(
+    monkeypatch, caplog, failure
+):
+    req, body, inputs = _mixed_request(monkeypatch, "seoul", "full")
+    request = TypeAdapter(PredictRequest).validate_python(body)
+    probe = PredictionProbe(req.tenant_id)
+    calls = []
+    responses = []
+
+    def provide(*_):
+        if len(calls) == 1:
+            if failure == "503":
+                raise OSError("private input details")
+            if failure == "500":
+                raise RuntimeError("private input details")
+
+    app = create_server(
+        feature_provider=provide,
+        mileage_provider=lambda *_: inputs,
+        truck_provider=_averages,
+    )
+
+    async def send():
+        transport = httpx.ASGITransport(app=app)
+
+        async def forward(r):
+            calls.append((r.content, r.headers["X-Request-ID"]))
+            response = await transport.handle_async_request(r)
+            await response.aread()
+            responses.append(response.json())
+            if len(calls) == 1:
+                if failure == "lost":
+                    raise httpx.ReadTimeout("lost")
+                if failure == "invalid":
+                    return httpx.Response(200, json={**responses[0], "stations": []})
+            return response
+
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.MockTransport(forward),
+                base_url="http://test",
+                headers={
+                    "X-Tenant-ID": "001",
+                    "X-Internal-Service": "prediction",
+                    "X-Internal-Token": "001",
+                },
+            ) as client,
+        ):
+            return await probe.submit(client, request, lambda: inputs.snapshot_at)
+
+    attempts = asyncio.run(send())
+    assert "private input details" not in caplog.text
+    assert not probe.published
+    if failure == "invalid":
+        assert [a.status for a in attempts] == ["invalid_response"]
+        assert not probe.publish_due(req.base_time)
+        return
+    assert [a.status for a in attempts] == [
+        "ReadTimeout" if failure == "lost" else failure,
+        "200",
+    ]
+    assert len(calls) == 2 and calls[0] == calls[1]
+    if failure == "lost":
+        assert responses[0] == responses[1]
+    else:
+        assert (
+            responses[0]["retryable"]
+            and responses[0]["requestId"] == request.request_id
+        )
+    assert probe.publish_due(req.base_time)
+    assert probe.latest.response.policy_version == "r01"
+    assert not probe.publish_due(req.base_time)
+    assert probe.published == {request.request_id}
 
 
 def test_recovery_and_last_round_keep_the_same_plan_until_expiry(monkeypatch):

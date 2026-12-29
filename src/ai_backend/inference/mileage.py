@@ -144,7 +144,9 @@ def _observations(request: PredictRequest, inputs: MileageInputs, spec: dict):
     return keys, rows, [centers[stations[k].center_id] for k in keys]
 
 
-def _actions(component: Component, rows: np.ndarray, centers: list[int]) -> list[int]:
+def _actions(
+    component: Component, rows: np.ndarray, centers: list[int]
+) -> list[int | None]:
     """v5의 저장된 통계와 Actor만 사용한다. Critic·학습 환경은 실행하지 않는다."""
     import torch
     from torch.nn.functional import linear
@@ -175,9 +177,16 @@ def _actions(component: Component, rows: np.ndarray, centers: list[int]) -> list
         means = sums / torch.bincount(ids, minlength=count).clamp_min(1)[:, None]
         joined = torch.cat((encoded, means[ids]), dim=1)
         scores = layer("actor.2", layer("actor.0", joined).tanh()).log_softmax(dim=1)
-        if not torch.isfinite(scores).all():
+        # 센터 평균까지 계산한 최종 점수에서 지점별로 다섯 행동이 모두 유효해야 한다.
+        available = torch.isfinite(scores).all(dim=1)
+        if not available.any():
             raise ValueError("E0-A 행동 점수 오류")
-        return scores.argmax(dim=1).tolist()
+        return [
+            index if ok else None
+            for index, ok in zip(
+                scores.argmax(dim=1).tolist(), available.tolist(), strict=True
+            )
+        ]
 
 
 def predict_mileage(
@@ -219,6 +228,8 @@ def predict_mileage(
         actions = _actions(component, rows, centers)
         offers = {}
         for key, index in zip(keys, actions, strict=True):
+            if index is None:
+                continue
             action = MILEAGE[index]
             display = action if inputs.remaining >= action.points else Mileage.NONE
             offers[key] = Proposal(_points(action), _points(display))

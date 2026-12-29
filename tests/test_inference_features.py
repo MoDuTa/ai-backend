@@ -348,6 +348,53 @@ def test_bad_external_value_and_duplicate_model_identity():
         )
 
 
+@pytest.mark.parametrize("bad", [float("inf"), "invalid"])
+def test_malformed_station_feature_keeps_other_rows_in_order(bad):
+    req, bundle, source = sample(
+        ["slot_10min", "srtm_elevation_m", "nx"], ids=("104", "101", "102", "103")
+    )
+    source = replace(
+        source,
+        stations={
+            "101": {"nx": 60, "srtm_elevation_m": 11.5},
+            "102": {"nx": 61, "srtm_elevation_m": bad},
+            "103": {"nx": "bad", "srtm_elevation_m": 99.5},
+            "104": {"nx": 64, "srtm_elevation_m": 21.5},
+        },
+    )
+    batch = build_features(req, bundle, source)
+    assert batch.excluded == {"102": "invalid:srtm_elevation_m", "103": "invalid:nx"}
+    assert batch.station_numbers == ("101", "104")
+    assert batch.features.to_pydict() == {
+        "slot_10min": [48, 48],
+        "srtm_elevation_m": [11.5, 21.5],
+        "nx": [60, 64],
+    }
+
+
+def test_daejeon_excludes_both_duplicate_model_ids_only():
+    req, bundle, source = sample(
+        ["model_station_id"],
+        region="daejeon",
+        ids=("ST0003", "ST0004", "ST0005"),
+        algorithm="xgboost",
+    )
+    source = replace(
+        source,
+        stations={
+            key: {
+                "model_station_id": "DJ_202208_ST0003"
+                if key != "ST0005"
+                else "DJ_202208_ST0005"
+            }
+            for key in ("ST0003", "ST0004", "ST0005")
+        },
+    )
+    batch = build_features(req, bundle, source)
+    assert batch.station_numbers == ("ST0005",)
+    assert set(batch.excluded) == {"ST0003", "ST0004"}
+
+
 def test_request_only_and_missing_sources():
     req, bundle, _ = sample(["return_last_10m", "rental_last_60m"])
     assert build_features(req, bundle).features.to_pydict() == {

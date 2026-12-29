@@ -48,15 +48,26 @@ def predict_intervals(
         if outputs.keys() != set(HORIZON.targets):
             raise ValueError("모델 C의 대여·반납 6개 출력이 필요합니다.")
         columns = []
+        valid = np.ones(len(keys), dtype=bool)
         for target in HORIZON.targets:
             values = np.asarray(outputs[target], dtype=np.float64)
-            if values.shape != (len(keys),) or not np.isfinite(values).all():
-                raise ValueError(f"모델 C 출력의 크기 또는 값 오류 · {target}")
+            if values.shape != (len(keys),):
+                raise ValueError(f"모델 C 출력의 크기 오류 · {target}")
+            valid &= np.isfinite(values)
             columns.append(values.tolist())
+        if not valid.any():
+            raise ValueError("정상적인 대여·반납 예측을 제공할 지점이 없습니다.")
+        if not valid.all():
+            LOG.warning(
+                "수요 예측 보류 version=%s stations=%d",
+                component.ref.version,
+                (~valid).sum(),
+            )
         # Demand는 음수 건수만 0으로 제한한다. 재고 부족 규모와 소수점은 유지한다.
         return {
             key: StationForecast(Demand(a, b), Demand(c, d), Demand(e, f))
-            for key, a, b, c, d, e, f in zip(keys, *columns, strict=True)
+            for key, ok, a, b, c, d, e, f in zip(keys, valid, *columns, strict=True)
+            if ok
         }
     except Exception as exc:
         LOG.warning(

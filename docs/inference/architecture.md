@@ -148,7 +148,7 @@ uv run --isolated --locked --only-group inference-s3 --only-group rl python -m a
 기본 CLI는 승인된 지역별 모델 조합과 대여소 기준판이 준비되면 요청에서 구성 가능한 피처로 [모델 C](../../src/ai_backend/inference/forecast.py)를 실행합니다. 날씨·격자·평소 실적 등 추가 입력을 쓰는 모델은 `create_server(feature_provider=...)`에 변환된 요청과 `Bundle`을 받아 `FeatureInputs`를 반환하는 함수를 연결해야 합니다. CLI에 외부 자료 자동 공급은 아직 없습니다. 필수 자료가 없으면 503입니다.
 
 1. 모델을 불러올 때 LightGBM·XGBoost·CatBoost·Random Forest 중 해당 알고리즘의 평가용 변환기를 준비합니다. 같은 모델의 동시 호출은 순서대로 처리합니다.
-2. 매 회차 대상 대여소를 한 배치로 묶고 0~30분, 30~60분, 60~120분의 대여·반납을 각각 한 번씩 예측합니다. 타깃 누락, 행 수 불일치, NaN·Inf 또는 예측기 장애는 503으로 처리합니다.
+2. 매 회차 대상 대여소를 한 배치로 묶고 0~30분, 30~60분, 60~120분의 대여·반납을 각각 한 번씩 예측합니다. 여섯 값 중 하나라도 NaN·Inf이면 해당 지점의 예측과 정책만 보류합니다. 타깃 누락·행 수 불일치·전 지점 출력 실패·예측기 장애는 503입니다.
 3. 구간별 음수 수요는 0으로 바꾸고 소수점은 유지합니다. 예상 재고는 관측 정상 재고에 누적 반납을 더하고 누적 대여를 뺀 값입니다. 음수 전망은 부족 규모를 나타냅니다. `FULL_PLAN`은 30·60·120분과 유효한 재고 범위를, `TRUCK_TARGETS`는 30·60분 전망만 제공합니다.
 4. [E0-A 제안](#e0-a-마일리지-추론)과 [규칙 배차](#규칙-기반-트럭-목표)를 각각 계산하고 [회차별 응답](#통합-응답과-유효기간)에서 대여소 번호와 담당 센터로 결합합니다.
 
@@ -351,7 +351,14 @@ docker compose -f compose.api.yaml run --rm --service-ports prediction --host 0.
 
 ### 장애와 작업량 대조
 
+**운영 추론과 로컬 Prediction 대역을 함께 검증합니다.** [입력 변환](../../src/ai_backend/inference/features.py)은 오류가 난 열만 지점별로 다시 검사합니다. 충돌한 대전 학습 ID는 양쪽 모두 제외하고 남은 공개 번호와 피처 행 순서를 맞춥니다. [E0-A](../../src/ai_backend/inference/mileage.py)는 최종 행동 점수에 유효하지 않은 값이 있으면 그 지점의 제안을 보류합니다. 공통 정규화나 모델 자체의 장애는 해당 정책 전체에 적용합니다. [응답별 처리 기준](api.md#5-오류와-재시도)을 참고하세요.
+
+[Prediction 대역](../../src/ai_backend/api/probe.py)의 `submit`은 적용 2분 전부터 호출합니다. 미리 도착한 정상 응답은 대기하고, 적용 경계에 `publish_due(now)`를 호출하면 한 번만 반영합니다. 현장 대조 또는 다음 요청 전에도 대기 결과를 확인합니다. 늦게 도착한 유효 응답은 도착 시점부터 적용합니다. 갱신 요청은 전송과 발행 직전에 저장된 계획 ID·기간·지점별 범위를 다시 대조합니다. 만료되거나 더 최신 순번이 있으면 발행하지 않습니다.
+
+운영 인증을 시험할 때는 호출 클라이언트에 지자체별 인증 헤더를 지정합니다. 호출 대역은 첫 전송 시 추적 번호가 없으면 생성하고 재시도에도 같은 번호와 본문을 사용합니다. [두 지역 HTTP 검사](../../tests/test_inference_mileage.py)는 합성 입력과 시험용 자격으로 응답 유실·500·503·잘못된 200을 재현합니다. 실제 Java Prediction의 영구 저장과 중복 방지, 여러 Pod의 판본 일치는 별도 통합 시험 대상입니다.
+
 ```powershell
+uv run --locked --group rl pytest -q tests/test_inference_features.py tests/test_inference_mileage.py tests/test_inference_server.py
 uv run --locked pytest -q tests/test_prediction_api.py tests/test_full_plan.py tests/test_prediction_probe.py tests/rebalancing/test_fieldops_contract.py tests/rebalancing/test_fieldops.py tests/rebalancing/test_vehicle_routing.py
 ```
 
