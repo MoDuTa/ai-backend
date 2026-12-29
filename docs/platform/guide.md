@@ -34,7 +34,7 @@ uv run --locked --env-file .env python -m ai_backend.ui.dashboard
 
 ### 독립형 학습·비교 화면 검수안
 
-**구현 전** · 아래 기존 E/F 실행 화면에서 26열 E0-A나 T를 선택할 수 있다고 가정하지 않는다. [구현 순서](../experiments/plan.md#커밋-순서)에 맞춰 서울·대전에서 각각 확인한다.
+서울·대전에서 [26열 E0-A 학습과 재개](#독립-마일리지-실행)를 실행할 수 있다. 14일 정책 비교와 트럭 T 검수는 후속 단계다. 기존 E/F 체크포인트는 각 모델의 입력 판본으로만 재개한다.
 
 1. 지역을 선택한 뒤 모델과 정규화 판본·시드·장치·날짜표·월 예산표의 해시를 확인한다. E0-A는 규칙 배차, T는 규칙 지급 C가 고정돼야 한다. 상대 정책을 함께 갱신하는 옵션은 제공하지 않는다.
 2. 개발일에 144·288·1,440스텝을 실행하고 날짜 경계와 중단·재개 후 결정이 같은지 검사한다. 입력 판본이 다른 기존 E/F의 재개는 차단한다.
@@ -1085,3 +1085,49 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root
 [서울 조합 C 실습 명령](https://github.com/MoDuTa/ai-backend/blob/95a8ebaa1826fcb0ed7ca6f63505b0f404858310/docs/seoul/cli-reference.md) · [대전 M0 실습 명령](https://github.com/MoDuTa/ai-backend/blob/95a8ebaa1826fcb0ed7ca6f63505b0f404858310/docs/daejeon/cli-reference.md)
 
 위 명령은 당시 입력과 실행 버전을 재현할 때만 사용합니다. 신규 비교는 같은 공통 학습셋에서 시작합니다.
+
+## 독립 마일리지 실행
+
+### 1. 지역별 입력 준비
+
+서울·대전 모두 등록한 기간 분할, 해당 날짜의 대여·반납 입력, 과거 평균, 해당 연도 전체 공휴일 자료와 사용 월별 예산표를 확인한다. 지역·날짜별 실자료 준비 상태는 합성 시험 결과와 별도다. 아래 상대 경로의 기준은 Drive 데이터 루트다.
+
+| 입력 | 확인할 내용 |
+| --- | --- |
+| `config/rebalancing/budgets/YYYY-MM/` | 검토한 월별 배정액, 입력 출처와 해시. 학습·검증에서 사용하는 각 월의 표가 필요하다. |
+| `config/rebalancing/seoul/fleet.json` | 서울 본 실험의 권역 정보. 최상위에 region과 versions를 둔다. 각 판본은 valid_from, valid_until, source, simulated, depots, station_centers를 가진다. [차량 입력 검사](../../src/ai_backend/rebalancing/fieldops/supply.py)에 맞춰 11개 센터의 좌표와 지점별 소속을 확인한다. 137대는 보유량이다. |
+| `config/rebalancing/{region}/criteria.json` | 본 실험 전에 정한 [Criteria](../../src/ai_backend/rebalancing/evaluation/p68.py). 최소 표본 수, 공통 표본·데이터·정책 적용률, 추가 이동시간·권역별 악화·일일 지급액·거리의 허용선을 지역별로 정한다. |
+
+서울 개발 실행은 권역표가 없을 때 모의 11센터를 쓴다. 대전은 모의 센터 1곳과 초기 재고 5대·거치대 10개를 사용한다. 본 진단은 평일과 주말을 포함한 학습일 7~14일에서 B·C를 검산하고 기준을 고정한다. 개발 실행의 첫날 점검과 가정한 수신 시각으로 본 실험의 입력 근거를 대신할 수 없다.
+
+### 2. 월 예산표 미리보기와 대조
+
+아래 값은 [검산 예제](../../tests/rebalancing/test_budget_plans.py)다. 연 8,400만P는 모의 가정이며 운영 예산으로 승인된 값이 아니다. 첫 달에는 대여소 수로 배분한다. 이후에는 대여소 수 10%와 전월 잠재액 90%를 사용한다. 기존 지역의 실적 누락을 신규 지역으로 처리하지 않도록 전월 배정 지역 목록을 함께 남긴다.
+
+```json
+[{
+  "month": "2025-02",
+  "source": "example",
+  "as_of": "2025-02-01T00:00:00+09:00",
+  "paid_ytd": 7000000,
+  "expired_ytd": 0,
+  "station_counts": {"seoul": 2700, "daejeon": 300},
+  "previous_allocations": ["seoul"],
+  "previous_potential": {"seoul": 5400000}
+}]
+```
+
+예제에서는 대전 잠재액을 300 × (5,400,000 ÷ 2,700) = 600,000P로 추정해 서울 6,300,000P와 대전 700,000P를 배정한다. 예제는 로컬 임시 폴더에서 검산한다. 공용 폴더에는 담당자가 확인한 입력만 등록한다.
+
+```powershell
+uv run --locked python -m ai_backend.rebalancing.budget_plans ./inputs.json
+uv run --locked python -m ai_backend.rebalancing.budget_plans ./inputs.json --drive "$drive" --publish
+uv run --locked python -m ai_backend.rebalancing.budget_plans ./inputs.json --drive "$drive" --verify
+```
+
+첫 명령은 파일을 쓰지 않는다. 게시 시 같은 월의 다른 판본을 덮어쓰지 않는다. 검증이 실패하면 근거 파일과 기존 표를 먼저 대조한다.
+
+### 3. 학습과 재개
+
+1. CPU에서는 `uv run --locked --group rl python -m ai_backend.ui.dashboard`로 시작한다. 지역과 **강화학습 → E0-A · 독립 마일리지**를 선택한다. 날짜·시드·장치·실행 목적을 확인한다. 10분마다 하루 144단계를 실행한다. R2를 사용하고 입력은 적용 2분 전에 마감한다. 모델 C를 선택할 필요가 없다.
+2. 학습 중단 후에는 같은 지역에서 같은 판본과 설정으로 이어 실행한다. 실행별 시간과 자원 기록은 해당 지역의 `rebalancing_preflight` 아래 `*.timings.json`에서 확인한다.
