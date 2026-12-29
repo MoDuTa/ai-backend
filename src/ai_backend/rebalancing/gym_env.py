@@ -37,7 +37,7 @@ def policy_spec(layout: SlotLayout, space: ActionSpace, state_width: int = 56) -
         if space != ActionSpace.MILEAGE:
             raise ValueError("E0-A 관측은 마일리지 행동만 지원합니다.")
         return {
-            "version": 5,
+            "version": 7,
             "policy": "E0-A",
             "actions_per_station": space.width,
             "columns": list(columns),
@@ -161,7 +161,7 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         if self.state_width == E0A_WIDTH:
             if engine.lead_minutes != 2:
                 raise ValueError("E0-A는 적용 2분 전 마감이 필요합니다.")
-            view = MileageView.from_input(engine.observe(), engine.policy_budget)
+            view = MileageView.from_input(engine.observe())
             return encode_mileage(view, self.layout, holidays=self.holidays)
         return encode_observation(
             engine.observe(),

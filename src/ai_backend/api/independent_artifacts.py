@@ -20,7 +20,7 @@ import torch
 from pydantic import Field
 
 from ai_backend.rebalancing.adapters.base import return_options
-from ai_backend.rebalancing.contracts import CityBudget, Demand, StationForecast, Usage
+from ai_backend.rebalancing.contracts import Demand, StationForecast, Usage
 from ai_backend.rebalancing.contracts.independent import MileageStation, MileageView
 from ai_backend.rebalancing.engine import ReturnLimit
 from ai_backend.rebalancing.engine.citizens import OfferNetwork
@@ -137,9 +137,7 @@ def verify_offer(model, release: Release, stations):
     row = MileageStation(
         ref.source_id, ref.center_id, True, 1, ref.capacity, (Usage(0, 0),) * 3, ()
     )
-    view = MileageView(
-        release.region, probe.at, probe.at - LEAD, (row,), CityBudget(1000, 500)
-    )
+    view = MileageView(release.region, probe.at, probe.at - LEAD, (row,))
     if model.offers(view)[ref.source_id].value != probe.expected:
         raise ValueError("배포 전 로컬 추론 결과와 다릅니다.")
 

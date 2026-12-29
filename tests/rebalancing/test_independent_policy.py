@@ -32,7 +32,7 @@ def test_independent_inputs_combined_once():
     def offers(view):
         assert not hasattr(view, "forecasts")
         assert not hasattr(view.stations[0], "pending_delivery")
-        assert view.budget.limit == 300
+        assert not hasattr(view, "budget")
         calls.append("mileage")
         return {"002": Mileage.RETURN_100}
 
@@ -73,8 +73,8 @@ def test_failures_and_missing_budget(truck_first):
     empty = CityBudget(100, 0)
     assert policy.evaluate(state, empty).offers == {"001": Mileage.NONE}
     assert policy.evaluate(state, empty).truck_error == "RuntimeError"
-    assert policy.evaluate(state, None).offer_error == "budget_unavailable"
-    assert policy.evaluate(state, CityBudget(0, 0)).offer_error == "unallocated"
+    for budget in (None, CityBudget(0, 0), CityBudget(100, 100)):
+        assert policy.evaluate(state, budget) == policy.evaluate(state, empty)
     truck = {"002": TruckIntervention.FULL}
     bad = replace(policy, mileage=fail, truck=lambda _: truck)
     assert bad.evaluate(state, empty).interventions == truck

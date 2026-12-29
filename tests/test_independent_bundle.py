@@ -98,7 +98,7 @@ def _files(tenant, region):
     )
 
     layout = SlotLayout(("0001",), ("c",))
-    model = MileageModel(layout, state_width=26)
+    model = MileageModel(layout, state_width=24)
     with torch.no_grad():
         for p in model.parameters():
             p.zero_()
@@ -113,7 +113,7 @@ def _files(tenant, region):
         "spec": {
             "region": region,
             "purpose": "main",
-            "policy": policy_spec(layout, ActionSpace.MILEAGE, 26),
+            "policy": policy_spec(layout, ActionSpace.MILEAGE, 24),
             "holidays": [],
             "independent": {
                 "preflight_sha256": "7" * 64,
@@ -312,9 +312,7 @@ def test_cpu_s3_and_tenants(files):
                 region=runtime.region,
                 offer_network=runtime.offer_network,
             )
-            offline = runtime.mileage.offers(
-                MileageView.from_input(state, inputs.budget)
-            )["0001"]
+            offline = runtime.mileage.offers(MileageView.from_input(state))["0001"]
             result = api.post(url, json=body)
             assert result.status_code == 200, result.text
             assert api.post(url, json=body).content == result.content

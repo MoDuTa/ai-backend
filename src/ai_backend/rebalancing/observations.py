@@ -1,6 +1,5 @@
 """서울 공통 정책의 10분 관측. NumPy 변환은 표준 라이브러리 전용 엔진 밖에 둔다."""
 
-from calendar import monthrange
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -226,8 +225,6 @@ E0A_COLUMNS = (
     "nearby_empty_count",
     "nearby_rental_30m",
     "nearby_return_30m",
-    "monthly_budget_ratio",
-    "remaining_month_ratio",
 )
 E0A_WIDTH = len(E0A_COLUMNS)
 E0A_VALID_IF = {
@@ -484,7 +481,7 @@ def encode_observation(
     """모든 지점은 한 스냅샷을 사용한다. 학습 묶음에서는 날짜 합집합을 layout으로 넘긴다."""
     state_schema(state_width)
     if state_width == E0A_WIDTH:
-        raise ValueError("E0-A는 마감 예산이 있는 독립 관측으로 변환하세요.")
+        raise ValueError("E0-A는 마일리지 전용 독립 관측으로 변환하세요.")
     snapshot = observation.snapshot
     at = snapshot.at
     layout = layout or SlotLayout.union([snapshot])
@@ -669,10 +666,6 @@ def encode_mileage(
         at.weekday() >= 5,
         at.date() in holidays,
     )
-    left = 1 - ((at.day - 1) * 1440 + minutes) / (
-        monthrange(at.year, at.month)[1] * 1440
-    )
-    budget = view.budget
     for i, key in enumerate(layout.station_ids):
         s = by_id.get(key)
         reason = None
@@ -686,10 +679,6 @@ def encode_mileage(
             reason = "missing_capacity"
         elif s.center_id not in centers:
             reason = "missing_mapping"
-        elif budget is None:
-            reason = "missing_budget"
-        elif not budget.limit:
-            reason = "unallocated"
         reasons.append(reason)
         if reason:
             continue
@@ -712,7 +701,6 @@ def encode_mileage(
                 rows[i, 10 + j] = 1
         rows[i, 13:18] = calendar
         rows[i, 18:24] = _neighbors(s, by_id)
-        rows[i, 24:] = (budget.remaining / budget.limit, left)
     if not np.isfinite(rows).all():
         raise ValueError("E0-A 관측에 유한하지 않은 값이 있습니다.")
     windows = valid.reshape(n, 3, 2).all(axis=2)

@@ -154,7 +154,7 @@ class IndependentPolicy:
     def evaluate(
         self, state: PolicyInput, budget: CityBudget | None
     ) -> SeparateDecision:
-        view = MileageView.from_input(state, budget)
+        view = MileageView.from_input(state)
         valid = {
             s.station_no
             for s in view.stations
@@ -177,8 +177,6 @@ class IndependentPolicy:
                 return {}, type(exc).__name__
 
         def offers():
-            if budget is None or budget.limit == 0:
-                return {}, "budget_unavailable" if budget is None else "unallocated"
             return run(self.mileage, view, Mileage)
 
         def dispatch():

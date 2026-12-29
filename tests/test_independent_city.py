@@ -30,7 +30,7 @@ from test_independent_bundle import AT, STEP, _dump, _parquet
 from ai_backend.api.independent import create_independent_app
 from ai_backend.api.independent_bundle import BundleResolver, create_app, local_reader
 from ai_backend.rebalancing.adapters.base import return_options
-from ai_backend.rebalancing.contracts import CityBudget, Usage
+from ai_backend.rebalancing.contracts import Usage
 from ai_backend.rebalancing.contracts.independent import MileageStation, MileageView
 from ai_backend.rebalancing.gym_env import policy_spec
 from ai_backend.rebalancing.joint_policy import ActionSpace
@@ -131,7 +131,6 @@ def _city(folder, tenant, count):
                 slot,
                 slot - timedelta(minutes=2),
                 tuple(view),
-                CityBudget(1000, 500),
             )
         )
         assert len(set(offers.values())) == 2
