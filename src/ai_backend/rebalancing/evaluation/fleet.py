@@ -10,7 +10,13 @@ import ortools
 from ..contracts import DemandPredictor
 from ..engine import CitizenResponse, MileageLimits
 from ..experiment_settings import DEFAULT_EXPERIMENT
-from ..fieldops.routing import CAPACITY, RoutingSettings, Truck, units
+from ..fieldops.routing import Truck
+from ..fieldops.routing_settings import (
+    CAPACITY,
+    DEFAULT_ROUTING_PRESET,
+    routing_settings,
+    units,
+)
 from ..fieldops.shifts import EMERGENCY_PERCENT, REGIONAL_SHIFTS
 from ..fieldops.vehicles import VehicleFleet
 from ..policies import ForecastMileage, NoMileage, RiskRule
@@ -18,7 +24,15 @@ from .day import STEPS, ratio, run_day
 from .dispatch import mock_network
 
 
-def routed_engine(data, predictor, *, experiment=DEFAULT_EXPERIMENT, **components):
+def routed_engine(
+    data,
+    predictor,
+    *,
+    experiment=DEFAULT_EXPERIMENT,
+    routing_preset: str = DEFAULT_ROUTING_PRESET,
+    routing_override=None,
+    **components,
+):
     """하루 평가와 학습 환경의 초기 차량·차고지 조건을 동일하게 구성한다."""
     points = defaultdict(list)
     for station in data.initial.stations:
@@ -40,7 +54,8 @@ def routed_engine(data, predictor, *, experiment=DEFAULT_EXPERIMENT, **component
         for key, point in depots.items()
         for i in range(1, count + 1)
     ]
-    settings = RoutingSettings(
+    settings = replace(
+        routing_override or routing_settings(routing_preset),
         speed_kmh=experiment.speed_kmh,
         service_seconds=experiment.service_seconds,
         emergency_percent=EMERGENCY_PERCENT[data.region],
@@ -57,9 +72,23 @@ def routed_engine(data, predictor, *, experiment=DEFAULT_EXPERIMENT, **component
     return engine, fleet
 
 
-def routed_day(data, predictor, log, *, experiment=DEFAULT_EXPERIMENT, **components):
+def routed_day(
+    data,
+    predictor,
+    log,
+    *,
+    experiment=DEFAULT_EXPERIMENT,
+    routing_preset: str = DEFAULT_ROUTING_PRESET,
+    **components,
+):
     before = perf_counter()
-    engine, fleet = routed_engine(data, predictor, experiment=experiment, **components)
+    engine, fleet = routed_engine(
+        data,
+        predictor,
+        experiment=experiment,
+        routing_preset=routing_preset,
+        **components,
+    )
     setup = perf_counter() - before
     result = run_day(
         engine,
@@ -82,6 +111,7 @@ def routed_day(data, predictor, log, *, experiment=DEFAULT_EXPERIMENT, **compone
         "setup_seconds": setup,
         "synthetic_depot": "mean_station_coordinates",
         "ortools_version": ortools.__version__,
+        "routing_preset": routing_preset,
         "settings": asdict(fleet.settings),
         "shifts": fleet.shift_report(),
         "travel_and_handling": dict(fleet.metrics),

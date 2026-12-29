@@ -77,8 +77,14 @@ class Schedule:
         )
 
 
+# 긴급 수거 우선순위에만 사용한다. 시민 반납 상한이나 과잉 보상 기준과 구분한다.
+DEFAULT_EMERGENCY_PERCENT = 400
+EMERGENCY_PERCENT = {
+    SEOUL: DEFAULT_EMERGENCY_PERCENT,
+    DAEJEON: DEFAULT_EMERGENCY_PERCENT,
+}
+
 # 대전 근무표 미확인. None은 기존 24시간 모의 배차를 명시적으로 유지한다.
-EMERGENCY_PERCENT = {SEOUL: 250, DAEJEON: 100}
 REGIONAL_SHIFTS = {
     SEOUL: Schedule("seoul-synthetic-v1", Shift(7, 16), Shift(13, 22)),
     DAEJEON: None,

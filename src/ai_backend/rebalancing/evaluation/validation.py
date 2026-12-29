@@ -78,11 +78,15 @@ class Settings:
         )
 
 
-def _policy(drive, settings, checkpoint):
+def _policy(drive, settings, checkpoint, *, routing=False):
     kind = settings.preset_config[1]
     if kind in ("none", "rule"):
         date_split = check_baseline_validation(
-            drive, settings.region, settings.day, settings.purpose
+            drive,
+            settings.region,
+            settings.day,
+            settings.purpose,
+            routing_rule=routing and kind == "rule",
         )
         return (NoMileage() if kind == "none" else ForecastMileage()), {
             "kind": kind,
@@ -131,7 +135,13 @@ def _policy(drive, settings, checkpoint):
 
 
 def validate_day(
-    drive: Path, settings: Settings, model=None, checkpoint=None, progress=print
+    drive: Path,
+    settings: Settings,
+    model=None,
+    checkpoint=None,
+    progress=print,
+    *,
+    routing_trial=None,
 ):
     """model은 목록에서 확인한 (폴더, 모델 식별자), checkpoint는 (ID, 단계, 체크섬)이다."""
     area = get_region(settings.region)
@@ -154,7 +164,9 @@ def validate_day(
         audit.begin(day)
         check_unused([day], area.id)
         progress("정책과 수요 예측 자료 확인")
-        policy, version = _policy(drive, settings, checkpoint)
+        policy, version = _policy(
+            drive, settings, checkpoint, routing=routing_trial is not None
+        )
         trained = version.get("predictor_version", "")
         if (
             trained
@@ -218,6 +230,9 @@ def validate_day(
             CitizenResponse(settings.seed, settings.intercept),
             experiment_limits(settings.budget),
             settings.experiment,
+            routing_override=routing_trial.settings
+            if routing_trial is not None
+            else None,
         )
         meta = {
             **asdict(settings),
@@ -249,6 +264,9 @@ def validate_day(
             "mapping_version": area.mapping_version,
             "signature": engine.input_signature(),
         }
+        if routing_trial is not None:
+            # 배차 실험은 같은 검증 가드를 통과하지만 표준 정책 평가·재생 목록에 게시하지 않는다.
+            return routing_trial.run(meta, data, engine, fleet, settings, progress)
         stage = Path(tmp) / "recording"
         stage.mkdir()
         with gzip.open(

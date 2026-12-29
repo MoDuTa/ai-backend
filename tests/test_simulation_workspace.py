@@ -321,6 +321,8 @@ def test_offline_validation_playback_and_preset(monkeypatch):
             [mode] = user.find(kind=ui.toggle).elements
             mode.set_value("A~G 검증")
             selects = {item.label: item for item in user.find(kind=ui.select).elements}
+            assert selects["배차 전략"].value == ["R01", "R02"]
+            selects["배차 전략"].set_value(["R02", "직접 설정"])
             selects["기본 시나리오"].set_value("F")
             assert selects["예측기"].value == "model-c"
             assert not selects["FieldOps 배차"].enabled
@@ -332,5 +334,55 @@ def test_offline_validation_playback_and_preset(monkeypatch):
             await user.should_see("모의 결과 · 검증 기록")
             await user.should_see("주황색 트럭·동선")
             await user.should_see("다른 하루 불러오기")
+
+    asyncio.run(check())
+
+
+def test_routing_workspace_preview_run_and_details(tmp_path, monkeypatch):
+    from datetime import date
+    from threading import Lock
+
+    from ai_backend.rebalancing.evaluation.routing_metrics import summarize
+    from ai_backend.rebalancing.evaluation.validation import Settings
+    from ai_backend.ui import routing_workspace as routing
+
+    monkeypatch.chdir(tmp_path)
+    cfg = Settings("C", date(2025, 7, 11), "average", 10)
+
+    def simulate(drive, job, *args, **kwargs):
+        assert drive == tmp_path and job.count == 2
+        return {
+            "id": "local",
+            "count": 2,
+            "created": "today",
+            "inputs": {"strategies": list(job.strategies), "samples": job.samples},
+            "rows": [
+                {
+                    "day": "2025-07-11",
+                    "strategy": key,
+                    "repeat": 1,
+                    "routing": summarize([]),
+                }
+                for key in job.strategies
+            ],
+        }
+
+    monkeypatch.setattr(routing, "compare", simulate)
+
+    def page():
+        routing.routing_workspace(
+            "seoul", lambda: tmp_path, lambda: (cfg, None, None), Lock()
+        )
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            user.find(kind=ui.button, content="탐색 시간 예산").click()
+            await user.should_see("탐색 한도 합계")
+            user.find(kind=ui.button, content="배차 비교 실행").click()
+            await user.should_see("비교 완료", retries=30)
+            [table] = user.find(kind=ui.table).elements
+            assert len(table.rows) == 2 and table.rows[0]["rent"] == "—"
+            assert len(user.find(kind=ui.echart).elements) == 1
 
     asyncio.run(check())

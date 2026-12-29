@@ -1,9 +1,10 @@
 """FieldOps 연동 설계서 v2.4의 T01~T06과 실제 차량 사건의 제약."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from ortools.constraint_solver import pywrapcp, routing_enums_pb2
 
 from ai_backend.rebalancing.adapters.base import CityDay
 from ai_backend.rebalancing.contracts import (
@@ -17,7 +18,7 @@ from ai_backend.rebalancing.contracts import (
 )
 from ai_backend.rebalancing.engine import Outcome, SimulationEngine, Trip
 from ai_backend.rebalancing.evaluation.day import run_day
-from ai_backend.rebalancing.evaluation.fleet import routed_day
+from ai_backend.rebalancing.evaluation.fleet import routed_day, routed_engine
 from ai_backend.rebalancing.experiment_settings import Experiment
 from ai_backend.rebalancing.fieldops import (
     Direction,
@@ -30,7 +31,9 @@ from ai_backend.rebalancing.fieldops.routing import (
     RoutingFailure,
     RoutingSettings,
     Truck,
+    search_parameters,
 )
+from ai_backend.rebalancing.fieldops.routing_settings import routing_settings
 from ai_backend.rebalancing.fieldops.vehicles import VehicleFleet
 from ai_backend.rebalancing.fieldops.workload import TruckWork
 
@@ -70,12 +73,80 @@ def setup(
     return engine, fleet, truck
 
 
-def test_routed_day_scores_same_failure_with_selected_weights():
+@pytest.mark.parametrize(
+    "preset, initial, improvement, full_ms, partial_ms, solutions, candidates",
+    [
+        ("R01", "PATH_CHEAPEST_ARC", "GUIDED_LOCAL_SEARCH", 10000, 10000, None, None),
+        ("R02", "PARALLEL_CHEAPEST_INSERTION", "GREEDY_DESCENT", 100, 50, 5, 36),
+        ("R03", "PARALLEL_CHEAPEST_INSERTION", "GREEDY_DESCENT", 300, 100, 5, 36),
+        (
+            "R04",
+            "PARALLEL_CHEAPEST_INSERTION",
+            "GUIDED_LOCAL_SEARCH",
+            500,
+            100,
+            None,
+            36,
+        ),
+    ],
+)
+def test_routing_preset_solver_parameters(
+    preset, initial, improvement, full_ms, partial_ms, solutions, candidates
+):
+    settings = routing_settings(preset)
+    assert settings.candidate_limit == candidates
+    for full, limit in ((True, full_ms), (False, partial_ms)):
+        params = search_parameters(settings, full=full)
+        assert params.time_limit.ToMilliseconds() == limit
+        assert params.first_solution_strategy == getattr(
+            routing_enums_pb2.FirstSolutionStrategy, initial
+        )
+        assert params.local_search_metaheuristic == getattr(
+            routing_enums_pb2.LocalSearchMetaheuristic, improvement
+        )
+        expected = (
+            pywrapcp.DefaultRoutingSearchParameters().solution_limit
+            if solutions is None
+            else solutions
+        )
+        assert params.solution_limit == expected
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"solution_limit": 0},
+        {"candidate_limit": False},
+        {"first_solution_strategy": "unknown"},
+        {"local_search_metaheuristic": "unknown"},
+        {"previous_visit_penalty": -1},
+    ],
+)
+def test_invalid_search_settings_rejected(invalid):
+    with pytest.raises(ValueError):
+        RoutingSettings(**invalid)
+
+
+def test_routing_defaults_and_preset_isolation():
+    with pytest.raises(ValueError, match="프리셋"):
+        routing_settings("R00")
+    assert routing_settings("R02") == RoutingSettings()
+    assert asdict(routing_settings("R03")) == asdict(
+        RoutingSettings(full_ms=300, partial_ms=100)
+    )
+    # 제한이 없는 R01의 조건을 바꿔도 다음 호출에 전파되지 않는다.
+    params = search_parameters(routing_settings("R01"), full=True)
+    params.solution_limit = 1
+    assert search_parameters(routing_settings("R01"), full=True).solution_limit != 1
+
+
+@pytest.fixture
+def city_day():
     at = AT.replace(hour=0)
     initial = NetworkSnapshot(
         at, (replace(A, inventory=0),), (CenterState("C01", 1, 0, 0, 15),)
     )
-    data = CityDay(
+    return CityDay(
         basis_month="2025-01",
         initial=initial,
         locations={"101": BASE},
@@ -95,11 +166,36 @@ def test_routed_day_scores_same_failure_with_selected_weights():
         affected_trips=0,
         missing_history_months=(),
     )
+
+
+@pytest.mark.parametrize("region, threshold", [("seoul", 400), ("daejeon", 400)])
+def test_routing_preset_preserves_regional_settings(city_day, region, threshold):
+    data = replace(city_day, region=region)
+    experiment = Experiment(speed_kmh=18, service_seconds=45)
+    _, default = routed_engine(data, None, experiment=experiment)
+    _, fieldops = routed_engine(data, None, experiment=experiment, routing_preset="R01")
+    assert default.settings == RoutingSettings(
+        speed_kmh=18, service_seconds=45, emergency_percent=threshold
+    )
+    assert fieldops.settings == replace(
+        routing_settings("R01"),
+        speed_kmh=18,
+        service_seconds=45,
+        emergency_percent=threshold,
+    )
+    assert fieldops.input_signature()["routing"] == asdict(fieldops.settings)
+    assert default.input_signature() != fieldops.input_signature()
+
+
+def test_routed_day_scores_same_failure_with_selected_weights(city_day):
     for settings, expected in [
         ({}, -4.88),
         ({"experiment": Experiment(failures=10)}, -13.88),
     ]:
-        reward = routed_day(data, None, lambda _: None, **settings)["reward"]
+        report = routed_day(city_day, None, lambda _: None, **settings)
+        assert report["routing_preset"] == "R02"
+        assert report["settings"] == asdict(RoutingSettings())
+        reward = report["reward"]
         assert reward["seoul"]["failures"] == 1
         assert reward["seoul"]["score"] == pytest.approx(expected)
 
@@ -276,7 +372,7 @@ def test_work_separates_policy_request_new_assignments_and_late_completion():
 
 
 def test_zero_intervention_still_counts_emergency_pickup():
-    engine, _, _ = setup((replace(A, inventory=63),), normal=14)
+    engine, _, _ = setup((replace(A, inventory=100),), normal=14)
     work = TruckWork.from_result(engine.step({"101": NONE}))
     assert work == TruckWork(assigned_pickup=1, completed_pickup=1)
 
@@ -316,16 +412,16 @@ def test_same_target_carries_visit_and_none_cancels_before_first_qr():
 
 
 def test_request_and_emergency_assignment_are_separate_from_completion():
-    engine, fleet, _ = setup((replace(A, inventory=63),), normal=14)
+    engine, fleet, _ = setup((replace(A, inventory=100),), normal=14)
     result = engine.step({"101": NONE})
     check = result.dispatch_checks[0].record()
     assert check["selected_action"] == 0 and check["truck_target"] is None
-    assert check["effective_target"] == 10 and check["inventory"] == 63
-    assert check["direction"] == "pickup" and check["requested_quantity"] == 53
-    assert check["assigned_quantity"] == 1 and check["unassigned_quantity"] == 52
+    assert check["effective_target"] == 10 and check["inventory"] == 100
+    assert check["direction"] == "pickup" and check["requested_quantity"] == 90
+    assert check["assigned_quantity"] == 1 and check["unassigned_quantity"] == 89
     assert check["override_reason"] == ("emergency", "unassigned")
     assert fleet.events[0].visit_id == check["after"][0]["visit_id"]
-    assert fleet.events[0].operation == "pickup" and result.balance.total == 77
+    assert fleet.events[0].operation == "pickup" and result.balance.total == 114
 
 
 @pytest.mark.parametrize(
@@ -410,7 +506,7 @@ def test_t04_empty_truck_cannot_deliver_or_use_damaged():
         assert t.normal == t.damaged == 0
 
 
-@pytest.mark.parametrize(("stock", "initial", "change"), [(63, 14, -1), (0, 8, 8)])
+@pytest.mark.parametrize(("stock", "initial", "change"), [(100, 14, -1), (0, 8, 8)])
 def test_t05_emergency_and_capacity(stock, initial, change):
     engine, _, t = setup((replace(A, inventory=stock),), normal=initial)
     engine.step({"101": NONE})
@@ -576,6 +672,15 @@ def test_candidate_limit_still_allows_empty_truck_to_collect_first():
     assert engine.plan().by_center["C01"][0].pickup == 5
 
 
+def test_fieldops_search_can_pick_up_with_unbounded_candidates():
+    # 하나의 수거 작업으로 실제 탐색을 실행하되 10초 탐색을 반복하지 않는다.
+    settings = replace(routing_settings("R01"), full_ms=100, solution_limit=1)
+    engine, fleet, _ = setup((B,), normal=0, **asdict(settings))
+    visits = engine.plan().by_center["C01"]
+    assert sum(visit.pickup for visit in visits) == 10
+    assert fleet.reports[-1].status == "ok"
+
+
 def test_centers_do_not_share_trucks():
     other = replace(B, center_id="C02")
     initial = NetworkSnapshot(
@@ -598,3 +703,52 @@ def test_centers_do_not_share_trucks():
     assert not steps["C01"] and steps["C02"]
     assert all(t.truck_id == "2" and t.station_no == "102" for t in steps["C02"])
     assert engine.step().balance.total == 30
+
+
+def test_r01_time_objective_and_input_isolation():
+    cfg = routing_settings("R01")
+    assert cfg.arc_cost(101) == 19
+    assert cfg.emergency_penalty > cfg.damaged_penalty > cfg.normal_penalty
+    assert cfg.previous_visit_penalty == cfg.leg_span_cost == 0
+    assert routing_settings("R02").arc_cost(101) == 101
+    with pytest.raises(ValueError):
+        replace(cfg, objective="unknown")
+    old = Visit("old", "C01", "101", pickup=1)
+    new = Visit("new", "C01", "102", pickup=1)
+    truck = Truck("T", "C01", BASE, route=(old,))
+    pending = [new]
+    for protected in (False, True):
+        previous = replace(old, imminent=protected)
+        routes = vehicles.solve(
+            [truck],
+            pending,
+            {"T": (previous,)},
+            {"101": BASE, "102": BASE},
+            BASE,
+            {"102"},
+            AT,
+            True,
+            replace(cfg, candidate_limit=1, solution_limit=1, full_ms=100),
+        )
+        assert routes["T"] == ((previous,) if protected else (new,))
+        assert pending == [new]
+
+
+def test_physical_stops_keep_tasks_and_nonconsecutive_visits():
+    from ai_backend.rebalancing.fieldops.routing import physical_stops
+
+    a, b, c, d = (
+        Visit(str(i), "C01", key, pickup=1)
+        for i, key in enumerate(("101", "101", "102", "101"))
+    )
+    assert physical_stops((a, b, c, d)) == ((a, b), (c,), (d,))
+
+
+def test_no_implicit_mid_route_unload_and_reassign_after_depot():
+    engine, _, truck = setup((B,), normal=8, damaged=7)
+    first = engine.step()
+    assert first.balance.depots == 7 and truck.normal == 8 and truck.space == 7
+    assert first.snapshot.by_station["102"].inventory == 20
+    second = engine.step()
+    assert second.snapshot.by_station["102"].inventory < 20
+    assert first.balance.total == second.balance.total

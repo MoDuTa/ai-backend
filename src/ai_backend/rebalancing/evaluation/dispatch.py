@@ -11,6 +11,7 @@ from ..contracts import (
 )
 from ..engine import SimulationEngine, TruckCompletion
 from ..fieldops import WorkPlan, plan_work
+from ..fieldops.shifts import DEFAULT_EMERGENCY_PERCENT
 
 TRUCK_CAPACITY = 15
 VISIT_DELAY = timedelta(minutes=5)
@@ -46,7 +47,12 @@ def mock_network(
 class MockDispatcher:
     """센터마다 10분에 한 곳만 방문한다. 긴급도, 목표와의 차이, 번호 순으로 고른다."""
 
-    def __init__(self, initial: NetworkSnapshot, *, emergency_percent: int = 250):
+    def __init__(
+        self,
+        initial: NetworkSnapshot,
+        *,
+        emergency_percent: int = DEFAULT_EMERGENCY_PERCENT,
+    ):
         self.emergency_percent = emergency_percent
         if any(c.active_trucks != 1 for c in initial.centers):
             raise ValueError("모의 배차에는 센터마다 차량 한 대가 필요합니다.")

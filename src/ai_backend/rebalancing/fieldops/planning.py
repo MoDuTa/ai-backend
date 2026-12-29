@@ -10,6 +10,7 @@ from ..contracts import PolicyDecision, StationState
 from ..contracts.state import _count, _identifier
 from ..engine.core import planning_period
 from .goals import Need, TruckGoal, normal_need, policy_goals
+from .shifts import DEFAULT_EMERGENCY_PERCENT
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,7 +127,7 @@ def plan_work(
     damaged: Mapping[str, int] | None = None,
     goals: Mapping[str, TruckGoal] | None = None,
     checked_at: datetime | None = None,
-    emergency_percent: int = 250,
+    emergency_percent: int = DEFAULT_EMERGENCY_PERCENT,
 ) -> WorkPlan:
     """전역 결정 한 건에서 모든 센터의 유지·취소·추가분을 산출한다.
 

@@ -23,6 +23,7 @@ from .experiment_settings import (
     response_field,
 )
 from .policy_diagnostics import show_diagnostics
+from .routing_workspace import routing_workspace
 
 SLOTS = Lock()
 LABELS = {
@@ -115,6 +116,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
     def reset():
         nonlocal revision, messages
         revision += 1
+        reset_routing()
         messages = SimpleQueue()
         models.clear()
         policies.clear()
@@ -129,6 +131,22 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
                 status.set_text(messages.get_nowait())
         except Empty:
             pass
+
+    def read_inputs():
+        settings = read_settings()
+        chosen = None
+        checkpoint = None
+        if settings.predictor == "model-c":
+            if model.value not in models:
+                raise ValueError("목록을 새로고침하고 120분 모델 C를 선택하세요.")
+            chosen = models[model.value], model.value
+        if presets[settings.preset][1] in ("E", "F"):
+            if policy.value not in policies:
+                raise ValueError("목록을 새로고침하고 저장 정책을 선택하세요.")
+            if not rl_training.available():
+                raise ValueError(f"강화학습 의존성이 필요합니다. {rl_training.INSTALL}")
+            checkpoint = policies[policy.value][2]
+        return settings, chosen, checkpoint
 
     async def execute(refresh=False):
         nonlocal busy
@@ -168,21 +186,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
                 return
             if not drive:
                 raise ValueError("새 검증에는 공유 Drive 연결이 필요합니다.")
-            settings = read_settings()
-            chosen = None
-            checkpoint = None
-            if settings.predictor == "model-c":
-                if model.value not in models:
-                    raise ValueError("목록을 새로고침하고 120분 모델 C를 선택하세요.")
-                chosen = models[model.value], model.value
-            if presets[settings.preset][1] in ("E", "F"):
-                if policy.value not in policies:
-                    raise ValueError("목록을 새로고침하고 저장 정책을 선택하세요.")
-                if not rl_training.available():
-                    raise ValueError(
-                        f"강화학습 의존성이 필요합니다. {rl_training.INSTALL}"
-                    )
-                checkpoint = policies[policy.value][2]
+            settings, chosen, checkpoint = read_inputs()
             status.set_text("검증 준비 중…")
             key = await run.io_bound(
                 _validate, drive, settings, chosen, checkpoint, messages.put
@@ -291,6 +295,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
             )
             description = ui.label().classes("subtle")
         status = ui.label().props('role="status"')
+        reset_routing = routing_workspace(region, get_drive, read_inputs, SLOTS)
         ui.separator()
         ui.label("저장 결과").classes("text-lg font-bold")
         with ui.row().classes("items-center w-full"):
