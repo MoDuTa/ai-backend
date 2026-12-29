@@ -265,6 +265,36 @@ def test_cpu_s3_and_tenants(files):
             }
 
 
+@pytest.mark.parametrize(
+    "change,status", [("07:57:59", 200), ("07:58:00", 409), ("08:05:00", 409)]
+)
+def test_late_request_checks_station_changes_against_its_own_cutoff(
+    files, change, status
+):
+    fs = files.copy()
+    active = json.loads(fs[POINTER])
+    path = "stations/001/2025-04-07.csv"
+    fs[path] = fs["stations/001/2025-04-01.csv"].replace(
+        b"2025-04-01T00:00:00", f"2025-04-07T{change}".encode()
+    )
+    active["stations"] = {"day": "2025-04-07", "sha256": sha256(fs[path]).hexdigest()}
+    fs[POINTER] = _dump(active)
+
+    def clock():
+        return AT + timedelta(minutes=9)
+
+    resolver = BundleResolver(lambda key, limit: fs[key], clock=clock)
+    token = secrets.token_hex()
+    app = create_independent_app(resolver, token=token, clock=clock)
+    with TestClient(app, headers={"Authorization": "Bearer " + token}) as api:
+        # 다음 회차 기준으로 이미 읽어 둔 묶음도 요청 기준으로 재검사한다.
+        assert resolver("001") is not None
+        response = api.post("/api/v2/tenants/001/predict", json=_body("001"))
+        assert response.status_code == status
+        if status == 409:
+            assert response.json()["detail"] == "BUNDLE_MISMATCH"
+
+
 def test_rollout_boundary_failure_and_restore(files):
     now = AT
     fs = files.copy()

@@ -104,6 +104,7 @@ def _stations(read: Reader, release: Release, cutoff: datetime):
     if not table.fieldnames or len(set(table.fieldnames)) != len(table.fieldnames):
         raise ValueError("대여소 기준판 열을 확인하세요.")
     stations, locations = {}, {}
+    latest_change = None
     for row in table:
         service, source = row["stationId"], row["sourceStationId"]
         lat, lon = float(row["latitude"]), float(row["longitude"])
@@ -120,9 +121,11 @@ def _stations(read: Reader, release: Release, cutoff: datetime):
         ):
             raise ValueError("대여소 기준판의 소속·번호·좌표·시각을 확인하세요.")
         stations[service] = StationRef(source, row["centerId"], int(row["capacity"]))
+        if latest_change is None or changed > latest_change:
+            latest_change = changed
         locations[source] = (lat, lon)
     limit = ReturnLimit.UNLIMITED if release.region == "seoul" else ReturnLimit.RACKS
-    return stations, OfferNetwork(return_options(locations, 300), limit)
+    return stations, OfferNetwork(return_options(locations, 300), limit), latest_change
 
 
 def verify_offer(model, release: Release, stations):
@@ -346,7 +349,7 @@ def load_release(read: Reader, tenant: str, release: Release, *, slot: datetime)
         raise ValueError("지자체와 추론 묶음이 다릅니다.")
     if release.stations.day > (slot - LEAD).date():
         raise ValueError("미래 대여소 기준판입니다.")
-    stations, network = _stations(read, release, slot - LEAD)
+    stations, network, latest_change = _stations(read, release, slot - LEAD)
     sources = {ref.source_id for ref in stations.values()}
     average = _Average(
         _verified(
@@ -362,6 +365,8 @@ def load_release(read: Reader, tenant: str, release: Release, *, slot: datetime)
         region=release.region,
         version=release.version,
         stations=stations,
+        station_day=release.stations.day,
+        stations_changed_at=latest_change,
         mileage=_mileage(read, release, stations),
         offer_network=network,
         average=average,

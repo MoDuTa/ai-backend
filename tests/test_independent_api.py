@@ -345,6 +345,26 @@ def test_tenant_order_and_retry_timing():
         assert client.post(URL, json=body(seq=4)).status_code == 409
 
 
+def test_retry_expiring_during_reservation_is_not_returned(monkeypatch):
+    from ai_backend.api.independent import _Sequence
+
+    now = [AT]
+    original = _Sequence.reserve
+
+    def late_reserve(self, request):
+        result = original(self, request)
+        now[0] = AT + SLOT
+        return result
+
+    with client_for(runtime(), clock=lambda: now[0]) as client:
+        first(client, body())
+        now[0] = AT + SLOT - timedelta(microseconds=1)
+        monkeypatch.setattr(_Sequence, "reserve", late_reserve)
+        response = client.post(URL, json=body())
+        assert response.status_code == 409
+        assert response.json()["detail"] == "INVALID_SLOT"
+
+
 def test_late_response_is_never_published():
     now = [AT]
     rt = runtime()

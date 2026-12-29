@@ -3,7 +3,7 @@
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from types import MappingProxyType
 from typing import Literal, Protocol
 
@@ -48,6 +48,14 @@ class IndependentRuntime:
     mileage: MileageModel | None
     offer_network: OfferNetwork | None
     truck: Callable[[PolicyInput], Mapping[str, TruckIntervention]] | None = None
+    station_day: date | None = None
+    stations_changed_at: datetime | None = None
+
+    def supports_cutoff(self, cutoff: datetime) -> bool:
+        """활성 묶음이 다음 회차로 넘어가도 이전 요청의 마감 시각을 지킨다."""
+        return (self.station_day is None or self.station_day <= cutoff.date()) and (
+            self.stations_changed_at is None or self.stations_changed_at < cutoff
+        )
 
     def __post_init__(self):
         if (

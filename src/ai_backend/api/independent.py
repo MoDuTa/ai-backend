@@ -191,9 +191,12 @@ def create_independent_app(
             check_time()
             digest, cached = slot.reserve(request)
             if cached is not None:
+                check_time()
                 return cached
             runtime = _load(resolve, tenantId)
-            if runtime.version != request.bundle_version:
+            if runtime.version != request.bundle_version or not runtime.supports_cutoff(
+                request.cutoff
+            ):
                 raise HTTPException(409, "BUNDLE_MISMATCH")
             try:
                 inputs = request.bind(runtime.stations)
