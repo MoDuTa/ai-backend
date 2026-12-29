@@ -20,11 +20,12 @@ from ai_backend.training.model_c_metrics import (
 from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.run_history import redact_user_home
 from ai_backend.training.training_settings import resolve_training_settings
+from ai_backend.training.tuning_options import saved_tuning_options
 from ai_backend.training.tuning_storage import local_study_database
 
 UUID = re.compile(r"[a-f0-9]{32}")
 DIGEST = re.compile(r"[a-f0-9]{64}")
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 MODEL_STUDY_FILE = "source_study.json"
 
 
@@ -42,6 +43,11 @@ def _json_bytes(value: object) -> bytes:
 def _validate(report: dict) -> None:
     """Refuse incomplete or inconsistent recommendations before another PC can use them."""
     study_inputs(report)
+    controls = saved_tuning_options(report)
+    if controls.version == 2:
+        space = controls.space(report["algorithm"], report["search_space"])
+        if space.to_dict() != report["search_space"]:
+            raise ValueError("Study의 실제 탐색 공간 전체가 필요합니다.")
     if report["status"] != "COMPLETE" or report["remaining_trials"] != 0:
         raise ValueError("완료한 Study만 공유할 수 있습니다.")
     local_study_database(Path("."), report["study_id"])
@@ -152,6 +158,7 @@ def _portable_report(report: dict) -> dict:
             "scoring_version",
             "selection_metric",
             "search_space",
+            "tuning_options",
             "sampler",
             "seed",
             "timeout_seconds",
@@ -181,7 +188,8 @@ def _portable_report(report: dict) -> dict:
                 )
                 if k in t
             }
-            if t.get("error"):
+            # New snapshots exclude free-form local exceptions (paths and credentials).
+            if t.get("error") and "tuning_options" not in report:
                 item["error"] = redact_user_home(t["error"])
             public_trials.append(item)
         return {**metadata, "trials": public_trials}
@@ -194,7 +202,7 @@ def _files(report: dict) -> tuple[bytes, bytes]:
     trial_bytes = _json_bytes(metadata.pop("trials"))
     return _json_bytes(
         {
-            "format_version": FORMAT_VERSION,
+            "format_version": FORMAT_VERSION if "tuning_options" in metadata else 1,
             "trials_sha256": sha256(trial_bytes).hexdigest(),
             "study": metadata,
         }
@@ -267,11 +275,15 @@ def _manifest(folder: Path) -> dict:
         raise ValueError("공유 Study 요약의 체크섬이 일치하지 않습니다.")
     manifest = json.loads(raw)
     if (
-        manifest["format_version"] != FORMAT_VERSION
+        type(manifest["format_version"]) is not int
+        or manifest["format_version"] != (
+            FORMAT_VERSION if "tuning_options" in manifest["study"] else 1
+        )
         or manifest["study"]["study_uuid"] != folder.parent.name
         or not DIGEST.fullmatch(manifest["trials_sha256"])
     ):
         raise ValueError("공유 Study의 형식 또는 식별자가 올바르지 않습니다.")
+    saved_tuning_options(manifest["study"])
     return manifest
 
 

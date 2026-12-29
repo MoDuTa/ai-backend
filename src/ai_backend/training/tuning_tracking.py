@@ -123,6 +123,10 @@ class TuningTracking:
             "sampler",
             "seed",
         ]
+        if controls := attrs.get("tuning_options"):
+            self.client.set_tag(
+                parent, "moduta.tuning_preset", controls["preset"], synchronous=True
+            )
         self.policy = {
             key: str(attrs[key])
             for key in ("target_basis", "selected_policy", "target_policy", "target_policy_version", "zero_rule", "estimated_weight")

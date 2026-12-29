@@ -51,7 +51,14 @@ from ai_backend.training.training_settings import (
     training_schema,
 )
 from ai_backend.training.tuning_context import TuningContext
-from ai_backend.training.tuning_space import TuningSpace, tuning_space_from_config
+from ai_backend.training.tuning_options import (
+    PRESETS,
+    cli_options,
+    resolve_tuning_options,
+    saved_tuning_options,
+    search_budget,
+)
+from ai_backend.training.tuning_space import TuningSpace
 from ai_backend.training.tuning_storage import count_budgeted_trials, open_tuning_study
 
 
@@ -98,10 +105,11 @@ def tune_model_c(
     space: TuningSpace,
     *,
     region: str = SEOUL,
-    n_trials: int = 20,
-    selection_metric: str = "mae",
-    sampler: str = "tpe",
-    seed: int = 42,
+    n_trials: int | None = None,
+    selection_metric: str | None = None,
+    sampler: str | None = None,
+    seed: int | None = None,
+    tuning_options: dict | None = None,
     timeout_seconds: float | None = None,
     progress: Callable[[str], None] | None = None,
     storage_dir: Path | None = None,
@@ -119,6 +127,24 @@ def tune_model_c(
     """Fit the selected regressors per trial. A separate final fit can use the recommended settings."""
     if local_data.local_profile(selection.profile):
         local_data.check_training_paths(dataset_dir / selection.profile, storage_dir)
+    saved = {}
+    if resume and storage_dir is not None and study_name is not None:
+        saved = TuningContext(region).local(storage_dir, study_name).user_attrs
+    if sampler is None:
+        sampler = saved.get("sampler", "tpe")
+    if seed is None:
+        seed = saved.get("seed", 42)
+    if selection_metric is None:
+        selection_metric = saved.get("selection_metric", "mae")
+    if timeout_seconds is None:
+        timeout_seconds = saved.get("timeout_seconds")
+    if resume and tuning_options is None:
+        controls = saved_tuning_options(saved)
+    else:
+        controls = resolve_tuning_options(space.algorithm, tuning_options, sampler=sampler)
+    controls.validate_space(space)
+    if n_trials is None:
+        n_trials = saved.get("n_trials", controls.default_trials)
     metric = normalize_selection_metric(selection_metric)
     if type(n_trials) is not int or n_trials < 1:
         raise ValueError("Trial 횟수는 1 이상의 정수여야 합니다.")
@@ -130,17 +156,15 @@ def tune_model_c(
         or timeout_seconds <= 0
     ):
         raise ValueError("탐색 제한 시간은 양의 유한한 초 단위 값이어야 합니다.")
-    if sampler not in {"random", "tpe"}:
-        raise ValueError("Sampler는 tpe 또는 random을 선택하세요.")
     notify = progress if progress is not None else lambda _: None
     dataset_dir, sources, training, validation = TuningContext(region).inputs(
         dataset_dir, selection
     )
     horizon = PredictionHorizon(selection.max_minutes)
     bundle_size = horizon.model_count
-    notify(
-        f"탐색 계획 · {n_trials} Trial × 모델 {bundle_size}개 = 최대 {n_trials * bundle_size}회 학습 · 최종 설정 재학습 시 별도 {bundle_size}회"
-    )
+    notify("탐색 계획 · " + search_budget(space, n_trials, bundle_size))
+    if notice := controls.startup_notice(sampler, n_trials):
+        notify(notice)
     schema = training_schema(space.algorithm)
     groups = training_groups(training_features, region)
     with prepare_model_c_data(
@@ -242,7 +266,10 @@ def tune_model_c(
             if on_trial_end is not None:
                 on_trial_end(current, trial)
 
-        with open_tuning_study(storage_dir, study_name, resume, metadata) as study:
+        with open_tuning_study(
+            storage_dir, study_name, resume, metadata,
+            tuning_options=controls.to_dict() if controls.version == 2 else None,
+        ) as study:
             study.set_user_attr("status", "RUNNING")
             try:
                 if on_study_ready is not None:
@@ -288,6 +315,7 @@ def study_summary(study: optuna.Study) -> dict:
     attrs = study.user_attrs
     if "selection_metric" not in attrs:
         raise ValueError("Study의 실행 설정이 아직 저장되지 않았습니다.")
+    saved_tuning_options(attrs)
     interrupted = set(attrs.get("interrupted_trial_numbers", []))
     interrupted.update(t.number for t in trials if t.user_attrs.get("interrupted"))
     states = {
@@ -350,7 +378,10 @@ def main() -> None:
     parser.add_argument("--validation-start")
     parser.add_argument("--validation-end")
     parser.add_argument("--algorithm", choices=TRAINING_ALGORITHMS)
-    parser.add_argument(
+    space_source = parser.add_mutually_exclusive_group()
+    space_source.add_argument("--preset", choices=PRESETS)
+    parser.add_argument("--tpe-startup-trials", type=int)
+    space_source.add_argument(
         "--space", type=Path, help="손실함수 후보, 탐색 범위 및 고정값을 담은 JSON"
     )
     parser.add_argument("--trials", type=int, help="이 Study의 총 Trial 목표")
@@ -364,6 +395,10 @@ def main() -> None:
         help="이번 탐색의 시간 제한(초). 재개 시 생략하면 저장된 제한을 사용합니다.",
     )
     args = parser.parse_args()
+    if (args.resume or args.show_study) and (
+        args.preset is not None or args.tpe_startup_trials is not None
+    ):
+        parser.error("프리셋과 초기 후보 수는 새 Study에서만 지정하세요.")
     context = TuningContext(args.region)
 
     def output(report: dict) -> None:
@@ -383,6 +418,13 @@ def main() -> None:
         else:
             saved = {}
         algorithm = args.algorithm or saved.get("algorithm", "lightgbm")
+        sampler = args.sampler or saved.get("sampler", "tpe")
+        if args.resume:
+            controls = saved_tuning_options(saved)
+        else:
+            controls = resolve_tuning_options(
+                algorithm, cli_options(args.preset, args.tpe_startup_trials), sampler=sampler
+            )
         options = (
             load_training_settings(args.space)
             if args.space
@@ -407,12 +449,21 @@ def main() -> None:
         ):
             parser.error("새 Study에는 피처 조합, 학습 월과 검증 기간이 필요합니다.")
         name = args.resume or args.study_name or f"study-{uuid4().hex}"
+        space = controls.space(algorithm, options)
+        trials = args.trials
+        if trials is None:
+            trials = saved.get("n_trials", controls.default_trials)
+        count = PredictionHorizon(selection.max_minutes).model_count
+        print(search_budget(space, trials, count), file=sys.stderr)
+        if notice := controls.startup_notice(sampler, trials):
+            print(notice, file=sys.stderr)
         print(f"Optuna Study · {name}", file=sys.stderr, flush=True)
         try:
             report = run_tuning_flow(
                 args.dataset_dir,
                 selection,
-                tuning_space_from_config(algorithm, options),
+                space,
+                tuning_options=controls.to_dict() if controls.version == 2 else None,
                 region=context.region,
                 training_features=args.training_features
                 if args.training_features is not None
@@ -421,12 +472,10 @@ def main() -> None:
                 storage_dir=args.storage_dir,
                 study_name=name,
                 resume=bool(args.resume),
-                n_trials=saved.get("n_trials", 20)
-                if args.trials is None
-                else args.trials,
+                n_trials=trials,
                 selection_metric=args.selection_metric
                 or saved.get("selection_metric", "mae"),
-                sampler=args.sampler or saved.get("sampler", "tpe"),
+                sampler=sampler,
                 seed=saved.get("seed", 42) if args.seed is None else args.seed,
                 timeout_seconds=saved.get("timeout_seconds")
                 if args.timeout_seconds is None

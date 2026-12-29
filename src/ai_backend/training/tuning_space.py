@@ -137,6 +137,8 @@ class TuningSpace:
 
 def tuning_space_from_config(algorithm: str, config: Mapping | None) -> TuningSpace:
     """Read a saved or user-supplied search space without modifying its source."""
+    if config is not None and not isinstance(config, Mapping):
+        raise ValueError("탐색 공간은 JSON 객체여야 합니다.")
     options = dict(config or {})
     if options.pop("algorithm", algorithm) != algorithm:
         raise ValueError("탐색 공간의 알고리즘이 선택한 알고리즘과 다릅니다.")
