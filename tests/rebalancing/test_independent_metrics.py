@@ -257,10 +257,40 @@ def test_sensitivity_pair_and_unfinalized_ledger():
         common_day(samples)
     rows = common_day(samples, policies=pair)
     assert not rows[0]["terminal"] and rows[0]["unsettled_trips"] is None
+    assert rows[0]["settled"] is None
     result = aggregate_days(rows, expected=[(DAY, 1)], policies=pair)
     assert result["metrics"]["C"]["rental_rate"] is None
     assert result["change"]["return_rate_pp"] is None
     assert result["judgment"]["verdict"] == "보류"
+
+
+def test_zero_points_does_not_close_unreturned_ride():
+    from ai_backend.rebalancing.evaluation.independent_metrics import settlement_status
+
+    start = _engine(stock=1, trips=False).snapshot
+    trip = Trip(
+        "late",
+        AT + timedelta(hours=23, minutes=59),
+        AT + timedelta(days=1, minutes=25),
+        "a",
+        "b",
+    )
+    engine = SimulationEngine(
+        start,
+        [trip],
+        settlement_minutes=20,
+        response=CitizenResponse(seed=1),
+        policy=NoMileage(),
+    )
+    collector = SampleCollector(engine)
+    report = run_day(engine, mock=False, on_step=collector.on_step, terminal=True)
+    row = collector.finish(report, day=DAY, seed=1, policy="B").meta
+    assert (row["unsettled_trips"], row["unsettled_points"], row["settled"]) == (
+        1,
+        0,
+        False,
+    )
+    assert settlement_status(row) == "운행 미결"
 
 
 def test_refuse_bad_joins_and_missing_day():
@@ -308,6 +338,39 @@ def _judge(rows, expected, safety=SAFE):
     return aggregate_days(rows, expected=expected, safety=safety, criteria=CRITERIA)[
         "judgment"
     ]
+
+
+@pytest.mark.parametrize("trips,points", [(0, 0), (1, 0), (1, 100)])
+def test_terminal_settlement_controls_costs_and_judgment(trips, points):
+    from ai_backend.rebalancing.evaluation.independent_comparison import _costs
+    from ai_backend.rebalancing.evaluation.independent_metrics import settlement_status
+
+    rows, expected = _period("seoul")
+    for i, row in enumerate(rows):
+        row.update(
+            input_hash="a" * 64, source_hash="b" * 64, replay_id=f"r-{i}", model_id=None
+        )
+        if row["policy"] == "E0-A":
+            row["approved_points"] = 900
+        if not row["terminal"]:
+            row.update(
+                settled=None,
+                unsettled_trips=None,
+                unsettled_points=None,
+                pending_trips=1,
+            )
+            assert settlement_status(row) == "이월"
+    rows[-1].update(unsettled_trips=trips, unsettled_points=points, settled=not trips)
+    verdict = _judge(rows, expected)["verdict"]
+    assert verdict == ("보류" if trips else "통과")
+    costs = _costs(rows, expected, "seoul", "baseline", verdict)
+    if points:
+        assert costs == []
+    else:
+        assert len(costs) == 12
+        assert all(row["provisional"] is bool(trips) for row in costs)
+        if trips:
+            assert all(row["cost_result"] == "참고용 · 운행 미결" for row in costs)
 
 
 @pytest.mark.parametrize("region", ["seoul", "daejeon"])
@@ -437,6 +500,7 @@ def _review_input(region):
     reg = {**info, "sha256": "a" * 64}
     batch = {
         **info,
+        "schema": 2,
         "batch_id": "c" * 32,
         "phase": "validation",
         "preflight_sha256": reg["sha256"],
@@ -478,6 +542,12 @@ def test_review_cannot_override_adverse_service_reversal(region):
             row["full"]["rental"]["failures"] = 0
             row["approved_points"] = 1100
     assert approved()["verdict"] == "통과"  # 비용 반전은 별도 경제성 진단이다.
+    batch["rows"][-1].update(unsettled_trips=1, unsettled_points=0, settled=False)
+    pending = approved()
+    assert pending["verdict"] == "보류"
+    assert pending["unsettled"][0]["condition"] != "baseline"
+    with pytest.raises(ValueError, match="조회 전용"):
+        review.review_template(dict(batch, schema=1))
 
 
 @pytest.mark.parametrize("region", ["seoul", "daejeon"])

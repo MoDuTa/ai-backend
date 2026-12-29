@@ -8,6 +8,7 @@ from threading import Event
 from nicegui import run, ui
 
 from ai_backend.rebalancing.evaluation.economics import costs_csv
+from ai_backend.rebalancing.evaluation.independent_metrics import settlement_status
 from ai_backend.rebalancing.evaluation.independent_overlap import (
     SERVICE_RATES,
     service_reversals,
@@ -42,15 +43,19 @@ HEADINGS = {
     "matched_qr_slots": "10분 내 완료",
     "overlap_approved_points": "겹침 승인(P)",
     "pending_trips": "자정 미결",
+    "unsettled_trips": "마감 미결(건)",
+    "unsettled_points": "마감 미정산(P)",
+    "settlement_status": "정산 상태",
     "replay_id": "재생 ID",
 }
 
 
 def daily_rows(batch):
-    return [
-        {k: (row[k] if k in row else row["overlap"][k]) for k in HEADINGS}
-        for row in batch["rows"]
-    ]
+    rows = []
+    for row in batch["rows"]:
+        values = {**row["overlap"], **row, "settlement_status": settlement_status(row)}
+        rows.append({k: values[k] for k in HEADINGS})
+    return rows
 
 
 def daily_csv(batch):
@@ -85,12 +90,27 @@ def _report(batch, open_saved):
     with ui.row().classes("items-center gap-2"):
         ui.label("비교 ID").classes("subtle")
         ui.label(uid).classes("font-mono select-all")
-    ui.label(f"규칙 C 대비 E0-A   {decision['verdict']} · {decision['reason']}")
+    legacy = batch["schema"] == 1
+    if legacy:
+        ui.label(
+            "이전 비교표 · 조회 전용입니다. 수치 판정과 비용은 다시 비교하세요."
+        ).classes("text-negative")
+    else:
+        ui.label(f"규칙 C 대비 E0-A   {decision['verdict']} · {decision['reason']}")
+    for case in batch["reports"]:
+        closing = [r for r in batch["rows"] if r["condition"] == case and r["terminal"]]
+        trips = sum(r["unsettled_trips"] for r in closing)
+        points = sum(r["unsettled_points"] for r in closing)
+        if trips or points:
+            note = "비용 합산 보류" if points else "비용은 참고용"
+            ui.label(
+                f"채택 보류 · {CONDITIONS[case]} 마감 미결 합계 {trips}건 · {points}P · {note}"
+            ).classes("text-negative")
     for case, key in service_reversals(batch["sensitivity"]):
         ui.label(
             f"채택 보류 · {CONDITIONS[case]}에서 {SERVICE_RATES[key]} 개선 효과 반전"
         ).classes("text-negative")
-    if "candidate_service" in decision and decision["verdict"] == "보류":
+    if not legacy and "candidate_service" in decision and decision["verdict"] == "보류":
         service = "충족" if decision["candidate_service"] else "미달"
         efficiency = "충족" if decision["candidate_efficiency"] else "미달"
         ui.label(

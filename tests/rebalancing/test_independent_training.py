@@ -370,3 +370,5 @@ def check_table(batch, region):
         assert csv_row["재생 ID"] == r["replay_id"]
         assert int(csv_row["승인(P)"]) == r["approved_points"]
         assert int(csv_row["실주행(m)"]) == r["distance_m"]
+        assert csv_row["정산 상태"] == ("정산 완료" if r["terminal"] else "이월")
+        assert csv_row["마감 미결(건)"] == ("0" if r["terminal"] else "")

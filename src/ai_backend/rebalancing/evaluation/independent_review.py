@@ -7,8 +7,8 @@ from pathlib import Path
 
 from ..independent_run import preregistration
 from ..regions import get_region
-from .independent_comparison import POLICIES, read_batch, validation_days
-from .independent_metrics import SAFETY_CHECKS, aggregate_days
+from .independent_comparison import BATCH_SCHEMA, POLICIES, read_batch, validation_days
+from .independent_metrics import SAFETY_CHECKS, aggregate_days, settlement_status
 from .independent_overlap import _CASES, compare_sensitivity, service_reversals
 from .independent_preflight import load_independent_preflight
 from .p68 import Criteria
@@ -16,6 +16,8 @@ from .recording import encode
 
 
 def review_template(batch):
+    if batch["schema"] != BATCH_SCHEMA:
+        raise ValueError("이전 비교표는 조회 전용입니다. 새 기준으로 다시 비교하세요.")
     return {
         "region": batch["region"],
         "batch_id": batch["batch_id"],
@@ -95,6 +97,29 @@ def _review(batch, evidence, registration):
             "service_reversals": [
                 {"condition": case, "metric": key} for case, key in reversals
             ],
+        }
+    pending = [
+        {
+            k: r[k]
+            for k in (
+                "day",
+                "policy",
+                "condition",
+                "unsettled_trips",
+                "unsettled_points",
+            )
+        }
+        for r in rows
+        if r["terminal"] and settlement_status(r) != "정산 완료"
+    ]
+    if pending:
+        decision = {
+            **decision,
+            "A": False,
+            "B": False,
+            "verdict": "보류",
+            "reason": "주간 마감 후 운행 또는 금액 미정산",
+            "unsettled": pending,
         }
     return {"review": evidence, "model_id": batch["model_id"], "judgment": decision}
 

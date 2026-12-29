@@ -50,6 +50,20 @@ SERVICE = (
 COST = ("approved_points", "distance_m", "work_seconds")
 
 
+def settlement_status(row):
+    """주중 이월은 정상이다. 주간 마감 후 명목 금액이 0이어도 운행은 남을 수 있다."""
+    if not row["terminal"]:
+        return "이월"
+    trips, points = row["unsettled_trips"], row["unsettled_points"]
+    if any(type(n) is not int or n < 0 for n in (trips, points)):
+        raise ValueError("주간 마감의 미정산 운행과 금액을 확인하세요.")
+    if points:
+        return "금액 미정산"
+    if trips:
+        return "운행 미결"
+    return "정산 완료"
+
+
 @dataclass(frozen=True, slots=True)
 class DaySample:
     meta: dict
@@ -201,7 +215,6 @@ class SampleCollector:
             "pending_trips": pending,
             "unsettled_trips": final.get("unsettled_trips"),
             "unsettled_points": final.get("unsettled_points"),
-            "settled": not final.get("unsettled_points", 0),
             "operations_measured": reward["distance_measured"]
             and reward["handling_measured"],
             "full": summary,
@@ -210,6 +223,7 @@ class SampleCollector:
                 report["coverage"]["initialized"], report["stations"]
             ),
         }
+        meta["settled"] = settlement_status(meta) == "정산 완료" if settlement else None
         return DaySample(meta, self._sample, self.peaks, self.inputs["trips_sha256"])
 
 
@@ -495,6 +509,12 @@ def _judge(rows, metrics, criteria, safety, expected, center_changes):
     ends = set(sorted(registered)[6::7])
     if any(row["terminal"] is not (row["day"] in ends) for row in rows):
         return hold | {"reason": "두 검증 주간의 마감 정산 경계 불일치"}
+    if any(
+        row["terminal"]
+        and (settlement_status(row) != "정산 완료" or row["settled"] is not True)
+        for row in rows
+    ):
+        return hold | {"reason": "주간 마감 후 운행 또는 금액 미정산"}
     if not isinstance(safety, Mapping) or any(
         safety.get(k) is not True for k in SAFETY_CHECKS
     ):
@@ -512,8 +532,7 @@ def _judge(rows, metrics, criteria, safety, expected, center_changes):
         worst is None
         or "unknown" in center_changes
         or any(
-            r["settled"] is not True
-            or r["operations_measured"] is not True
+            r["operations_measured"] is not True
             or (r["data_coverage"] or 0) < criteria.min_data_coverage
             or (
                 r["policy"] != "B"

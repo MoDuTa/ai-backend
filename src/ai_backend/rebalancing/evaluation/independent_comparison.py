@@ -25,7 +25,12 @@ from ..version import code_hash, execution_version
 from .day import run_day
 from .economics import CostDay, compare_costs, costs_csv
 from .holdout import check_unused, record_usage
-from .independent_metrics import SampleCollector, aggregate_days, common_day
+from .independent_metrics import (
+    SampleCollector,
+    aggregate_days,
+    common_day,
+    settlement_status,
+)
 from .independent_overlap import _CASES, OverlapDiagnostic, compare_sensitivity
 from .independent_preflight import load_independent_preflight
 from .p68 import Criteria
@@ -33,6 +38,7 @@ from .preflight import Preflight
 from .recording import Recorder, checksum, encode, publish, read_manifest, root
 
 POLICIES = ("B", "C", "E0-A")
+BATCH_SCHEMA = 2
 STARTS = {
     SEOUL: (date(2025, 1, 13), date(2025, 9, 4)),
     "daejeon": (date(2026, 1, 12), date(2026, 8, 8)),
@@ -73,8 +79,10 @@ def _stock(data, amount):
 
 
 def _costs(rows, expected, region, condition, verdict):
-    if not all(r["settled"] for r in rows):
+    statuses = {settlement_status(r) for r in rows}
+    if "금액 미정산" in statuses or not any(r["terminal"] for r in rows):
         return []
+    provisional = "운행 미결" in statuses
     records = {name: [] for name in POLICIES}
     for r in rows:
         records[r["policy"]].append(
@@ -90,14 +98,15 @@ def _costs(rows, expected, region, condition, verdict):
                 distance_m=r["distance_m"],
                 approved_points=r["approved_points"],
                 work_seconds=r["work_seconds"],
-                settled=r["settled"],
+                # CostDay는 승인 원장과 금액의 대조 여부만 나타낸다.
+                settled=not r["terminal"] or r["unsettled_points"] == 0,
                 model_id=r["model_id"],
             )
         )
     pairs = [("C", "E0-A")]
     if condition == "baseline":
         pairs.extend([("B", "E0-A"), ("B", "C")])
-    return [
+    results = [
         row
         for name, candidate in pairs
         for row in compare_costs(
@@ -107,6 +116,11 @@ def _costs(rows, expected, region, condition, verdict):
             service_result=verdict if name == "C" else "무지급 대비 참고",
         )
     ]
+    for row in results:
+        row["provisional"] = provisional
+        if provisional:
+            row.update(cost_result="참고용 · 운행 미결", service_result="보류")
+    return results
 
 
 def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
@@ -299,7 +313,11 @@ def read_batch(region, key, *, verify=True):
     if sha256(raw).hexdigest() != (folder / "COMPLETE").read_text(encoding="ascii"):
         raise ValueError("비교표가 변경되었습니다.")
     batch = json.loads(raw)
-    if batch["batch_id"] != key or batch["region"] != region or batch["schema"] != 1:
+    if (
+        batch["batch_id"] != key
+        or batch["region"] != region
+        or batch["schema"] not in (1, BATCH_SCHEMA)
+    ):
         raise ValueError("비교표 지역·ID·판본이 다릅니다.")
     if verify:
         if batch["costs"]:
@@ -509,7 +527,7 @@ def compare_independent(
                 rows.extend(case_rows)
         result = {
             **meta,
-            "schema": 1,
+            "schema": BATCH_SCHEMA,
             "batch_id": batch_id,
             "fixed": baseline,
             "split": split.identity(),
