@@ -39,6 +39,8 @@ def build(
     plan=True,
     no_trips=False,
     opening=None,
+    late_trip=False,
+    next_budget=84000000,
 ):
     at = datetime.combine(day, time(), KST)
     initial = NetworkSnapshot(
@@ -76,16 +78,91 @@ def build(
             ),
         ]
     )
+    plans = [month]
+    if late_trip:
+        midnight = at + timedelta(days=1)
+        trips = [
+            Trip(
+                "late",
+                midnight - timedelta(minutes=5),
+                midnight + timedelta(minutes=5),
+                "A",
+                "B",
+            )
+        ]
+        if midnight.day == 1:
+            plans.append(
+                allocate_month(
+                    midnight.strftime("%Y-%m"),
+                    {region: 2},
+                    source="synthetic",
+                    as_of=midnight,
+                    annual_budget=next_budget,
+                )
+            )
     return SimulationEngine(
         initial,
         trips,
         lead_minutes=2 if opening else 0,
         opening=opening,
         response=CitizenResponse(region=region, seed=seed),
-        mileage_limits=planned_limits(region, at, [month]) if plan else None,
+        mileage_limits=planned_limits(region, at, plans) if plan else None,
         predictor=predictor,
         policy=NoMileage() if policy == "B" else ForecastMileage(),
     )
+
+
+@pytest.mark.parametrize(
+    "day,budget,approved", [(2, 12000, 200), (31, 12000, 200), (31, 0, 0)]
+)
+def test_settlement_potential_is_separate_from_approval(
+    tmp_path, day, budget, approved
+):
+    path = tmp_path / "baseline.json"
+    when = DAY.replace(day=day)
+    report = run_independent_preflight(
+        lambda *args: build(*args, late_trip=True, next_budget=budget),
+        [when],
+        17,
+        region="seoul",
+        criteria=CRITERIA,
+        registration=path,
+    )
+    pair = report["results"][str(when)]
+    assert pair["B"]["episode_potential_points"] == 0
+    row = pair["C"]
+    assert row["potential_points"] == 0
+    assert row["episode_potential_points"] == row["settlement_potential"] == 200
+    assert row["terms"]["approved_points"] == row["settlement_approved"] == approved
+    report.pop("sha256")
+    row["episode_potential_points"] += 1
+    path.write_text(json.dumps({**report, "sha256": _digest(report)}), encoding="utf8")
+    with pytest.raises(ValueError, match="잠재 지급액"):
+        load_independent_preflight(path, region="seoul", require_main=False)
+
+
+def test_previous_development_report_keeps_unknown_settlement(tmp_path):
+    path = tmp_path / "v1.json"
+    report = run_independent_preflight(
+        build,
+        [DAY],
+        17,
+        region="seoul",
+        criteria=CRITERIA,
+        registration=path,
+    )
+    report.pop("sha256")
+    report["version"] = "independent-baseline-v1"
+    for row in report["results"][str(DAY)].values():
+        row.pop("settlement_potential")
+        row.pop("episode_potential_points")
+    report["sha256"] = _digest(report)
+    path.write_text(json.dumps(report), encoding="utf8")
+    assert (
+        load_independent_preflight(path, region="seoul", require_main=False) == report
+    )
+    with pytest.raises(ValueError):
+        load_independent_preflight(path, region="seoul")
 
 
 def test_main_checks_observed_stock_and_receipt_before_baselines(tmp_path):

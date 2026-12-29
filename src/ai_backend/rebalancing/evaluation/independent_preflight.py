@@ -19,7 +19,7 @@ from ..policies import ForecastMileage, NoMileage
 from .day import STEPS, run_day
 from .p68 import Criteria
 
-VERSION = "independent-baseline-v1"
+VERSION = "independent-baseline-v2"
 UNITS = {
     "failures": "first_attempt",
     "abandonments": "rental",
@@ -98,10 +98,12 @@ def _baseline(engine, name):
     rule = NoMileage() if name == "B" else ForecastMileage()
     stock = engine.balance.total - engine.balance.net_inflow
     approved = Counter()
+    potential = 0
     seen = set()
     scores = []
 
     def check(result, balance):
+        nonlocal potential
         if balance.total - balance.net_inflow != stock:
             raise ValueError("대여소·이동·차량·센터·외부 유출입 수량 보존 오류")
         for row in result.payments:
@@ -110,6 +112,7 @@ def _baseline(engine, name):
                 raise ValueError("한 거래에서 같은 방향을 중복 심사했습니다.")
             seen.add(key)
             approved[row.trip_id] += row.approved
+            potential += row.potential
             if not 0 <= row.approved <= row.requested or approved[row.trip_id] > 300:
                 raise ValueError("거래당 승인 한도를 초과했습니다.")
         city = result.reward.seoul
@@ -151,6 +154,7 @@ def _baseline(engine, name):
         or losses != reward["losses"]
         or approved.total() != terms["approved_points"]
         or report["mileage"]["episode_approved_points"] != approved.total()
+        or report["mileage"]["episode_potential_points"] != potential
     ):
         raise ValueError("하루 144회와 정산의 8항 보상 검산에 실패했습니다.")
     if (
@@ -173,6 +177,8 @@ def _baseline(engine, name):
         "coverage": report["coverage"],
         "budget": report["mileage"]["budget"],
         "potential_points": report["mileage"]["potential_points"],
+        "settlement_potential": report["mileage"]["settlement_potential"],
+        "episode_potential_points": report["mileage"]["episode_potential_points"],
         "settlement_approved": end.reward.seoul.approved_points,
         "unsettled_trips": report["settlement"]["final"]["unsettled_trips"],
     }
@@ -193,8 +199,19 @@ def _check_signals(results, criteria):
         raise ValueError("C에서 실제 승인된 지급 신호가 없습니다.")
 
 
-def _check_saved_row(row, data):
+def _check_saved_row(row, data, *, legacy=False):
     terms = row["terms"]
+    if not legacy:
+        daily = row.get("potential_points")
+        extra = row.get("settlement_potential")
+        total = row.get("episode_potential_points")
+        if (
+            any(type(n) is not int or n < 0 for n in (daily, extra, total))
+            or daily + extra != total
+            or extra < row["settlement_approved"]
+            or daily < terms["approved_points"] - row["settlement_approved"]
+        ):
+            raise ValueError("기준선의 당일·정산 잠재 지급액 합계가 일치하지 않습니다.")
     if (
         row["steps"] != STEPS
         or set(terms) != set(UNITS)
@@ -296,10 +313,12 @@ def load_independent_preflight(
             raise ValueError("진단 판정표 해시가 일치하지 않습니다.")
         results = record["results"]
         main = record["purpose"] == "main"
+        # 이전 개발 체크포인트는 정산 잠재액이 미기록인 상태 그대로 재개한다.
+        legacy = record["version"] == "independent-baseline-v1" and not main
         days = tuple(date.fromisoformat(k) for k in results)
         split = _split(region, days, record["purpose"], record["seed"])
         if (
-            record["version"] != VERSION
+            (record["version"] != VERSION and not legacy)
             or record["region"] != region
             or record["split"] != split
             or record["units"] != UNITS
@@ -319,7 +338,7 @@ def load_independent_preflight(
             data = record["inputs"][key]
             _check_inputs(data, region, day, record["seed"], main)
             for row in results[key].values():
-                _check_saved_row(row, data)
+                _check_saved_row(row, data, legacy=legacy)
         if main:
             _check_signals(results, criteria)
         return {**record, "sha256": digest}

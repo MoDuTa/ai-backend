@@ -349,12 +349,16 @@ def run_day(
     pending = Counter(c.kind for c in engine.pending_choices.values())
     settlement = None
     extra_points = 0
+    potential_points = sum(c["potential_points"] for c in mileage.values())
+    settlement_potential = 0
     if terminal:
         before = perf_counter()
         closing_day = engine.settle_day()
         settlement = closing_day.summary(weights)
         reward_steps[-1] = reward_steps[-1].with_settlement(closing_day.reward)
         extra_points = closing_day.reward.seoul.approved_points
+        # 월이 바뀌면 원장 누계가 초기화되므로 정산 사건에서 직접 합산한다.
+        settlement_potential = sum(p.potential for p in closing_day.payments)
         execution += perf_counter() - before
     elapsed = perf_counter() - begin
     return {
@@ -402,7 +406,9 @@ def run_day(
             "counts": counts_at_midnight,
             "episode_approved_points": approved_points + extra_points,
             "approved_points": approved_points,
-            "potential_points": sum(c["potential_points"] for c in mileage.values()),
+            "potential_points": potential_points,
+            "settlement_potential": settlement_potential,
+            "episode_potential_points": potential_points + settlement_potential,
             "budget": budget_report,
             "limited_by": dict(limited_by),
             **{

@@ -110,6 +110,9 @@ def test_month_end_payment_no_new_requests_and_no_next_day_denominators():
     assert report["mileage"]["approved_points"] == 0
     assert report["mileage"]["budget"]["closing_remaining"] == 0
     assert report["mileage"]["episode_approved_points"] == 200
+    assert report["mileage"]["potential_points"] == 0
+    assert report["mileage"]["settlement_potential"] == 200
+    assert report["mileage"]["episode_potential_points"] == 200
     assert report["reward"]["seoul"]["empty_minutes"] == 1440
     assert report["reward"]["seoul"]["empty_coverage_minutes"] == 2880
     extra = report["settlement"]
@@ -205,6 +208,8 @@ def test_intermediate_midnight_carries_payment_into_next_day_once():
 
     sim = SimulationEngine(CITY, [RIDE], policy=Policy())
     first = run_day(sim, mock=False, terminal=False)
+    assert first["mileage"]["settlement_potential"] == 0
+    assert first["mileage"]["episode_potential_points"] == 0
     assert (
         first["settlement"] is None and first["mileage"]["episode_approved_points"] == 0
     )
