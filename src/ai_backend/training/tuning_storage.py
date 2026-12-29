@@ -57,15 +57,27 @@ def load_local_study(storage_dir: Path, study_name: str, *, region: str = SEOUL)
         raise FileNotFoundError(f"저장된 Study가 없습니다. {study_name}") from exc
 
 
+BUDGETED_STATES = frozenset({"COMPLETE", "FAIL", "PRUNED"})
+
+
+def trial_state(trial: optuna.trial.FrozenTrial, interrupted: set[int]) -> str:
+    """Recovery marks override Optuna's terminal state, including a repaired FAIL."""
+    if trial.number in interrupted or trial.user_attrs.get("interrupted"):
+        return "INTERRUPTED"
+    return trial.state.name
+
+
+def trial_states(trials: list[optuna.trial.FrozenTrial], attrs: dict) -> dict[int, str]:
+    interrupted = set(attrs.get("interrupted_trial_numbers", ()))
+    return {t.number: trial_state(t, interrupted) for t in trials}
+
+
+def consumed_trials(states: dict[int, str]) -> int:
+    return sum(state in BUDGETED_STATES for state in states.values())
+
+
 def count_budgeted_trials(study: optuna.Study) -> int:
-    """Completed evaluations and failed candidates count; interrupted attempts can retry."""
-    interrupted = set(study.user_attrs.get("interrupted_trial_numbers", ()))
-    return sum(
-        trial.state.is_finished()
-        and trial.number not in interrupted
-        and not trial.user_attrs.get("interrupted", False)
-        for trial in study.get_trials(deepcopy=False)
-    )
+    return consumed_trials(trial_states(study.get_trials(deepcopy=False), study.user_attrs))
 
 
 def _configure(study: optuna.Study, metadata: dict, resume: bool) -> None:

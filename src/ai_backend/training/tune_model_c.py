@@ -6,6 +6,7 @@ import math
 import sys
 from collections import Counter
 from collections.abc import Callable
+from contextlib import closing, nullcontext
 from importlib.metadata import version
 from pathlib import Path
 from uuid import uuid4
@@ -51,8 +52,13 @@ from ai_backend.training.training_settings import (
     training_schema,
 )
 from ai_backend.training.tuning_context import TuningContext
+from ai_backend.training.tuning_control import TuningControl
 from ai_backend.training.tuning_space import TuningSpace, tuning_space_from_config
-from ai_backend.training.tuning_storage import count_budgeted_trials, open_tuning_study
+from ai_backend.training.tuning_storage import (
+    consumed_trials,
+    open_tuning_study,
+    trial_states,
+)
 
 
 class _TrialFailure(Exception):
@@ -111,6 +117,8 @@ def tune_model_c(
     training_features: tuple[str, ...] | None = None,
     workflow_experiment: dict | None = None,
     stop_requested: Callable[[], bool] | None = None,
+    control: TuningControl | None = None,
+    on_stop_acknowledged: Callable[[], None] | None = None,
     on_study_ready: Callable[[optuna.Study], None] | None = None,
     on_trial_end: Callable[[optuna.Study, optuna.trial.FrozenTrial], None]
     | None = None,
@@ -143,7 +151,8 @@ def tune_model_c(
     )
     schema = training_schema(space.algorithm)
     groups = training_groups(training_features, region)
-    with prepare_model_c_data(
+    cleanup = closing(control) if control is not None else nullcontext()
+    with cleanup, prepare_model_c_data(
         dataset_dir,
         selection.profile,
         sources,
@@ -222,12 +231,17 @@ def tune_model_c(
                     f"Trial {trial.number} 시작 · {space.algorithm} 모델 {bundle_size}개"
                 )
                 return _evaluate_trial(trial, data, space, metric)
-            except _TrialFailure:
+            except (_TrialFailure, optuna.TrialPruned):
                 raise  # An evaluated but invalid candidate consumes one Trial.
             except BaseException as exc:
                 trial.set_user_attr("interrupted", True)
                 trial.set_user_attr("error", str(exc) or type(exc).__name__)
                 raise
+
+        def may_start(last_trial: int | None) -> bool:
+            if control is not None and not control.boundary(last_trial):
+                return False
+            return not (stop_requested and stop_requested())
 
         def finished(current: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
             if trial.state == TrialState.COMPLETE:
@@ -239,17 +253,32 @@ def tune_model_c(
                     f"Trial {trial.number} {trial.state.name} · {trial.user_attrs.get('error', '')}"
                 )
 
-            if on_trial_end is not None:
-                on_trial_end(current, trial)
+            try:
+                if on_trial_end is not None:
+                    on_trial_end(current, trial)
+            finally:
+                # Optuna has already committed this FrozenTrial, even if tracking fails.
+                if not may_start(trial.number):
+                    current.stop()
 
         with open_tuning_study(storage_dir, study_name, resume, metadata) as study:
             study.set_user_attr("status", "RUNNING")
             try:
-                if on_study_ready is not None:
-                    on_study_ready(study)
+                try:
+                    if on_study_ready is not None:
+                        on_study_ready(study)
+                finally:
+                    # The runtime has crossed ready even if tracking start fails.
+                    if control is not None:
+                        control.bind(study.study_name, study.user_attrs["study_uuid"])
                 notify(f"Study {study.study_name} · 전체 목표 {n_trials} Trial")
-                remaining = n_trials - count_budgeted_trials(study)
-                if remaining > 0 and not (stop_requested and stop_requested()):
+                states = trial_states(study.get_trials(deepcopy=False), study.user_attrs)
+                remaining = max(0, n_trials - consumed_trials(states))
+                last = max(
+                    (n for n, s in states.items() if s not in {"WAITING", "RUNNING"}),
+                    default=None,
+                )
+                if may_start(last) and remaining:
                     study.optimize(
                         objective,
                         n_trials=remaining,
@@ -258,9 +287,10 @@ def tune_model_c(
                         callbacks=[finished],
                         catch=(_TrialFailure,),
                     )
-                if count_budgeted_trials(study) < n_trials:
+                report = study_summary(study)
+                if report["remaining_trials"]:
                     status = "PARTIAL"
-                elif study.get_trials(deepcopy=False, states=(TrialState.COMPLETE,)):
+                elif report["ranking"]:
                     status = "COMPLETE"
                 else:
                     status = "FAILED"
@@ -274,27 +304,29 @@ def tune_model_c(
                 study.set_user_attr("status", status)
                 if on_study_exit is not None:
                     on_study_exit(study, status)
+            # Include requests made during the final tracking sync. Seal intake
+            # before the runtime's terminal progress snapshot releases ownership.
+            if control is not None:
+                control.close()
+                if control.state.stop_acknowledged and on_stop_acknowledged:
+                    on_stop_acknowledged()
             return study
 
 
 def study_summary(study: optuna.Study) -> dict:
     """Export JSON-compatible settings and validation results without serializing trial models."""
     trials = study.get_trials(deepcopy=False)
-    records = {
-        trial.number: trial.user_attrs["validation"]
-        for trial in trials
-        if trial.state == TrialState.COMPLETE
-    }
     attrs = study.user_attrs
     if "selection_metric" not in attrs:
         raise ValueError("Study의 실행 설정이 아직 저장되지 않았습니다.")
-    interrupted = set(attrs.get("interrupted_trial_numbers", []))
-    interrupted.update(t.number for t in trials if t.user_attrs.get("interrupted"))
-    states = {
-        t.number: "INTERRUPTED" if t.number in interrupted else t.state.name
+    states = trial_states(trials, attrs)
+    used = consumed_trials(states)
+    records = {
+        t.number: validation
         for t in trials
+        if states[t.number] == "COMPLETE"
+        and isinstance(validation := t.user_attrs.get("validation"), dict)
     }
-    used = sum(t.state.is_finished() and t.number not in interrupted for t in trials)
     ranked = rank_reports(records, attrs["selection_metric"])
     return {
         "study_id": study.study_name,
@@ -367,7 +399,7 @@ def main() -> None:
     context = TuningContext(args.region)
 
     def output(report: dict) -> None:
-        if args.share_drive is not None:
+        if args.share_drive is not None and not report.get("stop_acknowledged"):
             report["share_digest"] = publish_study(args.share_drive, report)
         print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
 

@@ -27,6 +27,7 @@ from ai_backend.training.run_history import (
     tracking_client,
 )
 from ai_backend.training.tuning_origin import STUDY_ID, STUDY_UUID, TRIAL_NUMBER
+from ai_backend.training.tuning_storage import trial_state
 
 STUDY_STATUS = "moduta.study_status"
 PARENT_ID = "mlflow.parentRunId"
@@ -161,16 +162,11 @@ class TuningTracking:
         )
         self.parent = parent
 
-    def _interrupted(self, trial: FrozenTrial) -> bool:
-        return trial.number in self.orphaned or trial.user_attrs.get(
-            "interrupted", False
-        )
-
     def _trial(self, trial: FrozenTrial):
         if trial.state not in TERMINAL:
             return
         client = self.client
-        interrupted = self._interrupted(trial)
+        interrupted = trial_state(trial, self.orphaned) == "INTERRUPTED"
         status = "KILLED" if interrupted else TERMINAL[trial.state]
         key = str(trial.number)
         query = (
@@ -259,7 +255,7 @@ class TuningTracking:
                 for trial in trials:
                     self._trial(trial)
                 counts = Counter(
-                    "INTERRUPTED" if self._interrupted(t) else t.state.name
+                    trial_state(t, self.orphaned)
                     for t in trials
                 )
                 study_status = study.user_attrs.get("status", status)
