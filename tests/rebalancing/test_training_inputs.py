@@ -85,9 +85,13 @@ def test_model_c_pinned_before_policy_training(region, tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     "future", [False, True], ids=["missing-evidence", "future-evidence"]
 )
-def test_feature_period_checked_before_day_usage(phase, future, tmp_path, monkeypatch):
+def test_feature_period_checked_before_day_usage(
+    phase, future, tmp_path, monkeypatch, validation_calendar
+):
     monkeypatch.chdir(tmp_path)
     area = regions.get_region("daejeon")
+    if phase == "validation":
+        validation_calendar(area.id, DAY)
     profile = tmp_path / "features-test" / "2025-08"
     profile.mkdir(parents=True)
     # 정책 학습은 둘째 날에 오류가 있어도 첫날을 읽기 전에 멈춘다.

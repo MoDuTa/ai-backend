@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 
@@ -18,6 +18,8 @@ from ai_backend.rebalancing.contracts import (
     StationState,
     Usage,
 )
+from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+from ai_backend.rebalancing.date_split_sharing import PARQUET, publish_date_split
 from ai_backend.rebalancing.engine import ReturnOption, SimulationEngine, Trip
 from ai_backend.rebalancing.joint_policy import ActionSpace
 from ai_backend.rebalancing.observations import SlotLayout
@@ -42,10 +44,13 @@ ROOT = Path("data/rebalancing_runs/example")
 @pytest.fixture
 def run(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    publish_date_split(tmp_path, load_registered_split("seoul"))
     old = torch.get_num_threads()
     torch.set_num_threads(1)
     try:
-        yield CheckpointRun("example", "input-1", "predictor-1", "mapping-1")
+        yield CheckpointRun(
+            "example", "input-1", "predictor-1", "mapping-1", drive=tmp_path
+        )
     finally:
         torch.set_num_threads(old)
 
@@ -351,6 +356,68 @@ def test_changed_training_inputs_rejected(run):
     ):
         with pytest.raises(ValueError):
             train_mileage(environment(), resume=True, **{**args, **change})
+
+
+def test_direct_checkpoint_requires_shared_dates_even_with_registered_copy(
+    run, monkeypatch
+):
+    monkeypatch.delenv("MODUTA_DRIVE_ROOT", raising=False)
+    direct = replace(run, drive=None)
+    with pytest.raises(ValueError, match="MODUTA_DRIVE_ROOT"):
+        direct.prepare(environment(), SETTINGS, 42, False)
+    monkeypatch.setenv("MODUTA_DRIVE_ROOT", str(run.drive))
+    registered = load_registered_split(run.region)
+    assert (
+        direct.prepare(environment(), SETTINGS, 42, False)["date_split"]
+        == registered.identity()
+    )
+    empty = run.drive / "empty"
+    empty.mkdir()
+    with pytest.raises(FileNotFoundError):
+        replace(run, drive=empty, date_split=registered).prepare(
+            environment(), SETTINGS, 42, False
+        )
+    assert not ROOT.exists()
+
+
+def test_direct_checkpoint_rejects_different_shared_or_selected_days(run):
+    registered = load_registered_split(run.region)
+    other = replace(
+        registered,
+        days=(
+            replace(registered.days[0], role=DateRole.VALIDATION),
+            *registered.days[1:],
+        ),
+    )
+    alternate = run.drive / "other"
+    alternate.mkdir()
+    publish_date_split(alternate, other)
+    for invalid in (replace(run, drive=alternate), replace(run, date_split=other)):
+        with pytest.raises(ValueError, match="내용이 다릅니다"):
+            train_mileage(environment(), checkpoint=invalid, steps=3, settings=SETTINGS)
+    assert not ROOT.exists()
+
+
+def test_direct_resume_rechecks_shared_dates_before_updating(run):
+    train_mileage(environment(), checkpoint=run, steps=3, settings=SETTINGS)
+    manifest = ROOT / "step-000000003" / "manifest.json"
+    original = manifest.read_bytes()
+    registered = load_registered_split(run.region)
+    folder = publish_date_split(run.drive, registered)
+    (folder / PARQUET).write_bytes(b"broken")
+    with pytest.raises(ValueError, match="체크섬"):
+        train_mileage(
+            environment(), checkpoint=run, steps=6, settings=SETTINGS, resume=True
+        )
+    assert manifest.read_bytes() == original
+    assert not (ROOT / "step-000000006").exists()
+
+
+def test_direct_checkpoint_training_cannot_use_a_validation_day(run):
+    protected = date(2025, 3, 1)
+    env = environment(days=(protected,))
+    with pytest.raises(ValueError, match="validation"):
+        train_mileage(env, checkpoint=run, steps=3, settings=SETTINGS)
 
 
 @pytest.mark.parametrize(

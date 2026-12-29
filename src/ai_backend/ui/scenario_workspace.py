@@ -6,6 +6,8 @@ from threading import Lock
 
 from nicegui import run, ui
 
+from ai_backend.features.regions import DAEJEON, SEOUL
+from ai_backend.rebalancing.date_split import DateRole, load_registered_split
 from ai_backend.rebalancing.engine.mileage import DEFAULT_MONTHLY_BUDGET
 from ai_backend.rebalancing.evaluation.recording import read_diagnostics, saved_options
 from ai_backend.rebalancing.evaluation.scenarios import regional_presets
@@ -32,6 +34,15 @@ LABELS = {
     "F": "F · 공동 정책 F",
     "G": "G · 정책 E / 5분 배차",
 }
+
+
+def _default_validation_day(region):
+    """실행 가이드의 예시 월에서 첫 등록 검증일을 고른다."""
+    days = load_registered_split(region).dates(DateRole.VALIDATION)
+    if not days:
+        return ""
+    month = {SEOUL: 7, DAEJEON: 5}.get(region)
+    return next((day for day in days if day.month == month), days[0]).isoformat()
 
 
 def _models(models_dir, drive, region):
@@ -242,6 +253,9 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
             area.assumptions
             or f"{area.label} 모의 실험은 거치대 수를 넘어도 시민 반납을 허용합니다. 반납 실패율과 거치대 초과 반납 건수를 함께 확인하세요."
         ).classes("subtle")
+        ui.label(
+            "공유 날짜표를 사용하면 등록된 검증일을 선택하세요. 독립 시험일은 일반 검증에 사용할 수 없습니다."
+        ).classes("subtle")
         with ui.row().classes("w-full items-center"):
             preset = ui.select(
                 {k: LABELS[k] for k in presets},
@@ -251,7 +265,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
             purpose = purpose_field().classes("w-36")
             day = ui.input(
                 "검증일 (KST)",
-                value="2026-05-06" if area.mileage_only else "2025-07-02",
+                value=_default_validation_day(region),
             ).props("type=date outlined dense")
             seed = ui.number("시민 시드", value=42, min=0, precision=0).classes("w-28")
             predictor = ui.select(

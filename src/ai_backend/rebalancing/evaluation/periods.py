@@ -1,6 +1,8 @@
-"""모델 C의 예측을 쓰는 정책 학습·검증·최종 시험의 월 경계."""
+"""수요 예측기와 정책의 학습·검증·최종 시험 날짜 경계."""
 
+from collections.abc import Collection
 from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
 
 from ai_backend.features.regions import SEOUL
 from ai_backend.features.registry import (
@@ -10,6 +12,8 @@ from ai_backend.features.registry import (
 )
 
 from ..contracts.state import check_lead
+from ..date_split import DateRole, DateSplit, load_registered_split
+from ..version import DEVELOPMENT
 
 PROFILE_COLUMNS = frozenset(
     column for group in DAEJEON_PROFILE for column in GROUP_OUTPUT_COLUMNS[group]
@@ -32,6 +36,115 @@ class InsufficientInput(ValueError):
     def __init__(self, message, *, days=()):
         super().__init__(message)
         self.days = tuple(days)
+
+
+def check_policy_dates(
+    training_days: Collection[str],
+    validation_days: Collection[date] = (),
+    test_days: Collection[date] = (),
+) -> None:
+    training = {date.fromisoformat(day) for day in training_days}
+    validation = set(validation_days)
+    if len(validation) != len(validation_days) or len(set(test_days)) != len(test_days):
+        raise PeriodConflict("검증일 또는 최종 시험일이 중복되었습니다.")
+    overlap = training & validation
+    if overlap:
+        raise PeriodConflict(
+            f"정책 학습일과 검증일이 겹칩니다. {min(overlap)}", days=sorted(overlap)
+        )
+    prior = training | validation
+    if test_days and prior and min(test_days) <= max(prior):
+        raise PeriodConflict(
+            "최종 시험일은 모든 학습일과 검증일 이후여야 합니다.",
+            days=[day for day in test_days if day <= max(prior)],
+        )
+
+
+def _check_role(split: DateSplit, days: Collection[date], role: DateRole) -> None:
+    """사전 검사에서 역할을 어긴 날짜만 제외하고, 미검사일은 대기로 남긴다."""
+    try:
+        split.require_days(days, role)
+    except ValueError as exc:
+        invalid = set(days).difference(split.dates(role))
+        raise PeriodConflict(str(exc), days=sorted(invalid)) from exc
+
+
+def _exclude_registered_tests(split: DateSplit, days: Collection[date]) -> None:
+    """공유 날짜표 없이 순차 검증할 때도 지역별 독립 시험일은 남겨 둔다."""
+    reserved = sorted(set(days).intersection(split.dates(DateRole.TEST)))
+    if reserved:
+        raise PeriodConflict(
+            f"{reserved[0]}은 등록된 최종 시험일이므로 검증에 사용할 수 없습니다.",
+            days=reserved,
+        )
+
+
+def check_baseline_validation(
+    drive: Path, region: str, day: date, purpose: str
+) -> dict | None:
+    """규칙·미지급 정책에는 체크포인트가 없으므로 지역 기본 날짜표를 쓴다."""
+    from ..date_split_sharing import ROOT, verify_registered_split
+
+    registered = load_registered_split(region)
+    folder = drive / ROOT / region / registered.version
+    if purpose == DEVELOPMENT and not folder.exists():
+        # 날짜표를 게시하기 전의 자유 개발도 독립 시험일을 소모할 수 없다.
+        _exclude_registered_tests(registered, (day,))
+        return None
+    split = verify_registered_split(drive, region, registered.version)
+    _check_role(split, (day,), DateRole.VALIDATION)
+    return split.identity()
+
+
+def check_policy_evaluation(
+    drive: Path,
+    region: str,
+    spec: dict,
+    *,
+    validation_days: Collection[date] = (),
+    test_days: Collection[date] = (),
+) -> dict | None:
+    """저장한 정책의 날짜표에서 검증·시험 날짜의 역할을 확인한다."""
+    training_days = spec["inputs"]["days"]
+    if not training_days:
+        raise InsufficientInput("저장 정책에 학습일이 없습니다.")
+    check_policy_dates(training_days, validation_days, test_days)
+    if "date_split" not in spec:
+        # 구판은 순차 검증만 허용한다. 시험일 확인 없이 예약·개봉하지 않는다.
+        if test_days:
+            raise PeriodConflict(
+                "최종 시험에는 등록된 날짜표로 학습한 정책이 필요합니다.",
+                days=test_days,
+            )
+        _exclude_registered_tests(load_registered_split(region), validation_days)
+        last = date.fromisoformat(max(training_days))
+        invalid = [day for day in validation_days if day <= last]
+        if invalid:
+            raise PeriodConflict(
+                "이전 정책은 학습 마지막 날 이후에만 검증할 수 있습니다.", days=invalid
+            )
+        return None
+
+    from ..date_split_sharing import verify_registered_split
+
+    identity = spec["date_split"]
+    if (
+        not isinstance(identity, dict)
+        or identity.get("region") != region
+        or not isinstance(identity.get("version"), str)
+    ):
+        raise PeriodConflict("저장 정책의 날짜표 지역 또는 판본이 올바르지 않습니다.")
+    split = verify_registered_split(drive, region, identity["version"])
+    if split.identity() != identity:
+        raise PeriodConflict("공유 날짜표가 저장 정책의 판본 또는 내용과 다릅니다.")
+    _check_role(
+        split, tuple(date.fromisoformat(day) for day in training_days), DateRole.TRAIN
+    )
+    if validation_days:
+        _check_role(split, validation_days, DateRole.VALIDATION)
+    if test_days:
+        _check_role(split, test_days, DateRole.TEST)
+    return identity
 
 
 def _at(value, missing, label):

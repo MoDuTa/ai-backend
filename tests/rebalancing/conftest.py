@@ -7,6 +7,24 @@ import pytest
 
 
 @pytest.fixture
+def validation_calendar(tmp_path, monkeypatch):
+    """본 실험 사전 검사에 합성 입력일 하루만 등록한다."""
+    from ai_backend.rebalancing import date_split_sharing
+    from ai_backend.rebalancing.date_split import DateRole, DateSplit, SplitDay
+
+    def publish(region, day):
+        split = DateSplit(
+            region, "v001", day, day, (SplitDay(day, DateRole.VALIDATION),)
+        )
+        monkeypatch.setattr(
+            date_split_sharing, "load_registered_split", lambda *_: split
+        )
+        date_split_sharing.publish_date_split(tmp_path, split)
+
+    return publish
+
+
+@pytest.fixture
 def monthly_model(tmp_path):
     from ai_backend.training.model_catalog import ModelRun
 

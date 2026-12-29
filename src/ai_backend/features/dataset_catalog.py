@@ -871,14 +871,20 @@ def training_entries(
     return entries
 
 
-def holiday_items(path: Path) -> list[dict]:
+def holiday_page(path: Path) -> tuple[list[dict], dict]:
+    """행과 페이지 정보를 같은 응답에서 읽어 수집 건수를 대조할 수 있게 한다."""
     content = json.loads(path.read_text(encoding="utf-8-sig"))
     response = content.get("response", {})
     if response.get("header", {}).get("resultCode", "00") != "00":
         raise ValueError(f"공휴일 원본에 조회 오류가 기록돼 있습니다. {path.name}")
-    items = response.get("body", {}).get("items") or {}
+    body = response.get("body", {})
+    items = body.get("items") or {}
     rows = items.get("item", [])
-    return [rows] if isinstance(rows, dict) else rows
+    return ([rows] if isinstance(rows, dict) else rows), body
+
+
+def holiday_items(path: Path) -> list[dict]:
+    return holiday_page(path)[0]
 
 
 def _csv_preview(read_bytes, *, inventory: bool = False) -> dict:
