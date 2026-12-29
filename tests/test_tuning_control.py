@@ -204,3 +204,72 @@ def test_two_browsers_race_with_writer(tmp_path, close):
         control.close()
         assert control.state.stop_acknowledged
     assert control.state.last_trial == (6 if granted else 5)
+
+
+def test_recheck_after_lost_commit_response_preserves_first_request():
+    class LostResponse(RuntimeStub):
+        lost = False
+
+        @contextmanager
+        def transaction(self, *, write=True):
+            with super().transaction(write=write) as db:
+                yield db
+            if write and self.lost:
+                self.lost = False
+                raise OSError("commit result lost")
+
+    runtime = LostResponse()
+    key = runtime.current
+    TuningControl(runtime, key)
+    runtime.lost = True
+    first = request_stop(runtime, key)
+    assert first.requested_at is not None
+    assert request_stop(runtime, key) == first == read_stop(runtime, key)
+
+
+@pytest.mark.parametrize("close", [True, False])
+def test_busy_writer_rechecks_stop_before_grant_or_close(tmp_path, close):
+    from threading import Event
+
+    busy, released = Event(), Event()
+
+    class Contended(RuntimeStub):
+        @contextmanager
+        def transaction(self, *, write=True):
+            try:
+                with super().transaction(write=write) as db:
+                    yield db
+            except sqlite3.OperationalError as error:
+                assert error.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                busy.set()
+                assert released.wait(5)
+                raise
+
+    path = tmp_path / "runtime.sqlite3"
+    runtime, other = Contended(path), RuntimeStub(path)
+    key = runtime.current = other.current = Key(study_uuid="id")
+    control = TuningControl(runtime, key)
+    with ThreadPoolExecutor(1) as pool:
+        try:
+            with other.transaction():
+                future = pool.submit(control.boundary, 5, close=close)
+                assert busy.wait(5)
+            request_stop(other, key)
+        finally:
+            released.set()
+        assert not future.result()
+    assert control.state.stop_acknowledged and control.state.closed == close
+    assert control.state.last_trial == 5
+
+
+def test_non_lock_error_is_never_retried(monkeypatch):
+    from unittest.mock import Mock
+
+    runtime = RuntimeStub()
+    runtime.current = Key(study_uuid="id")
+    control = TuningControl(runtime, runtime.current)
+    fault = Mock(side_effect=sqlite3.OperationalError("disk I/O error"))
+    monkeypatch.setattr(runtime, "transaction", fault)
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O"):
+        control.boundary(1)
+    fault.assert_called_once()

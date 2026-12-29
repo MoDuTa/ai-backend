@@ -3,10 +3,11 @@
 import argparse
 import json
 import math
+import sqlite3
 import sys
 from collections import Counter
 from collections.abc import Callable
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, contextmanager
 from importlib.metadata import version
 from pathlib import Path
 from uuid import uuid4
@@ -30,7 +31,6 @@ from ai_backend.training.feature_selection import training_groups
 from ai_backend.training.model_c_metrics import (
     SELECTION_METRICS,
     normalize_selection_metric,
-    rank_reports,
 )
 from ai_backend.training.model_c_preparation import (
     PreparedModelCData,
@@ -57,6 +57,7 @@ from ai_backend.training.tuning_space import TuningSpace, tuning_space_from_conf
 from ai_backend.training.tuning_storage import (
     consumed_trials,
     open_tuning_study,
+    ranked_trials,
     trial_states,
 )
 
@@ -97,6 +98,21 @@ def _evaluate_trial(
         raise _TrialFailure(str(exc)) from exc
 
 
+@contextmanager
+def _finalize_control(action: Callable[[], None]):
+    """Run the control transition without hiding an earlier input or tracking error."""
+    try:
+        yield
+    except BaseException as primary:
+        try:
+            action()
+        except (OSError, sqlite3.Error, ValueError, RuntimeError) as cleanup:
+            primary.add_note(f"튜닝 제어 상태 갱신 실패 · {cleanup}")
+        raise
+    else:
+        action()
+
+
 @local_job()
 def tune_model_c(
     dataset_dir: Path,
@@ -125,46 +141,56 @@ def tune_model_c(
     on_study_exit: Callable[[optuna.Study, str], None] | None = None,
 ) -> optuna.Study:
     """Fit the selected regressors per trial. A separate final fit can use the recommended settings."""
-    if local_data.local_profile(selection.profile):
-        local_data.check_training_paths(dataset_dir / selection.profile, storage_dir)
-    metric = normalize_selection_metric(selection_metric)
-    if type(n_trials) is not int or n_trials < 1:
-        raise ValueError("Trial 횟수는 1 이상의 정수여야 합니다.")
-    if type(seed) is not int or not 0 <= seed < 2**32:
-        raise ValueError("Sampler 시드는 0 이상 2³² 미만의 정수여야 합니다.")
-    if timeout_seconds is not None and (
-        type(timeout_seconds) not in (int, float)
-        or not math.isfinite(timeout_seconds)
-        or timeout_seconds <= 0
-    ):
-        raise ValueError("탐색 제한 시간은 양의 유한한 초 단위 값이어야 합니다.")
-    if sampler not in {"random", "tpe"}:
-        raise ValueError("Sampler는 tpe 또는 random을 선택하세요.")
-    notify = progress if progress is not None else lambda _: None
-    dataset_dir, sources, training, validation = TuningContext(region).inputs(
-        dataset_dir, selection
-    )
-    horizon = PredictionHorizon(selection.max_minutes)
-    bundle_size = horizon.model_count
-    notify(
-        f"탐색 계획 · {n_trials} Trial × 모델 {bundle_size}개 = 최대 {n_trials * bundle_size}회 학습 · 최종 설정 재학습 시 별도 {bundle_size}회"
-    )
-    schema = training_schema(space.algorithm)
-    groups = training_groups(training_features, region)
-    cleanup = closing(control) if control is not None else nullcontext()
-    with cleanup, prepare_model_c_data(
-        dataset_dir,
-        selection.profile,
-        sources,
-        training,
-        validation,
-        region=region,
-        threads=space.fixed_settings[schema.thread_key],
-        progress=lambda month: notify(f"{month} 입력 준비"),
-        expected_datasets=expected_datasets, policy=selection.policy,
-        training_features=groups,
-        horizon=horizon,
-    ) as data:
+    if control is not None:
+        if study_name is None:
+            study_name = control.key.study_id
+        if (region, study_name) != (control.key.region, control.key.study_id):
+            raise ValueError("중지 제어 실행 키와 튜닝 요청이 다릅니다.")
+    with ExitStack() as stack:
+        if control is not None:
+            stack.enter_context(_finalize_control(control.close))
+        if local_data.local_profile(selection.profile):
+            local_data.check_training_paths(dataset_dir / selection.profile, storage_dir)
+        metric = normalize_selection_metric(selection_metric)
+        if type(n_trials) is not int or n_trials < 1:
+            raise ValueError("Trial 횟수는 1 이상의 정수여야 합니다.")
+        if type(seed) is not int or not 0 <= seed < 2**32:
+            raise ValueError("Sampler 시드는 0 이상 2³² 미만의 정수여야 합니다.")
+        if timeout_seconds is not None and (
+            type(timeout_seconds) not in (int, float)
+            or not math.isfinite(timeout_seconds)
+            or timeout_seconds <= 0
+        ):
+            raise ValueError("탐색 제한 시간은 양의 유한한 초 단위 값이어야 합니다.")
+        if sampler not in {"random", "tpe"}:
+            raise ValueError("Sampler는 tpe 또는 random을 선택하세요.")
+        notify = progress if progress is not None else lambda _: None
+        dataset_dir, sources, training, validation = TuningContext(region).inputs(
+            dataset_dir, selection
+        )
+        horizon = PredictionHorizon(selection.max_minutes)
+        bundle_size = horizon.model_count
+        notify(
+            f"탐색 계획 · {n_trials} Trial × 모델 {bundle_size}개 = 최대 {n_trials * bundle_size}회 학습 · 최종 설정 재학습 시 별도 {bundle_size}회"
+        )
+        schema = training_schema(space.algorithm)
+        groups = training_groups(training_features, region)
+        data = stack.enter_context(
+            prepare_model_c_data(
+                dataset_dir,
+                selection.profile,
+                sources,
+                training,
+                validation,
+                region=region,
+                threads=space.fixed_settings[schema.thread_key],
+                progress=lambda month: notify(f"{month} 입력 준비"),
+                expected_datasets=expected_datasets,
+                policy=selection.policy,
+                training_features=groups,
+                horizon=horizon,
+            )
+        )
         for label, counts in (
             ("학습", data.training_rows),
             ("검증", data.validation_rows),
@@ -244,33 +270,34 @@ def tune_model_c(
             return not (stop_requested and stop_requested())
 
         def finished(current: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
-            if trial.state == TrialState.COMPLETE:
-                notify(
-                    f"Trial {trial.number} 완료 · {metric.upper()} {trial.value:.6g} · 현재 최저 {current.best_value:.6g}"
-                )
-            else:
-                notify(
-                    f"Trial {trial.number} {trial.state.name} · {trial.user_attrs.get('error', '')}"
-                )
-
-            try:
-                if on_trial_end is not None:
-                    on_trial_end(current, trial)
-            finally:
-                # Optuna has already committed this FrozenTrial, even if tracking fails.
+            def confirmed():
                 if not may_start(trial.number):
                     current.stop()
+
+            # Optuna has already committed this FrozenTrial, even if reporting fails.
+            with _finalize_control(confirmed):
+                if trial.state == TrialState.COMPLETE:
+                    notify(
+                        f"Trial {trial.number} 완료 · {metric.upper()} {trial.value:.6g} · 현재 최저 {current.best_value:.6g}"
+                    )
+                else:
+                    notify(
+                        f"Trial {trial.number} {trial.state.name} · {trial.user_attrs.get('error', '')}"
+                    )
+                if on_trial_end is not None:
+                    on_trial_end(current, trial)
 
         with open_tuning_study(storage_dir, study_name, resume, metadata) as study:
             study.set_user_attr("status", "RUNNING")
             try:
-                try:
-                    if on_study_ready is not None:
-                        on_study_ready(study)
-                finally:
-                    # The runtime has crossed ready even if tracking start fails.
+                def bind():
+                    # The runtime may have crossed ready before tracking failed.
                     if control is not None:
                         control.bind(study.study_name, study.user_attrs["study_uuid"])
+
+                with _finalize_control(bind):
+                    if on_study_ready is not None:
+                        on_study_ready(study)
                 notify(f"Study {study.study_name} · 전체 목표 {n_trials} Trial")
                 states = trial_states(study.get_trials(deepcopy=False), study.user_attrs)
                 remaining = max(0, n_trials - consumed_trials(states))
@@ -321,13 +348,7 @@ def study_summary(study: optuna.Study) -> dict:
         raise ValueError("Study의 실행 설정이 아직 저장되지 않았습니다.")
     states = trial_states(trials, attrs)
     used = consumed_trials(states)
-    records = {
-        t.number: validation
-        for t in trials
-        if states[t.number] == "COMPLETE"
-        and isinstance(validation := t.user_attrs.get("validation"), dict)
-    }
-    ranked = rank_reports(records, attrs["selection_metric"])
+    ranked = ranked_trials(trials, states, attrs)
     return {
         "study_id": study.study_name,
         **attrs,
@@ -336,6 +357,7 @@ def study_summary(study: optuna.Study) -> dict:
         "ranking": [{"trial": number, "score": score} for number, score in ranked],
         "trials": [
             {
+                **t.user_attrs,
                 "number": t.number,
                 "state": states[t.number],
                 "score": t.value,
@@ -343,7 +365,6 @@ def study_summary(study: optuna.Study) -> dict:
                 if t.duration is not None
                 else None,
                 "params": t.params,
-                **t.user_attrs,
             }
             for t in trials
         ],
@@ -471,7 +492,7 @@ def main() -> None:
             )
             parser.exit(1, f"튜닝 오류 · {exc}\n")
         output(report)
-    except (OSError, ValueError, RuntimeError, duckdb.Error) as exc:
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, duckdb.Error) as exc:
         parser.exit(1, f"튜닝 오류 · {exc}\n")
 
 

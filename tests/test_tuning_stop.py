@@ -439,3 +439,170 @@ def test_search_returns_only_valid_stops_and_preserves_mlflow_tags(
     assert report["stop_acknowledged"] and control.state.closed
     stored = load_local_study(tmp_path / "studies", "demo")
     assert "stop_acknowledged" not in tuning.study_summary(stored)
+
+
+@pytest.mark.parametrize("failure", ["validation", "inputs", "progress"])
+def test_preflight_error_seals_intake_before_runtime_finish(
+    search, monkeypatch, failure
+):
+    runtime = RuntimeStub()
+    key = runtime.current
+    control = TuningControl(runtime, key)
+    request_stop(runtime, key)
+
+    def fail(*args):
+        raise OSError("input lookup")
+
+    if failure == "inputs":
+        monkeypatch.setattr(tuning.TuningContext, "inputs", fail)
+    with pytest.raises((ValueError, OSError), match="Trial 횟수|input lookup"):
+        search(
+            control=control,
+            n_trials=0 if failure == "validation" else 2,
+            progress=fail if failure == "progress" else None,
+            on_stop_acknowledged=lambda: pytest.fail("masked a failure"),
+        )
+    assert control.state.closed
+    with pytest.raises(ValueError):
+        request_stop(runtime, key)
+
+
+@pytest.mark.parametrize("mismatch", [{"region": "daejeon"}, {"study_id": "other"}])
+def test_misrouted_control_never_creates_a_study(search, tmp_path, mismatch):
+    runtime = RuntimeStub()
+    runtime.current = Key(**mismatch)
+    control = TuningControl(runtime, runtime.current)
+    with pytest.raises(ValueError, match="실행 키"):
+        search(control=control)
+    assert not (tmp_path / "demo/study.sqlite3").exists()
+    assert not control.state.closed  # does not own this control
+
+
+def test_preflight_failure_is_preserved_if_control_cleanup_also_fails(
+    search, monkeypatch
+):
+    runtime = RuntimeStub()
+    control = TuningControl(runtime, runtime.current)
+
+    def fail(*args, **kwargs):
+        runtime.rollback = True
+        raise OSError("original failure")
+
+    monkeypatch.setattr(tuning, "prepare_model_c_data", fail)
+    with pytest.raises(OSError, match="original failure") as caught:
+        search(control=control)
+    assert "rollback" in str(caught.value.__notes__)
+
+
+def test_stop_before_first_trial_allows_explicit_resume(search):
+    runtime = RuntimeStub()
+    control = TuningControl(runtime, runtime.current)
+    request_stop(runtime, runtime.current)
+    first = search(
+        control=control,
+        n_trials=1,
+        on_study_ready=lambda s: runtime.ready(
+            runtime.current, s.user_attrs["study_uuid"]
+        ),
+    )
+    before = tuning.study_summary(first)
+    assert not before["trials"] and before["status"] == "PARTIAL"
+    runtime.current = Key(execution_id="manual")
+    after, state = controlled(search, runtime, n_trials=1, resume=True)
+    assert not state.stop_acknowledged and after["status"] == "COMPLETE"
+    assert before["study_uuid"] == after["study_uuid"]
+    assert [t["number"] for t in after["trials"]] == [0]
+
+
+def test_tracking_best_uses_the_same_full_validation_as_study_summary(tmp_path):
+    from test_tuning_tracking import study_with_metadata
+
+    study = study_with_metadata()
+    study.set_user_attr("selection_metric", "mae")
+    study.set_user_attr("n_trials", 5)
+    tracker = tuning_pipeline.TuningTracking(tmp_path, Operator("tester", "tester"))
+    tracker.start(study)
+    for number in range(6):
+        trial = study.ask()
+        trial.set_user_attr("training_settings", {"rounds": 1})
+        result = score(float(number))
+        if number == 1:
+            result["max_minutes"] = 30
+        elif number == 2:
+            result = score(0.25)  # does not agree with Optuna's objective value
+        elif number == 3:
+            result["overall"].pop(TARGETS[-1])
+        elif number == 4:
+            result["selection_unavailable_reason"] = "incomplete"
+        trial.set_user_attr("validation", result)
+        study.tell(trial, float(number))
+    study.set_user_attr("interrupted_trial_numbers", [0])
+    report = tuning.study_summary(study)
+    assert report["ranking"] == [{"trial": 5, "score": 5.0}]
+    assert report["trial_counts"] == {"INTERRUPTED": 1, "COMPLETE": 5}
+    assert report["remaining_trials"] == 0
+    parent_id = tracker.sync(study)
+    parent = tracker.client.get_run(parent_id)
+    assert parent.data.metrics["best_trial"] == 5
+    assert parent.data.metrics["best_score"] == 5.0
+    assert parent.data.metrics["trials/interrupted"] == 1
+    [interrupted] = tracker.client.search_runs(
+        [tracker.experiment], "tags.`moduta.trial_number` = '0'"
+    )
+    assert interrupted.info.status == "KILLED"
+    assert "validation/score" not in interrupted.data.metrics
+
+
+def test_unusable_complete_has_no_mlflow_winner(tmp_path):
+    from test_tuning_tracking import study_with_metadata
+
+    study = study_with_metadata()
+    study.set_user_attr("n_trials", 1)
+    trial = study.ask()
+    trial.set_user_attr("training_settings", {"rounds": 2})
+    study.tell(trial, 0.0)
+    assert not tuning.study_summary(study)["ranking"]
+    tracker = tuning_pipeline.TuningTracking(tmp_path, Operator("tester", "tester"))
+    parent = tracker.sync(study, status="FAILED")
+    assert "best_trial" not in tracker.client.get_run(parent).data.metrics
+
+
+@pytest.mark.parametrize("phase", ["ready", "notify", "tracking"])
+def test_confirmed_trial_and_first_failure_survive_control_errors(search, phase):
+    runtime = RuntimeStub()
+    control = TuningControl(runtime, runtime.current)
+
+    def ready(study):
+        if phase == "ready":
+            raise OSError("ready failed")
+        runtime.ready(runtime.current, study.user_attrs["study_uuid"])
+
+    def progress(message):
+        if phase == "notify" and message.startswith("Trial 0 완료"):
+            request_stop(runtime, runtime.current)
+            raise OSError("notify failed")
+
+    def record(study, trial):
+        if phase == "tracking":
+            runtime.rollback = True
+            raise OSError("tracking failed")
+
+    def synced(study, status):
+        runtime.rollback = False
+        assert status == "FAILED"
+        assert len(study.trials) == int(phase != "ready")
+
+    with pytest.raises(OSError, match=f"{phase} failed") as caught:
+        search(
+            n_trials=2,
+            control=control,
+            on_study_ready=ready,
+            progress=progress,
+            on_trial_end=record,
+            on_study_exit=synced,
+        )
+    assert control.state.closed
+    if phase == "notify":
+        assert control.state.last_trial == 0 and control.state.stop_acknowledged
+    else:
+        assert caught.value.__notes__

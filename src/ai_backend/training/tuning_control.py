@@ -3,6 +3,7 @@
 import sqlite3
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from functools import wraps
 from time import time
 from typing import Protocol
 
@@ -101,6 +102,20 @@ def read_stop(runtime: Runtime, key: ExecutionKey) -> StopState | None:
 
 def request_stop(runtime: Runtime, key: ExecutionKey) -> StopState:
     """Use the exact key captured by the local view, including its ready state."""
+    try:
+        return _store_request(runtime, key)
+    except (sqlite3.Error, OSError):
+        # The connection may fail after COMMIT. Confirm using a fresh snapshot
+        # and the original click key. Never redirect a retry to the newest run.
+        with runtime.transaction(write=False) as db:
+            _require_active(runtime, db, key)
+            state = _state(db, key)
+            if state is not None and state.requested_at is not None:
+                return state
+        raise
+
+
+def _store_request(runtime: Runtime, key: ExecutionKey) -> StopState:
     with runtime.transaction() as db:
         _require_active(runtime, db, key)
         db.execute(_SCHEMA)
@@ -115,6 +130,24 @@ def request_stop(runtime: Runtime, key: ExecutionKey) -> StopState:
             (key.study_uuid, time(), key.attempt, *_identity(key)),
         )
         return _state(db, key)
+
+
+def _retry_busy(action):
+    """Retry a writer decision once, outside the failed runtime transaction."""
+
+    @wraps(action)
+    def wrapped(*args, **kwargs):
+        try:
+            return action(*args, **kwargs)
+        except sqlite3.OperationalError as exc:
+            if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) not in {
+                sqlite3.SQLITE_BUSY,
+                sqlite3.SQLITE_LOCKED,
+            }:
+                raise
+        return action(*args, **kwargs)
+
+    return wrapped
 
 
 class TuningControl:
@@ -141,6 +174,7 @@ class TuningControl:
             raise ValueError("이미 종료된 튜닝 제어 회차입니다.")
         return state
 
+    @_retry_busy
     def bind(self, study_id: str, study_uuid: str) -> None:
         """Verify the transition already performed by runtime.ready, never write attempts."""
         with self.runtime.transaction() as db:
@@ -162,6 +196,7 @@ class TuningControl:
             state = _state(db, current)
         self.key, self.state = current, state
 
+    @_retry_busy
     def boundary(self, last_trial: int | None, *, close: bool = False) -> bool:
         """Commit grants the next start unless stopped. Close seals intake atomically."""
         key = self.key

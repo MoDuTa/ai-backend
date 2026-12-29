@@ -72,6 +72,35 @@ def trial_states(trials: list[optuna.trial.FrozenTrial], attrs: dict) -> dict[in
     return {t.number: trial_state(t, interrupted) for t in trials}
 
 
+def ranked_trials(
+    trials: list[optuna.trial.FrozenTrial], states: dict[int, str], attrs: dict
+) -> list[tuple[int, float]]:
+    """Use the same full validation and persisted objective for selection and tracking."""
+    from ai_backend.training.model_c_metrics import rank_reports
+
+    metric = attrs["selection_metric"]
+    records = {}
+    values = {}
+    for trial in trials:
+        if states[trial.number] != "COMPLETE":
+            continue
+        report = trial.user_attrs.get("validation")
+        if (
+            not isinstance(report, dict)
+            or not isinstance(trial.user_attrs.get("training_settings"), dict)
+            or report.get("max_minutes", 60) != attrs.get("max_minutes", 60)
+            or report.get("selection_metric", metric) != metric
+        ):
+            continue
+        records[trial.number] = report
+        values[trial.number] = trial.value
+    return [
+        (number, score)
+        for number, score in rank_reports(records, metric)
+        if values[number] == score
+    ]
+
+
 def consumed_trials(states: dict[int, str]) -> int:
     return sum(state in BUDGETED_STATES for state in states.values())
 
