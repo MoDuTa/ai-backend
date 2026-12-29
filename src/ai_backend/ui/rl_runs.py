@@ -51,8 +51,24 @@ class RunRequest:
             raise ValueError("학습 장치를 확인하세요.")
         area = get_region(self.region)
         area.run_path(self.run_id)
-        if area.mileage_only and self.policy != "E":
-            raise ValueError(f"{area.label}은 마일리지 정책 E만 지원합니다.")
+        if area.mileage_only and self.policy not in ("E", "E0-A"):
+            raise ValueError(
+                f"{area.label}은 마일리지 정책 E만 지원합니다. 독립형은 E0-A를 선택하세요."
+            )
+        if self.policy == "E0-A":
+            if (
+                self.model_id is not None
+                or self.intercept != -1.5
+                or self.experiment.lead_minutes != 2
+                or self.experiment.weights != DEFAULT_EXPERIMENT.weights
+                or self.experiment.trucks_per_center != 1
+            ):
+                raise ValueError(
+                    "E0-A의 2분 마감·R2·기준 보상·규칙 차량·과거 평균 설정을 확인하세요."
+                )
+            object.__setattr__(
+                self, "budget", 0
+            )  # 직접 입력을 쓰지 않고 해당 월의 예산표를 불러온다.
         experiment_limits(self.budget)
         CitizenResponse(self.seed, self.intercept)
         if self.model_id is not None and not re.fullmatch(
@@ -60,7 +76,7 @@ class RunRequest:
         ):
             raise ValueError("120분 모델 C의 식별자를 확인하세요.")
         if (
-            self.policy not in ("E", "F")
+            self.policy not in ("E", "F", "E0-A")
             or type(self.first) is not date
             or type(self.last) is not date
             or self.first > self.last
@@ -118,6 +134,8 @@ class SavedRun:
         days = self.spec["inputs"]["days"]
         if not isinstance(days, dict):
             raise TypeError("날짜별 입력 명세가 없습니다.")
+        if self.policy == "E0-A":
+            return 0
         limits = {day["limits"].get("city_monthly") for day in days.values()}
         if len(limits) != 1:
             raise ValueError("날짜별 도시 월 예산이 서로 다릅니다.")
@@ -135,6 +153,16 @@ class SavedRun:
 
     @property
     def budget_label(self) -> str:
+        if self.policy == "E0-A":
+            return "월 예산표 · " + ", ".join(
+                f"{m} {a:,}P"
+                for m, a in sorted(
+                    {
+                        (d[:7], row["limits"]["city_monthly"])
+                        for d, row in self.spec["inputs"]["days"].items()
+                    }
+                )
+            )
         budget = self.budget
         return (
             f"월 예산 {budget:,}P"
@@ -241,7 +269,7 @@ def read_latest(folder: Path, *, region: str = SEOUL) -> SavedRun | None:
         manifest.stat().st_mtime,
         device_label=record.get("device_label", "CPU"),
     )
-    if saved.policy not in ("E", "F") or not saved.days:
+    if saved.policy not in ("E", "F", "E0-A") or not saved.days:
         raise ValueError("지원하지 않는 정책 또는 학습 날짜")
     if saved.budget is not None:
         experiment_limits(saved.budget)

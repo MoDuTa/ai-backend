@@ -8,6 +8,7 @@ from nicegui import run, ui
 
 from ai_backend.rebalancing.date_split import DateRole
 from ai_backend.rebalancing.engine.mileage import DEFAULT_MONTHLY_BUDGET
+from ai_backend.rebalancing.experiment_settings import Experiment
 from ai_backend.rebalancing.regions import SEOUL, get_region, supported
 
 from .experiment_settings import (
@@ -24,7 +25,11 @@ from .rl_runs import RunRequest, SavedRun, list_runs, prediction_models
 from .rl_training import INSTALL, available
 from .training_job import JOB_BUSY_MESSAGE
 
-POLICIES = {"E": "E · 마일리지", "F": "F · 마일리지 + 트럭 개입률"}
+POLICIES = {
+    "E0-A": "E0-A · 독립 마일리지",
+    "E": "E · 마일리지",
+    "F": "F · 마일리지 + 트럭 개입률",
+}
 DEVICE_OPTIONS = {"auto": "자동 감지", "cpu": "CPU", "cuda": "GPU (NVIDIA CUDA)"}
 
 
@@ -77,7 +82,16 @@ def _details(saved: SavedRun):
     ).classes("subtle")
     ui.label(f"마지막 학습 장치 · {saved.device_label}").classes("subtle")
     ui.label(saved.budget_label).classes("subtle")
-    ui.label(describe(saved.experiment, saved.intercept)).classes("subtle")
+    if saved.policy == "E0-A":
+        info = spec["independent"]
+        ui.label(
+            "2분 전 마감 · R2 · 규칙 배차 · "
+            + ("모의 권역" if info["simulated_fleet"] else "서울 권역표")
+            + " · 기준선 "
+            + info["preflight_sha256"][:12]
+        ).classes("subtle")
+    else:
+        ui.label(describe(saved.experiment, saved.intercept)).classes("subtle")
     ui.label(
         "감점 · " + " · ".join(f"{LABELS[k]} {v:g}" for k, v in spec["rewards"].items())
     ).classes("subtle")
@@ -219,7 +233,8 @@ def rl_workspace(
                 )
             else:
                 run_id = f"{region}-{policy.value}-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
-                if not predictor.value:
+                independent = policy.value == "E0-A"
+                if not independent and not predictor.value:
                     raise ValueError("예측기를 선택하세요.")
                 split, rows = dates.selection()
                 request = RunRequest(
@@ -230,11 +245,17 @@ def rl_workspace(
                     _integer(seed.value),
                     _integer(steps.value),
                     region=region,
-                    budget=_integer(budget.value),
-                    model_id=None if predictor.value == "average" else predictor.value,
+                    budget=0 if independent else _integer(budget.value),
+                    model_id=None
+                    if independent or predictor.value == "average"
+                    else predictor.value,
                     models_dir=models_dir,
-                    intercept=RESPONSE_INTERCEPT[response.value],
-                    experiment=panel.read(),
+                    intercept=-1.5
+                    if independent
+                    else RESPONSE_INTERCEPT[response.value],
+                    experiment=Experiment(lead_minutes=2)
+                    if independent
+                    else panel.read(),
                     device=device.value,
                     purpose=purpose.value,
                     split_version=split.version,
@@ -297,8 +318,24 @@ def rl_workspace(
         )
         for field in fields:
             field.set_enabled(not running)
-        predictor.set_enabled(not running)
-        load_models.set_enabled(not running)
+        independent = policy.value == "E0-A"
+        for elem in (
+            budget,
+            response,
+            predictor,
+            load_models,
+            inspect_exclusions,
+            exclusions,
+            panel_box,
+            forecast_hint,
+            policy_hint,
+            model_hint,
+            legacy_hint,
+        ):
+            elem.set_visibility(not independent)
+        independent_hint.set_visibility(independent)
+        for elem in (predictor, load_models):
+            elem.set_enabled(not running and not independent)
         dates.set_enabled(not running)
         start.set_enabled(enabled and dates.can_train)
         saved = runs.get(picker.value)
@@ -378,7 +415,10 @@ def rl_workspace(
                 ),
             )
             policy.set_options(
-                {"E": POLICIES["E"]} if area.mileage_only else POLICIES, value=values[0]
+                {k: POLICIES[k] for k in ("E", "E0-A")}
+                if area.mileage_only
+                else POLICIES,
+                value=values[0],
             )
             for field, value in zip(fields[1:], values[1:], strict=True):
                 field.set_value(value)
@@ -461,7 +501,12 @@ def rl_workspace(
             else f"선택한 장치 · {DEVICE_OPTIONS[request.device]}"
         )
         caption.set_text(
-            f"{POLICIES[request.policy]}  ·  {request.first} ~ {request.last}  ·  학습 {len(request.days):,}일  ·  시드 {request.seed}  ·  월 예산 {request.budget:,}P"
+            f"{POLICIES[request.policy]}  ·  {request.first} ~ {request.last}  ·  학습 {len(request.days):,}일  ·  시드 {request.seed}  ·  "
+            + (
+                "월 예산표"
+                if request.policy == "E0-A"
+                else f"월 예산 {request.budget:,}P"
+            )
         )
         progress.set_value(status.collected / request.steps)
         count.set_text(
@@ -542,7 +587,12 @@ def rl_workspace(
                         "uv run --locked --group rl-cuda python -m ai_backend.ui.dashboard",
                         language="powershell",
                     ).classes("w-full")
-                panel = ExperimentPanel()
+                with ui.column().classes("w-full") as panel_box:
+                    panel = ExperimentPanel()
+                independent_hint = ui.label(
+                    "E0-A · 26열 · 마일리지 5종 · 적용 2분 전 마감 · R2 · 공휴일 반영 · 규칙 배차와 기준선에만 과거 평균 사용. config/rebalancing/budgets의 월 예산표가 필요합니다. 서울 개발은 권역표가 없으면 11개 모의 센터를 사용합니다. 본 실험은 지역별 criteria.json과 서울 fleet.json이 필요합니다."
+                ).classes("subtle")
+                independent_hint.set_visibility(False)
                 fields = (
                     policy,
                     purpose,
@@ -553,7 +603,7 @@ def rl_workspace(
                     device,
                     *panel.controls.values(),
                 )
-                ui.label(
+                legacy_hint = ui.label(
                     "모든 센터가 월 예산을 공유합니다. 기본 900,000P는 실험값이며 경과일에 비례해 기초 집행액을 가정합니다. "
                     "잔액은 AI에 제공하지 않고 반납 후 대여부터 심사합니다."
                 ).classes("subtle")
@@ -568,7 +618,7 @@ def rl_workspace(
                 load_models = ui.button(
                     "120분 모델 C 불러오기", on_click=load_predictors
                 ).props("outline")
-                ui.label(
+                model_hint = ui.label(
                     "월별 고정·외부 자료를 읽고 최근 실적과 이웃 이용량은 모의 거래로 갱신합니다. "
                     "모델 선정 이후 날짜를 선택하세요. 시작 시 월별 자료와 관측 마감을 검사합니다."
                 ).classes("subtle")
@@ -583,6 +633,7 @@ def rl_workspace(
                     "w-full gap-1 max-h-64 overflow-y-auto"
                 )
                 forecast_hint = ui.label().classes("subtle")
+                policy.on_value_change(lambda: controls())
                 start = ui.button(
                     "새 정책 학습", icon="play_arrow", on_click=lambda: begin()
                 ).props("unelevated no-caps")

@@ -25,8 +25,10 @@ def check_purpose(purpose: str) -> None:
         )
 
 
-def state_width_for(purpose: str) -> int:
+def state_width_for(purpose: str, kind: str | None = None) -> int:
     check_purpose(purpose)
+    if kind == "E0-A":
+        return 26
     return 77 if purpose == "main" else 56
 
 
@@ -61,6 +63,20 @@ def execution_version(region: str, purpose: str, predictor: str, kind: str) -> d
         return {**result, "policy_version": "baseline-v1"}
     from .joint_policy import ActionSpace
 
+    if kind == "E0-A":
+        if predictor.startswith("model-c:"):
+            raise ValueError("E0-A는 배차용 과거 평균을 사용합니다.")
+        original = execution_version(region, purpose, predictor, "E")
+        return {
+            **original,
+            "policy": kind,
+            "policy_version": "independent-mileage-v1",
+            "environment_version": "independent-city-v1",
+            "observation_schema_version": "mileage-26-v1",
+            "normalization_version": "independent-valid-v1",
+            "mask_version": "independent-active-v1",
+            "dispatch": "regional-supply-v1",
+        }
     space = ActionSpace(kind)
     # E의 null은 규칙 배차 위임이다. F의 0%와 섞지 않는다.
     table = [
@@ -101,8 +117,23 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
     if purpose is not None and purpose != spec.get("purpose"):
         raise ValueError("체크포인트 실행 용도(개발/본 실험)가 다릅니다.")
     kind = spec["policy"]["policy"]
-    if kind not in ("E", "F"):
+    if kind not in ("E", "F", "E0-A"):
         raise ValueError("지원하지 않는 정책입니다.")
+    if kind == "E0-A":
+        evidence = spec.get("independent", {})
+        if (
+            spec["policy"].get("version") != 5
+            or len(spec["policy"].get("columns", [])) != 26
+            or any(
+                not re.fullmatch("[0-9a-f]{64}", evidence.get(key, ""))
+                for key in ("preflight_sha256", "input_sha256")
+            )
+            or evidence.get("region") != region
+            or spec["experiment"]["lead_minutes"] != 2
+        ):
+            raise ValueError(
+                "E0-A 체크포인트의 지역·관측 판본·기준선 기록을 확인하세요."
+            )
     predictor = spec["predictor_version"]
     expected = execution_version(region, spec.get("purpose"), predictor, kind)
     if spec.get("execution") != expected:

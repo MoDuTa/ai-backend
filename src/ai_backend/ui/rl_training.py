@@ -243,6 +243,7 @@ def _train(drive, request, report, stop, store):
         date_split=split,
         drive=drive,
     )
+    independent = request.policy == "E0-A"
     with Preflight(
         region,
         days,
@@ -251,7 +252,41 @@ def _train(drive, request, report, stop, store):
         request.run_id,
         lead_minutes=request.experiment.lead_minutes,
     ) as audit:
-        _prepare(drive, request, report, region, inputs, store, audit)
+        if not independent:
+            _prepare(drive, request, report, region, inputs, store, audit)
+        else:
+            from ai_backend.rebalancing.evaluation.holdout import (
+                check_unused,
+                record_usage,
+            )
+            from ai_backend.rebalancing.independent_run import IndependentDays
+
+            check_unused(days, region.id)
+            audit.policy([d.isoformat() for d in days], [request.seed])
+            report(stage="월 예산표와 공휴일 확인")
+            prepared = IndependentDays(
+                drive, region, days, request.purpose, store, request.experiment
+            )
+            for day in days:
+                if stop.is_set():
+                    raise _Paused
+                report(stage=f"{region.label} · {day} 자료와 권역 준비")
+                audit.begin(day)
+                record_usage([day], "training", region.id)
+                forecast = inputs.load_average(drive, day)
+                data = audit.load_day(inputs, drive, day, region.directory("cache"))
+                audit.inspect(data, selected=forecast)
+                prepared.add(day, data, forecast)
+                report(cache_bytes=store.size)
+
+            def diagnostic(done, total):
+                report(stage=f"B·C 학습일 보상 검산 {done}/{total}")
+                if stop.is_set():
+                    raise _Paused
+
+            checkpoint = replace(
+                checkpoint, independent=prepared.register(request, diagnostic, saved)
+            )
     layout = store.layout
     process = psutil.Process()
     started = None
@@ -259,6 +294,8 @@ def _train(drive, request, report, stop, store):
     report(stage="입력 판본 대조" if request.completed else "관측 통계 준비")
 
     def build(day, seed):
+        if independent:
+            return prepared.engine(day, seed)
         data, forecast = store.get(day)
         return routed_engine(
             data,
@@ -327,7 +364,7 @@ def _train(drive, request, report, stop, store):
         if stop.is_set() and saved_steps < request.steps:
             raise _Paused
 
-    train = train_mileage if request.policy == "E" else train_joint
+    train = train_joint if request.policy == "F" else train_mileage
     original = torch.get_num_threads()
     try:
         torch.set_num_threads(2)
@@ -335,8 +372,9 @@ def _train(drive, request, report, stop, store):
             days,
             layout,
             build,
-            space=ActionSpace(request.policy),
-            state_width=state_width_for(request.purpose),
+            space=ActionSpace.MILEAGE if independent else ActionSpace(request.policy),
+            state_width=state_width_for(request.purpose, request.policy),
+            holidays=prepared.holidays if independent else (),
             experiment=request.experiment,
         ) as env:
             train(
