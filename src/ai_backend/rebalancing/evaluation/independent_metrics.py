@@ -1,0 +1,565 @@
+"""독립형 정책 간 원 운행을 맞춘다. 개인별 ID와 배열은 하루 대조 뒤 폐기한다."""
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, replace
+from datetime import date, time, timedelta
+from fractions import Fraction
+from math import isclose, isfinite
+from types import SimpleNamespace
+
+import numpy as np
+
+from ..date_split import DateRole, load_registered_split
+from ..engine import SimulationEngine, Trip
+from .day import STEPS, ratio
+from .p68 import Criteria
+from .request_samples import (
+    DIRECTIONS,
+    FAILED,
+    RENT,
+    RETURN,
+    SUCCESS,
+    RequestIndex,
+    RequestSample,
+)
+
+POLICIES = ("B", "C", "E0-A")
+# 실행 코드에서 검증할 항목과 별도 민감도·시민 부담 검토가 필요한 항목이다.
+SAFETY_CHECKS = (
+    "registration",
+    "quantity",
+    "unique_approvals",
+    "limits",
+    "actions",
+    "cutoff",
+    "finite",
+    "fleet",
+    "peak",
+    "supply",
+    "p95",
+    "direction",
+)
+SERVICE = (
+    "rental_attempts",
+    "rental_failures",
+    "return_attempts",
+    "return_failures",
+    "requests",
+    "abandonments",
+)
+COST = ("approved_points", "distance_m", "work_seconds")
+
+
+@dataclass(frozen=True, slots=True)
+class DaySample:
+    meta: dict
+    sample: RequestSample
+    peaks: dict
+    trips_hash: str
+
+
+def _whole(value: float) -> int:
+    result = round(value)
+    if value < 0 or not isclose(value, result, rel_tol=0, abs_tol=1e-6):
+        raise ValueError("거리와 작업시간은 음이 아닌 정수 m·초 단위여야 합니다.")
+    return result
+
+
+class SampleCollector:
+    """run_day 직전에 생성해 on_step을 연결한다. 수집 중 정책이나 원장을 변경하지 않는다."""
+
+    def __init__(self, engine: SimulationEngine, *, signature: dict | None = None):
+        self.engine = engine
+        initial = engine.snapshot
+        if initial.at.time() != time():
+            raise ValueError("자정 초기 상태에서 수집을 시작하세요.")
+        self.start = initial.at
+        self.inputs = engine.input_signature() if signature is None else signature
+        # 전날 걸어오던 대여자는 아직 운행 중이 아니다. 실제 도착일에 결과를
+        # 대조하되 어제 실패한 뒤의 재시도까지 오늘의 첫 시도로 세지 않는다.
+        walks = engine.walk_opening.rentals
+        carry = []
+        for trip in engine.in_transit.values():
+            move = engine.pending_choices.get(trip.trip_id)
+            destination = move.original if move else trip.destination
+            carry.append(
+                Trip(trip.trip_id, trip.start, trip.end, trip.origin, destination)
+            )
+        for walk in walks:
+            trip = walk.trip
+            origin = (
+                walk.retry_context[0] if walk.retry_context else walk.choice.original
+            )
+            carry.append(
+                Trip(trip.trip_id, trip.start, trip.end, origin, trip.destination)
+            )
+        data = SimpleNamespace(
+            initial=initial,
+            trips=engine.input_trips,
+            carry_in=carry,
+        )
+        source = RequestIndex(data)
+        self.prior_retries = [
+            source.index[w.trip.trip_id]
+            for w in walks
+            if w.retry_context and w.retry_context[1]
+        ]
+        self._sample = RequestSample(source)
+        self.peaks = {
+            k: np.zeros(len(source.index), dtype=bool) for k in DIRECTIONS.values()
+        }
+        # 유도 목적지와 도착 시각이 달라져도 원 요청의 권역·출퇴근 구간으로 대조한다.
+        for trips in (data.trips, data.carry_in):
+            for trip in trips:
+                for kind, at in ((RENT, trip.start), (RETURN, trip.end)):
+                    self.peaks[kind][source.index[trip.trip_id]] = (
+                        7 <= at.hour < 9 or 17 <= at.hour < 19
+                    )
+        self.steps = 0
+        self.approved = 0
+
+    def on_step(self, result):
+        if result.snapshot.at != self.start + timedelta(minutes=10 * (self.steps + 1)):
+            raise ValueError("수집 회차가 누락되거나 중복되었습니다.")
+        self.steps += 1
+        # 승인 시각과 원요청일이 다를 수 있다. 비용은 지급 원장의 해당일 승인으로만 집계한다.
+        self.approved += sum(p.approved for p in result.payments)
+        self._sample.collect(replace(result, payments=()))
+
+    def finish(self, report: dict, *, day: str, seed: int, policy: str) -> DaySample:
+        if (
+            day != self.start.date().isoformat()
+            or type(seed) is not int
+            or seed != self.inputs["citizen_seed"]
+            or policy not in POLICIES
+        ):
+            raise ValueError("입력과 보고서 날짜·시드·정책을 확인하세요.")
+        if self.steps != STEPS or report["steps"] != STEPS or report["balance_error"]:
+            raise ValueError("144회 완주·수량 보존을 확인하세요.")
+        settlement = report["settlement"]
+        reward = report["reward"]
+        city = reward["seoul"]
+        # 이월 재시도 포기는 현재 보상에는 있지만 당일 원요청 공통 분모 밖이다.
+        carried = int((self._sample.retry[RENT][self.prior_retries] == FAILED).sum())
+        summary = self._sample.summary(
+            {
+                **report,
+                "reward": {"seoul": {"abandonments": city["abandonments"] - carried}},
+            }
+        )
+        summary["carried_retry_abandonments"] = carried
+        mileage = report["mileage"]
+        if (
+            (settlement is None) != (self.engine.settlement is None)
+            or self.approved != mileage["approved_points"]
+            or self.approved
+            + (settlement["reward"]["approved_points"] if settlement else 0)
+            != mileage["episode_approved_points"]
+            or city["approved_points"] != mileage["episode_approved_points"]
+        ):
+            raise ValueError("하루 승인액과 마감 정산 승인액이 일치하지 않습니다.")
+        final = settlement["final"] if settlement else {}
+        pending = (
+            settlement["midnight"]["unsettled_trips"]
+            if settlement
+            else len(self.engine.mileage_state.pending)
+        )
+        meta = {
+            "day": day,
+            "seed": seed,
+            "policy": policy,
+            "region": self.inputs["citizen_response"]["region"],
+            "approved_points": city["approved_points"],
+            "distance_m": _whole(city["distance_km"] * 1000),
+            "work_seconds": _whole(city["handling_minutes"] * 60),
+            "terminal": settlement is not None,
+            "pending_trips": pending,
+            "unsettled_trips": final.get("unsettled_trips"),
+            "unsettled_points": final.get("unsettled_points"),
+            "settled": not final.get("unsettled_points", 0),
+            "operations_measured": reward["distance_measured"]
+            and reward["handling_measured"],
+            "full": summary,
+            "return_limit": self.inputs["return_limit"],
+            "data_coverage": ratio(
+                report["coverage"]["initialized"], report["stations"]
+            ),
+        }
+        return DaySample(meta, self._sample, self.peaks, self.inputs["trips_sha256"])
+
+
+def _policies(policies):
+    names = tuple(policies)
+    if names not in (POLICIES, POLICIES[1:]):
+        raise ValueError("B·C·E0-A 또는 추가 조건 C·E0-A로 대조하세요.")
+    return names
+
+
+def _common(samples, policies):
+    """당일 원 운행 ID 순서를 맞춘다. 전날 이월 건은 모두에 있는 반납만 비교한다."""
+    days = list(samples)
+    by_name = {s.meta["policy"]: s for s in days}
+    if len(days) != len(policies) or set(by_name) != set(policies):
+        raise ValueError("하루 정책이 누락·중복되었습니다.")
+    days = [by_name[p] for p in policies]
+    if (
+        len(
+            {
+                (
+                    s.meta["region"],
+                    s.meta["day"],
+                    s.meta["seed"],
+                    s.meta["return_limit"],
+                    s.trips_hash,
+                )
+                for s in days
+            }
+        )
+        != 1
+    ):
+        raise ValueError("지역·날짜·시드·원 운행·반납 상한이 다릅니다.")
+    indexes = [s.sample.source.index for s in days]
+    ids = [k for k in indexes[0] if all(k in index for index in indexes[1:])]
+    positions = [
+        np.fromiter((index[k] for k in ids), dtype=np.intp) for index in indexes
+    ]
+    source = days[0].sample.source
+    for day, pos in zip(days[1:], positions[1:], strict=True):
+        other = day.sample.source
+        if source.centers != other.centers or any(
+            not np.array_equal(source.group[k][positions[0]], other.group[k][pos])
+            or not np.array_equal(days[0].peaks[k][positions[0]], day.peaks[k][pos])
+            for k in DIRECTIONS.values()
+        ):
+            raise ValueError("원 대여·반납 권역 또는 피크 구간이 다릅니다.")
+    return days, positions
+
+
+def common_day(samples: Iterable[DaySample], *, policies=POLICIES) -> list[dict]:
+    """세 정책이 모두 관찰한 첫 시도만 비교한다. 정산 시간은 서비스 분모를 늘리지 않는다."""
+    days, positions = _common(samples, _policies(policies))
+    source, first = days[0].sample.source, positions[0]
+    bands = {k: v[first] for k, v in source.group.items()}
+    common = {}
+    failures = {}
+    for name, kind in DIRECTIONS.items():
+        values = np.stack(
+            [s.sample.first[kind][pos] for s, pos in zip(days, positions, strict=True)]
+        )
+        common[name] = (bands[kind] >= 0) & (values >= SUCCESS).all(axis=0)
+        failures[name] = values == FAILED
+
+    # 재대여 성공은 포기로 세지 않는다. 반납 보류와 미확정 이동도 확정 실패가 아니다.
+    complete = (bands[RENT] >= 0) & (bands[RETURN] >= 0)
+    abandoned = []
+    for d, pos in zip(days, positions, strict=True):
+        sample = d.sample
+        rented = sample._successful(RENT)[pos]
+        returned = sample._resolved(RETURN)[pos] & sample._successful(RETURN)[pos]
+        complete &= sample._resolved(RENT)[pos] & (~rented | returned)
+        abandoned.append(~rented)
+    rows = []
+    for i, d in enumerate(days):
+
+        def counts(masks, policy_index=i):
+            result = {}
+            for name, kind in DIRECTIONS.items():
+                mask = common[name] & masks[kind]
+                result[name + "_attempts"] = int(mask.sum())
+                result[name + "_failures"] = int(
+                    (mask & failures[name][policy_index]).sum()
+                )
+            eligible = complete & masks[RENT]
+            result["requests"] = int(eligible.sum())
+            result["abandonments"] = int((eligible & abandoned[policy_index]).sum())
+            return result
+
+        row = {
+            **d.meta,
+            **counts({RENT: True, RETURN: True}),
+            "by_center": {
+                name: counts({k: v == code for k, v in bands.items()})
+                for code, name in enumerate(source.centers)
+            },
+            "peak": counts({k: v[first] for k, v in days[0].peaks.items()}),
+        }
+        row["excluded_requests"] = (
+            d.meta["full"]["rental"]["original"] - row["requests"]
+        )
+        rows.append(row)
+    return rows
+
+
+def _service(rows):
+    totals = {key: sum(r[key] for r in rows) for key in SERVICE}
+    return {
+        **totals,
+        "rental_rate": ratio(totals["rental_failures"], totals["rental_attempts"]),
+        "return_rate": ratio(totals["return_failures"], totals["return_attempts"]),
+        "abandonment_rate": ratio(totals["abandonments"], totals["requests"]),
+    }
+
+
+def _metrics(rows):
+    centers = sorted(set().union(*(row["by_center"] for row in rows)))
+    return {
+        **_service(rows),
+        **{key: sum(r[key] for r in rows) for key in COST},
+        "excluded_requests": sum(r["excluded_requests"] for r in rows),
+        "peak": _service([r["peak"] for r in rows]),
+        "by_center": {
+            c: _service([r["by_center"][c] for r in rows if c in r["by_center"]])
+            for c in centers
+        },
+        "seconds_per_request": ratio(
+            sum(r["full"]["extra_seconds"] for r in rows),
+            sum(r["full"]["requests"] for r in rows),
+        ),
+        "full": {
+            name: {
+                key: sum(r["full"][name][key] for r in rows)
+                for key in (
+                    "original",
+                    "known",
+                    "failures",
+                    "unknown",
+                    "pending",
+                    "not_attempted",
+                )
+            }
+            for name in DIRECTIONS
+        },
+    }
+
+
+def _delta(base, model):
+    return {
+        k + "_pp": (model[k] - base[k]) * 100
+        if model[k] is not None and base[k] is not None
+        else None
+        for k in ("rental_rate", "return_rate", "abandonment_rate")
+    }
+
+
+def _validate(rows, expected, policies):
+    if (
+        not expected
+        or len(set(expected)) != len(expected)
+        or any(
+            type(seed) is not int
+            or seed < 0
+            or date.fromisoformat(day).isoformat() != day
+            for day, seed in expected
+        )
+    ):
+        raise ValueError("기대 날짜와 시드 조합을 확인하세요.")
+    by_key = {}
+    totals = {}
+    for row in rows:
+        key = (row["day"], row["seed"], row["policy"])
+        if key in by_key or type(row["seed"]) is not int:
+            raise ValueError("정책·날짜·시드 중복 또는 잘못된 시드입니다.")
+        by_key[key] = row
+        for bucket in (row, row["peak"], *row["by_center"].values()):
+            if any(type(bucket[k]) is not int or bucket[k] < 0 for k in SERVICE) or any(
+                bucket[n] > bucket[d]
+                for d, n in zip(SERVICE[::2], SERVICE[1::2], strict=True)
+            ):
+                raise ValueError("공통 분모 또는 실패 건수가 올바르지 않습니다.")
+        if any(type(row[k]) is not int or row[k] < 0 for k in COST):
+            raise ValueError("비용 입력은 음이 아닌 정수여야 합니다.")
+        coverage = (row["data_coverage"], row["full"]["application_rate"])
+        if any(
+            v is not None and (type(v) not in (float, int) or not 0 <= v <= 1)
+            for v in coverage
+        ):
+            raise ValueError("정책 적용률과 데이터 확보율은 0~1 사이여야 합니다.")
+        if (
+            not isfinite(row["full"]["extra_seconds"])
+            or row["full"]["extra_seconds"] < 0
+        ):
+            raise ValueError("우회 시간은 음이 아닌 유한한 수여야 합니다.")
+        denominators = [
+            (r["rental_attempts"], r["return_attempts"], r["requests"])
+            for r in (
+                row,
+                row["peak"],
+                *(row["by_center"][name] for name in sorted(row["by_center"])),
+            )
+        ]
+        signature = (denominators, set(row["by_center"]), row.get("input_hash"))
+        if totals.setdefault(key[:2], signature) != signature:
+            raise ValueError("같은 날짜 정책별 공통 분모 또는 입력 해시가 다릅니다.")
+    if set(by_key) != {(day, seed, p) for day, seed in expected for p in policies}:
+        raise ValueError("정책·날짜·시드가 누락되거나 다른 조건이 섞였습니다.")
+    if (
+        len({r["region"] for r in rows}) != 1
+        or len({r["return_limit"] for r in rows}) != 1
+        or len({r.get("condition") for r in rows}) != 1
+    ):
+        raise ValueError("지역·반납 상한·민감도 조건을 섞어 판정할 수 없습니다.")
+    return by_key
+
+
+def _judge(rows, metrics, criteria, safety, expected, center_changes):
+    hold = {"verdict": "보류", "A": False, "B": False}
+    if not isinstance(criteria, Criteria):
+        return hold | {"reason": "사전 등록 기준 없음"}
+    base, model = metrics["C"], metrics["E0-A"]
+    if not all(base[k] >= criteria.min_count for k in SERVICE[::2]):
+        return hold | {"reason": "공통 표본 부족"}
+    # 합계의 정수 비율을 직접 비교해 0.1%p 등 경계의 반올림 오차를 없앤다.
+    tolerance = Fraction(str(criteria.tolerance_pp)) / 100
+
+    def within(metric, denominator):
+        return model[metric] - base[metric] <= base[denominator] * tolerance
+
+    costs = ("approved_points", "distance_m")
+    service = (
+        base["rental_failures"] > 0
+        and model["rental_failures"]
+        <= base["rental_failures"] * (1 - Fraction(str(criteria.rental_reduction)))
+        and all(
+            model[k] <= base[k] * (1 + Fraction(str(criteria.cost_growth)))
+            for k in costs
+        )
+    )
+    efficiency = (
+        within("rental_failures", "rental_attempts")
+        and all(model[k] <= base[k] for k in costs)
+        and any(
+            base[k] > 0
+            and model[k] <= base[k] * (1 - Fraction(str(criteria.cost_reduction)))
+            for k in costs
+        )
+    )
+    hold.update(candidate_service=service, candidate_efficiency=efficiency)
+    region = rows[0]["region"]
+    months = (1, 9) if region == "seoul" else (1, 8)
+    registered = {
+        d.isoformat()
+        for d in load_registered_split(region).dates(DateRole.VALIDATION)
+        if d.month in months
+    }
+    if (
+        len(expected) != 14
+        or {d for d, _ in expected} != registered
+        or len({s for _, s in expected}) != 1
+    ):
+        return hold | {"reason": "지역별 지정 검증 14일과 단일 시드 필요"}
+    if "B" not in metrics:
+        return hold | {"reason": "추가 조건 C·E0-A는 진단 전용"}
+    ends = set(sorted(registered)[6::7])
+    if any(row["terminal"] is not (row["day"] in ends) for row in rows):
+        return hold | {"reason": "두 검증 주간의 마감 정산 경계 불일치"}
+    if not isinstance(safety, Mapping) or any(
+        safety.get(k) is not True for k in SAFETY_CHECKS
+    ):
+        return hold | {"reason": "공통 안전 조건 미확인 또는 위반"}
+    worst = max(
+        (
+            delta[k]
+            for delta in center_changes.values()
+            for k in ("rental_rate_pp", "return_rate_pp")
+            if delta[k] is not None
+        ),
+        default=None,
+    )
+    if (
+        worst is None
+        or "unknown" in center_changes
+        or any(
+            r["settled"] is not True
+            or r["operations_measured"] is not True
+            or (r["data_coverage"] or 0) < criteria.min_data_coverage
+            or (
+                r["policy"] != "B"
+                and (r["full"]["application_rate"] or 0) < criteria.min_application_rate
+            )
+            for r in rows
+        )
+        or any(
+            m[name + "_attempts"] < criteria.min_coverage * m["full"][name]["original"]
+            or m["requests"] < criteria.min_coverage * m["full"]["rental"]["original"]
+            for m in metrics.values()
+            for name in DIRECTIONS
+        )
+    ):
+        return hold | {"reason": "정산·공통 표본·권역·적용률 근거 부족"}
+    if (
+        worst > criteria.max_center_pp + 1e-10
+        or any(
+            r["approved_points"] > criteria.max_points_per_day
+            or r["distance_m"] > 1000 * criteria.max_km_per_day
+            for r in rows
+            if r["policy"] != "B"
+        )
+        or model["seconds_per_request"] - base["seconds_per_request"]
+        > criteria.max_extra_seconds
+    ):
+        return hold | {"reason": "권역·운영량·추가 이동 허용선 초과"}
+    if (
+        not within("return_failures", "return_attempts")
+        or model["abandonments"] > base["abandonments"]
+    ):
+        return {
+            "verdict": "미통과",
+            "reason": "최초 반납 실패 또는 최종 포기 악화",
+            "A": False,
+            "B": False,
+        }
+    if service or efficiency:
+        return {
+            "verdict": "통과",
+            "reason": "서비스 개선" if service else "운영 효율",
+            "A": service,
+            "B": efficiency,
+        }
+    if not base["rental_failures"] or not any(base[k] for k in costs):
+        return hold | {"reason": "기준값이 0인 상대 개선 경로는 미산출"}
+    return {
+        "verdict": "미통과",
+        "reason": "두 경로 모두 기준 미달",
+        "A": False,
+        "B": False,
+    }
+
+
+def aggregate_days(
+    rows: Iterable[dict],
+    *,
+    expected: Iterable[tuple[str, int]],
+    policies=POLICIES,
+    criteria: Criteria | None = None,
+    safety: Mapping[str, bool] | None = None,
+) -> dict:
+    """C 대비 E0-A. 서비스 판정과 비용 민감도는 독립적이다. 확인되지 않은 조건은 보류한다."""
+    policies = _policies(policies)
+    rows, expected = list(rows), list(expected)
+    index = _validate(rows, expected, policies)
+    metrics = {
+        name: _metrics([index[day, seed, name] for day, seed in expected])
+        for name in policies
+    }
+    base, model = metrics["C"], metrics["E0-A"]
+    centers = {
+        c: _delta(s, model["by_center"][c]) for c, s in base["by_center"].items()
+    }
+    return {
+        "metrics": metrics,
+        "judgment": _judge(rows, metrics, criteria, safety, expected, centers),
+        "change": _delta(base, model),
+        "peak_change": _delta(base["peak"], model["peak"]),
+        "center_changes": centers,
+        "daily_changes": [
+            {
+                "day": day,
+                "seed": seed,
+                **_delta(
+                    _service([index[day, seed, "C"]]),
+                    _service([index[day, seed, "E0-A"]]),
+                ),
+            }
+            for day, seed in expected
+        ],
+    }

@@ -1,0 +1,273 @@
+"""원본 분모·재시도·미결·정산과 사전 기준을 합성 표본으로 검산한다."""
+
+import json
+from copy import deepcopy
+from datetime import datetime, timedelta
+
+import pytest
+
+from ai_backend.rebalancing.contracts import (
+    CenterState,
+    Mileage,
+    NetworkSnapshot,
+    StationAction,
+    StationState,
+)
+from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+from ai_backend.rebalancing.engine import (
+    CitizenResponse,
+    ReturnOption,
+    SimulationEngine,
+    Trip,
+)
+from ai_backend.rebalancing.engine.budget import KST
+from ai_backend.rebalancing.evaluation.day import run_day
+from ai_backend.rebalancing.evaluation.independent_metrics import (
+    POLICIES,
+    SAFETY_CHECKS,
+    SampleCollector,
+    aggregate_days,
+    common_day,
+)
+from ai_backend.rebalancing.evaluation.p68 import Criteria
+from ai_backend.rebalancing.policies import NoMileage
+
+AT = datetime(2025, 1, 3, tzinfo=KST)
+DAY = AT.date().isoformat()
+SAFE = dict.fromkeys(SAFETY_CHECKS, True)
+CRITERIA = Criteria(1, 0.5, 0.8, 0.8, 10, 1, 10000, 12)
+
+
+def _engine(*, region="seoul", stock=0, trips=True):
+    initial = NetworkSnapshot(
+        AT,
+        (
+            StationState("a", "1", 10, stock, True),
+            StationState("b", "2", 10, 5, True),
+        ),
+        (CenterState("1"), CenterState("2")),
+    )
+    requested = [
+        Trip(
+            "private-morning",
+            AT + timedelta(hours=8),
+            AT + timedelta(hours=8, minutes=15),
+            "a",
+            "b",
+        ),
+        Trip(
+            "private-afternoon",
+            AT + timedelta(hours=15),
+            AT + timedelta(hours=15, minutes=15),
+            "b",
+            "a",
+        ),
+    ]
+    return SimulationEngine(
+        initial,
+        requested if trips else (),
+        response=CitizenResponse(region=region, seed=1),
+        policy=NoMileage(),
+    )
+
+
+def _day(policy, *, terminal=True, **kw):
+    engine = _engine(**kw)
+    collector = SampleCollector(engine)
+    report = run_day(engine, mock=False, on_step=collector.on_step, terminal=terminal)
+    return collector.finish(report, day=DAY, seed=1, policy=policy)
+
+
+def test_separate_denominators_and_original_areas():
+    samples = [_day("B"), _day("E0-A", stock=3), _day("C")]
+    rows = common_day(samples)
+    assert [r["policy"] for r in rows] == list(POLICIES)
+    assert [r["rental_attempts"] for r in rows] == [2, 2, 2]
+    assert [r["rental_failures"] for r in rows] == [1, 1, 0]
+    assert [r["return_attempts"] for r in rows] == [1, 1, 1]
+    assert [r["requests"] for r in rows] == [2, 2, 2]
+    assert [r["abandonments"] for r in rows] == [1, 1, 0]
+    assert rows[-1]["full"]["return"]["known"] == 2
+    assert rows[1]["by_center"]["1"]["rental_failures"] == 1
+    assert rows[1]["peak"]["rental_failures"] == 1
+    result = aggregate_days(rows, expected=[(DAY, 1)], criteria=CRITERIA, safety=SAFE)
+    assert result["judgment"]["verdict"] == "보류"
+    assert result["change"]["rental_rate_pp"] == -50
+    assert result["center_changes"]["1"]["rental_rate_pp"] == -100
+    assert "private-" not in json.dumps([result, rows], allow_nan=False)
+
+
+def test_missing_inventory_is_not_zero_or_failure():
+    rows = common_day([_day("B"), _day("C", stock=None), _day("E0-A")])
+    assert all(row["rental_attempts"] == 1 for row in rows)
+    assert not any(row["rental_failures"] for row in rows)
+    assert rows[1]["full"]["rental"]["unknown"] == 1
+    assert rows[1]["excluded_requests"] > 0
+
+
+@pytest.mark.parametrize("retry", [True, False])
+def test_midnight_walk_is_observed_once_and_retry_not_a_new_request(retry):
+    minute = timedelta(minutes=1)
+    initial = NetworkSnapshot(
+        AT - 10 * minute,
+        tuple(
+            StationState(k, "1", 5, stock, True)
+            for k, stock in (("a", int(not retry)), ("b", 0), ("c", 1))
+        ),
+        (CenterState("1"),),
+    )
+    config = {
+        "response": CitizenResponse(intercept=100, awareness=1, seed=1),
+        "return_options": {"a": [ReturnOption.from_meters("c", 100)]},
+    }
+    before = SimulationEngine(
+        initial, [Trip("ride", AT - minute, AT + 4 * minute, "a", "b")], **config
+    )
+    before.step({} if retry else {"c": StationAction(Mileage.RENTAL_100)})
+    assert len(before.walk_opening.rentals) == 1
+    engine = SimulationEngine(
+        before.snapshot,
+        [Trip("compete", AT, AT + minute, "c", "b")],
+        walk_opening=before.walk_opening,
+        mileage_opening=before.mileage_state,
+        **config,
+    )
+    collector = SampleCollector(engine)
+    report = run_day(engine, mock=False, on_step=collector.on_step, terminal=False)
+    item = collector.finish(report, day=DAY, seed=1, policy="B")
+    full = item.meta["full"]
+    assert full["carried_retry_abandonments"] == int(retry)
+    assert full["rental"]["known"] == 1 + int(not retry)
+    assert full["abandoned"] == int(not retry)
+    assert not item.meta["terminal"]
+
+
+def test_sensitivity_pair_and_unfinalized_ledger():
+    pair = ("C", "E0-A")
+    samples = [_day(policy, terminal=False, trips=False) for policy in pair]
+    with pytest.raises(ValueError, match="누락"):
+        common_day(samples)
+    rows = common_day(samples, policies=pair)
+    assert not rows[0]["terminal"] and rows[0]["unsettled_trips"] is None
+    result = aggregate_days(rows, expected=[(DAY, 1)], policies=pair)
+    assert result["metrics"]["C"]["rental_rate"] is None
+    assert result["change"]["return_rate_pp"] is None
+    assert result["judgment"]["verdict"] == "보류"
+
+
+def test_refuse_bad_joins_and_missing_day():
+    a, b, c = (_day(p) for p in POLICIES)
+    with pytest.raises(ValueError, match="중복"):
+        common_day([a, b, b])
+    with pytest.raises(ValueError, match="지역"):
+        common_day([a, b, _day("E0-A", region="daejeon")])
+    with pytest.raises(ValueError, match="원 운행"):
+        common_day([a, b, _day("E0-A", trips=False)])
+    rows = common_day([a, b, c])
+    with pytest.raises(ValueError, match="누락"):
+        aggregate_days(rows, expected=[(DAY, 1), (DAY, 2)])
+    with pytest.raises(ValueError, match="중복"):
+        aggregate_days(rows + rows, expected=[(DAY, 1)])
+    rows[-1]["rental_attempts"] += 1
+    with pytest.raises(ValueError, match="공통 분모"):
+        aggregate_days(rows, expected=[(DAY, 1)])
+
+
+def _period(region):
+    days = load_registered_split(region).dates(DateRole.VALIDATION)
+    expected = [
+        (d.isoformat(), 1)
+        for d in days
+        if d.month in (1, 9 if region == "seoul" else 8)
+    ]
+    originals = common_day([_day(p, region=region) for p in POLICIES])
+    rows = []
+    for i, (day, _) in enumerate(expected):
+        for original in originals:
+            row = deepcopy(original)
+            row.update(
+                day=day,
+                terminal=i % 7 == 6,
+                approved_points=0 if row["policy"] == "B" else 1000,
+                distance_m=10000,
+                work_seconds=1000,
+            )
+            rows.append(row)
+    return rows, expected
+
+
+def _judge(rows, expected, safety=SAFE):
+    return aggregate_days(rows, expected=expected, safety=safety, criteria=CRITERIA)[
+        "judgment"
+    ]
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_efficiency_and_evidence_gates(region):
+    rows, expected = _period(region)
+    assert len(rows) == 42
+    assert _judge(rows, expected)["verdict"] == "미통과"
+    for row in rows:
+        if row["policy"] == "E0-A":
+            row["approved_points"] = 900
+    result = _judge(rows, expected)
+    assert result["verdict"] == "통과" and result["B"] and not result["A"]
+    for safety in [None, {}, SAFE | {"peak": False}, SAFE | {"registration": 1}]:
+        assert _judge(rows, expected, safety)["verdict"] == "보류"
+    rows[-1]["settled"] = False
+    assert _judge(rows, expected)["verdict"] == "보류"
+
+
+def test_unbiased_total_and_service_threshold():
+    rows, expected = _period("seoul")
+    for i, row in enumerate(rows):
+        # 첫날 분모가 나머지 날보다 커서 단순 일평균과 다르다.
+        count = 1000 if i < 3 else 100
+        failures = count // 5
+        if row["policy"] == "E0-A":
+            failures = failures * 95 // 100
+            row["distance_m"] = 11000
+        row.update(
+            rental_attempts=count,
+            rental_failures=failures,
+            requests=count,
+            abandonments=1,
+        )
+        row["full"]["rental"]["original"] = count
+        row["by_center"]["1"].update(
+            rental_attempts=count,
+            rental_failures=failures,
+            requests=count,
+            abandonments=1,
+        )
+    assert _judge(rows, expected)["A"]
+    rows[-1]["distance_m"] += 1
+    assert _judge(rows, expected)["verdict"] == "미통과"
+    rows[-1]["rental_failures"] += 5
+    result = aggregate_days(rows, expected=expected)
+    assert result["metrics"]["E0-A"]["rental_rate"] == pytest.approx(
+        (190 + 19 * 13 + 5) / 2300
+    )
+
+
+def test_zero_cannot_earn_relative_improvement():
+    rows, expected = _period("daejeon")
+    for row in rows:
+        row.update(rental_failures=0, approved_points=0, distance_m=0)
+    result = _judge(rows, expected)
+    assert result["verdict"] == "보류"
+    assert not result["A"] and not result["B"]
+
+
+def test_mixed_hash_or_condition_denied_and_weekly_settlement_required():
+    rows, expected = _period("seoul")
+    rows[0]["input_hash"] = "other"
+    with pytest.raises(ValueError, match="해시"):
+        aggregate_days(rows, expected=expected)
+    del rows[0]["input_hash"]
+    rows[-1]["condition"] = "extra"
+    with pytest.raises(ValueError, match="민감도"):
+        aggregate_days(rows, expected=expected)
+    del rows[-1]["condition"]
+    rows[-1]["terminal"] = False
+    assert _judge(rows, expected)["verdict"] == "보류"
