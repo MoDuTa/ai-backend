@@ -291,6 +291,16 @@ def check_matrix(tmp_path, monkeypatch, region, ref, truck):
     )
     batch = compare.read_batch(region, key)
     assert key in compare.list_batches(region)
+    analysis = batch["analysis"]
+    assert len(analysis["summary"]) == 6 * len(batch["matrix"])
+    assert all(p["screen"] == "보류" for p in analysis["pairs"])
+    assert any(
+        p["base"] == "C"
+        and p["policy"] == "T+E0-A"
+        and p["condition"] == target.label
+        and p["base_condition"] != target.label
+        for p in analysis["pairs"]
+    )
     assert len(batch["rows"]) == 12 * (3 if region == "seoul" else 2)
     assert len(batch["costs"]) == len(batch["matrix"]) * len(compare.PAIRS) * (
         4 if region == "seoul" else 1

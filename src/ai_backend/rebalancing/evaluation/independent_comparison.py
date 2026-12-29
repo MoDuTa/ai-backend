@@ -46,6 +46,7 @@ from .independent_metrics import (
 from .independent_overlap import _CASES, OverlapDiagnostic, compare_sensitivity
 from .independent_preflight import load_independent_preflight
 from .p68 import Criteria
+from .policy_analysis import PAIRS, analyze, pairs_csv
 from .preflight import Preflight
 from .recording import Recorder, checksum, encode, publish, read_manifest, root
 
@@ -448,6 +449,10 @@ def _save(area, report):
         stage = Path(tmp) / "result"
         stage.mkdir()
         (stage / "summary.json").write_text(encode(report), encoding="utf8")
+        if "analysis" in report:
+            (stage / "pairs.csv").write_text(
+                pairs_csv(report["analysis"]), encoding="utf-8-sig", newline=""
+            )
         if report["costs"]:
             (stage / "costs.csv").write_text(
                 costs_csv(report["costs"]), encoding="utf-8-sig", newline=""
@@ -489,6 +494,12 @@ def read_batch(region, key, *, verify=True):
     if verify:
         if matrix and any(batch[k] != v for k, v in _matrix_results(batch).items()):
             raise ValueError("정책 분석과 일별 근거가 다릅니다.")
+        if matrix:
+            csv_path = folder / "pairs.csv"
+            if csv_path.resolve() != csv_path or csv_path.read_bytes() != pairs_csv(
+                batch["analysis"]
+            ).encode("utf-8-sig"):
+                raise ValueError("정책 차이 CSV와 비교표가 다릅니다.")
         if batch["costs"]:
             csv_path = folder / "costs.csv"
             if csv_path.resolve() != csv_path or csv_path.read_bytes() != costs_csv(
@@ -840,19 +851,6 @@ def compare_independent(
     return batch_id
 
 
-PAIRS = (
-    ("B", "C"),
-    ("C", "E0-A"),
-    ("B", "T0"),
-    ("C", "T"),
-    ("T0", "T"),
-    ("T0", "T+E0-A"),
-    ("T", "T+E0-A"),
-    ("E0-A", "T+E0-A"),
-    ("C", "T+E0-A"),
-)
-
-
 def _matrix_results(batch):
     """저장·다시 열기 모두 같은 집계 경로를 이용한다."""
     region = batch["region"]
@@ -885,4 +883,8 @@ def _matrix_results(batch):
             if row["region"] != region or row["model_id"] != expected_model:
                 raise ValueError("정책의 모델 또는 지역이 다릅니다.")
         costs.extend(_costs(group, expected, region, label, "진단 전용", PAIRS))
-    return {"reports": reports, "costs": costs}
+    return {
+        "reports": reports,
+        "costs": costs,
+        "analysis": analyze(batch, reports, criteria, expected),
+    }

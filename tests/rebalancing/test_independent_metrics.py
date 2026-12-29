@@ -1078,3 +1078,40 @@ def test_review_bound_to_analysis_and_registered_thresholds(
     batch["purpose"] = "development"
     with pytest.raises(SystemExit):
         review.main(args)
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_policy_analysis_gates(region):
+    from ai_backend.rebalancing.evaluation.independent_metrics import _metrics
+    from ai_backend.rebalancing.evaluation.policy_analysis import _compare
+
+    expected = _expected_dates(region)
+    template = common_day([_day(p, region=region, stock=3) for p in POLICIES])[1]
+    template.update(condition="기본", operations_measured=True)
+    template["full"]["application_rate"] = 1
+    left = [
+        deepcopy(dict(template, day=day, terminal=i % 7 == 6))
+        for i, (day, _) in enumerate(expected)
+    ]
+    right = deepcopy(left)
+
+    def check():
+        return _compare(
+            _metrics(left), _metrics(right), left, right, CRITERIA, expected
+        )
+
+    assert check()["screen"] == "허용 범위"
+    right[0]["rental_failures"] = 1
+    right[0]["peak"]["rental_failures"] = 1
+    right[0]["by_center"]["1"]["rental_failures"] = 1
+    right[0]["approved_points"] = 200
+    right[0]["distance_m"] = 1200
+    result = check()
+    assert result["screen"] == "기준 초과" and result["worst_center"] == "1"
+    assert result["worse_days"] == 1 and result["valid_days"] == 14
+    assert result["km_saved"] == -1.2 and result["approved_delta"] == 200
+    right[-1]["unsettled_points"] = 100
+    assert check()["screen"] == "보류"
+    right[0]["requests"] += 1
+    with pytest.raises(ValueError, match="공통 분모"):
+        check()
