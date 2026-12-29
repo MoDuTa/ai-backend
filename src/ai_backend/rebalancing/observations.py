@@ -3,7 +3,7 @@
 from calendar import monthrange
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from functools import cache
 from math import cos, sin, tau
 
@@ -644,6 +644,8 @@ def encode_mileage(
 ) -> CityObservation:
     """E0-A는 정적 소속만 사용한다. 무효 행은 정규화와 PPO에서 제외한다."""
     at = view.at
+    if view.cutoff != at - timedelta(minutes=2):
+        raise ValueError("E0-A 관측은 정책 적용 2분 전에 마감해야 합니다.")
     by_id = {s.station_no: s for s in view.stations}
     if len(by_id) != len(view.stations):
         raise ValueError("대여소 번호가 중복되었습니다.")

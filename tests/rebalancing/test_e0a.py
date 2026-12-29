@@ -45,6 +45,18 @@ def view(state=STATE, budget=BUDGET):
     return MileageView.from_input(state, budget)
 
 
+def test_direct_offers_require_exact_two_minute_cutoff():
+    pytest.importorskip("torch")
+    from ai_backend.rebalancing.mileage_model import MileageModel
+
+    model = MileageModel(LAYOUT, state_width=26)
+    assert model.offers(view()).keys() == {"1", "2"}
+    for seconds in (0, 119, 121):
+        invalid = replace(view(), cutoff=AT - timedelta(seconds=seconds))
+        with pytest.raises(ValueError, match="2분"):
+            model.offers(invalid)
+
+
 def test_e0a_schema_usage_pairs_and_neighbors():
     city = encode_mileage(view(), LAYOUT, holidays={AT.date()})
     assert city.width == len(E0A_COLUMNS) == 26
