@@ -2,6 +2,7 @@
 
 import re
 import sqlite3
+from collections.abc import Iterable
 from contextlib import closing, contextmanager
 from ntpath import isreserved
 from pathlib import Path
@@ -75,25 +76,40 @@ def trial_states(trials: list[optuna.trial.FrozenTrial], attrs: dict) -> dict[in
 def ranked_trials(
     trials: list[optuna.trial.FrozenTrial], states: dict[int, str], attrs: dict
 ) -> list[tuple[int, float]]:
-    """Use the same full validation and persisted objective for selection and tracking."""
+    """Adapt Optuna trials to the same records used by shared Study snapshots."""
+    records = (
+        {
+            "number": trial.number,
+            "state": states[trial.number],
+            "score": trial.value,
+            "training_settings": trial.user_attrs.get("training_settings"),
+            "validation": trial.user_attrs.get("validation"),
+        }
+        for trial in trials
+    )
+    return rank_trial_records(records, attrs)
+
+
+def rank_trial_records(trials: Iterable[dict], attrs: dict) -> list[tuple[int, float]]:
+    """Rank eligible candidates without removing excluded trials from the history."""
     from ai_backend.training.model_c_metrics import rank_reports
 
     metric = attrs["selection_metric"]
     records = {}
     values = {}
     for trial in trials:
-        if states[trial.number] != "COMPLETE":
+        if trial["state"] != "COMPLETE":
             continue
-        report = trial.user_attrs.get("validation")
+        report = trial.get("validation")
         if (
             not isinstance(report, dict)
-            or not isinstance(trial.user_attrs.get("training_settings"), dict)
+            or not isinstance(trial.get("training_settings"), dict)
             or report.get("max_minutes", 60) != attrs.get("max_minutes", 60)
             or report.get("selection_metric", metric) != metric
         ):
             continue
-        records[trial.number] = report
-        values[trial.number] = trial.value
+        records[trial["number"]] = report
+        values[trial["number"]] = trial["score"]
     return [
         (number, score)
         for number, score in rank_reports(records, metric)
