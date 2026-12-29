@@ -92,6 +92,21 @@ inference = [
     { name = "scikit-learn" },
     { name = "uvicorn" },
 ]
+inference-s3 = [
+    { name = "boto3" },
+    { name = "catboost" },
+    { name = "duckdb" },
+    { name = "fastapi" },
+    { name = "lightgbm" },
+    { name = "numpy" },
+    { name = "pandas" },
+    { name = "pyarrow" },
+    { name = "pydantic" },
+    { name = "scikit-learn" },
+    { name = "skops" },
+    { name = "uvicorn" },
+    { name = "xgboost" },
+]
 rl = [
     { name = "gymnasium" },
     { name = "torch", version = "2.16.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'linux' and sys_platform != 'win32' and extra == 'group-10-ai-backend-rl') or (extra == 'group-10-ai-backend-rl' and extra == 'group-10-ai-backend-rl-cuda')" },
@@ -156,6 +171,21 @@ inference = [
     { name = "pydantic", specifier = ">=2.14.4" },
     { name = "scikit-learn", specifier = ">=1.9.1" },
     { name = "uvicorn", specifier = ">=0.54.0" },
+]
+inference-s3 = [
+    { name = "boto3", specifier = ">=1.45.9" },
+    { name = "catboost", specifier = ">=1.2.10" },
+    { name = "duckdb", specifier = ">=2.0.1" },
+    { name = "fastapi", specifier = "==0.150.0" },
+    { name = "lightgbm", specifier = ">=4.7.0" },
+    { name = "numpy", specifier = ">=2.5.5" },
+    { name = "pandas", specifier = ">=3.1.1" },
+    { name = "pyarrow", specifier = ">=26.0.1" },
+    { name = "pydantic", specifier = ">=2.14.4" },
+    { name = "scikit-learn", specifier = ">=1.9.1" },
+    { name = "skops", specifier = ">=0.16.0" },
+    { name = "uvicorn", specifier = ">=0.54.0" },
+    { name = "xgboost", specifier = ">=3.4.1" },
 ]
 rl = [
     { name = "gymnasium", specifier = ">=1.1,<2" },
@@ -644,6 +674,34 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/21/28/9b3f50ce0e048515135495f198351908d99540d69bfdc8c1d15b73dc55ce/blinker-1.9.0.tar.gz", hash = "sha256:b4ce2265a7abece45e7cc896e98dbebe6cead56bcf805a3d23136d145f5445bf", size = 22460, upload-time = "2024-11-08T17:25:47.436Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/10/cb/f2ad4230dc2eb1a74edf38f1a38b9b52277f75bef262d8908e60d957e13c/blinker-1.9.0-py3-none-any.whl", hash = "sha256:ba0efaa9080b619ff2f3459d1d500c57bddea4a6b424b60a91141db6fd2f08bc", size = 8458, upload-time = "2024-11-08T17:25:46.184Z" },
+]
+
+[[package]]
+name = "boto3"
+version = "1.45.9"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "botocore" },
+    { name = "jmespath" },
+    { name = "s3transfer" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/48/13/e4bf18ed63950fc5a3b4093e887c0979d214405836e6b8d422d2ef5a5f93/boto3-1.45.9.tar.gz", hash = "sha256:01ab4eed3d280e3904c042db9e031f4cb40bfdd0d3d949bb8b69f454300dbef8", size = 113973, upload-time = "2026-12-28T20:20:33.389Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/12/36/4011342804c054e81ba301141873ddb4503c30fed0ad9b23260201989a1a/boto3-1.45.9-py3-none-any.whl", hash = "sha256:e812ebc9814cf9c651d0af598aca8e0ea391a1f6318e798e7deb37d895b8f25a", size = 140983, upload-time = "2026-12-28T20:20:30.245Z" },
+]
+
+[[package]]
+name = "botocore"
+version = "1.45.9"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "jmespath" },
+    { name = "python-dateutil" },
+    { name = "urllib3" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/8f/68/cbab79a297c3d69d450ab69d14e92f839ded4a52602d3ef462b96e7ea763/botocore-1.45.9.tar.gz", hash = "sha256:857414935cdea08675fce33a557246af2cacccb30e9f0017347ab8659ea39e0f", size = 18023026, upload-time = "2026-12-28T20:20:26.29Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/88/d9/910d90b25bfa1aff6afe51ff1c8ab3e2b7c5d33f971fc571cececeb56312/botocore-1.45.9-py3-none-any.whl", hash = "sha256:dba4c1df6fc3ee5e4f718332628146c87f1897877ddfcb733a9de0670ece6973", size = 17710292, upload-time = "2026-12-28T20:20:21.75Z" },
 ]
 
 [[package]]
@@ -2116,6 +2174,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/bb/2d/0a3d60a8ecb88bc712206a45ffb69cf05c087e92101cb1692efee0345a32/jinja2_humanize_extension-0.4.1.tar.gz", hash = "sha256:241c191ac8087d3c187042dd471c3ecefb40aaed99318c4070f9b57ddefbc022", size = 5219, upload-time = "2026-11-25T08:39:00.217Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/de/48/68b2c0f3c349040fca7afc3d87bfce19e6f782afd40b4f99c80736de55fb/jinja2_humanize_extension-0.4.1-py3-none-any.whl", hash = "sha256:3bb7bd9869626028183ac086e4bf38b5709d99b01997c204f3bad101aa226d95", size = 4869, upload-time = "2026-11-25T08:38:59.534Z" },
+]
+
+[[package]]
+name = "jmespath"
+version = "1.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/d3/59/322338183ecda247fb5d1763a6cbe46eff7222eaeebafd9fa65d4bf5cb11/jmespath-1.1.0.tar.gz", hash = "sha256:472c87d80f36026ae83c6ddd0f1d05d4e510134ed462851fd5f754c8c3cbb88d", size = 27377, upload-time = "2026-01-22T16:35:26.279Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/14/2f/967ba146e6d58cf6a652da73885f52fc68001525b4197effc174321d70b4/jmespath-1.1.0-py3-none-any.whl", hash = "sha256:a5663118de4908c91729bea0acadca56526eb2698e83de10cd116ae0f4e97c64", size = 20419, upload-time = "2026-01-22T16:35:24.919Z" },
 ]
 
 [[package]]
@@ -4808,6 +4875,18 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/2e/09/28329441dfa2c463e2d377a69d4ebbe4d51665e9dbd49fb421f3bc80d775/ruff-0.17.6-py3-none-win32.whl", hash = "sha256:c2f4af6670b7a0501904e881bb3f1f24bd0d964dec1eedbd85f0eb73786e1128", size = 9966266, upload-time = "2026-11-19T15:56:21.581Z" },
     { url = "https://files.pythonhosted.org/packages/4b/9d/18ba9730addfc7554c70d6f171fb8dc2c08e774d9fb2b98e7946ef845c59/ruff-0.17.6-py3-none-win_amd64.whl", hash = "sha256:9cd2fd9923e9806b8b6b67a3469e2258e84bd4d21e45d5a1a690afdfb9c8e57d", size = 10365847, upload-time = "2026-11-19T15:56:23.582Z" },
     { url = "https://files.pythonhosted.org/packages/70/8a/59c33e2a64a4f9672f7f842a0dc522915cfbbaffd13d37d0cec57d1c5c5d/ruff-0.17.6-py3-none-win_arm64.whl", hash = "sha256:d8b14e1473dc86ab9069cf7a2ba5041dc012f59110201844ed04cfddf07055a0", size = 9926224, upload-time = "2026-11-19T15:56:25.269Z" },
+]
+
+[[package]]
+name = "s3transfer"
+version = "0.19.5"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "botocore" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/47/f9/03a60ad391a66115dd45ffc4b34195d472db5722918aef9e097714fa05e4/s3transfer-0.19.5.tar.gz", hash = "sha256:7678443a7355e24cf8ccd23626211aa95080518465c5a89e8b2e74e3989e40bb", size = 182808, upload-time = "2026-12-21T20:15:55.779Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/00/a2/a963e6be366a7252a6a503a6871f6e10d0838ac305ae6371b056dfb487a8/s3transfer-0.19.5-py3-none-any.whl", hash = "sha256:0b4f8516a5dda809eba31d0838da0222a267363f9d7666fb7f8e03aeed69790f", size = 97181, upload-time = "2026-12-21T20:15:54.745Z" },
 ]
 
 [[package]]

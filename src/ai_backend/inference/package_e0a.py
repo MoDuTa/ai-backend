@@ -129,7 +129,7 @@ def inference_spec(record: dict) -> dict:
     }
 
 
-def validate_weights(path: Path, normalization: dict) -> None:
+def validate_weights(path: Path, normalization: dict) -> dict:
     import torch
 
     if path.stat().st_size > 8 * 1024**2:
@@ -172,3 +172,4 @@ def validate_weights(path: Path, normalization: dict) -> None:
         or normalization != {key: state[key].tolist() for key in stats}
     ):
         raise ValueError("E0-A 가중치와 정규화 통계를 확인하세요.")
+    return state

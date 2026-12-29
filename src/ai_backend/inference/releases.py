@@ -1,0 +1,224 @@
+"""지자체별 승인 일정과 모델 수명. HTTP 요청에서는 S3를 호출하지 않는다."""
+
+import asyncio
+import logging
+from collections import OrderedDict
+from contextlib import asynccontextmanager, closing
+from dataclasses import dataclass
+from datetime import datetime
+from threading import Lock
+from typing import Literal, Self
+
+from pydantic import Field, model_validator
+
+from ai_backend.api.main import ServiceUnavailable
+from ai_backend.api.prediction_input import Kst, WireModel
+
+from .artifacts import Component, Read, Reference, Version, load_component
+from .auth import TENANT_REGIONS
+
+LOG = logging.getLogger(__name__)
+
+
+class Release(WireModel, frozen=True):
+    version: Version
+    approved: bool
+    valid_from: Kst
+    valid_until: Kst
+    forecast: Reference
+    mileage: Reference
+
+    @model_validator(mode="after")
+    def check_window(self) -> Self:
+        if not self.approved:
+            raise ValueError("운영 승인이 필요합니다.")
+        if self.valid_from >= self.valid_until or any(
+            t.minute % 10 or t.second or t.microsecond
+            for t in (self.valid_from, self.valid_until)
+        ):
+            raise ValueError("배포 기간은 10분 경계의 시작·종료 시각이어야 합니다.")
+        return self
+
+
+class Schedule(WireModel):
+    format: Literal["inference-v1"]
+    tenant_id: str
+    region: str
+    releases: list[Release] = Field(min_length=1, max_length=2)
+
+
+@dataclass(frozen=True)
+class Bundle:
+    region: str
+    release: Release
+    forecast: Component
+    mileage: Component
+
+
+class RegionalModels:
+    """한 지역에서 이전·신규 두 묶음만 보관하고 응답을 시작한 회차는 고정한다."""
+
+    def __init__(self, tenant: str):
+        self.tenant = tenant
+        self.region = TENANT_REGIONS[tenant]
+        self._refresh_lock = Lock()
+        self._lock = Lock()
+        self._bundles: tuple[Bundle, ...] = ()
+        self._served: OrderedDict[datetime, str] = OrderedDict()
+        self._versions: dict[tuple[str, str], Release | str] = {}
+
+    def select(self, base_time: datetime) -> Bundle:
+        with self._lock:
+            pinned = self._served.get(base_time)
+            for bundle in reversed(self._bundles):
+                release = bundle.release
+                if pinned and release.version != pinned:
+                    continue
+                if release.valid_from <= base_time:
+                    if base_time >= release.valid_until:
+                        break  # 교체된 구판을 만료 뒤에 자동으로 되살리지 않는다.
+                    self._served[base_time] = release.version
+                    if len(self._served) > 144:
+                        self._served.popitem(last=False)
+                    return bundle
+        raise ServiceUnavailable
+
+    def refresh(self, read: Read) -> bool:
+        # 네트워크·검사 중에는 기존 묶음으로 계속 응답할 수 있다.
+        with self._refresh_lock:
+            try:
+                raw = read(f"models/{self.region}/active.json", 16 * 1024)
+                plan = Schedule.model_validate_json(raw)
+                releases = plan.releases
+                if (
+                    plan.tenant_id != self.tenant
+                    or plan.region != self.region
+                    or (
+                        len(releases) == 2
+                        and releases[0].valid_from >= releases[1].valid_from
+                    )
+                ):
+                    raise ValueError("지역 또는 적용 순서를 확인하세요.")
+                return self._update(read, releases)
+            except Exception as exc:  # noqa: BLE001 - 한 지역의 SDK·모델 예외만 격리
+                LOG.warning(
+                    "모델 갱신 실패 region=%s error=%s", self.region, type(exc).__name__
+                )
+                return False
+
+    def _update(self, read: Read, releases: list[Release]) -> bool:
+        # 두 판본의 식별자 충돌은 파일을 열기 전에 일정 전체에서 차단한다.
+        identities = self._versions.copy()
+        ready = {b.release.valid_from: b for b in self._bundles}
+        if ready and releases[-1].valid_from < max(ready):
+            raise ValueError("롤백은 이후 적용 시각의 새 승인 판본으로 등록하세요.")
+        for release in releases:
+            if (
+                release.valid_from in ready
+                and ready[release.valid_from].release != release
+            ):
+                raise ValueError("같은 적용 시각의 승인 조합을 변경할 수 없습니다.")
+            for kind, version, value in (
+                ("release", release.version, release),
+                ("forecast", release.forecast.version, release.forecast.sha256),
+                ("mileage", release.mileage.version, release.mileage.sha256),
+            ):
+                if identities.setdefault((kind, version), value) != value:
+                    raise ValueError("같은 판본의 승인 기록 또는 명세가 변경됐습니다.")
+
+        def component(kind: str, ref: Reference) -> Component:
+            for old in ready.values():
+                previous = getattr(old, kind)
+                if previous.ref == ref:
+                    return previous
+            return load_component(read, self.region, kind, ref)
+
+        # 재기동 시 구판 손상이 신판 복구를 막지 않게 각각 검사한다.
+        ok = True
+        for release in releases:
+            if release.valid_from in ready:
+                continue
+            try:
+                ready[release.valid_from] = Bundle(
+                    self.region,
+                    release,
+                    component("forecast", release.forecast),
+                    component("mileage", release.mileage),
+                )
+            except Exception as exc:  # noqa: BLE001 - 개별 판본 로딩 실패 격리
+                LOG.warning(
+                    "모델 복원 실패 region=%s version=%s error=%s",
+                    self.region,
+                    release.version,
+                    type(exc).__name__,
+                )
+                ok = False
+                continue
+            LOG.info(
+                "모델 준비 완료 region=%s version=%s", self.region, release.version
+            )
+        with self._lock:
+            self._versions = identities
+            self._bundles = tuple(ready[t] for t in sorted(ready)[-2:])
+        return ok
+
+
+def read_s3(client, bucket: str, key: str, limit: int) -> bytes:
+    response = client.get_object(Bucket=bucket, Key=key)
+    with closing(response["Body"]) as body:
+        size = response["ContentLength"]
+        if not 0 < size <= limit:
+            raise ValueError("S3 객체 크기를 확인하세요.")
+        raw = body.read(size + 1)
+        if len(raw) != size:
+            raise ValueError("S3 객체 전송이 완료되지 않았습니다.")
+        return raw
+
+
+def _client():
+    import boto3
+    from botocore.config import Config
+
+    return boto3.session.Session().client(
+        "s3",
+        config=Config(
+            connect_timeout=2, read_timeout=5, retries={"total_max_attempts": 2}
+        ),
+    )
+
+
+@asynccontextmanager
+async def open_models(bucket: str, *, interval: float = 60):
+    """지역별 독립 갱신. 클라이언트 생성 실패도 다음 주기에 재시도한다."""
+    stop = asyncio.Event()
+    models = {
+        region: RegionalModels(tenant) for tenant, region in TENANT_REGIONS.items()
+    }
+
+    async def poll(store: RegionalModels):
+        client = None
+
+        def read(key, limit):
+            nonlocal client
+            if client is None:
+                client = _client()
+            return read_s3(client, bucket, key, limit)
+
+        try:
+            while not stop.is_set():
+                await asyncio.to_thread(store.refresh, read)
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=interval)
+                except TimeoutError:
+                    pass
+        finally:
+            if client is not None:
+                client.close()
+
+    async with asyncio.TaskGroup() as group:
+        for store in models.values():
+            group.create_task(poll(store))
+        try:
+            yield models
+        finally:
+            stop.set()

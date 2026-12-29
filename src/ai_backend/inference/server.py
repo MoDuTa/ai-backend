@@ -1,8 +1,10 @@
 """서울·대전 운영 추론 서버. 학습 플랫폼과 지정일 검증 CLI에서 독립적으로 실행한다."""
 
 import argparse
+import os
 from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
+from typing import TYPE_CHECKING
 
 from fastapi import FastAPI
 
@@ -11,21 +13,51 @@ from ai_backend.api.prediction_input import PredictRequest
 
 from .auth import TENANT_REGIONS, prediction_router
 
+if TYPE_CHECKING:
+    from .releases import Bundle
+
 type Predictor = Callable[[PredictRequest], dict]
 type OpenPredictors = Callable[[], AbstractAsyncContextManager[Mapping[str, Predictor]]]
 
 
-def create_server(*, open_predictors: OpenPredictors | None = None) -> FastAPI:
+def create_server(
+    *,
+    open_predictors: OpenPredictors | None = None,
+    infer: Callable[[PredictRequest, "Bundle"], dict] | None = None,
+) -> FastAPI:
     """프로세스 기동 시 지역별 추론기를 열고 종료할 때 자원을 반납한다.
 
     공급자는 지역명으로 추론기를 제공한다. 모델이 없는 지역은 비워 둔다.
     앱을 만들 때 두 지역의 인증 설정을 검사한다. 모델이 없는 지역은 인증 후 503이다.
     """
     predictors: dict[str, Predictor] = {}
+    bucket = os.environ.get("MODUTA_MODEL_BUCKET", "").strip()
 
     @asynccontextmanager
-    async def lifespan(_: FastAPI):
-        source = open_predictors() if open_predictors is not None else nullcontext({})
+    async def regional_predictors(app: FastAPI):
+        from .releases import open_models
+
+        async with open_models(bucket) as models:
+            app.state.models = models
+
+            def predict_with_models(request: PredictRequest):
+                if infer is None:
+                    # 운영 피처·정책 연동 전에는 유효한 추론을 가장하지 않는다.
+                    raise ServiceUnavailable
+                store = models[TENANT_REGIONS[request.tenant_id]]
+                return infer(request, store.select(request.base_time))
+
+            try:
+                yield dict.fromkeys(models, predict_with_models)
+            finally:
+                del app.state.models
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        if open_predictors is not None:
+            source = open_predictors()
+        else:
+            source = regional_predictors(app) if bucket else nullcontext({})
         async with source as loaded:
             if set(loaded).difference(TENANT_REGIONS.values()):
                 raise ValueError("등록되지 않은 추론 지역입니다.")

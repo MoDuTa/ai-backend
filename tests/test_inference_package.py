@@ -8,6 +8,7 @@ import lightgbm as lgb
 import numpy as np
 import pytest
 
+from ai_backend.inference.artifacts import Reference, load_component
 from ai_backend.inference.package import build_package, main
 from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.prediction_horizons import PredictionHorizon
@@ -33,6 +34,18 @@ def check_files(folder):
     for name, expected in record["sha256"].items():
         assert digest(folder / name) == expected
     return record
+
+
+def reload_package(root, folder, kind):
+    record = check_files(folder)
+    ref = Reference(version=folder.name, sha256=digest(folder / "manifest.json"))
+
+    def read(key, limit):
+        data = (root / key).read_bytes()
+        assert len(data) <= limit
+        return data
+
+    return load_component(read, record["region"], kind, ref)
 
 
 @pytest.fixture
@@ -85,10 +98,11 @@ def test_export_forecast(tmp_path, forecast):
     assert saved["feature_columns"] == record["feature_columns"]
     assert saved["prediction_intervals"] == [[0, 30], [30, 60], [60, 120]]
     assert len(saved["sha256"]) == 6
+    restored = reload_package(out, path, "forecast")
     sample = np.array([[48.0, 1.0]])
-    for target, name in saved["models"].items():
+    for target in saved["models"]:
         old = load_lightgbm_model(folder / record["models"][target])
-        new = load_lightgbm_model(path / name)
+        new = restored.models[target]
         np.testing.assert_array_equal(
             old.predict(sample, num_threads=1), new.predict(sample, num_threads=1)
         )
@@ -186,7 +200,8 @@ def test_other_forecast_formats(tmp_path, algorithm):
         record["models"][target] = path.name
         record["model_sha256"][target] = digest(path)
     write_record(source, record)
-    saved = check_files(build_package(source, tmp_path, "daejeon", "forecast", "v02"))
+    path = build_package(source, tmp_path, "daejeon", "forecast", "v02")
+    saved = reload_package(tmp_path, path, "forecast").manifest
     assert saved["algorithm"] == algorithm
     assert len(saved["sha256"]) == 6
 
@@ -278,6 +293,67 @@ def test_mileage_export(tmp_path, mileage, monkeypatch, capsys):
     assert len(saved["spec"]["policy"]["columns"]) == 26
     assert saved["spec"]["policy"]["actions_per_station"] == 5
     assert "private" not in json.dumps(saved)
+    restored = reload_package(tmp_path, path, "mileage")
+    assert restored.models["actor.2.weight"].shape == (5, 128)
+    assert restored.models["scale"].tolist() == saved["normalization"]["scale"]
+    (path / "policy.pt").write_bytes(b"damaged")
+    ref = restored.ref
+    with pytest.raises(ValueError, match="체크섬"):
+        load_component(
+            lambda key, limit: (tmp_path / key).read_bytes(), "daejeon", "mileage", ref
+        )
+
+
+def test_complete_release_recovery(tmp_path, forecast, mileage):
+    from datetime import datetime
+
+    from ai_backend.api.main import ServiceUnavailable
+    from ai_backend.inference.releases import RegionalModels
+
+    folder, record = forecast
+    record["region"] = "daejeon"
+    write_record(folder, record)
+    release = {
+        "version": "r1",
+        "approved": True,
+        "validFrom": "2027-01-09T08:00:00+09:00",
+        "validUntil": "2027-01-09T09:00:00+09:00",
+    }
+    for kind, source in (("forecast", folder), ("mileage", mileage[0])):
+        path = build_package(source, tmp_path, "daejeon", kind, "v1")
+        release[kind] = {"version": "v1", "sha256": digest(path / "manifest.json")}
+    prefix = tmp_path / "models/daejeon"
+    write = prefix / "active.json"
+    write.write_text(
+        json.dumps(
+            {
+                "format": "inference-v1",
+                "tenantId": "002",
+                "region": "daejeon",
+                "releases": [release],
+            }
+        )
+    )
+    at = datetime.fromisoformat(release["validFrom"])
+    store = RegionalModels("002")
+    marker = prefix / "policy/mileage/v1/COMPLETE"
+    original = marker.read_bytes()
+    marker.write_bytes(b"0" * 64)
+
+    def read(key, limit):
+        return (tmp_path / key).read_bytes()
+
+    assert not store.refresh(read)
+    with pytest.raises(ServiceUnavailable):
+        store.select(at)
+    marker.write_bytes(original)
+    assert store.refresh(read)
+    bundle = store.select(at)
+    assert len(bundle.forecast.models) == 6
+    assert bundle.mileage.models["actor.2.weight"].shape == (5, 128)
+    write.write_bytes(b"partial")
+    assert not store.refresh(read)
+    assert store.select(at) is bundle
 
 
 @pytest.mark.parametrize(

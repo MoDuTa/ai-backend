@@ -1,0 +1,162 @@
+"""승인된 지역별 배포 조합을 실제 AWS 없이 전환·복구한다."""
+
+import io
+import json
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from threading import Event
+from unittest.mock import Mock
+
+import pytest
+
+from ai_backend.api.main import ServiceUnavailable
+from ai_backend.inference import releases
+from ai_backend.inference.artifacts import Component
+from ai_backend.inference.releases import RegionalModels, read_s3
+
+START = datetime.fromisoformat("2027-01-09T08:00:00+09:00")
+STEP = timedelta(minutes=10)
+
+
+def release(n):
+    return {
+        "version": f"v{n}",
+        "approved": True,
+        "validFrom": (START + n * STEP).isoformat(),
+        "validUntil": (START + 6 * STEP).isoformat(),
+        "forecast": {"version": f"c{n}", "sha256": str(n) * 64},
+        "mileage": {"version": "p0", "sha256": "a" * 64},
+    }
+
+
+def schedule(*items):
+    return json.dumps(
+        {
+            "format": "inference-v1",
+            "region": "seoul",
+            "tenantId": "001",
+            "releases": items,
+        }
+    ).encode()
+
+
+@pytest.fixture
+def loader(monkeypatch):
+    load = Mock(side_effect=lambda read, region, kind, ref: Component(ref, {}, {}))
+    monkeypatch.setattr(releases, "load_component", load)
+    return load
+
+
+def test_boundary_reuse_and_explicit_rollback(loader):
+    store = RegionalModels("001")
+    first, second = release(0), release(1)
+    assert store.refresh(lambda *_: schedule(first, second))
+    old = store.select(START)
+    new = store.select(START + STEP)
+    assert old.release.version == "v0" and new.release.version == "v1"
+    assert old.mileage is new.mileage
+    assert store.refresh(lambda *_: schedule(first, second))
+    assert loader.call_count == 3
+    assert not store.refresh(lambda *_: schedule({**second, "version": "renamed"}))
+    assert not store.refresh(
+        lambda *_: schedule({**second, "forecast": first["forecast"]})
+    )
+    assert store.select(START + STEP) is new
+    rollback = {**release(2), "forecast": first["forecast"]}
+    assert store.refresh(lambda *_: schedule(second, rollback))
+    assert store.select(START + 2 * STEP).forecast is old.forecast
+    assert store.select(START + STEP) is new
+    with pytest.raises(ServiceUnavailable):
+        store.select(START + 6 * STEP)
+    with pytest.raises(ServiceUnavailable):
+        store.select(START - STEP)
+
+
+def test_failure_recovery_and_retry_pin(loader, caplog):
+    store = RegionalModels("001")
+    assert store.refresh(lambda *_: schedule(release(0)))
+    old = store.select(START)
+    normal = loader.side_effect
+    loader.side_effect = OSError("private-detail")
+    assert not store.refresh(lambda *_: schedule(release(1)))
+    assert "private-detail" not in caplog.text
+    assert store.select(START + STEP) is old
+    loader.side_effect = normal
+    assert store.refresh(lambda *_: schedule(release(1)))
+    assert store.select(START + STEP) is old
+    assert store.select(START + 2 * STEP).release.version == "v1"
+    with pytest.raises(ServiceUnavailable):
+        store.select(START + 6 * STEP)
+
+
+def test_restart_with_damaged_previous_release(loader):
+    normal = loader.side_effect
+
+    def corrupted(read, region, kind, ref):
+        if ref.version == "c0":
+            raise ValueError("broken")
+        return normal(read, region, kind, ref)
+
+    loader.side_effect = corrupted
+    store = RegionalModels("001")
+    assert not store.refresh(lambda *_: schedule(release(0), release(1)))
+    with pytest.raises(ServiceUnavailable):
+        store.select(START)
+    assert store.select(START + STEP).release.version == "v1"
+    loader.side_effect = normal
+    assert store.refresh(lambda *_: schedule(release(0), release(1)))
+    assert store.select(START).release.version == "v0"
+
+
+def test_no_lock_held_during_download(loader):
+    store = RegionalModels("001")
+    assert store.refresh(lambda *_: schedule(release(0)))
+    entered, proceed = Event(), Event()
+    normal = loader.side_effect
+
+    def slow_load(*args):
+        entered.set()
+        assert proceed.wait(5)
+        return normal(*args)
+
+    loader.side_effect = slow_load
+    with ThreadPoolExecutor() as pool:
+        update = pool.submit(store.refresh, lambda *_: schedule(release(1)))
+        try:
+            assert entered.wait(5)
+            assert store.select(START).release.version == "v0"
+        finally:
+            proceed.set()
+        assert update.result()
+    assert store.select(START + STEP).release.version == "v1"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"approved": False},
+        {"approved": 1},
+        {"version": "../escape"},
+        {"validFrom": "2027-01-09T08:02:00+09:00"},
+        {"forecast": {"version": "c1", "sha256": "bad"}},
+        {"validUntil": START.isoformat()},
+    ],
+)
+def test_bad_schedule_never_loads(loader, change):
+    store = RegionalModels("001")
+    assert not store.refresh(lambda *_: schedule({**release(0), **change}))
+    assert not RegionalModels("002").refresh(lambda *_: schedule(release(0)))
+    loader.assert_not_called()
+    with pytest.raises(ServiceUnavailable):
+        store.select(START)
+
+
+@pytest.mark.parametrize("size", [0, 2, 4, 10])
+def test_s3_stream_closed_on_truncation_or_excess(size):
+    client = Mock()
+    body = io.BytesIO(b"abc")
+    client.get_object.return_value = {"ContentLength": size, "Body": body}
+    with pytest.raises(ValueError):
+        read_s3(client, "bucket", "key", 5)
+    assert body.closed
+    client.get_object.assert_called_once_with(Bucket="bucket", Key="key")

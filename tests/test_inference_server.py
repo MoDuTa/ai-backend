@@ -31,6 +31,7 @@ def headers(tenant="001"):
 
 @pytest.fixture(autouse=True)
 def configured(monkeypatch):
+    monkeypatch.delenv("MODUTA_MODEL_BUCKET", raising=False)
     for tenant, token in TOKENS.items():
         monkeypatch.setenv(
             f"MODUTA_AI_TOKEN_SHA256_{tenant}", sha256(token.encode()).hexdigest()
@@ -56,6 +57,80 @@ def test_unconfigured_server_never_reports_a_successful_prediction():
         assert result.status_code == 503
         assert result.json()["requestId"] == body["requestId"]
         assert result.json()["retryable"] is True
+
+
+def test_s3_lifespan_serves_healthy_region_only(monkeypatch):
+    import io
+    from threading import Event
+    from time import monotonic, sleep
+    from unittest.mock import Mock
+
+    from ai_backend.inference import releases
+    from ai_backend.inference.artifacts import Component
+
+    sample = SAMPLES["full"]
+    raw = json.dumps(
+        {
+            "format": "inference-v1",
+            "tenantId": "001",
+            "region": "seoul",
+            "releases": [
+                {
+                    "version": "v1",
+                    "approved": True,
+                    "validFrom": "2027-01-09T08:00:00+09:00",
+                    "validUntil": "2027-01-09T09:00:00+09:00",
+                    "forecast": {"version": "c1", "sha256": "a" * 64},
+                    "mileage": {"version": "p1", "sha256": "b" * 64},
+                }
+            ],
+        }
+    ).encode()
+    broken = Event()
+
+    def get(*, Bucket, Key):
+        assert Bucket == "test-bucket"
+        if Key == "models/daejeon/active.json":
+            broken.set()
+            raise OSError
+        assert Key == "models/seoul/active.json"
+        return {"Body": io.BytesIO(raw), "ContentLength": len(raw)}
+
+    client = Mock()
+    client.get_object.side_effect = get
+    monkeypatch.setenv("MODUTA_MODEL_BUCKET", "test-bucket")
+    monkeypatch.setattr(releases, "_client", lambda: client)
+    monkeypatch.setattr(
+        releases,
+        "load_component",
+        lambda read, region, kind, ref: Component(ref, {}, {}),
+    )
+
+    def infer(request, bundle):
+        assert request.tenant_id == "001" and bundle.region == "seoul"
+        return {**sample["response"], "forecastVersion": bundle.forecast.ref.version}
+
+    with TestClient(create_server(infer=infer)) as server:
+        assert broken.wait(5)
+        deadline = monotonic() + 5
+        while True:
+            result = server.post(
+                URL.format("001"), json=sample["request"], headers=headers()
+            )
+            if result.status_code != 503 or monotonic() > deadline:
+                break
+            sleep(0.01)
+        assert result.status_code == 200
+        assert result.json()["forecastVersion"] == "c1"
+        assert (
+            server.post(
+                URL.format("002"),
+                json={**sample["request"], "tenantId": "002"},
+                headers=headers("002"),
+            ).status_code
+            == 503
+        )
+    assert client.get_object.call_count == client.close.call_count == 2
 
 
 def test_one_lifespan_routes_both_plan_types_by_tenant():
