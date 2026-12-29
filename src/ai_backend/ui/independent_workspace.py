@@ -79,6 +79,12 @@ def _report(batch, open_saved):
         f"{batch['model_id']} · {batch['model_steps']:,}단계 · 시드 {batch['seed']} · {len(batch['rows'])} 정책·일"
     ).classes("font-semibold")
     ui.label(f"규칙 C 대비 E0-A   {decision['verdict']} · {decision['reason']}")
+    if "candidate_service" in decision and decision["verdict"] == "보류":
+        service = "충족" if decision["candidate_service"] else "미달"
+        efficiency = "충족" if decision["candidate_efficiency"] else "미달"
+        ui.label(
+            f"수치 기준만 비교 · 서비스 개선 {service} · 운영 효율 {efficiency} · 안전 조건 별도 확인"
+        )
     ui.label(
         "공통 요청 기준입니다. 각 주의 첫날 원장을 초기화하고 이후에는 정책별 승인액과 미결 운행을 이어갑니다."
     ).classes("subtle")

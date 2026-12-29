@@ -271,3 +271,76 @@ def test_mixed_hash_or_condition_denied_and_weekly_settlement_required():
     del rows[-1]["condition"]
     rows[-1]["terminal"] = False
     assert _judge(rows, expected)["verdict"] == "보류"
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_review_bound_to_analysis_and_registered_thresholds(
+    region, monkeypatch, tmp_path, capsys
+):
+    import json
+    from dataclasses import asdict
+
+    from ai_backend.rebalancing.evaluation import independent_review as review
+    from ai_backend.rebalancing.evaluation.independent_overlap import (
+        _CASES,
+        compare_sensitivity,
+    )
+
+    base, _ = _period(region)
+    rows = []
+    for case, (supply, delay, stock) in _CASES[region].items():
+        for row in base:
+            if case != "baseline" and row["policy"] == "B":
+                continue
+            rows.append(
+                dict(
+                    row,
+                    condition=case,
+                    supply_percent=supply,
+                    delay_percent=delay,
+                    stock=stock,
+                )
+            )
+    info = {
+        "region": region,
+        "purpose": "main",
+        "criteria": asdict(CRITERIA),
+        "seed": 1,
+        "split": {},
+    }
+    reg = {**info, "sha256": "a" * 64}
+    batch = {
+        **info,
+        "batch_id": "c" * 32,
+        "phase": "validation",
+        "preflight_sha256": reg["sha256"],
+        "model_id": "test",
+        "rows": rows,
+        "sensitivity": compare_sensitivity(region, rows),
+    }
+    evidence = review.review_template(batch)
+    with pytest.raises(ValueError, match="검토자"):
+        review._review(batch, evidence, reg)
+    evidence["reviewer"] = "synthetic"
+    for entry in evidence["checks"].values():
+        entry.update(passed=True, evidence="fixture")
+    assert review._review(batch, evidence, reg)["judgment"]["verdict"] == "미통과"
+    with pytest.raises(ValueError, match="체크섬"):
+        review._review(dict(batch, model_id="other"), evidence, reg)
+    with pytest.raises(ValueError, match="사전 등록"):
+        review._review(batch, evidence, dict(reg, seed=2))
+    evidence["checks"]["direction"]["passed"] = False
+    assert review._review(batch, evidence, reg)["judgment"]["verdict"] == "보류"
+    monkeypatch.setattr(review, "read_batch", lambda *_: batch)
+    monkeypatch.setattr(review, "preregistration", lambda *_: tmp_path)
+    monkeypatch.setattr(review, "load_independent_preflight", lambda *a, **kw: reg)
+    args = [region, batch["batch_id"]]
+    review.main(args)
+    assert json.loads(capsys.readouterr().out) == review.review_template(batch)
+    path = tmp_path / "review.json"
+    path.write_text(json.dumps(evidence), encoding="utf8")
+    review.main(args + ["--review", str(path)])
+    assert json.loads(capsys.readouterr().out)["judgment"]["verdict"] == "보류"
+    batch["purpose"] = "development"
+    with pytest.raises(SystemExit):
+        review.main(args)
