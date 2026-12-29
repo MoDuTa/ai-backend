@@ -354,3 +354,60 @@ def test_sqlite_reopen_and_prune_only_at_second_step(tmp_path):
     )
     assert complete.user_attrs["pruning_steps"][1]["reference_count"] == 3
     assert [r["trial"] for r in study_summary(persisted)["ranking"]] == [0, 1, 2, 4]
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -1])
+def test_pruner_rejects_invalid_report_even_without_references(value):
+    trial = new_study().ask()
+    TrialPruning(trial, FixedMonitor())
+    trial.report(value, step=1)
+    with pytest.raises(ValueError, match="중간 점수"):
+        trial.should_prune()
+
+
+def test_incomplete_metadata_cannot_open_comparison():
+    study = new_study()
+    trial = study.ask()
+    monitor = FixedMonitor()
+    del monitor.info["targets"][HORIZON.targets[-1]]["digest"]
+    with pytest.raises(ValueError, match="표본"):
+        TrialPruning(trial, monitor)
+    study.set_user_attr("target_boundaries", [])
+    with pytest.raises(ValueError, match="경계"):
+        TrialPruning(trial, FixedMonitor())
+    assert not trial.user_attrs
+
+
+def test_policy_changes_and_budget_changes_have_different_effects():
+    study = new_study(region="daejeon", metric="mse")
+    monitor = FixedMonitor(metric="mse")
+    study.set_user_attr("target_policy_version", "v1")
+    for policy, weight in [("B", 1), ("C", 0.5), ("C", 1), ("C", 1)]:
+        study.set_user_attr("target_policy", policy)
+        study.set_user_attr("estimated_weight", weight)
+        reference(study, [1], monitor=monitor)
+    study.set_user_attr("n_trials", 30)
+    study.set_user_attr("timeout_seconds", 60)
+    study.optimize(lambda t: run_models(t, [2] * 6, monitor=monitor), n_trials=1)
+    current = study.trials[-1]
+    assert current.state == TrialState.COMPLETE
+    assert current.user_attrs["pruning_steps"][0]["reference_count"] == 2
+
+
+def test_pruned_callback_rejects_further_models():
+    study = new_study()
+    for _ in range(3):
+        reference(study, [1])
+    trial = study.ask()
+    monitor = FixedMonitor()
+    callback = TrialPruning(trial, monitor)
+    first, second, third = HORIZON.targets[:3]
+    model = FixedModel(2)
+    callback.on_model(first, model)
+    with pytest.raises(optuna.TrialPruned):
+        callback.on_model(second, model)
+    with pytest.raises(ValueError, match="종료"):
+        callback.on_model(third, model)
+    result = study.tell(trial, state=TrialState.PRUNED)
+    assert len(result.user_attrs["pruning_steps"]) == 1
+    assert monitor.scores == [first, second]
