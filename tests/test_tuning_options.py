@@ -227,11 +227,13 @@ def test_legacy_compatibility_and_no_evidence_backfill(revision):
 
 @pytest.mark.parametrize(
     "version",
-    [{}, {"commit": None, "dirty": None}, {"commit": "1" * 40, "dirty": True}],
+    [None, {}, {"commit": None, "dirty": None}, {"commit": "1" * 40, "dirty": True}],
 )
 def test_legacy_unverifiable_revision_cannot_mix_trials(version):
     study = optuna.create_study()
-    attrs = {"n_trials": 1, "code_version": version}
+    attrs = {"n_trials": 1}
+    if version is not None:
+        attrs["code_version"] = version
     _configure(study, attrs, resume=False)
     study.tell(study.ask(), 1.0)
     before = study.user_attrs
