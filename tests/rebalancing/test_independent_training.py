@@ -210,8 +210,6 @@ def test_independent_comparison_and_replay(tmp_path, monkeypatch, region):
     assert len(set(days)) == 14
     extended = os.environ.get("MODUTA_EXTENDED_RL_TEST") == "1"
     if not extended:
-        if region == "seoul":
-            return
         monkeypatch.setattr(compare, "validation_days", lambda area: days[:2])
     key = compare.compare_independent(
         tmp_path,
@@ -230,6 +228,7 @@ def test_independent_comparison_and_replay(tmp_path, monkeypatch, region):
     assert batch["sensitivity"]["complete"] == extended
     assert batch["reports"]["baseline"]["judgment"]["verdict"] == "보류"
     assert batch["costs"]
+    check_table(batch, region)
     from ai_backend.rebalancing.evaluation.replay_comparison import compare_replays
 
     pairs = {
@@ -246,3 +245,42 @@ def test_independent_comparison_and_replay(tmp_path, monkeypatch, region):
     (root(region) / replay / "report.json").write_text("{}", encoding="utf8")
     with pytest.raises(ValueError, match="지도 기록"):
         compare.read_batch(region, key)
+
+
+def check_table(batch, region):
+    import asyncio
+    import csv
+    from io import StringIO
+    from threading import Lock
+
+    from nicegui import ui
+    from nicegui.testing import user_simulation
+
+    from ai_backend.ui.independent_workspace import daily_csv, independent_workspace
+
+    replay_ids = []
+
+    async def open_saved(key):
+        replay_ids.append(key)
+
+    def page():
+        independent_workspace(region, lambda: None, open_saved, Lock(), lambda: None)
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            user.find(kind=ui.button, content="독립 정책·결과 불러오기").click()
+            await user.should_see("비교 1건", retries=50)
+            user.find(kind=ui.button, content="비교표 열기").click()
+            await user.should_see("선택한 하루 지도 재생", retries=60)
+            user.find(kind=ui.button, content="선택한 하루 지도 재생").click()
+            await asyncio.sleep(0.05)
+            assert replay_ids == [batch["rows"][0]["replay_id"]]
+
+    asyncio.run(check())
+    csv_rows = list(csv.DictReader(StringIO(daily_csv(batch))))
+    assert len(csv_rows) == len(batch["rows"])
+    for csv_row, r in zip(csv_rows, batch["rows"], strict=True):
+        assert csv_row["재생 ID"] == r["replay_id"]
+        assert int(csv_row["승인(P)"]) == r["approved_points"]
+        assert int(csv_row["실주행(m)"]) == r["distance_m"]
