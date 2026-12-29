@@ -122,10 +122,18 @@ def test_e0a_training_from_calendar(tmp_path, monkeypatch, region):
     assert "월 예산표" in saved.budget_label
     assert saved.spec["independent"]["simulated_fleet"]
     model, manifest = load_recorded_policy(req.run_id, region=region)
-    assert model.width == 26
+    assert model.width == model.encoder[0].in_features == 24
+    assert model.critic[0].in_features == 25
+    assert model.actor[-1].out_features == 5
+    policy = manifest["spec"]["policy"]
+    policy["columns"].reverse()
+    with pytest.raises(ValueError, match="판본"):
+        check_checkpoint(manifest, region)
+    policy["columns"].reverse()
     with pytest.raises(ValueError, match="지역"):
         check_checkpoint(manifest, "daejeon" if region == "seoul" else "seoul")
-    manifest["spec"]["policy"]["version"] = 3
+    policy["version"] = 5
+    policy["columns"].extend(["monthly_budget_ratio", "remaining_month_ratio"])
     with pytest.raises(ValueError, match="판본"):
         check_checkpoint(manifest, region)
     train_region(tmp_path, saved.request(12, device="cpu"), lambda **row: None, Event())

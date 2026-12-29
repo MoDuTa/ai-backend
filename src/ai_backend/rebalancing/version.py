@@ -120,10 +120,12 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
     if kind not in ("E", "F", "E0-A"):
         raise ValueError("지원하지 않는 정책입니다.")
     if kind == "E0-A":
+        from .observations import E0A_COLUMNS
+
         evidence = spec.get("independent", {})
         if (
             spec["policy"].get("version") != 7
-            or len(spec["policy"].get("columns", [])) != 24
+            or spec["policy"].get("columns") != list(E0A_COLUMNS)
             or spec["policy"].get("actions_per_station") != 5
             or any(
                 not re.fullmatch("[0-9a-f]{64}", evidence.get(key, ""))

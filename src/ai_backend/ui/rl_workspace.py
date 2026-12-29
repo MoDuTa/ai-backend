@@ -85,7 +85,7 @@ def _details(saved: SavedRun):
     if saved.policy == "E0-A":
         info = spec["independent"]
         ui.label(
-            "2분 전 마감 · R2 · 규칙 배차 · "
+            "24열 · 예산 입력 없음 · 2분 전 마감 · R2 · 규칙 배차 · "
             + ("모의 권역" if info["simulated_fleet"] else "서울 권역표")
             + " · 기준선 "
             + info["preflight_sha256"][:12]
@@ -590,7 +590,7 @@ def rl_workspace(
                 with ui.column().classes("w-full") as panel_box:
                     panel = ExperimentPanel()
                 independent_hint = ui.label(
-                    "E0-A · 26열 · 마일리지 5종 · 적용 2분 전 마감 · R2 · 공휴일 반영 · 규칙 배차와 기준선에만 과거 평균 사용. config/rebalancing/budgets의 월 예산표가 필요합니다. 서울 개발은 권역표가 없으면 11개 모의 센터를 사용합니다. 본 실험은 지역별 criteria.json과 서울 fleet.json이 필요합니다."
+                    "E0-A · 예산 입력 없는 24열 · 마일리지 5종 · 적용 2분 전 마감 · R2 · 공휴일 반영 · 규칙 배차와 기준선에만 과거 평균 사용. config/rebalancing/budgets의 월 예산표가 필요합니다. 서울 개발은 권역표가 없으면 11개 모의 센터를 사용합니다. 본 실험은 지역별 criteria.json과 서울 fleet.json이 필요합니다."
                 ).classes("subtle")
                 independent_hint.set_visibility(False)
                 fields = (

@@ -193,7 +193,7 @@ class CheckpointRun:
         kind = env.policy_spec()["policy"]
         if env.state_width != state_width_for(self.purpose, kind):
             raise ValueError(
-                "체크포인트 용도와 관측 열이 다릅니다. E0-A는 26열, E/F 개발은 56열, 본 학습은 77열입니다."
+                "체크포인트 용도와 관측 열이 다릅니다. E0-A는 24열, E/F 개발은 56열, 본 학습은 77열입니다."
             )
         assumptions = get_region(self.region).assumptions
         # 화면에서 고른 날짜표도 학습 준비 중에 공유본이 바뀔 수 있다.
