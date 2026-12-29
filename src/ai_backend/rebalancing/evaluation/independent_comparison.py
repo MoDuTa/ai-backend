@@ -108,9 +108,13 @@ def _costs(rows, expected, region, condition, verdict):
 
 
 def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
-    engine, fleet, data = prepared.build(day, seed, name, model=model, carry=carry)
+    engine, fleet, data = prepared.build(
+        day, seed, name, model=model, carry=carry[:3] if carry else None
+    )
     signature = engine.input_signature()
-    collector = SampleCollector(engine, signature=signature)
+    collector = SampleCollector(
+        engine, signature=signature, originals=carry[3] if carry else None
+    )
     overlap = OverlapDiagnostic(engine)
     key = uuid4().hex
     kind = {"B": "none", "C": "rule", "E0-A": "E0-A"}[name]
@@ -187,11 +191,10 @@ def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
             raise ValueError("전날 마감 잔액과 오늘 시작 잔액이 다릅니다.")
         sample = collector.finish(report, day=day.isoformat(), seed=seed, policy=name)
         publish(stage, meta, report)
-    next_carry = (
-        None
-        if terminal
-        else (state, engine.walk_opening, tuple(engine.in_transit.values()))
-    )
+    next_carry = None
+    if not terminal:
+        walks, rides = engine.walk_opening, tuple(engine.in_transit.values())
+        next_carry = (state, walks, rides, collector.next_originals(rides, walks))
     return (
         sample,
         next_carry,

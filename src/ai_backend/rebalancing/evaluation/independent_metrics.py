@@ -68,13 +68,20 @@ def _whole(value: float) -> int:
 class SampleCollector:
     """run_day 직전에 생성해 on_step을 연결한다. 수집 중 정책이나 원장을 변경하지 않는다."""
 
-    def __init__(self, engine: SimulationEngine, *, signature: dict | None = None):
+    def __init__(
+        self,
+        engine: SimulationEngine,
+        *,
+        signature: dict | None = None,
+        originals: Mapping[str, Trip] | None = None,
+    ):
         self.engine = engine
         initial = engine.snapshot
         if initial.at.time() != time():
             raise ValueError("자정 초기 상태에서 수집을 시작하세요.")
         self.start = initial.at
         self.inputs = engine.input_signature() if signature is None else signature
+        self.originals = originals or {}
         # 전날 걸어오던 대여자는 아직 운행 중이 아니다. 실제 도착일에 결과를
         # 대조하되 어제 실패한 뒤의 재시도까지 오늘의 첫 시도로 세지 않는다.
         opening = engine.walk_opening
@@ -117,12 +124,24 @@ class SampleCollector:
         # 유도 목적지와 도착 시각이 달라져도 원 요청의 권역·출퇴근 구간으로 대조한다.
         for trips in (data.trips, data.carry_in):
             for trip in trips:
-                for kind, at in ((RENT, trip.start), (RETURN, trip.end)):
+                original = self.originals.get(trip.trip_id, trip)
+                for kind, at in ((RENT, original.start), (RETURN, original.end)):
                     self.peaks[kind][source.index[trip.trip_id]] = (
                         7 <= at.hour < 9 or 17 <= at.hour < 19
                     )
         self.steps = 0
         self.approved = 0
+
+    def next_originals(self, rides, walks):
+        """주간 경계 안에서만 이월 ID의 원 시각을 유지한다. 평가 파일에는 저장하지 않는다."""
+        remaining = {r.trip_id for r in rides} | {w.trip.trip_id for w in walks.rentals}
+        result = {
+            key: self.originals[key] for key in remaining if key in self.originals
+        }
+        result.update(
+            (r.trip_id, r) for r in self.engine.input_trips if r.trip_id in remaining
+        )
+        return result
 
     def on_step(self, result):
         if result.snapshot.at != self.start + timedelta(minutes=10 * (self.steps + 1)):
@@ -202,7 +221,7 @@ def _policies(policies):
 
 
 def _common(samples, policies):
-    """당일 원 운행 ID 순서를 맞춘다. 전날 이월 건은 모두에 있는 반납만 비교한다."""
+    """원 운행 ID를 맞추고, 당일에 모든 정책이 공유하는 방향만 권역·피크를 대조한다."""
     days = list(samples)
     by_name = {s.meta["policy"]: s for s in days}
     if len(days) != len(policies) or set(by_name) != set(policies):
@@ -230,22 +249,34 @@ def _common(samples, policies):
         np.fromiter((index[k] for k in ids), dtype=np.intp) for index in indexes
     ]
     source = days[0].sample.source
-    for day, pos in zip(days[1:], positions[1:], strict=True):
-        other = day.sample.source
-        if source.centers != other.centers or any(
-            not np.array_equal(source.group[k][positions[0]], other.group[k][pos])
-            or not np.array_equal(days[0].peaks[k][positions[0]], day.peaks[k][pos])
-            for k in DIRECTIONS.values()
+    if any(day.sample.source.centers != source.centers for day in days[1:]):
+        raise ValueError("원 대여·반납 권역 목록이 다릅니다.")
+    bands = {}
+    for kind in DIRECTIONS.values():
+        # 한 정책에서만 대여 보행이 자정을 넘으면 다른 정책의 대여는 전날(-1)이다.
+        # 해당 대여만 제외하고 공통 반납은 살린다. 실제 권역 차이는 계속 거부한다.
+        groups = np.stack(
+            [
+                d.sample.source.group[kind][p]
+                for d, p in zip(days, positions, strict=True)
+            ]
+        )
+        eligible = (groups >= 0).all(axis=0)
+        peaks = np.stack(
+            [d.peaks[kind][p] for d, p in zip(days, positions, strict=True)]
+        )
+        if np.any((groups != groups[0]) & eligible) or np.any(
+            (peaks != peaks[0]) & eligible
         ):
             raise ValueError("원 대여·반납 권역 또는 피크 구간이 다릅니다.")
-    return days, positions
+        bands[kind] = np.where(eligible, groups[0], -1)
+    return days, positions, bands
 
 
 def common_day(samples: Iterable[DaySample], *, policies=POLICIES) -> list[dict]:
     """세 정책이 모두 관찰한 첫 시도만 비교한다. 정산 시간은 서비스 분모를 늘리지 않는다."""
-    days, positions = _common(samples, _policies(policies))
+    days, positions, bands = _common(samples, _policies(policies))
     source, first = days[0].sample.source, positions[0]
-    bands = {k: v[first] for k, v in source.group.items()}
     common = {}
     failures = {}
     for name, kind in DIRECTIONS.items():

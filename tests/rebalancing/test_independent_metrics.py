@@ -2,6 +2,7 @@
 
 import json
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
@@ -201,6 +202,52 @@ def test_midnight_return_keeps_original_center_and_only_remaining_travel(retry):
     else:
         assert full["extra_seconds"] == 64
         assert full["extra_meters"] == pytest.approx(64 / 0.75)
+
+
+@pytest.mark.parametrize("walker", ["B", "E0-A"])
+def test_cross_midnight_walk_keeps_common_return_and_original_peak(walker):
+    minute = timedelta(minutes=1)
+    initial = NetworkSnapshot(
+        AT - timedelta(days=1),
+        tuple(StationState(k, k, 5, 1, True) for k in "abc"),
+        tuple(CenterState(k) for k in "abc"),
+    )
+    config = {
+        "response": CitizenResponse(intercept=100, awareness=1, seed=1),
+        "return_options": {"a": [ReturnOption.from_meters("c", 100)]},
+    }
+    samples = []
+    for policy in POLICIES:
+        trip = Trip("ride", AT - minute, AT + timedelta(hours=6, minutes=59), "a", "b")
+        before = SimulationEngine(initial, [trip], **config)
+        previous = SampleCollector(before)
+        for _ in range(143):
+            before.step({})
+        before.step(
+            {"c": StationAction(Mileage.RENTAL_100)} if policy == walker else {}
+        )
+        rides, walks = tuple(before.in_transit.values()), before.walk_opening
+        engine = SimulationEngine(
+            replace(initial, at=AT),
+            [],
+            carry_in=rides,
+            walk_opening=walks,
+            mileage_opening=before.mileage_state,
+            **config,
+        )
+        collector = SampleCollector(
+            engine, originals=previous.next_originals(rides, walks)
+        )
+        report = run_day(engine, mock=False, on_step=collector.on_step, terminal=False)
+        samples.append(collector.finish(report, day=DAY, seed=1, policy=policy))
+    for row in common_day(samples):
+        assert row["rental_attempts"] == row["requests"] == 0
+        assert row["return_attempts"] == row["by_center"]["b"]["return_attempts"] == 1
+        assert row["peak"]["return_attempts"] == 0
+        assert row["excluded_requests"] == int(row["policy"] == walker)
+    samples[-1].sample.source.group[EventKind.RETURN][0] = 0
+    with pytest.raises(ValueError, match="권역"):
+        common_day(samples)
 
 
 def test_sensitivity_pair_and_unfinalized_ledger():
