@@ -1,5 +1,6 @@
 """Read persistent local Study progress from the dashboard's background I/O worker."""
 
+import sqlite3
 from pathlib import Path
 from stat import S_ISREG
 from threading import Lock
@@ -10,6 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from ai_backend.features.regions import SEOUL, regional_output
 from ai_backend.training.tune_model_c import study_summary
+from ai_backend.training.tuning_progress import TuningRuntime
 from ai_backend.training.tuning_storage import load_local_study, local_study_database
 
 
@@ -19,8 +21,19 @@ def list_local_studies(storage_dir: Path, *, region: str = SEOUL) -> list[str]:
     try:
         for folder in regional_output(storage_dir, region).iterdir():
             try:
-                stat = local_study_database(storage_dir, folder.name, region=region).stat()
-            except (FileNotFoundError, NotADirectoryError, PermissionError, ValueError):
+                stat = local_study_database(
+                    storage_dir, folder.name, region=region
+                ).stat()
+            except FileNotFoundError:
+                # A newly preparing Study has no published Optuna DB yet.
+                try:
+                    runtime = TuningRuntime(storage_dir, folder.name, region=region)
+                    if runtime.active():
+                        items.append((runtime.path.stat().st_mtime_ns, folder.name))
+                except (OSError, ValueError, sqlite3.Error):
+                    pass
+                continue
+            except (NotADirectoryError, PermissionError, ValueError):
                 continue
             if S_ISREG(stat.st_mode):
                 items.append((stat.st_mtime_ns, folder.name))
@@ -42,6 +55,26 @@ class StudyReader:
         self._study: Study | None = None
         self._identity: tuple[int, int] | None = None
         self._lock = Lock()
+        self.runtime = TuningRuntime(storage_dir, study_name, region=region)
+        self.event = None
+        self.timings = {}
+
+    def read_progress(self, study_uuid=None):
+        """Keep local observability out of the portable report and its digest."""
+        try:
+            event = self.runtime.read()
+            if (
+                event
+                and study_uuid
+                and event.study_uuid != study_uuid
+                and (event.study_uuid is not None or event.status != "RUNNING")
+            ):
+                event = None
+            self.event = event
+            self.timings = self.runtime.timings(study_uuid) if study_uuid else {}
+        except (sqlite3.Error, ValueError, TypeError, KeyError, OSError):
+            self.event = None
+            self.timings = {}
 
     def read(self) -> dict | None:
         """Return the usual study_summary, or None until its database is published."""
@@ -50,6 +83,7 @@ class StudyReader:
                 stat = self.database.stat()
             except FileNotFoundError:
                 self._study = None
+                self.read_progress()
                 return None
             except OSError as exc:
                 raise ValueError(
@@ -74,6 +108,15 @@ class StudyReader:
                     report = study_summary(self._study)
                 # The initialized DB is visible before its first execution status is written.
                 report.setdefault("status", "PREPARING")
+                self.read_progress(report.get("study_uuid"))
+                if (
+                    self.event
+                    and self.event.stage in {"done", "error"}
+                    and report["status"] in {"PREPARING", "RUNNING"}
+                ):
+                    # A terminal checkpoint can land after the first Optuna read.
+                    report = study_summary(self._study)
+                    report.setdefault("status", "PREPARING")
                 return report
             except (
                 OSError,

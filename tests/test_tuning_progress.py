@@ -106,3 +106,279 @@ def test_progress_during_atomic_study_initialization(tmp_path, monkeypatch):
         runtime.active().study_uuid
         == tuning_storage.load_local_study(tmp_path, "demo").user_attrs["study_uuid"]
     )
+
+
+def test_exclusive_timings_and_throttled_ticks(monkeypatch):
+    from ai_backend.training.train_model_c import Progress
+    from ai_backend.training.training_telemetry import TrainingTelemetry
+    from ai_backend.training.tuning_observer import TuningObserver
+
+    monkeypatch.setattr(TrainingTelemetry, "_watch", lambda _: None)
+    runtime = TuningRuntime(None, "demo", region="seoul")
+    emitted, stored = [], []
+    save = runtime.save
+
+    def capture(event, **kwargs):
+        stored.append(event)
+        return save(event, **kwargs)
+
+    monkeypatch.setattr(runtime, "save", capture)
+    now = 0
+    observer = TuningObserver(
+        runtime,
+        Execution("seoul", "demo"),
+        2,
+        ("rental_0_30",),
+        (1, 1000),
+        emitted.append,
+        clock=lambda: now,
+    )
+    with observer.observe():
+        now = 2
+        observer.ready(
+            "uuid", {"trial_counts": {}, "remaining_trials": 2, "trials": []}
+        )
+        observer.begin(4)
+        observer.candidate(1000)
+        observer.stage("matrix", "rental_0_30")
+        now = 5
+        observer.stage("fit", "rental_0_30")
+        for i in range(1, 1001):
+            now = 5 + i / 100
+            observer.iteration(Progress("fit", "", iteration=i))
+        assert [e.iteration for e in emitted if e.iteration] == list(
+            range(100, 1001, 100)
+        )
+        assert [e.iteration for e in stored if e.iteration] == [500, 1000]
+        assert stored[-1].trial_number == 4 and stored[-1].ordinal == 1
+        observer.stage("monitor", "rental_0_30")
+        now += 2
+        observer.stage("fit", "rental_0_30")
+        now += 1
+        observer.stage("validate")
+        observer.validation("2024-02")
+        assert runtime.read().validation_month == "2024-02"
+        now += 4
+        observer.stage("record")
+        now += 1
+        observer.recorded()
+        with observer.tracking():
+            now += 3
+        observer.confirmed(
+            {"trial_counts": {"COMPLETE": 1}, "remaining_trials": 1}, "COMPLETE"
+        )
+        observer.status = "PARTIAL"
+    assert stored[-1].stage == "done" and runtime.active() is None
+    assert observer.seconds == {
+        "prepare": 2,
+        "matrix": 3,
+        "fit": 11,
+        "monitor": 2,
+        "validate": 4,
+        "record": 1,
+        "mlflow": 3,
+    }
+    assert sum(observer.seconds.values()) == stored[-1].elapsed_s
+    assert runtime.timings("uuid")["trials"][4]["targets"]["rental_0_30"]["fit"] == 11
+
+
+def test_eta_uses_remaining_targets_and_unseen_bounds():
+    from ai_backend.training.tuning_observer import estimate_seconds
+    from ai_backend.ui.tuning_results import progress_text
+
+    history = [
+        {
+            "seconds": {"validate": 5, "record": 1},
+            "rounds": 10,
+            "targets": {"a": {"matrix": 3, "fit": 10}, "b": {"matrix": 4, "fit": 20}},
+        }
+    ] * 3
+    event = replace(
+        snapshot(Execution("seoul", "demo")),
+        stage="fit",
+        target="b",
+        target_index=2,
+        model_count=2,
+        processed=3,
+        remaining=2,
+        ordinal=4,
+        iteration=8,
+        max_iterations=10,
+    )
+
+    def estimate(rows):
+        return estimate_seconds(event, rows, ("a", "b"), (10, 100))
+
+    assert estimate(history[:2]) == (None, None)
+    assert "산정 중" in progress_text(event)
+    low, high = estimate(history)
+    # Current B has 2 iterations and validation/record left. One unselected candidate.
+    assert (low, high) == (10 + 7 + 30 + 6, 10 + 7 + 300 + 6)
+    assert "00:00:53 ~ 00:05:23" in progress_text(
+        replace(event, eta_low_s=low, eta_high_s=high)
+    )
+
+
+def test_live_slot_is_independent_and_discards_late_callbacks():
+    from ai_backend.ui.training_job import Progress, TrainingJob, TrainingStatus
+
+    job = TrainingJob()
+    job._status = TrainingStatus(
+        "manual", Progress("data", "입력", 0, 0.0, 60), "data", False
+    )
+    original = job.status
+    policy = job.policy
+    first = job.tuning_sink()
+    event = snapshot(Execution("seoul", "demo"))
+    first(event)
+    first(replace(event, attempt=2))
+    first(replace(event, seq=100))
+    assert job.tuning.attempt == 2
+    next_sink = job.tuning_sink()
+    resumed = snapshot(Execution("seoul", "demo"))
+    next_sink(resumed)
+    first(replace(event, attempt=3))
+    assert job.tuning == resumed
+    assert job.status is original and job.policy is policy
+
+
+def test_reopen_progress_before_ready_and_during_fit(tmp_path):
+    from ai_backend.ui.tuning_results import progress_text
+    from ai_backend.ui.tuning_studies import StudyReader, list_local_studies
+
+    runtime = TuningRuntime(tmp_path, "demo", region="seoul")
+    key = Execution("seoul", "demo")
+    runtime.register(key)
+    runtime.save(snapshot(key))
+    assert list_local_studies(tmp_path) == ["demo"]
+    reader = StudyReader(tmp_path, "demo")
+    assert reader.read() is None and reader.event.stage == "prepare"
+    metadata = {
+        "sampler": "random",
+        "seed": 11,
+        "n_trials": 5,
+        "selection_metric": "mae",
+    }
+    with tuning_storage.open_tuning_study(tmp_path, "demo", False, metadata) as study:
+        key = runtime.ready(key, study.user_attrs["study_uuid"])
+        event = replace(
+            snapshot(key, 2),
+            stage="fit",
+            target="rental_0_30",
+            target_index=1,
+            trial_number=0,
+            ordinal=1,
+            iteration=7,
+            max_iterations=20,
+        )
+        runtime.save(event)
+        reopened = StudyReader(tmp_path, "demo")
+        report = reopened.read()
+        assert reopened.event == event
+        assert "반복 7/20" in progress_text(reopened.event)
+        assert "execution_id" not in report
+        runtime.finish(key)
+
+
+def test_observation_preserves_fixed_candidate_predictions_and_score(
+    tmp_path, monkeypatch
+):
+    import lightgbm
+    import numpy as np
+    from test_model_c_training import make_training_fixture
+
+    from ai_backend.features.dataset_catalog import output_profiles
+    from ai_backend.training.model_c_preparation import prepare_model_c_data
+    from ai_backend.training.train_model_c import Selection, fit_model_c, score_model_c
+    from ai_backend.training.tune_model_c import tune_model_c
+    from ai_backend.training.tuning_space import build_tuning_space
+
+    inputs, _ = make_training_fixture(tmp_path)
+    selection = Selection("features-base", ("2024-01",), "2024-02", "2024-02")
+    space = build_tuning_space(
+        "lightgbm",
+        objectives=["regression"],
+        ranges={},
+        fixed_settings={"rounds": 5, "num_threads": 1},
+    )
+    predictions = []
+    predict = lightgbm.Booster.predict
+
+    def capture(*args, **kwargs):
+        values = predict(*args, **kwargs)
+        predictions.append(values.copy())
+        return values
+
+    monkeypatch.setattr(lightgbm.Booster, "predict", capture)
+    events = []
+    study = tune_model_c(
+        inputs, selection, space, n_trials=1, on_progress=events.append
+    )
+    assert events[0].study_uuid is None and events[-1].succeeded == 1
+    assert [e.target_index for e in events if e.stage == "matrix"] == [1, 2, 3, 4]
+    assert any(e.validation_month == "2024-02" for e in events)
+    assert events[-1].status == "COMPLETE"
+    assert {e.target_index for e in events if e.iteration == e.max_iterations == 5} == {
+        1,
+        2,
+        3,
+        4,
+    }
+    observed = predictions.copy()
+    predictions.clear()
+    with prepare_model_c_data(
+        inputs,
+        selection.profile,
+        output_profiles(inputs)[selection.profile],
+        selection.training,
+        ("2024-02",),
+        threads=1,
+    ) as data:
+        models = fit_model_c(
+            data,
+            settings=study.best_trial.user_attrs["training_settings"],
+            report=lambda _: None,
+        )
+        expected = score_model_c(data, models, threads=1, include_inventory=False)
+    assert expected["selection_score"] == study.best_value
+    assert observed
+    for left, right in zip(observed, predictions, strict=True):
+        np.testing.assert_array_equal(left, right)
+
+
+def test_30_minute_eta_restored_from_complete_trials(tmp_path):
+    from datetime import datetime
+
+    from test_prediction_horizons import EXPECTED, make_month
+
+    from ai_backend.training.train_model_c import Selection
+    from ai_backend.training.tune_model_c import tune_model_c
+    from ai_backend.training.tuning_space import build_tuning_space
+
+    inputs = tmp_path / "sets"
+    for day in (datetime(2024, 1, 31, 21), datetime(2024, 2, 29, 21)):
+        make_month(inputs, day, EXPECTED)
+    selection = Selection("features-base", ("2024-01",), "2024-02", "2024-02", 30)
+    space = build_tuning_space(
+        "lightgbm",
+        objectives=["regression"],
+        ranges={"rounds": [2, 5]},
+        fixed_settings={"num_threads": 1},
+    )
+    events = []
+    options = {
+        "study_name": "short",
+        "storage_dir": tmp_path / "optuna",
+        "on_progress": events.append,
+    }
+    tune_model_c(inputs, selection, space, n_trials=3, **options)
+    assert all(e.eta_low_s is None for e in events if e.succeeded < 3)
+    first = events[-1]
+    events.clear()
+    tune_model_c(inputs, selection, space, n_trials=5, resume=True, **options)
+    fit = next(e for e in events if e.stage == "fit")
+    assert fit.model_count == 2 and fit.ordinal == 4 and fit.trial_number == 3
+    assert fit.study_uuid == first.study_uuid and fit.execution_id != first.execution_id
+    assert fit.eta_high_s > fit.eta_low_s > 0
+    assert events[-1].counts == {"COMPLETE": 5}
+    assert events[-1].remaining == 0 and events[-1].status == "COMPLETE"

@@ -12,6 +12,7 @@ from nicegui import background_tasks, run
 
 from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.training.train_model_c import Progress
+from ai_backend.training.tuning_progress import TuningProgress
 from ai_backend.ui.rl_training import PolicyJob
 
 logger = logging.getLogger(__name__)
@@ -77,8 +78,36 @@ class TrainingJob:
         self.policy = PolicyJob()
         self.workflow_id: str | None = None
         self._status: TrainingStatus | None = None
+        self._tuning: TuningProgress | None = None
+        self._tuning_token = None
         self._lock = Lock()
         self._task: Task[None] | None = None
+
+    @property
+    def tuning(self) -> TuningProgress | None:
+        with self._lock:
+            return self._tuning
+
+    def tuning_sink(self) -> Callable[[TuningProgress], None]:
+        """Called only after start_task admits this dashboard job."""
+        token = object()
+        with self._lock:
+            self._tuning_token = token
+            self._tuning = None
+
+        def receive(event: TuningProgress) -> None:
+            with self._lock:
+                old = self._tuning
+                if token is not self._tuning_token:
+                    return
+                if old and (
+                    old.execution_id != event.execution_id
+                    or (event.attempt, event.seq) <= (old.attempt, old.seq)
+                ):
+                    return
+                self._tuning = event
+
+        return receive
 
     @property
     def occupied(self) -> bool:

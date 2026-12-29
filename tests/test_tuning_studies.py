@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from ai_backend.training.model_c_data import TARGETS
+from ai_backend.training.tuning_progress import Execution, TuningProgress, TuningRuntime
 from ai_backend.training.tuning_storage import open_tuning_study
 from ai_backend.ui import tuning_studies
 
@@ -86,3 +87,38 @@ def test_history_lists_only_named_studies_and_handles_unreadable_database(tmp_pa
         tuning_studies.StudyReader(tmp_path, "older").read()
     with pytest.raises(ValueError, match="Study ID"):
         tuning_studies.StudyReader(tmp_path, "../other")
+
+
+def test_final_checkpoint_racing_with_running_report(tmp_path, monkeypatch):
+    from dataclasses import asdict
+
+    reader = tuning_studies.StudyReader(tmp_path, "race")
+    runtime = TuningRuntime(tmp_path, "race", region="seoul")
+    key = Execution("seoul", "race")
+    runtime.register(key)
+    key = runtime.ready(key, "persistent")
+    reader.database.touch()
+    monkeypatch.setattr(tuning_studies, "load_local_study", Mock())
+    running = {"study_uuid": "persistent", "status": "RUNNING", "remaining_trials": 1}
+    done = {**running, "status": "COMPLETE", "remaining_trials": 0}
+
+    def read_snapshot(study):
+        if runtime.active():
+            runtime.save(
+                TuningProgress(
+                    **asdict(key),
+                    seq=1,
+                    stage="done",
+                    status="COMPLETE",
+                    total=1,
+                    model_count=2,
+                    remaining=0,
+                    updated_at_utc="2026-12-29T04:20:00+00:00",
+                )
+            )
+            return running
+        return done
+
+    monkeypatch.setattr(tuning_studies, "study_summary", read_snapshot)
+    assert reader.read() == done
+    assert reader.event.stage == "done"

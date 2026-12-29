@@ -309,3 +309,86 @@ def test_incompatible_study_clears_previous_scores_and_disables_reuse(minutes):
             applied.assert_not_called()
 
     asyncio.run(interact())
+
+def test_reconnected_workspace_follows_live_target_then_persisted_validation(tmp_path):
+    from dataclasses import asdict, replace
+
+    from ai_backend.training.tuning_progress import (
+        Execution,
+        TuningProgress,
+        TuningRuntime,
+    )
+    from ai_backend.training.tuning_storage import open_tuning_study
+    from ai_backend.ui.training_job import TrainingJob
+    from ai_backend.ui.tuning_workspace import TuningWorkspace
+
+    job = TrainingJob()
+    send = job.tuning_sink()
+    runtime = TuningRuntime(tmp_path, "demo", region="seoul")
+    key = Execution("seoul", "demo")
+    runtime.register(key)
+    initial = TuningProgress(
+        **asdict(key),
+        seq=1,
+        stage="prepare",
+        total=4,
+        remaining=4,
+        model_count=2,
+        updated_at_utc="2026-12-29T04:20:00+00:00",
+    )
+    runtime.save(initial)
+    send(initial)
+    views = []
+
+    def page():
+        view = TuningWorkspace(tmp_path, lambda *_: None, job=job)
+        views.append(view)
+        view.show(True)
+
+    async def interact():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("목표 4 Trial")
+            metadata = {
+                "sampler": "random",
+                "seed": 42,
+                "n_trials": 4,
+                "selection_metric": "mae",
+                "algorithm": "lightgbm",
+            }
+            with open_tuning_study(tmp_path, "demo", False, metadata) as study:
+                key_ready = runtime.ready(key, study.user_attrs["study_uuid"])
+                fit = replace(
+                    initial,
+                    study_uuid=key_ready.study_uuid,
+                    seq=2,
+                    stage="fit",
+                    target="return_0_30",
+                    target_index=2,
+                    trial_number=0,
+                    ordinal=1,
+                    iteration=7,
+                    max_iterations=100,
+                )
+                runtime.save(fit)
+                send(replace(fit, seq=3, iteration=9))
+                await views[0].poll()
+                await user.should_see("0~30분 반납 (2/2)")
+                await user.should_see("반복 9/100")
+                runtime.save(
+                    replace(
+                        fit,
+                        seq=4,
+                        stage="validate",
+                        target=None,
+                        target_index=None,
+                        iteration=None,
+                        validation_month="2024-02",
+                    )
+                )
+                await views[0].poll()
+                await user.should_see("검증 월 2024-02")
+                await user.should_not_see("반복 9/100")
+                runtime.finish(key_ready)
+
+    asyncio.run(interact())

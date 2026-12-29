@@ -20,6 +20,7 @@ from ai_backend.training.study_sharing import (
 from ai_backend.training.train_model_c import Selection
 from ai_backend.training.tuning_context import TuningContext
 from ai_backend.training.tuning_space import TuningSpace, tuning_space_from_config
+from ai_backend.ui.training_job import TrainingJob
 from ai_backend.ui.tuning_results import TuningResults
 from ai_backend.ui.tuning_studies import StudyReader, list_local_studies
 
@@ -34,8 +35,10 @@ class TuningWorkspace:
         on_resume: Callable[[], Awaitable[None]] | None = None,
         can_resume: Callable[[], bool] = lambda: True,
         region: str = SEOUL,
+        job: TrainingJob | None = None,
     ):
         self.context = TuningContext(region)
+        self.job = job
         self.get_drive = get_drive
         self.can_resume = can_resume
         self.shared_open = False
@@ -208,11 +211,24 @@ class TuningWorkspace:
         except (OSError, ValueError) as exc:
             self.info.set_text(redact_user_home(str(exc)))
             return
-        chosen = self.active_name or self.studies.value
+        live = self.job.tuning if self.job else None
+        follow = (
+            live
+            and live.region == self.context.region
+            and live.status == "RUNNING"
+            and live.study_id in names
+            and not self.shared_open
+            and not self.reader
+            and not self.snapshot
+            and not self.active_name
+        )
+        chosen = live.study_id if follow else self.active_name or self.studies.value
         self.studies.set_options(
             names, value=chosen if chosen in names else next(iter(names), None)
         )
         self.open_button.set_enabled(bool(names) and not self.active_name)
+        if follow:
+            await self.open_selected()
         if not self.shared_open:
             self.info.set_text(
                 "" if names or self.active_name else "저장된 로컬 Study가 없습니다."
@@ -330,18 +346,31 @@ class TuningWorkspace:
         # A user can switch studies or the worker can finish while the DB is being read.
         if self.reader is not reader:
             return
+        event = reader.event
+        live = self.job.tuning if self.job else None
+        if (
+            live
+            and event
+            and live.execution_id == event.execution_id
+            and live.attempt == event.attempt
+            and live.seq > event.seq
+        ):
+            event = live
+        self.panel.show_progress(event, reader.timings)
         if report is None:
-            if not self.active_name:
+            if event and event.status == "RUNNING":
+                self.timer.active = self.visible
+                self.info.set_text("입력 준비 중")
+            elif not self.active_name:
                 self.info.set_text("선택한 Study를 찾을 수 없습니다.")
                 self.timer.deactivate()
             return
         self.info.set_text("")
-        watching = bool(self.active_name) or report.get("status") in {
-            "PREPARING",
-            "RUNNING",
-        }
-        if self.snapshot != report:
-            self.panel.update(report, active=bool(self.active_name))
+        active = bool(self.active_name or (event and event.status == "RUNNING"))
+        pending = report.get("status") in {"PREPARING", "RUNNING"}
+        watching = active or (event is None and pending)
+        if self.snapshot != report or self.panel.active != (active or pending):
+            self.panel.update(report, active=active)
             self.snapshot = report
             self._drive_controls()
         self.timer.active = watching and self.visible
@@ -388,7 +417,8 @@ class TuningWorkspace:
         self.shared_open = False
         self.active_name = name
         self._drive_controls()
-        self.reader = StudyReader(self.storage, name, region=self.context.region)
+        reader = self.reader = StudyReader(self.storage, name, region=self.context.region)
+        self.panel.show_progress(None, {})
         self.snapshot = None
         self.open_button.disable()
         self.studies.disable()
@@ -419,6 +449,7 @@ class TuningWorkspace:
                 region=self.context.region,
                 storage_dir=self.storage,
                 study_name=name,
+                on_progress=self.job.tuning_sink() if self.job else None,
                 n_trials=trials,
                 selection_metric=metric,
                 tracking_dir=tracking_dir,
@@ -452,6 +483,9 @@ class TuningWorkspace:
             self.reader = None
             self.timer.deactivate()
             await self.refresh_local()
+            if report is not None:
+                # Keep actions disabled until all asynchronous work has finished.
+                await run.io_bound(reader.read_progress, report.get("study_uuid"))
             self.active_name = None
             self.refresh_button.enable()
             self.studies.enable()
@@ -461,4 +495,5 @@ class TuningWorkspace:
         if report is not None:
             self.snapshot = report
             self.panel.update(report)
+            self.panel.show_progress(reader.event, reader.timings)
         self._drive_controls()
