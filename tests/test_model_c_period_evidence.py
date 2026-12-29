@@ -20,7 +20,11 @@ from ai_backend.training.daejeon_policy import metadata
 from ai_backend.training.evaluate_model_c import snapshot_model
 from ai_backend.training.model_c_preparation import prepare_model_c_data
 from ai_backend.training.model_catalog import read_model_run
-from ai_backend.training.period_evidence import KST, optuna_period_evidence
+from ai_backend.training.period_evidence import (
+    KST,
+    add_optuna_boundaries,
+    optuna_period_evidence,
+)
 from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.study_sharing import publish_study, read_shared_study
 from ai_backend.training.train_model_c import Selection, train_model_c
@@ -285,6 +289,76 @@ def test_contiguous_months_use_partition_end_not_observation_cutoff():
     )
     with pytest.raises(PeriodConflict, match="분할 경계"):
         check_model_period(record, date(2025, 7, 1), "검증", lead_minutes=2)
+
+
+def test_cli_checks_study_months_before_loading_training_data(
+    tmp_path, monkeypatch, capsys
+):
+    import sys
+
+    study = {
+        "max_minutes": 120,
+        "training_months": ["2025-06"],
+        "validation_months": ["2025-07"],
+        "target_boundaries": [],
+    }
+    evidence = optuna_period_evidence(study)
+    payload = {
+        "training_settings": {},
+        "tuning_validation_months": ["2025-07", "2025-08"],
+        "optuna_period_evidence": evidence,
+    }
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_model_c",
+            "--settings",
+            str(path),
+            "--max-minutes",
+            "120",
+            "--profile",
+            "features-base",
+            "--train-months",
+            "2025-06",
+            "--validation-start",
+            "2025-07",
+            "--validation-end",
+            "2025-07",
+        ],
+    )
+    monkeypatch.setattr(
+        model_training, "train_model_c", lambda *a, **k: pytest.fail("학습 진입")
+    )
+    with pytest.raises(SystemExit) as exc:
+        model_training.main()
+    assert exc.value.code == 1
+    error = capsys.readouterr().err
+    assert "Study 검증 월(2025-07)" in error
+    assert "tuning_validation_months(2025-07, 2025-08)" in error
+    with pytest.raises(ValueError, match="Study 검증 월"):
+        add_optuna_boundaries([], evidence, ("2025-08",))
+    payload["tuning_validation_months"] = ["2025-07"]
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    assert model_training.load_refit_config(path)[1] == ("2025-07",)
+
+
+def test_legacy_settings_check_recorded_validation_boundary():
+    row = {
+        "partition": "validation",
+        "kind": "transactions",
+        "minutes": 120,
+        "prediction_at": "2025-07-31T22:00:00+09:00",
+        "target_end": "2025-08-01T00:00:00+09:00",
+        "split_end": "2025-08-01T00:00:00+09:00",
+    }
+    old = {"training_months": ["2025-06"], "targets": [row]}
+    saved = add_optuna_boundaries([], old, ("2025-07",))
+    assert saved["targets"][0]["partition"] == "optuna_validation"
+    with pytest.raises(ValueError, match="검증 월 2025-07.*2025-07, 2025-08"):
+        add_optuna_boundaries([], old, ("2025-07", "2025-08"))
 
 
 def test_seoul_attests_only_estimates_retained_after_masking(tmp_path):

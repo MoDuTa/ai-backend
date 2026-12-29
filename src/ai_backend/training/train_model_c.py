@@ -75,6 +75,7 @@ from ai_backend.training.model_diagnostics import TrainingDiagnostics
 from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
 from ai_backend.training.period_evidence import (
     add_optuna_boundaries,
+    check_optuna_months,
     optuna_period_evidence,
 )
 from ai_backend.training.prediction_horizons import (
@@ -969,7 +970,7 @@ def _parse_refit_config(payload: dict, region: str):
     if "target_choice" in payload and payload.pop("target_choice") not in policies(region):
         raise ValueError("추천 설정의 정답 정책과 지역이 다릅니다.")
     groups = training_groups(payload.pop("training_features", None), region)
-    payload.pop("optuna_period_evidence", None)
+    evidence = payload.pop("optuna_period_evidence", None)
     local_only = payload.pop("local_only", False)
     if type(local_only) is not bool:
         raise ValueError("추천 설정의 local_only는 불리언이어야 합니다.")
@@ -981,6 +982,7 @@ def _parse_refit_config(payload: dict, region: str):
             "추천 설정 JSON에는 training_settings 객체와 tuning_validation_months 배열이 필요합니다."
         )
     months = parse_months(payload["tuning_validation_months"])
+    check_optuna_months(evidence, months)
     if not months:
         raise ValueError("추천 설정의 튜닝 검증 월이 비어 있습니다.")
     return payload["training_settings"], months, local_only, groups
