@@ -462,3 +462,14 @@ Prediction은 관측한 재고와 실제 거치대 수를 그대로 보낸다. `
 | `recovery` | 중간에 전체 계획 복구, 다음 짝수 정각에 종료 |
 
 코드 대조 위치는 `src/ai_backend/api/`의 `main.py`, `prediction_input.py`, `prediction_output.py`, `full_plan.py`, `seoul.py`, `probe.py`다. 이 문서와 OpenAPI에는 운영용 인증 정보나 실제 사용자 데이터가 포함되지 않는다.
+
+## 독립형 정책 v2 구현 및 연동 확인
+
+기존 v1 예시와 분리한다. [v2 OpenAPI](openapi-v2.json)와 [요청·응답 여섯 쌍](examples-v2.json)은 합성 계약 테스트가 검증한다. 고정 시각을 쓰는 시험 자료이므로 운영 서버에 그대로 재전송하면 유효 시간 검사에서 거절된다. 실제 Prediction과의 계약 합의와 실서버 인수는 별도로 확인한다.
+
+- `POST /api/v2/tenants/{tenantId}/predict`에 Bearer 인증을 사용한다. 서울은 문자열 `001`, 대전은 `002`다. URL과 본문의 ID를 일치시키고 대여소는 `stationId`로 결합한다. 전체 계획은 `FULL_PLAN`, 중간 갱신은 `TRUCK_TARGETS`로 요청한다.
+- 08:30 적용 회차의 마감은 08:28이다. 대여소·센터·예산은 각각 `08:18 < snapshotAt ≤ receivedAt < 08:28`이어야 한다. 08:28 정각 수신은 늦은 입력이다. 재고 0대와 미수신을 구분한다. 전산 수신 시각을 관측 시각으로 채우지 않는다.
+- 응답의 `bundleVersion`과 지점별 `forecast`, `mileage`, `truck`을 함께 보관한다. 각 결과의 `available`, `reason`, `policy`, `version`, `validFrom`, `validUntil`을 따로 확인한다. 사용할 수 있는 항목만 유효 기간 안에 반영한다. 예산 누락으로 마일리지 판단이 보류돼도 유효한 나머지 항목은 유지한다. 미지급 결정과 판단 보류를 구분하며 실제 승인은 Mileage가 처리한다.
+- 같은 회차 재시도는 요청 ID·순번·본문 전체를 유지한다. 순서 역전·충돌·잘못된 회차는 409다. 후보 묶음 부재나 시간 초과는 503으로 처리하고 만료된 결과를 게시하지 않는다. 30초 제한은 늦은 결과 반환을 막으며 실행 중인 계산을 강제 종료하지 않는다. 재시도 기록은 단일 프로세스 메모리에만 유지되므로 서버 재시작과 다중 인스턴스 간 중복 게시 방지는 호출 측에서도 검증해야 한다.
+
+검증 명령은 `uv run --locked --group rl pytest -q tests/test_independent_api.py tests/test_independent_bundle.py tests/test_independent_api_cpu.py`이다. 이미지와 판본 복구는 [운영 절차](../operations/runbook.md#독립형-v2-추론-서버)를 따른다.

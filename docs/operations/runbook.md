@@ -531,3 +531,20 @@ Actions는 부분 보정본이나 품질 확인 전인 보정본이 있으면 �
 Drive에만 있는 보정본과 보완본은 `--immutable`로 게시한 경로를 판본으로 사용합니다. 같은 경로의 원본을 덮어쓰지 마세요. 로컬에 최초 보정본이 있으면 기존 파일 해시 기준을 유지합니다. 판본이 일치하고 재시도를 끝낸 실패만 같은 수집일에 복원합니다. 판본이 없는 구버전 실패 보고서만으로는 보완 횟수를 차감하지 않습니다.
 
 `collection/rental_history.py`는 대여 시간별로 반복 조회합니다. 뒤 페이지가 `INFO-200`이면 첫 페이지를 한 번 재조회해 총건수를 확인합니다. 이미 읽은 행 수 이하로 줄었을 때만 앞선 거래를 보존하고 총건수 변동으로 기록합니다. 해당 페이지가 여전히 유효하거나 확인 요청이 실패하면 기존 시간대별 오류 처리와 재시도를 적용합니다. `preprocessing/rental_history_month.py`로 중복을 제거하고 대여·반납 최초 수신 시각을 각각 확인합니다. 건별 원본과 지연 보고서는 기존 과거 대여이력과 분리합니다. `collection/rental_backfill.py`와 수집 워크플로우의 조회 목록·게시 확인 순서를 함께 유지합니다. 회차 간 반납 충돌은 대여만 보존하고 월별 보고서에 집계합니다. 수집기를 배포하거나 되돌릴 때 [변환기와 Pages 호환성](#서울-대여이력-배포와-롤백-점검)을 확인합니다. 페이지 이동은 원본 수신 행 수, 월별 검증은 중복을 제거한 저장 건수를 기준으로 합니다. 같은 페이지의 단순 중복은 합치고, 앞 페이지에도 있던 거래는 새 페이지마다 한 번씩 `quality.cross_page_duplicates`로 집계합니다. 전체 건수가 같아도 페이지 간 중복은 누락 가능성이 있어 전날 보정본을 최대 두 번 보완합니다. 구버전의 전체 중복 건수만으로 페이지 간 중복을 추정하지 않습니다. 제외 사유는 고정 코드로만 집계하고 Pages에는 허용한 숫자 항목만 게시합니다. 수집 성공을 0건의 근거로 쓰지 않습니다. 반납 후에만 보이는 대여가 있을 수 있으므로 실시간 피처는 각 이벤트의 최초 수신 시각으로 제한하고 보정본의 정보를 과거로 소급하지 않습니다. 회차·월 경계와 중복 처리는 `tests/test_rental_history.py`, `tests/test_rental_history_month.py`에서 확인합니다.
+
+## 독립형 v2 추론 서버
+
+API 전용 CPU 이미지의 로컬 실행 예시다. 실행 전 호스트에 인증 토큰을 안전하게 설정하고 검증용 묶음 디렉터리를 지정한다. 학습 관리 화면은 이미지에 기동하지 않는다.
+
+```powershell
+docker build -f Dockerfile.independent -t moduta-inference:check .
+docker run --rm -p 127.0.0.1:8000:8000 --env MODUTA_INFERENCE_TOKEN --env MODUTA_BUNDLE_ROOT=/bundles --mount "type=bind,source=$bundleRoot,target=/bundles,readonly" moduta-inference:check
+```
+
+1. 로컬 검증은 `MODUTA_BUNDLE_ROOT`, S3는 `MODUTA_MODEL_BUCKET` 중 하나만 사용한다. S3에서는 실행 역할에 필요한 객체와 판본 읽기 권한을 부여하고 인증값은 이미지나 저장소에 넣지 않는다. 읽기 기준은 [묶음 검사 코드](../../src/ai_backend/api/independent_artifacts.py)와 [시험 자료](../../tests/test_independent_bundle.py)다.
+2. `stations/{tenantId}/{day}.csv`, `models/{region}/forecast/{version}/` 아래 과거 평균과 예측 묶음, `models/{region}/policy/mileage/{version}/` 아래 정책을 먼저 준비한다. region은 seoul 또는 daejeon이다. E0-A 검증용 체크포인트를 그대로 게시하지 않는다. 배포 허가·입력 판본·SHA-256·기준 응답을 검사한다. 현재 서비스 예측 로더 범위는 120분 LightGBM 6개와 회차별로 미리 인코딩한 Parquet이다. 실제 회차 입력 생성과 갱신 주체를 합의해야 한다.
+3. 이전 포인터를 보관한 뒤 각 지역의 `models/{region}/active.json`을 마지막에 교체한다. 형식은 `independent-v1`, 승인된 판본에 한해 `approved=true`, 트럭은 `RULE`이다. 변경한 파일에 같은 판본 번호를 재사용하지 않는다. 서버는 적용 2분 전 경계를 기준으로 회차별 첫 조회 시 후보를 확인한다. 처리 중인 요청은 기존 묶음을 유지한다.
+4. `/healthz`는 프로세스 기동만 확인한다. Bearer 인증으로 `/readyz/001`, `/readyz/002`와 전체 `/readyz`를 확인한다. 새 후보 검증에 실패하면 직전 정상 판본을 유지할 수 있으므로 정상 코드만 보고 전환 성공으로 판단하지 않는다. 응답 판본, 예측과 과거 평균의 해당 회차 준비 상태, 마일리지·트럭 정책을 확인한다.
+5. 복구 시 문제가 있는 지역의 포인터만 이전 값으로 돌리고 다음 회차에서 판본과 기준 응답을 다시 확인한다. 최초 로드 실패, 한 지역 교체 실패, 두 지역 동시 요청, 재시도와 만료를 따로 기록한다. 현재는 워커 1개다. 실제 전역 대여소 수에서 메모리와 지연을 측정한 후 증설 여부를 정한다.
+
+ECR 발행, AWS 기동·권한·복구, 실제 Prediction과의 통신 및 운영 모델 게시 승인은 로컬 계약 시험과 분리해 기록한다.

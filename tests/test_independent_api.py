@@ -459,3 +459,58 @@ def test_invalid_contract(field, value):
     node[path[-1]] = value
     with client_for(runtime()) as client:
         assert client.post(URL, json=request).status_code == 422
+
+
+def contract_examples():
+    examples = {}
+    for tenant, case in (
+        ("001", "full"),
+        ("001", "targets"),
+        ("002", "full"),
+        ("002", "targets"),
+        ("001", "missing_budget"),
+        ("002", "late_receipt"),
+    ):
+        targets = case == "targets"
+        at = AT + SLOT if targets else AT
+        payload = body(tenant, at, targets=targets)
+        bundle = runtime(tenant)
+        if case == "missing_budget":
+            payload.pop("budget")
+        if case == "late_receipt":
+            bundle = replace(
+                bundle,
+                stations={
+                    **bundle.stations,
+                    "service-2": StationRef("099", "center", 10),
+                },
+            )
+            payload["stations"].append(
+                {
+                    **payload["stations"][0],
+                    "stationId": "service-2",
+                    "receivedAt": (at - timedelta(minutes=2)).isoformat(),
+                }
+            )
+        url = URL.replace("001", tenant)
+        with client_for(bundle, at) as client:
+            response = client.post(url, json=payload)
+            assert response.status_code == 200, response.text
+            examples[f"{tenant}_{case}"] = {
+                "url": url,
+                "request": payload,
+                "response": response.json(),
+            }
+    return examples
+
+
+def test_documented_independent_contract():
+    import json
+    from pathlib import Path
+
+    folder = Path(__file__).resolve().parents[1] / "docs" / "inference"
+    schema = create_independent_app(lambda _: None, token=TOKEN).openapi()
+    for name, expected in (("openapi", schema), ("examples", contract_examples())):
+        doc = (folder / f"{name}-v2.json").read_text(encoding="utf8")
+        assert TOKEN not in doc
+        assert json.loads(doc) == expected
