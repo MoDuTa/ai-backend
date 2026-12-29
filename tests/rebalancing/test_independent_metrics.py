@@ -523,6 +523,61 @@ def _review_input(region):
     return batch, reg
 
 
+@pytest.mark.parametrize(
+    "region,condition,policy,day_index",
+    [
+        ("seoul", "delay_30", "E0-A", 13),
+        ("daejeon", "stock_7", "E0-A", 13),
+        ("seoul", "supply_60", "C", 6),
+        ("daejeon", "stock_3", "C", 5),
+        ("seoul", "baseline", "B", 6),
+    ],
+)
+def test_every_policy_needs_both_weekly_boundaries(
+    region, condition, policy, day_index
+):
+    from ai_backend.rebalancing.evaluation import independent_review as review
+    from ai_backend.rebalancing.evaluation.independent_comparison import _costs
+    from ai_backend.rebalancing.evaluation.independent_metrics import BOUNDARY_MISMATCH
+    from ai_backend.rebalancing.evaluation.independent_overlap import (
+        compare_sensitivity,
+    )
+
+    batch, reg = _review_input(region)
+    for row in batch["rows"]:
+        if row["policy"] == "E0-A":
+            row["approved_points"] = 900
+    batch["sensitivity"] = compare_sensitivity(region, batch["rows"])
+
+    def approved():
+        evidence = review.review_template(batch)
+        evidence["reviewer"] = "synthetic"
+        for item in evidence["checks"].values():
+            item.update(passed=True, evidence="fixture")
+        return review._review(batch, evidence, reg)["judgment"]
+
+    assert approved()["verdict"] == "통과"
+    case = [r for r in batch["rows"] if r["condition"] == condition]
+    days = [r for r in case if r["policy"] == policy]
+    expected = [(r["day"], r["seed"]) for r in days]
+    target = days[day_index]
+    target["terminal"] = not target["terminal"]
+    if not target["terminal"]:
+        target.update(settled=None, unsettled_points=None, unsettled_trips=None)
+    result = approved()
+    assert result["verdict"] == "보류" and not result["A"] and not result["B"]
+    assert result["reason"] == BOUNDARY_MISMATCH
+    assert result["invalid_boundaries"] == [condition]
+    assert _costs(case, expected, region, condition, "보류") == []
+    report = aggregate_days(
+        case,
+        expected=expected,
+        policies=POLICIES if condition == "baseline" else POLICIES[1:],
+        criteria=CRITERIA,
+    )
+    assert report["judgment"]["reason"] == BOUNDARY_MISMATCH
+
+
 @pytest.mark.parametrize("region", ["seoul", "daejeon"])
 def test_review_cannot_override_adverse_service_reversal(region):
     from ai_backend.rebalancing.evaluation import independent_review as review

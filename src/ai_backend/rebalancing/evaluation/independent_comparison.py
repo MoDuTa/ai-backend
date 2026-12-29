@@ -31,6 +31,7 @@ from .independent_metrics import (
     aggregate_days,
     common_day,
     settlement_status,
+    weekly_boundaries_match,
 )
 from .independent_overlap import _CASES, OverlapDiagnostic, compare_sensitivity
 from .independent_preflight import load_independent_preflight
@@ -79,8 +80,10 @@ def _stock(data, amount):
 
 
 def _costs(rows, expected, region, condition, verdict):
+    if not weekly_boundaries_match(rows, expected):
+        return []
     statuses = {settlement_status(r) for r in rows}
-    if "금액 미정산" in statuses or not any(r["terminal"] for r in rows):
+    if "금액 미정산" in statuses:
         return []
     provisional = "운행 미결" in statuses
     records = {name: [] for name in POLICIES}

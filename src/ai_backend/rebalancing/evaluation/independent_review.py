@@ -10,9 +10,11 @@ from ..regions import get_region
 from .independent_comparison import POLICIES, read_batch, validation_days
 from .independent_metrics import (
     BATCH_SCHEMA,
+    BOUNDARY_MISMATCH,
     SAFETY_CHECKS,
     aggregate_days,
     settlement_status,
+    weekly_boundaries_match,
 )
 from .independent_overlap import _CASES, compare_sensitivity, service_reversals
 from .independent_preflight import load_independent_preflight
@@ -81,10 +83,12 @@ def _review(batch, evidence, registration):
         raise ValueError("동일 실험의 전체 민감도 결과가 필요합니다.")
     dates = [(day.isoformat(), batch["seed"]) for day in validation_days(region)]
     criteria = Criteria(**registration["criteria"])
+    invalid_boundaries = []
     for condition in _CASES[region]:
         baseline = condition == "baseline"
+        case_rows = [r for r in rows if r["condition"] == condition]
         report = aggregate_days(
-            [r for r in rows if r["condition"] == condition],
+            case_rows,
             expected=dates,
             policies=POLICIES if baseline else POLICIES[1:],
             criteria=criteria,
@@ -92,6 +96,18 @@ def _review(batch, evidence, registration):
         )
         if baseline:
             decision = report["judgment"]
+        # 추가 조건은 진단 전용이라 기본 조건의 판정만 사용하면 마감 누락을 놓친다.
+        if not weekly_boundaries_match(case_rows, dates):
+            invalid_boundaries.append(condition)
+    if invalid_boundaries:
+        decision = {
+            "verdict": "보류",
+            "A": False,
+            "B": False,
+            "reason": BOUNDARY_MISMATCH,
+            "invalid_boundaries": invalid_boundaries,
+        }
+        return {"review": evidence, "model_id": batch["model_id"], "judgment": decision}
     reversals = service_reversals(sensitivity)
     if reversals:
         decision = {
@@ -115,7 +131,8 @@ def _review(batch, evidence, registration):
             )
         }
         for r in rows
-        if r["terminal"] and settlement_status(r) != "정산 완료"
+        if r["terminal"]
+        and (settlement_status(r) != "정산 완료" or r["settled"] is not True)
     ]
     if pending:
         decision = {

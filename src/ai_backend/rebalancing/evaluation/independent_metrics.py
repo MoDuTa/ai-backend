@@ -49,6 +49,20 @@ SERVICE = (
     "abandonments",
 )
 COST = ("approved_points", "distance_m", "work_seconds")
+BOUNDARY_MISMATCH = "두 검증 주간의 마감 정산 경계 불일치"
+
+
+def weekly_boundaries_match(rows, expected):
+    """공식 검증은 두 주, 단축 실행은 지정한 연속 날짜 구간의 마지막 날에 마감한다."""
+    days = set(expected)
+    ends = {
+        (day, seed)
+        for day, seed in days
+        if ((date.fromisoformat(day) + timedelta(days=1)).isoformat(), seed) not in days
+    }
+    return bool(ends) and all(
+        row.get("terminal") is ((row["day"], row["seed"]) in ends) for row in rows
+    )
 
 
 def settlement_status(row):
@@ -507,17 +521,16 @@ def _judge(rows, metrics, criteria, safety, expected, center_changes):
         or len({s for _, s in expected}) != 1
     ):
         return hold | {"reason": "지역별 지정 검증 14일과 단일 시드 필요"}
-    if "B" not in metrics:
-        return hold | {"reason": "추가 조건 C·E0-A는 진단 전용"}
-    ends = set(sorted(registered)[6::7])
-    if any(row["terminal"] is not (row["day"] in ends) for row in rows):
-        return hold | {"reason": "두 검증 주간의 마감 정산 경계 불일치"}
+    if not weekly_boundaries_match(rows, expected):
+        return hold | {"reason": BOUNDARY_MISMATCH}
     if any(
         row["terminal"]
         and (settlement_status(row) != "정산 완료" or row["settled"] is not True)
         for row in rows
     ):
         return hold | {"reason": "주간 마감 후 운행 또는 금액 미정산"}
+    if "B" not in metrics:
+        return hold | {"reason": "추가 조건 C·E0-A는 진단 전용"}
     if not isinstance(safety, Mapping) or any(
         safety.get(k) is not True for k in SAFETY_CHECKS
     ):
