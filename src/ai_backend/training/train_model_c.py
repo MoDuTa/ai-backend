@@ -913,24 +913,23 @@ def train_model_c(
         if tracking is not None:
             tracking.stage = "tracking"
             with record_history():
-                tracking.finish(saved, metrics, data.training_rows)
+                tracking.finish(
+                    saved, metrics, data.training_rows,
+                    defer_completion=period_evidence is not None,
+                )
             if tracking is not None:
                 tracking.stage = "save"
             else:
                 (saved / "run.json").unlink(missing_ok=True)
         artifacts.publish(destination)
         if period_evidence is not None:
+            if tracking is not None:
+                tracking.stage = "publication"
             _record_publication(destination, manifest, datetime.now(created_at.tzinfo))
             if tracking is not None:
-                # finish에서 복사한 게시 전 명세를 로컬·Drive와 같은 최종본으로 교체한다.
-                tracking.stage = "tracking"
                 with record_history():
-                    tracking.client.log_artifact(
-                        tracking.id, str(destination / "manifest.json")
-                    )
-                if tracking is None:
-                    (destination / "run.json").unlink(missing_ok=True)
-                else:
+                    tracking.finish_publication(destination)
+                if tracking is not None:
                     tracking.stage = "save"
         if resume:
             artifacts.cleanup_previous()

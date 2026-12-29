@@ -27,7 +27,7 @@ from ai_backend.training.period_evidence import (
     optuna_period_evidence,
 )
 from ai_backend.training.prediction_horizons import PredictionHorizon
-from ai_backend.training.run_history import TrackedRun, tracking_client
+from ai_backend.training.run_history import TrackedRun, read_run_export, tracking_client
 from ai_backend.training.study_sharing import publish_study, read_shared_study
 from ai_backend.training.train_model_c import Selection, train_model_c
 from ai_backend.training.tune_model_c import study_summary, tune_model_c
@@ -127,15 +127,17 @@ def test_model_available_only_after_tracking_and_publication(tmp_path, monkeypat
     finish = TrackedRun.finish
     publish = model_training.ModelArtifacts.publish
 
-    def slow_finish(self, folder, *args):
+    def slow_finish(self, folder, *args, **kwargs):
         nonlocal clock
-        finish(self, folder, *args)
+        finish(self, folder, *args, **kwargs)
+        assert self.client.get_run(self.id).info.status == "RUNNING"
         clock += timedelta(seconds=5)
 
     def delayed_publish(self, destination):
         nonlocal clock
         clock += timedelta(seconds=2)
         publish(self, destination)
+        assert not (destination / "run.json").exists()
         pending = json.loads((destination / "manifest.json").read_bytes())
         assert "artifact_available_at" not in pending["period_evidence"]
         assert "모델 사용 가능 시각" in check_model_period(
@@ -164,9 +166,10 @@ def test_model_available_only_after_tracking_and_publication(tmp_path, monkeypat
         "모델 사용 가능 시각"
     ]
     assert not check_model_period(manifest, first_day, "본 실험", lead_minutes=0)
-    logged = tracking_client(tracking).download_artifacts(
-        manifest["mlflow_run_id"], "manifest.json"
-    )
+    client = tracking_client(tracking)
+    assert client.get_run(manifest["mlflow_run_id"]).info.status == "FINISHED"
+    assert read_run_export(path)["info"]["status"] == "FINISHED"
+    logged = client.download_artifacts(manifest["mlflow_run_id"], "manifest.json")
     assert Path(logged).read_bytes() == (path / "manifest.json").read_bytes()
 
 
