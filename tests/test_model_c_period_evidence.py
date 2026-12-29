@@ -182,7 +182,10 @@ def test_study_and_saved_model_record_actual_boundaries(tmp_path, monkeypatch, r
     space = build_tuning_space(
         "lightgbm", ranges={}, fixed_settings={"rounds": 1, "num_threads": 1}
     )
-    study = tune_model_c(datasets, choice, space, region=region, n_trials=1)
+    events = []
+    study = tune_model_c(datasets, choice, space, region=region, n_trials=1, on_progress=events.append)
+    assert events[-1].model_count == 6 and events[-1].region == region
+    assert events[-1].study_uuid == study.user_attrs["study_uuid"]
     report = study_summary(study)
     drive = tmp_path / "drive"
     drive.mkdir()
@@ -190,6 +193,7 @@ def test_study_and_saved_model_record_actual_boundaries(tmp_path, monkeypatch, r
     shared = read_shared_study(drive, report["study_uuid"], digest, region=region)
     origin = trial_origin(shared, shared["ranking"][0]["trial"])
     assert origin["target_boundaries"] == report["target_boundaries"]
+    assert {"execution_id", "updated_at_utc", "artifact_available_at"}.isdisjoint(shared)
     started = datetime.now(KST)
     fitted = train_model_c(
         datasets,

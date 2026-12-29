@@ -1,6 +1,8 @@
 """Run an Optuna study as a local Prefect flow using persistent Model C trials."""
 
+from collections.abc import Callable
 from contextlib import nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 from uuid import uuid4
 
@@ -20,9 +22,14 @@ from ai_backend.training.run_history import Operator
 from ai_backend.training.train_model_c import Selection
 from ai_backend.training.tune_model_c import study_summary, tune_model_c
 from ai_backend.training.tuning_context import TuningContext
+from ai_backend.training.tuning_observer import measure_tracking
 from ai_backend.training.tuning_options import resolve_tuning_options
+from ai_backend.training.tuning_progress import TuningProgress
 from ai_backend.training.tuning_space import TuningSpace, build_tuning_space
 from ai_backend.training.tuning_tracking import TuningTracking
+
+# Keep dashboard objects out of Prefect parameters and persisted Study metadata.
+_progress_sink = ContextVar("tuning_progress_sink", default=None)
 
 
 class NoRankedTrials(ValueError):
@@ -43,6 +50,7 @@ def search_trials(
     tracking_dir: Path | None,
     operator: Operator,
     request: dict,
+    execution_id: str,
     workflow_job=None,
 ) -> dict:
     log = get_run_logger()
@@ -62,7 +70,8 @@ def search_trials(
 
     def ready(study):
         study.set_user_attr("prefect_flow_run_id", run_id)
-        tracker.start(study)
+        with measure_tracking():
+            tracker.start(study)
 
     def finished(study, status):
         lifecycle = {
@@ -71,7 +80,8 @@ def search_trials(
             "INTERRUPTED": "KILLED",
             "FAILED": "FAILED",
         }
-        parent_id = tracker.sync(study, status=lifecycle[status])
+        with measure_tracking():
+            parent_id = tracker.sync(study, status=lifecycle[status])
         # Snapshot the report while this execution still holds the study's writer lock.
         summary.update(study_summary(study), mlflow_run_id=parent_id)
 
@@ -79,9 +89,8 @@ def search_trials(
         workflow_job.boundary()
 
     def trial_end(study, trial):
-        tracker.record_trial(study, trial)
-        if workflow_job and workflow_job.stopping():
-            study.stop()
+        with measure_tracking():
+            tracker.record_trial(study, trial)
 
     def progress(message):
         log.info(message)
@@ -97,12 +106,28 @@ def search_trials(
         study_name=study_name,
         resume=resume,
         progress=progress,
+        on_progress=_progress_sink.get(),
+        execution_id=execution_id,
+        attempt=task_run.run_count,
         stop_requested=workflow_job.stopping if workflow_job else None,
         on_study_ready=ready,
         on_trial_end=trial_end,
         on_study_exit=finished,
+        on_stop_acknowledged=lambda: summary.update(stop_acknowledged=True),
     )
+    if summary.get("stop_acknowledged") and "status" not in summary:
+        # Preparation stopped before a new Study could be registered.
+        if resume:
+            existing = TuningContext(request.get("region", SEOUL)).local(
+                storage_dir, study_name
+            )
+            summary.update(study_summary(existing))
+        else:
+            summary.update(status="STOPPED", study_id=study_name)
+        return summary
     if workflow_job and workflow_job.stopping():
+        summary["stop_acknowledged"] = True
+    if summary.get("stop_acknowledged") and summary["status"] != "FAILED":
         return summary
     if not summary["ranking"]:
         raise NoRankedTrials(summary)
@@ -142,6 +167,7 @@ def run_tuning_flow(
     expected_datasets: dict[str, str] | None = None,
     training_features: tuple[str, ...] | None = None,
     workflow_experiment: dict | None = None,
+    on_progress: Callable[[TuningProgress], None] | None = None,
 ) -> dict:
     """Run from the CLI or a parent flow, retaining the same study name on task retries."""
     if local_data.local_profile(selection.profile):
@@ -186,13 +212,18 @@ def run_tuning_flow(
             {PREFECT_API_URL: None, PREFECT_SERVER_EPHEMERAL_ENABLED: True}
         )
     )
-    with context:
-        return tuning_workflow(
-            study_name,
-            storage_dir=storage_dir,
-            resume=resume,
-            tracking_dir=tracking_dir,
-            operator=operator if operator is not None else Operator.configured(),
-            request=request,
-            workflow_job=workflow_job,
-        )
+    token = _progress_sink.set(on_progress)
+    try:
+        with context:
+            return tuning_workflow(
+                study_name,
+                execution_id=uuid4().hex,
+                storage_dir=storage_dir,
+                resume=resume,
+                tracking_dir=tracking_dir,
+                operator=operator if operator is not None else Operator.configured(),
+                request=request,
+                workflow_job=workflow_job,
+            )
+    finally:
+        _progress_sink.reset(token)

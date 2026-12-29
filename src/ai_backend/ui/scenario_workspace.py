@@ -22,6 +22,7 @@ from .experiment_settings import (
     purpose_field,
     response_field,
 )
+from .independent_workspace import independent_workspace
 from .policy_diagnostics import show_diagnostics
 from .routing_workspace import routing_workspace
 
@@ -117,6 +118,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
         nonlocal revision, messages
         revision += 1
         reset_routing()
+        reset_independent()
         messages = SimpleQueue()
         models.clear()
         policies.clear()
@@ -295,6 +297,9 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
             )
             description = ui.label().classes("subtle")
         status = ui.label().props('role="status"')
+        reset_independent = independent_workspace(
+            region, get_drive, open_saved, SLOTS, refresh_saved
+        )
         reset_routing = routing_workspace(region, get_drive, read_inputs, SLOTS)
         ui.separator()
         ui.label("저장 결과").classes("text-lg font-bold")

@@ -64,7 +64,7 @@ def test_resume_measures_actual_target_reads_instead_of_skip(tmp_path, monkeypat
         clock += 2
         retry.resume(1, telemetry=recorder)
         restored = _fit_targets(
-            SimpleNamespace(horizon=horizon), algorithm="lightgbm", settings=None,
+            SimpleNamespace(horizon=horizon, check_stop=None), algorithm="lightgbm", settings=None,
             report=lambda _: None, sink=retry, telemetry=recorder,
         )
         recorder.stage("score")

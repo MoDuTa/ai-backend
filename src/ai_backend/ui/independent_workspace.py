@@ -1,0 +1,422 @@
+"""서울·대전의 독립 마일리지 실험을 지역별로 실행하고 같은 기록에서 표와 지도를 연다."""
+
+import csv
+from io import StringIO
+from queue import Empty, SimpleQueue
+from threading import Event
+
+from nicegui import run, ui
+
+from ai_backend.rebalancing.evaluation.economics import costs_csv
+from ai_backend.rebalancing.evaluation.independent_metrics import (
+    BATCH_SCHEMA,
+    settlement_status,
+)
+from ai_backend.rebalancing.evaluation.independent_overlap import (
+    SERVICE_RATES,
+    service_reversals,
+)
+from ai_backend.rebalancing.regions import SEOUL
+
+from .rl_runs import list_runs
+
+LABELS = {"B": "B · 무지급", "C": "C · 규칙 지급", "E0-A": "E0-A · 학습 정책"}
+CONDITIONS = {
+    "baseline": "기본",
+    "supply_60": "차량 공급 60%",
+    "supply_100": "차량 공급 100%",
+    "delay_30": "이동 시간 +30%",
+    "stock_3": "시작 3대",
+    "stock_7": "시작 7대",
+}
+HEADINGS = {
+    "condition": "조건",
+    "day": "검증일",
+    "policy": "정책",
+    "rental_attempts": "대여 시도",
+    "rental_failures": "대여 실패",
+    "return_attempts": "반납 시도",
+    "return_failures": "반납 실패",
+    "requests": "공통 요청",
+    "abandonments": "포기",
+    "approved_points": "승인(P)",
+    "distance_m": "실주행(m)",
+    "work_seconds": "작업(초)",
+    "overlap_slots": "겹침 회차",
+    "matched_qr_slots": "10분 내 QR 처리 회차",
+    "completed_visits": "10분 내 작업 완료(건)",
+    "overlap_approved_points": "겹침 승인(P)",
+    "unknown_slots": "작업 상태 미확인 회차",
+    "unknown_approved_points": "작업 상태 미확인 승인액(P)",
+    "pending_trips": "자정 미결",
+    "unsettled_trips": "마감 미결(건)",
+    "unsettled_points": "마감 미정산(P)",
+    "settlement_status": "정산 상태",
+    "replay_id": "재생 ID",
+}
+
+
+def daily_rows(batch):
+    rows = []
+    for row in batch["rows"]:
+        values = {**row["overlap"], **row, "settlement_status": settlement_status(row)}
+        rows.append({k: values[k] for k in HEADINGS})
+    return rows
+
+
+def daily_csv(batch):
+    stream = StringIO(newline="")
+    writer = csv.writer(stream)
+    writer.writerow(HEADINGS.values())
+    for row in daily_rows(batch):
+        writer.writerow(row.values())
+    return stream.getvalue()
+
+
+def _table(labels, rows, key):
+    ui.table(
+        columns=[{"name": k, "field": k, "label": v} for k, v in labels.items()],
+        rows=rows,
+        row_key=key,
+        pagination=10,
+    ).classes("w-full max-w-full overflow-x-auto")
+
+
+def _rate(rate):
+    return "미산출" if rate is None else f"{rate:.2%}"
+
+
+def _report(batch, open_saved):
+    uid = batch["batch_id"]
+    report = batch["reports"]["baseline"]
+    decision = report["judgment"]
+    ui.label(
+        f"{batch['model_id']} · {batch['model_steps']:,}단계 · 시드 {batch['seed']} · {len(batch['rows'])} 정책·일"
+    ).classes("font-semibold")
+    with ui.row().classes("items-center gap-2"):
+        ui.label("비교 ID").classes("subtle")
+        ui.label(uid).classes("font-mono select-all")
+    legacy = batch["schema"] != BATCH_SCHEMA
+    if legacy:
+        ui.label(
+            "이전 비교표 · 조회 전용입니다. 수치 판정과 비용은 다시 비교하세요."
+        ).classes("text-negative")
+    else:
+        ui.label(f"규칙 C 대비 E0-A   {decision['verdict']} · {decision['reason']}")
+    for case in batch["reports"]:
+        closing = [r for r in batch["rows"] if r["condition"] == case and r["terminal"]]
+        trips = sum(r["unsettled_trips"] for r in closing)
+        points = sum(r["unsettled_points"] for r in closing)
+        if trips or points:
+            note = "비용 합산 보류" if points else "비용은 참고용"
+            ui.label(
+                f"채택 보류 · {CONDITIONS[case]} 마감 미결 합계 {trips}건 · {points}P · {note}"
+            ).classes("text-negative")
+    for case, key in service_reversals(batch["sensitivity"]):
+        ui.label(
+            f"채택 보류 · {CONDITIONS[case]}에서 {SERVICE_RATES[key]} 개선 효과 반전"
+        ).classes("text-negative")
+    if not legacy and "candidate_service" in decision and decision["verdict"] == "보류":
+        service = "충족" if decision["candidate_service"] else "미달"
+        efficiency = "충족" if decision["candidate_efficiency"] else "미달"
+        ui.label(
+            f"수치 기준만 비교 · 서비스 개선 {service} · 운영 효율 {efficiency} · 안전 조건 별도 확인"
+        )
+    if not legacy:
+        ui.label(
+            "이 표의 포기율은 모든 비교 정책에서 당일 대여 결과가 확인된 공통 요청만 셉니다. "
+            "예정 반납일이 다음 날이어도 포함합니다. "
+            "자정을 넘긴 대여 재시도의 최종 결과는 제외합니다."
+        ).classes("subtle")
+        ui.label(
+            "민감도 분석은 정책별로 결과가 확정된 전체 대여 요청을 셉니다. "
+            "이월 재시도는 결과가 확정된 날 한 번만 포함하므로 두 포기율을 직접 비교하지 마세요."
+        ).classes("subtle")
+    ui.label(
+        "각 주의 첫날 원장을 초기화하고 이후에는 정책별 승인액과 미결 운행을 이어갑니다."
+    ).classes("subtle")
+    _table(
+        {
+            "name": "조건 · 정책",
+            "rent": "첫 대여 실패율",
+            "returns": "첫 반납 실패율",
+            "quit": "포기율(공통 요청)",
+            "approved": "승인(P)",
+            "km": "주행(km)",
+            "excluded": "제외 요청",
+        },
+        [
+            {
+                "name": CONDITIONS[condition] + " · " + LABELS[key],
+                "rent": _rate(m["rental_rate"]),
+                "returns": _rate(m["return_rate"]),
+                "quit": _rate(m["abandonment_rate"]),
+                "approved": m["approved_points"],
+                "km": round(m["distance_m"] / 1000, 2),
+                "excluded": m["excluded_requests"],
+            }
+            for condition, result in batch["reports"].items()
+            for key, m in result["metrics"].items()
+        ],
+        "name",
+    )
+    if batch["costs"]:
+        with ui.expansion("비용 민감도와 손익분기점", icon="calculate").classes(
+            "w-full"
+        ):
+            ui.label(
+                "승인액 전액 사용 가정입니다. 대전 단가가 없으면 거리 변화와 분기점만 확인하세요."
+            ).classes("subtle")
+            _table(
+                {
+                    "pair": "조건 · 비교 기준",
+                    "price": "원/km",
+                    "km": "절감 km",
+                    "net": "순절감(원)",
+                    "threshold": "분기점(원/km)",
+                    "verdict": "경제성",
+                },
+                [
+                    {
+                        "pair": f"{CONDITIONS[r['condition']]} · {r['baseline_id']} → {r['candidate_id']}",
+                        "price": r["rate_krw_per_km"]
+                        if r["rate_krw_per_km"] is not None
+                        else "미확정",
+                        "km": round(r["km_saved"], 3),
+                        "net": r["net_saving_krw"],
+                        "threshold": r["reason"]
+                        if r["break_even_krw_per_km"] is None
+                        else f"{r['threshold_kind']} {r['break_even_krw_per_km']:,.2f}",
+                        "verdict": r["cost_result"],
+                        "id": i,
+                    }
+                    for i, r in enumerate(batch["costs"])
+                ],
+                "id",
+            )
+            ui.button(
+                "비용 CSV",
+                icon="download",
+                on_click=lambda: ui.download(
+                    costs_csv(batch["costs"]).encode("utf-8-sig"), f"costs-{uid}.csv"
+                ),
+            )
+    else:
+        ui.label("미정산 건이 있어 비용 합산을 보류했습니다.")
+    with ui.expansion("일별 표와 중복 대응", icon="table_view").classes("w-full"):
+        ui.label(
+            "겹침은 같은 방향의 트럭 잔량과 마일리지 제안이 겹친 대여소·회차입니다. 겹친 승인액 전체를 낭비로 해석하지 않습니다."
+        ).classes("subtle")
+        ui.label(
+            "트럭 작업 잔량을 확인할 수 없는 제안은 미확인 회차와 승인액으로 따로 표시합니다. "
+            "미확인 회차는 겹침 비율 계산에서 제외합니다."
+        ).classes("subtle")
+        ui.label(
+            "10분 안에 일부만 처리한 경우도 QR 처리 회차에 포함합니다. "
+            "작업 완료 건수는 마감 당시 잔량을 모두 처리한 방문만 셉니다."
+        ).classes("subtle")
+        _table(HEADINGS, daily_rows(batch), "replay_id")
+        ui.button(
+            "일별 CSV",
+            icon="download",
+            on_click=lambda: ui.download(
+                daily_csv(batch).encode("utf-8-sig"), f"days-{uid}.csv"
+            ),
+        )
+    options = {
+        r[
+            "replay_id"
+        ]: f"{r['day']} · {CONDITIONS[r['condition']]} · {LABELS[r['policy']]}"
+        for r in batch["rows"]
+    }
+    pick = ui.select(
+        options, label="비교표와 연결된 하루", value=next(iter(options))
+    ).classes("w-full")
+
+    async def replay():
+        await open_saved(pick.value)
+
+    ui.button("선택한 하루 지도 재생", icon="map", on_click=replay)
+
+
+def _execute(slot, drive, region, model, stress, stop, queue):
+    from ai_backend.rebalancing.evaluation.independent_comparison import (
+        compare_independent,
+    )
+
+    if not slot.acquire(blocking=False):
+        raise ValueError("이미 다른 시뮬레이션이 실행 중입니다.")
+    try:
+
+        def progress(message):
+            if stop.is_set():
+                raise InterruptedError("비교 중단 · 완료된 하루만 보관했습니다.")
+            queue.put(message)
+
+        return compare_independent(
+            drive,
+            region,
+            model.run_id,
+            model.steps,
+            model.checksum,
+            purpose=model.spec["purpose"],
+            stress=stress,
+            progress=progress,
+        )
+    finally:
+        slot.release()
+
+
+def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
+    version = 0
+    queue = SimpleQueue()
+    stop = Event()
+    models = {}
+    busy = False
+
+    def tick():
+        while True:
+            try:
+                text = queue.get_nowait()
+            except Empty:
+                return
+            if busy:
+                status.set_text(text)
+
+    def reset():
+        nonlocal version, queue
+        version += 1
+        stop.set()
+        # 이전 작업이 중단 신호를 늦게 확인해도 다음 화면으로 진행 문구가 넘어가지 않는다.
+        queue = SimpleQueue()
+        models.clear()
+        model.set_options({}, value=None)
+        history.set_options({}, value=None)
+        output.clear()
+        status.set_text("목록을 갱신하세요.")
+
+    async def action(kind):
+        nonlocal busy, queue
+        if busy:
+            return
+        queue = SimpleQueue()
+        current = version
+        busy = True
+        output.clear()
+        stop.clear()
+        for control in controls:
+            control.disable()
+        cancel.set_visibility(kind == "run")
+        try:
+            from ai_backend.rebalancing.evaluation.independent_comparison import (
+                list_batches,
+                read_batch,
+            )
+
+            if kind == "refresh":
+                status.set_text("지역별 E0-A 기록 확인 중")
+                runs, errors = await run.io_bound(list_runs, region)
+                batches = await run.io_bound(list_batches, region)
+                if version != current:
+                    return
+                models.clear()
+                models.update({r.run_id: r for r in runs if r.policy == "E0-A"})
+                model.set_options(
+                    {
+                        k: f"{k} · {r.steps:,}단계 · {'개발' if r.spec['purpose'] == 'development' else '본 실험'}"
+                        for k, r in models.items()
+                    },
+                    value=None,
+                )
+                history.set_options(batches, value=next(iter(batches), None))
+                status.set_text(
+                    f"정책 {len(models)}개 · 비교 {len(batches)}건 · 읽기 오류 {len(errors)}건"
+                )
+                return
+            if kind == "run":
+                drive = get_drive()
+                if not drive or model.value not in models:
+                    raise ValueError("Drive와 E0-A 저장 모델을 선택하세요.")
+                status.set_text("월 예산표와 검증일 확인 중")
+                key = await run.io_bound(
+                    _execute,
+                    slot,
+                    drive,
+                    region,
+                    models[model.value],
+                    stress.value,
+                    stop,
+                    queue,
+                )
+                if current != version or not key:
+                    return
+                batches = await run.io_bound(list_batches, region)
+                if current != version:
+                    return
+                history.set_options(batches, value=key)
+                refresh_saved()
+            else:
+                key = history.value
+                if not key:
+                    raise ValueError("비교 기록을 선택하세요.")
+            batch = await run.io_bound(read_batch, region, key)
+            if current == version:
+                tick()
+                output.clear()
+                with output:
+                    _report(batch, open_saved)
+                status.set_text(f"비교 완료 · {key[:8]}")
+        except (
+            ImportError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+            RuntimeError,
+            EOFError,
+        ) as exc:
+            if current == version:
+                tick()
+                status.set_text(f"비교 확인 필요 · {exc}")
+        finally:
+            busy = False
+            cancel.set_visibility(False)
+            for control in controls:
+                control.enable()
+
+    with (
+        ui.expansion("E0-A · 14일 정책 비교", icon="compare_arrows")
+        .classes("w-full")
+        .mark("independent-validation")
+    ):
+        ui.label(
+            "서울 2025.01.13~19 · 09.04~10"
+            if region == SEOUL
+            else "대전 2026.01.12~18 · 08.08~14"
+        ).classes("text-lg font-semibold")
+        ui.label(
+            "B 무지급 · C 규칙 지급 · E0-A 학습 정책을 같은 규칙 배차로 비교합니다. 기본 42건이며 추가 조건에서는 C와 E0-A만 비교합니다."
+        ).classes("subtle")
+        refresh = ui.button(
+            "독립 정책·결과 불러오기", on_click=lambda: action("refresh")
+        ).props("outline")
+        model = ui.select({}, label="이 지역의 E0-A 모델").classes("w-full")
+        stress = ui.checkbox(
+            "공급 60%·100%, 이동 지연 30% 포함 · 총 126건"
+            if region == SEOUL
+            else "초기 재고 3·7대 포함 · 총 98건"
+        )
+        with ui.row():
+            execute = ui.button(
+                "14일 비교 시작", icon="play_arrow", on_click=lambda: action("run")
+            )
+            cancel = ui.button("비교 중단", on_click=stop.set)
+            cancel.set_visibility(False)
+        status = ui.label("저장 모델 또는 과거 결과를 불러오세요.").classes("subtle")
+        history = ui.select({}, label="저장된 독립형 비교 기록").classes("w-full")
+        history.on_value_change(lambda: output.clear())
+        show = ui.button("비교표 열기", on_click=lambda: action("show"))
+        output = ui.column().classes("w-full gap-3")
+        controls = (model, history, show, execute, stress, refresh)
+        ui.timer(0.5, tick)
+    return reset

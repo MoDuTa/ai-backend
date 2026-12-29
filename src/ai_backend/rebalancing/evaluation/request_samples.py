@@ -18,7 +18,7 @@ PAIRS = ("BA", "CB", "DC", "ED", "FD", "GD", "FE", "GE", "FG")
 class RequestIndex:
     """이월은 반납만, 외부 경계는 도시 내 방향만 원본 분모에 포함한다."""
 
-    def __init__(self, data):
+    def __init__(self, data, *, carried_rental_retries=()):
         start = data.initial.at
         self.end = start + timedelta(days=1)
         stations = data.initial.by_station
@@ -41,6 +41,14 @@ class RequestIndex:
                     self.group[kind][i] = codes[
                         stations[station].center_id or "unknown"
                     ]
+        # 재시도 도착 시각은 오늘이지만 최초 대여는 전날 집계됐다.
+        # 오늘의 대여 분모에서만 빼고, 실제 도착 사건과 이후 반납은 유지한다.
+        self.carried_rental_retries = set()
+        for key in carried_rental_retries:
+            i = self.index[key]
+            if self.group[RENT][i] >= 0:
+                self.carried_rental_retries.add(i)
+                self.group[RENT][i] = -1
 
 
 def _count(mask):
@@ -59,6 +67,32 @@ class RequestSample:
         self.meters = np.zeros(size)
         self.paid = np.zeros(size, dtype=np.int64)
         self.active = self.slots = 0
+        self.opening_walks = np.empty(0)
+
+    def collect_opening(self, opening, pending):
+        """전날 수락한 이동의 오늘 몫만 반영한다. 완료된 반납은 새 요청으로 세지 않는다."""
+        for move in pending:
+            self._record_move(move, opening.at)
+        # 이미 반납한 뒤 남은 보행은 운행 ID 없이 인계된다.
+        self.opening_walks = np.array(
+            [
+                (min(end, self.source.end) - opening.at).total_seconds()
+                for _, end, _ in opening.walks
+            ]
+        )
+
+    def _record_move(self, move, start):
+        i = self.source.index[move.trip_id]
+        arrival = move.at + move.alternative.delay
+        seconds = max(
+            0, (min(arrival, self.source.end) - max(start, move.at)).total_seconds()
+        )
+        self.seconds[i] += seconds
+        self.meters[i] += (
+            move.alternative.meters * seconds / move.alternative.delay.total_seconds()
+        )
+        if arrival >= self.source.end:
+            (self.retry if move.retry else self.first)[move.kind][i] = PENDING
 
     def collect(self, step):
         index, end = self.source.index, self.source.end
@@ -67,19 +101,18 @@ class RequestSample:
         for move in step.choices:
             if not move.accepted:
                 continue
-            i = index[move.trip_id]
-            delay = move.alternative.delay.total_seconds()
-            seconds = min(delay, (end - move.at).total_seconds())
-            self.seconds[i] += seconds
-            self.meters[i] += move.alternative.meters * seconds / delay
-            if move.at + move.alternative.delay >= end:
-                (self.retry if move.retry else self.first)[move.kind][i] = PENDING
+            self._record_move(move, move.at)
         for event in step.events:
             if event.kind is EventKind.TRUCK:
                 continue
             i = index[event.event_id]
             dest = (self.retry if event.retry else self.first)[event.kind]
-            if dest[i] or self.source.group[event.kind][i] < 0:
+            carried_retry = (
+                event.retry
+                and event.kind is RENT
+                and i in self.source.carried_rental_retries
+            )
+            if dest[i] or (self.source.group[event.kind][i] < 0 and not carried_retry):
                 raise ValueError("중복 시도 또는 원본 요청 범위 밖의 사건입니다.")
             dest[i] = (
                 UNKNOWN
@@ -105,11 +138,18 @@ class RequestSample:
     def _successful(self, kind):
         return (self.first[kind] == SUCCESS) | (self.retry[kind] == SUCCESS)
 
-    def summary(self, report):
+    def summary(self, report, *, original_masks=None):
         rows = {}
         for name, kind in DIRECTIONS.items():
             first = self.first[kind]
-            n = _count(self.source.group[kind] >= 0)
+            # 이월 중인 이동은 자정 대기 건수와 보행 시간에는 남아도
+            # 연속 비교의 방향별 원요청 분모에는 한 번만 들어간다.
+            originals = (
+                self.source.group[kind] >= 0
+                if original_masks is None
+                else original_masks[kind]
+            )
+            n = _count(originals)
             known = _count(first >= SUCCESS)
             failed = _count(first == FAILED)
             stats = report["first_" + name]
@@ -125,7 +165,7 @@ class RequestSample:
                 "failures": failed,
                 "unknown": _count(first == UNKNOWN),
                 "pending": _count(first == PENDING),
-                "not_attempted": n - _count(first),
+                "not_attempted": _count(originals & (first == UNSEEN)),
                 "coverage": ratio(known, n),
                 "failure_rate": ratio(failed, known),
             }
@@ -133,7 +173,12 @@ class RequestSample:
         abandoned = _count(resolved & ~self._successful(RENT))
         if abandoned != report["reward"]["seoul"]["abandonments"]:
             raise ValueError("원본 요청과 최종 대여 포기 합계가 다릅니다.")
-        moved = self.seconds > 0
+        moved = self.seconds[self.seconds > 0]
+        if self.opening_walks.size:
+            moved = np.concatenate((moved, self.opening_walks))
+        carried = float(self.opening_walks.sum())
+        seconds = float(self.seconds.sum()) + carried
+        meters = float(self.meters.sum()) + carried / SECONDS_PER_METER
         requests = _count(
             (self.source.group[RENT] >= 0) | (self.source.group[RETURN] >= 0)
         )
@@ -146,13 +191,13 @@ class RequestSample:
             "slots": self.slots,
             "application_rate": ratio(self.active, self.slots),
             "requests": requests,
-            "moved": _count(moved),
-            "extra_seconds": float(self.seconds.sum()),
-            "extra_meters": float(self.meters.sum()),
-            "seconds_per_request": ratio(float(self.seconds.sum()), requests),
-            "meters_per_request": ratio(float(self.meters.sum()), requests),
-            "mover_seconds_p95": float(np.percentile(self.seconds[moved], 95))
-            if moved.any()
+            "moved": int(moved.size),
+            "extra_seconds": seconds,
+            "extra_meters": meters,
+            "seconds_per_request": ratio(seconds, requests),
+            "meters_per_request": ratio(meters, requests),
+            "mover_seconds_p95": float(np.percentile(moved, 95))
+            if moved.size
             else None,
         }
 

@@ -506,6 +506,7 @@ def _can_share_study(origin: dict | None) -> bool:
 def train_workflow_model(
     job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
 ) -> None:
+    job.boundary()
     folder = request.model_root / job.model_id
     # 구형 요청도 현재 버전으로 학습할 수 있다. 구형 모델만 run_stage가
     # pending·failed를 running으로 바꾸기 전에 원래 기록으로 게시 여부를 검사한다.
@@ -520,6 +521,7 @@ def train_workflow_model(
 
     def work() -> tuple[bool, str]:
         if folder.exists():
+            job.boundary()
             return True, checked_model(job, request, datasets, recover_publication=True).name
         training, _ = request.months()
         drive = Path(request.drive)
@@ -786,6 +788,7 @@ def tune_workflow_settings(
 
     def explore() -> tuple[bool, str]:
         drive = Path(request.drive)
+        job.boundary()
         reused = "best_trial" in saved
         if reused:
             if saved["datasets"] != datasets:
@@ -856,6 +859,8 @@ def tune_workflow_settings(
                 expected_datasets=datasets,
             )
             job.boundary()
+            if report.get("stop_acknowledged"):
+                raise WorkflowStopped("Trial 완료 후 중지 승인")
             number = report["ranking"][0]["trial"]
             origin = trial_origin(report, number)
 
@@ -876,6 +881,7 @@ def tune_workflow_settings(
             raise ValueError(
                 "추천 Study와 워크플로우의 학습 피처 또는 실험 그룹이 다릅니다."
             )
+        job.boundary()
         # Persist selection *before* Drive I/O; retrying a publish never reruns Optuna.
         job.update_step(
             "tune",
@@ -896,6 +902,7 @@ def tune_workflow_settings(
         )
 
     run_stage(job, "tune", explore)
+    job.boundary()
     selected = job.read()["steps"]["tune"]["training_settings"]
     return replace(
         request, settings=selected, rounds=selected["rounds"]

@@ -1,6 +1,6 @@
 """단일 타깃 학습 입력. 검증 데이터나 MLflow 세션은 워커에 전달하지 않는다."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from tempfile import TemporaryFile
@@ -14,6 +14,7 @@ from ai_backend.training.daejeon_policy import WEIGHTED
 from ai_backend.training.model_c_data import BATCH_ROWS, encoded_sql, feature_batch_rows
 from ai_backend.training.model_c_metrics import fill_feature_batch
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
+from ai_backend.training.tuning_control import StopCheck
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -26,6 +27,8 @@ class TargetData:
     categorical: list[str]
     horizon: PredictionHorizon = DEFAULT_HORIZON
     target_basis: str = ""
+    check_stop: StopCheck | None = None
+    on_stage: Callable[[str, str], None] | None = None
 
     @property
     def encoded_projection(self) -> tuple[str, str]:
@@ -67,8 +70,12 @@ class TargetData:
         self, target: str, *, label_dtype: type = np.float32
     ) -> Iterator[tuple[np.memmap, np.memmap, np.memmap | None]]:
         """Stage one target on disk, using the same category codes as validation."""
+        if self.on_stage:
+            self.on_stage("matrix", target)
         if target not in self.horizon.targets:
             raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
+        if self.check_stop:
+            self.check_stop(force=True)
         count = self.training_rows[target]
         if count == 0:
             raise ValueError(f"{target} 학습에 사용할 정답이 없습니다.")
@@ -97,6 +104,8 @@ class TargetData:
             offset = 0
             with self.training_batches(target) as batches:
                 for batch in batches:
+                    if self.check_stop:
+                        self.check_stop()
                     end = offset + batch.num_rows
                     if end > count:
                         raise ValueError(f"{target} 학습 행 수가 준비 기록과 다릅니다.")
@@ -113,4 +122,8 @@ class TargetData:
                     del batch
             if offset != count:
                 raise ValueError(f"{target} 학습 행 수가 준비 기록과 다릅니다.")
+            if self.check_stop:
+                self.check_stop(force=True)
+            if self.on_stage:
+                self.on_stage("fit", target)
             yield matrix, labels, weights

@@ -45,6 +45,7 @@ from ai_backend.training.monthly_checkpoint import (
     stage_inventory_inputs,
 )
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
+from ai_backend.training.tuning_control import StopCheck
 
 if TYPE_CHECKING:
     import lightgbm as lgb
@@ -173,6 +174,7 @@ def score_flows(
     *,
     baseline_scores: dict[str, FlowErrors] | None = None,
     has_history: bool = False,
+    check_stop: StopCheck | None = None,
 ) -> dict[str, FlowErrors]:
     scores = {key: FlowErrors() for key in horizon.flow_metrics}
     labels = ", ".join(f"x.target_{target}" for target in horizon.targets)
@@ -195,6 +197,8 @@ def score_flows(
         params=[source],
     )
     for batch in batches.to_arrow_reader(feature_batch_rows(features.count)):
+        if check_stop:
+            check_stop()
         estimates = nonnegative_estimates(features, batch)
         actuals = {
             key: np.asarray(
@@ -486,6 +490,7 @@ def evaluate_months(
     checkpoint: MonthlyCheckpoint | None = None,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
     demand_region: str | None = None,
+    check_stop: StopCheck | None = None,
 ) -> dict:
     """Score flows for every run; tuning trials can skip inventory and its historical baselines."""
     selection_metric = normalize_selection_metric(selection_metric)
@@ -624,6 +629,7 @@ def evaluate_months(
             scores = score_flows(
                 db, str(flow_file), month_features, horizon,
                 baseline_scores=baseline_scores, has_history=has_history,
+                check_stop=check_stop,
             )
             if baseline_scores is not None:
                 scores.update(baseline_scores)
@@ -720,6 +726,8 @@ def evaluate_months(
             checkpoint.boundary()
         if progress:
             progress(month)
+        if check_stop:
+            check_stop(force=True)
         directories, evidence, listings = (
             fixed_selection if fixed_selection is not None else selection(month)
         )

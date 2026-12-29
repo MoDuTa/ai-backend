@@ -17,6 +17,7 @@ from ai_backend.training import study_sharing, tuning_storage
 from ai_backend.training import tune_model_c as tuning
 from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.train_model_c import Selection
+from ai_backend.training.tuning_control import StopMode, read_stop, request_stop
 from ai_backend.training.tuning_options import (
     FAST,
     make_sampler,
@@ -25,6 +26,7 @@ from ai_backend.training.tuning_options import (
     search_budget,
 )
 from ai_backend.training.tuning_origin import trial_origin
+from ai_backend.training.tuning_progress import TuningRuntime
 from ai_backend.training.tuning_space import (
     build_tuning_space,
     tuning_space_from_config,
@@ -179,6 +181,68 @@ def test_edited_space_and_startup_survive_sqlite_resume_and_share(
         study_sharing.study_snapshot_digest(
             {**report, "tuning_options": {"version": 3}}
         )
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("mode", [StopMode.AFTER_TRIAL, StopMode.IMMEDIATE])
+def test_fast_study_restores_budget_and_settings_after_local_stop(
+    tmp_path, region, mode, monkeypatch
+):
+    from test_model_c_period_evidence import make_inputs
+
+    datasets = tmp_path / "sets"
+    make_inputs(datasets, region)
+    runtime = TuningRuntime(tmp_path, "fast", region=region)
+    controls = resolve_tuning_options("lightgbm", {"preset": FAST, "tpe_startup_trials": 1})
+    edited = controls.space("lightgbm").to_dict()
+    edited["ranges"]["rounds"].update(low=1, high=2)
+    edited["fixed_settings"]["num_threads"] = 1
+    events = []
+    inputs = {
+        "dataset_dir": datasets,
+        "selection": Selection("features-base", ("2025-06",), "2025-07", "2025-07", 120),
+        "region": region,
+        "study_name": "fast",
+        "storage_dir": tmp_path,
+        "space": controls.space("lightgbm", edited),
+        "on_progress": events.append,
+    }
+
+    def stop_second(message):
+        if message.startswith("Trial 1 시작"):
+            request_stop(runtime, runtime.active(), mode=mode)
+
+    first = tuning.tune_model_c(
+        **inputs, n_trials=3, tuning_options=controls.to_dict(), progress=stop_second
+    )
+    before = tuning.study_summary(first)
+    event, timings = runtime.read_snapshot(before["study_uuid"])
+    pending = 2 if mode == StopMode.IMMEDIATE else 1
+    assert event == events[-1] and event.status == "PARTIAL" and event.model_count == 6
+    assert event.remaining == before["remaining_trials"] == pending
+    assert timings["trials"][1]["state"] == (
+        "INTERRUPTED" if mode == StopMode.IMMEDIATE else "COMPLETE"
+    )
+    stop = read_stop(runtime, event.key)
+    assert stop.closed and stop.stop_acknowledged and stop.mode == mode
+
+    sampler = Mock(wraps=make_sampler)
+    monkeypatch.setattr(tuning_storage, "make_sampler", sampler)
+    resumed = tuning.tune_model_c(**inputs, resume=True)
+    after = tuning.study_summary(resumed)
+    assert sampler.call_args.kwargs["offset"] == 2  # both attempts affect the seed
+    assert resumed.sampler._n_startup_trials == 1
+    assert after["tuning_options"] == controls.to_dict() and after["search_space"] == edited
+    assert after["study_uuid"] == before["study_uuid"]
+    assert after["trials"][:2] == before["trials"]
+    assert after["status"] == "COMPLETE" and after["remaining_trials"] == 0
+    assert len(after["trials"]) == 2 + pending
+    assert events[-1].execution_id != event.execution_id and events[-1].succeeded == 3
+    assert not read_stop(runtime, events[-1].key).stop_acknowledged
+    digest = study_sharing.publish_study(tmp_path, after)
+    shared = study_sharing.read_shared_study(tmp_path, after["study_uuid"], digest, region=region)
+    assert shared["tuning_options"] == controls.to_dict()
+    assert not {"execution_id", "attempt", "stop_acknowledged", "stop_requested"} & shared.keys()
 
 
 @pytest.mark.parametrize(

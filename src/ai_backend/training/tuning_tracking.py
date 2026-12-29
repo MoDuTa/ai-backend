@@ -27,6 +27,7 @@ from ai_backend.training.run_history import (
     tracking_client,
 )
 from ai_backend.training.tuning_origin import STUDY_ID, STUDY_UUID, TRIAL_NUMBER
+from ai_backend.training.tuning_storage import ranked_trials, trial_state, trial_states
 
 STUDY_STATUS = "moduta.study_status"
 PARENT_ID = "mlflow.parentRunId"
@@ -68,6 +69,7 @@ class TuningTracking:
 
     def _open(self, study: Study):
         attrs = study.user_attrs
+        self.orphaned = set(attrs.get("interrupted_trial_numbers", ()))
         current = experiment_tags(attrs)
         if (
             self.parent
@@ -78,7 +80,6 @@ class TuningTracking:
         self.parent = ""
         self.client = tracking_client(self.directory)
         self.experiment = experiment_id(self.client, self.directory)
-        self.orphaned = set(attrs.get("interrupted_trial_numbers", ()))
         identity = attrs["study_uuid"]
         query = f"tags.`{STUDY_UUID}` = '{identity}' AND tags.`{RUN_KIND_TAG}` = 'tuning_study'"
         existing = self.client.search_runs([self.experiment], query, max_results=1)
@@ -165,16 +166,11 @@ class TuningTracking:
         )
         self.parent = parent
 
-    def _interrupted(self, trial: FrozenTrial) -> bool:
-        return trial.number in self.orphaned or trial.user_attrs.get(
-            "interrupted", False
-        )
-
     def _trial(self, trial: FrozenTrial):
         if trial.state not in TERMINAL:
             return
         client = self.client
-        interrupted = self._interrupted(trial)
+        interrupted = trial_state(trial, self.orphaned) == "INTERRUPTED"
         status = "KILLED" if interrupted else TERMINAL[trial.state]
         key = str(trial.number)
         query = (
@@ -209,7 +205,7 @@ class TuningTracking:
             tags.append(RunTag("moduta.interrupted", "true"))
         if error := trial.user_attrs.get("error"):
             tags.append(RunTag(FAILURE_SUMMARY_TAG, redact_user_home(str(error))[:500]))
-        report = trial.user_attrs.get("validation", {})
+        report = {} if interrupted else trial.user_attrs.get("validation", {})
         mean_metric = PredictionHorizon(report.get("max_minutes", 60)).mean_metric
         scores = {
             f"validation/{target}/{metric}": value
@@ -222,7 +218,7 @@ class TuningTracking:
         ):
             if value is not None:
                 scores[f"validation/{mean_metric}/{metric}"] = value
-        if trial.state == TrialState.COMPLETE:
+        if not interrupted and trial.state == TrialState.COMPLETE:
             scores["validation/score"] = trial.value
         scores["duration_seconds"] = trial.duration.total_seconds()
         # Stable timestamps keep a retry after a partial write idempotent.
@@ -262,19 +258,28 @@ class TuningTracking:
                 trials = study.get_trials(deepcopy=False)
                 for trial in trials:
                     self._trial(trial)
-                counts = Counter(
-                    "INTERRUPTED" if self._interrupted(t) else t.state.name
-                    for t in trials
-                )
-                study_status = study.user_attrs.get("status", status)
+                attrs = study.user_attrs
+                states = trial_states(trials, attrs)
+                counts = Counter(states.values())
+                study_status = attrs.get("status", status)
                 summary = {"status": study_status, "trial_counts": dict(counts)}
                 metrics = {
                     f"trials/{state.name.lower()}": counts[state.name]
                     for state in TERMINAL
                 }
                 metrics["trials/interrupted"] = counts["INTERRUPTED"]
-                if counts["COMPLETE"]:
-                    best = study.best_trial
+                if "n_trials" in attrs:
+                    ranking = ranked_trials(trials, states, attrs)
+                    winner = ranking[0][0] if ranking else None
+                    best = next((t for t in trials if t.number == winner), None)
+                else:
+                    # Older tracking-only studies may lack a validation report.
+                    best = min(
+                        (t for t in trials if states[t.number] == "COMPLETE"),
+                        key=lambda t: t.value,
+                        default=None,
+                    )
+                if best is not None:
                     metrics.update(best_score=best.value, best_trial=best.number)
                     summary.update(
                         best_trial=best.number,

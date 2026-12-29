@@ -55,6 +55,84 @@ def completed(count=2):
     }
 
 
+def test_mixed_validation_metrics_keep_the_same_winner_and_snapshot(
+    tmp_path, monkeypatch
+):
+    from test_tuning_stop import inputs
+
+    from ai_backend.training import tune_model_c as tuning
+    from ai_backend.training.run_history import Operator
+    from ai_backend.training.tuning_origin import trial_origin
+    from ai_backend.training.tuning_tracking import TuningTracking
+
+    score = tuning.score_model_c
+    calls = 0
+
+    def mismatched_first(*args, **kwargs):
+        nonlocal calls
+        result = score(*args, **kwargs)
+        if calls == 0:
+            result["selection_metric"] = "rmse"
+        calls += 1
+        return result
+
+    monkeypatch.setattr(tuning, "score_model_c", mismatched_first)
+    study = tuning.tune_model_c(
+        *inputs(tmp_path),
+        storage_dir=tmp_path / "local",
+        study_name="mixed",
+        n_trials=2,
+        selection_metric="mae",
+    )
+    report = tuning.study_summary(study)
+    assert report["status"] == "COMPLETE"
+    assert report["trial_counts"] == {"COMPLETE": 2}
+    assert report["remaining_trials"] == 0
+    assert report["ranking"] == [{"trial": 1, "score": report["trials"][1]["score"]}]
+    tracker = TuningTracking(tmp_path / "tracking", Operator("tester", "tester"))
+    parent = tracker.sync(study)
+    assert tracker.client.get_run(parent).data.metrics["best_trial"] == 1
+    with pytest.raises(ValueError, match="추천 Trial"):
+        trial_origin(report, 0)
+    origin = trial_origin(report, 1)
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    digest = publish_study(drive, report)
+    assert origin["share_digest"] == digest
+    restored = read_shared_study(drive, report["study_uuid"], digest)
+    assert restored["ranking"] == report["ranking"]
+    assert restored["trials"] == report["trials"]
+    assert trial_origin(restored, 1) == origin
+
+
+def test_unranked_complete_trial_still_requires_intact_validation():
+    report = completed()
+    excluded = report["trials"][0]
+    excluded["validation"]["selection_metric"] = "mae"
+    with pytest.raises(ValueError, match="순위"):
+        study_snapshot_digest(report)  # includes an ineligible trial
+    report["ranking"] = report["ranking"][:1]
+    digest = study_snapshot_digest(report)
+    excluded["duration_seconds"] += 1
+    assert study_snapshot_digest(report) != digest
+    excluded["score"] += 1
+    with pytest.raises(ValueError, match="선택한 지표"):
+        study_snapshot_digest(report)
+    excluded["score"] -= 1
+    excluded["validation"]["target_averages"]["overall"]["mse"] += 1
+    with pytest.raises(ValueError, match="타깃별 점수"):
+        study_snapshot_digest(report)
+
+
+def test_shared_study_requires_at_least_one_eligible_trial():
+    report = completed()
+    for trial in report["trials"]:
+        trial["validation"]["selection_metric"] = "mae"
+    report["ranking"] = []
+    with pytest.raises(ValueError, match="순위"):
+        study_snapshot_digest(report)
+
+
 def test_study_snapshots_are_scoped_to_the_region(tmp_path):
     from shutil import copytree
 

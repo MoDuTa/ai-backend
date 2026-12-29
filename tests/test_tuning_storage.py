@@ -1,6 +1,7 @@
 """Exercise durable study identity, budgets and recovery on real monthly datasets."""
 
 import json
+import sqlite3
 import sys
 from functools import partial
 
@@ -108,6 +109,169 @@ def test_shared_trial_must_replay_in_the_recorded_space(search, tmp_path, change
     (folder / "trials.json").write_bytes(trials)
     with pytest.raises(ValueError, match="탐색"):
         study_sharing.read_shared_study(tmp_path, uuid, altered)
+
+
+@pytest.mark.parametrize("locks", [1, 3])
+def test_busy_eta_history_does_not_stop_resumed_trials(
+    search, monkeypatch, caplog, locks
+):
+    from contextlib import closing
+
+    from ai_backend.training.tuning_progress import TuningRuntime
+
+    first = search(on_trial_end=lambda current, _: current.stop())
+    uuid = first.user_attrs["study_uuid"]
+    timings = TuningRuntime.timings
+    reads = []
+
+    def locked(runtime, study_uuid):
+        reads.append(study_uuid)
+        if len(reads) <= locks:
+            with closing(sqlite3.connect(runtime.path)) as writer:
+                writer.execute("BEGIN EXCLUSIVE")
+                return timings(runtime, study_uuid)
+        return timings(runtime, study_uuid)
+
+    monkeypatch.setattr(TuningRuntime, "timings", locked)
+    study = search(resume=True)
+    assert study.user_attrs["status"] == "COMPLETE"
+    assert [trial.state.name for trial in study.trials] == ["COMPLETE", "COMPLETE"]
+    assert reads == [uuid] * min(locks + 1, 3)
+    assert ("기존 계측 이력 없이" in caplog.text) == (locks == 3)
+
+
+def test_summary_failure_preserves_frozen_trial(search, monkeypatch):
+    from ai_backend.training.tuning_progress import TuningRuntime
+
+    original = tuning.study_summary
+
+    def fail_after_trial(study):
+        if study.get_trials(deepcopy=False):
+            raise RuntimeError("summary unavailable")
+        return original(study)
+
+    monkeypatch.setattr(tuning, "study_summary", fail_after_trial)
+    with pytest.raises(RuntimeError, match="summary unavailable"):
+        search()
+    storage = search.keywords["storage_dir"]
+    study = load_local_study(storage, "test-1")
+    runtime = TuningRuntime(storage, "test-1", region="seoul")
+    timings = runtime.timings(study.user_attrs["study_uuid"])
+    assert study.user_attrs["status"] == "FAILED"
+    assert timings["trials"][0]["state"] == study.trials[0].state.name == "COMPLETE"
+    assert runtime.active() is None
+
+
+def test_failed_resume_shows_only_for_original_study(search, tmp_path):
+    from ai_backend.ui.tuning_studies import StudyReader
+
+    first = search(on_trial_end=lambda current, _: current.stop())
+    before = tuning.study_summary(first)
+    assert before["status"] == "PARTIAL"
+    storage = search.keywords["storage_dir"]
+    with pytest.raises((FileNotFoundError, ValueError)):
+        tuning.tune_model_c(
+            tmp_path / "absent", *search.args[1:], resume=True, **search.keywords
+        )
+    reader = StudyReader(storage, "test-1")
+    assert reader.read() == before
+    assert reader.event.status == "FAILED" and reader.event.study_uuid is None
+    reader.read_progress("other-uuid")
+    assert reader.event is None
+    assert reader.timings == {"attempts": [], "trials": {}}
+    assert search(resume=True).user_attrs["status"] == "COMPLETE"
+    assert reader.read()["status"] == "COMPLETE"
+    assert reader.event.status == "COMPLETE"
+
+
+def test_notification_failure_preserves_frozen_trial(search):
+    from ai_backend.training.tuning_progress import TuningRuntime
+
+    def progress(message):
+        if message.startswith("Trial 0 완료"):
+            raise RuntimeError("notification failed")
+
+    with pytest.raises(RuntimeError, match="notification failed"):
+        search(progress=progress)
+    storage = search.keywords["storage_dir"]
+    study = load_local_study(storage, "test-1")
+    runtime = TuningRuntime(storage, "test-1", region="seoul")
+    timings = runtime.timings(study.user_attrs["study_uuid"])
+    assert study.user_attrs["status"] == "FAILED"
+    assert timings["trials"][0]["state"] == study.trials[0].state.name == "COMPLETE"
+    assert runtime.active() is None
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_failed_pending_write_retries_telemetry_without_repeating_trial(
+    search, monkeypatch, failures
+):
+    from contextlib import ExitStack, closing
+
+    from ai_backend.training import tuning_progress
+
+    runtime = tuning_progress.TuningRuntime(
+        search.keywords["storage_dir"], "test-1", region="seoul"
+    )
+    calls = []
+    writes = []
+
+    def lock(current, trial):
+        calls.append(trial.number)
+        if trial.number == 0:
+            writer = stack.enter_context(closing(sqlite3.connect(runtime.path)))
+            writer.execute("BEGIN IMMEDIATE")
+
+            def fail_write(**kwargs):
+                writes.append(trial.number)
+                if len(writes) == failures:
+                    writer.rollback()
+                raise OSError("pending write failed")
+
+            monkeypatch.setattr(tuning_progress, "NamedTemporaryFile", fail_write)
+
+    with ExitStack() as stack:
+        study = search(on_trial_end=lock)
+    assert calls == [0, 1]
+    assert writes == [0] * failures
+    assert study.user_attrs["status"] == "COMPLETE"
+    trials = runtime.timings(study.user_attrs["study_uuid"])["trials"]
+    assert {n: t["state"] for n, t in trials.items()} == {0: "COMPLETE", 1: "COMPLETE"}
+    assert runtime.active() is None
+    resumed = search(resume=True, n_trials=3)
+    restored = runtime.timings(resumed.user_attrs["study_uuid"])["trials"]
+    assert set(restored) == {0, 1, 2}
+    assert restored[0] == trials[0]
+
+
+def test_resume_skips_incomplete_eta_row_and_keeps_valid_history(search):
+    from ai_backend.training.tuning_progress import TuningRuntime
+
+    def stop_after_three(current, trial):
+        if trial.number == 2:
+            current.stop()
+
+    first = search(n_trials=4, on_trial_end=stop_after_three)
+    assert first.user_attrs["status"] == "PARTIAL"
+    runtime = TuningRuntime(search.keywords["storage_dir"], "test-1", region="seoul")
+    with runtime.transaction() as db:
+        row = db.execute(
+            "SELECT summary FROM trial_timings WHERE trial_number=1"
+        ).fetchone()
+        data = json.loads(row[0])
+        del data["seconds"]
+        db.execute(
+            "UPDATE trial_timings SET summary=? WHERE trial_number=1",
+            (json.dumps(data),),
+        )
+
+    events = []
+    resumed = search(resume=True, n_trials=5, on_progress=events.append)
+    assert resumed.user_attrs["status"] == "COMPLETE"
+    assert [t.number for t in resumed.trials] == list(range(5))
+    estimates = {e.trial_number: e.eta_high_s for e in events if e.stage == "fit"}
+    assert estimates[3] is None
+    assert estimates[4] is not None
 
 
 def test_cli_resume_retains_timeout_until_explicitly_overridden(
