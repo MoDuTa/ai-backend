@@ -18,7 +18,7 @@ PAIRS = ("BA", "CB", "DC", "ED", "FD", "GD", "FE", "GE", "FG")
 class RequestIndex:
     """이월은 반납만, 외부 경계는 도시 내 방향만 원본 분모에 포함한다."""
 
-    def __init__(self, data):
+    def __init__(self, data, *, carried_rental_retries=()):
         start = data.initial.at
         self.end = start + timedelta(days=1)
         stations = data.initial.by_station
@@ -41,6 +41,14 @@ class RequestIndex:
                     self.group[kind][i] = codes[
                         stations[station].center_id or "unknown"
                     ]
+        # 재시도 도착 시각은 오늘이지만 최초 대여는 전날 집계됐다.
+        # 오늘의 대여 분모에서만 빼고, 실제 도착 사건과 이후 반납은 유지한다.
+        self.carried_rental_retries = set()
+        for key in carried_rental_retries:
+            i = self.index[key]
+            if self.group[RENT][i] >= 0:
+                self.carried_rental_retries.add(i)
+                self.group[RENT][i] = -1
 
 
 def _count(mask):
@@ -99,7 +107,12 @@ class RequestSample:
                 continue
             i = index[event.event_id]
             dest = (self.retry if event.retry else self.first)[event.kind]
-            if dest[i] or self.source.group[event.kind][i] < 0:
+            carried_retry = (
+                event.retry
+                and event.kind is RENT
+                and i in self.source.carried_rental_retries
+            )
+            if dest[i] or (self.source.group[event.kind][i] < 0 and not carried_retry):
                 raise ValueError("중복 시도 또는 원본 요청 범위 밖의 사건입니다.")
             dest[i] = (
                 UNKNOWN

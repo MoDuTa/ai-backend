@@ -24,7 +24,7 @@ from .request_samples import (
 )
 
 POLICIES = ("B", "C", "E0-A")
-BATCH_SCHEMA = 3
+BATCH_SCHEMA = 4
 # 실행 코드에서 검증할 항목과 별도 민감도·시민 부담 검토가 필요한 항목이다.
 SAFETY_CHECKS = (
     "registration",
@@ -139,7 +139,11 @@ class SampleCollector:
             trips=engine.input_trips,
             carry_in=carry,
         )
-        source = RequestIndex(data)
+        source = RequestIndex(
+            data,
+            carried_rental_retries=(w.trip.trip_id for w in walks if w.choice.retry),
+        )
+        # 전날 재고 미상으로 시작한 재시도는 포기율의 확정 표본에도 넣지 않는다.
         self.prior_retries = [
             source.index[w.trip.trip_id]
             for w in walks

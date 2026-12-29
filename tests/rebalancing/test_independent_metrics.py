@@ -147,6 +147,8 @@ def test_midnight_walk_is_observed_once_and_retry_not_a_new_request(retry, compe
     assert full["carried_retry_abandonments"] == int(retry and compete)
     assert full["carried_retry_successes"] == int(retry and not compete)
     assert full["rental"]["known"] == int(compete) + int(not retry)
+    assert full["rental"]["original"] == full["rental"]["known"]
+    assert full["rental"]["not_attempted"] == 0
     assert full["abandoned"] == int(not retry)
     counts = _full_counts(item.meta)
     assert counts["rental_attempts"] == full["rental"]["known"]
@@ -159,6 +161,74 @@ def test_midnight_walk_is_observed_once_and_retry_not_a_new_request(retry, compe
     key = "retry_minutes" if retry else "detour_minutes"
     assert report["reward"]["seoul"][key] * 60 == pytest.approx(15)
     assert not item.meta["terminal"]
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_overnight_retry_has_one_original_across_both_days(success):
+    minute = timedelta(minutes=1)
+    start = AT - timedelta(days=1)
+    initial = NetworkSnapshot(
+        start,
+        tuple(
+            StationState(k, "1", 10, n, True)
+            for k, n in (("a", 0), ("b", 0), ("c", 1), ("d", 4))
+        ),
+        (CenterState("1"),),
+    )
+    config = {
+        "response": CitizenResponse(intercept=100, awareness=1, seed=1),
+        "return_options": {"a": [ReturnOption.from_meters("c", 100)]},
+    }
+    trips = [
+        Trip(
+            str(i),
+            start + (10 * i + 1) * minute,
+            start + (10 * i + 5) * minute,
+            "d",
+            "b",
+        )
+        for i in range(4)
+    ]
+    trips.append(Trip("late", AT - minute, AT + 4 * minute, "a", "b"))
+    first, second = [], []
+    for policy in POLICIES:
+        before = SimulationEngine(initial, trips, **config)
+        c = SampleCollector(before)
+        report = run_day(before, mock=False, on_step=c.on_step, terminal=False)
+        first.append(
+            c.finish(report, day=start.date().isoformat(), seed=1, policy=policy)
+        )
+        assert len(before.walk_opening.rentals) == 1
+        # 다음 날 도착 전 재고가 없어진 경우도 추가 대여 요청 없이 검증한다.
+        opening = before.snapshot
+        if not success:
+            opening = replace(
+                opening,
+                stations=tuple(
+                    replace(s, inventory=0) if s.station_no == "c" else s
+                    for s in opening.stations
+                ),
+            )
+        engine = SimulationEngine(
+            opening,
+            [],
+            walk_opening=before.walk_opening,
+            mileage_opening=before.mileage_state,
+            **config,
+        )
+        c = SampleCollector(engine)
+        report = run_day(engine, mock=False, on_step=c.on_step, terminal=False)
+        second.append(c.finish(report, day=DAY, seed=1, policy=policy))
+    rows = common_day(first) + common_day(second)
+    totals = aggregate_days(rows, expected=[(start.date().isoformat(), 1), (DAY, 1)])[
+        "metrics"
+    ]
+    for item in totals.values():
+        assert item["full"]["rental"]["original"] == 5
+        assert item["full"]["rental"]["not_attempted"] == 0
+        assert item["requests"] == 4 and item["excluded_requests"] == 1
+        assert item["requests"] / item["full"]["rental"]["original"] == 0.8
+        assert item["return_attempts"] == 4 + int(success)
 
 
 @pytest.mark.parametrize("retry", [True, False])
@@ -613,7 +683,7 @@ def test_review_cannot_override_adverse_service_reversal(region):
     pending = approved()
     assert pending["verdict"] == "보류"
     assert pending["unsettled"][0]["condition"] != "baseline"
-    for schema in (1, 2):
+    for schema in (1, 2, 3):
         with pytest.raises(ValueError, match="조회 전용"):
             review.review_template(dict(batch, schema=schema))
 
