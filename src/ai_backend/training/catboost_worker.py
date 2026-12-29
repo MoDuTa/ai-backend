@@ -3,6 +3,7 @@
 import json
 import sys
 from pathlib import Path
+from time import monotonic
 
 import psutil
 
@@ -31,16 +32,27 @@ def main(folder: Path) -> None:
             flush=True,
         )
 
+    stop_file = folder / "stop" if request.get("cooperative_stop") else None
+
+    def stopping():
+        return stop_file is not None and stop_file.is_file()
+
     class ProgressCallback:
+        last_report = 0.0
+
         def after_iteration(self, info):
             if (
                 info.iteration == 1
                 or info.iteration % 10 == 0
                 or info.iteration == rounds
+                or (stop_file is not None and monotonic() - self.last_report >= 0.5)
             ):
                 event("fit", info.iteration)
-            return True
+                self.last_report = monotonic()
+            return not stopping()
 
+    if stopping():
+        return
     event("pool_start")
     pool = Pool(
         str(folder / "training.tsv"),
@@ -50,6 +62,8 @@ def main(folder: Path) -> None:
     )
     pool.set_feature_names(request["columns"])
     event("pool_ready")
+    if stopping():
+        return
     event("fit_start")
     try:
         model = CatBoostRegressor(
@@ -59,6 +73,8 @@ def main(folder: Path) -> None:
     except CatBoostError as exc:
         event("candidate_error", message=str(exc))
         raise SystemExit(CANDIDATE_ERROR_EXIT) from exc
+    if stopping():
+        return
     model.save_model(str(folder / "model.cbm"), format="cbm")
     event("model_saved")
 

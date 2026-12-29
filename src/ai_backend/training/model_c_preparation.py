@@ -45,6 +45,7 @@ from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionH
 from ai_backend.training.queue_staging import staging_for
 from ai_backend.training.run_history import dataset_reference, dataset_version
 from ai_backend.training.target_data import TargetData
+from ai_backend.training.tuning_control import StopCheck
 
 
 @dataclass(frozen=True)
@@ -145,6 +146,7 @@ def prepare_model_c_data(
     expected_datasets: dict[str, str] | None = None,
     training_features: tuple[str, ...] | None = None,
     policy: str | None = None,
+    check_stop: StopCheck | None = None,
 ) -> Iterator[PreparedModelCData]:
     """Join the selected split once; keep all validation features for inventory scoring."""
     if not validation or validation != validation_months(
@@ -156,6 +158,8 @@ def prepare_model_c_data(
     months = (*training, *validation)
     if region == DAEJEON:
         check_training_periods(training, validation)
+    if check_stop:
+        check_stop(force=True)
     sources = target_bundle.select_sources(sources, months, policy)
     coverage = None
     if profile.startswith(unified.PREFIX):
@@ -174,7 +178,13 @@ def prepare_model_c_data(
         TemporaryDirectory(prefix="moduta-fit-", dir=scratch_root()) as tmp,
     ):
         scratch = Path(tmp)
-        snapshots = snapshot_validation_sources(sources, validation, scratch)
+        if check_stop:
+            check_stop(force=True)
+        snapshots = snapshot_validation_sources(
+            sources, validation, scratch, check_stop=check_stop
+        )
+        if check_stop:
+            check_stop(force=True)
         local_sources = sources | snapshots
         target_basis = validate_target_basis(local_sources, months, policy)
         available_columns = feature_columns([local_sources[month][0] for month in months])
@@ -196,6 +206,8 @@ def prepare_model_c_data(
             for month in months:
                 if progress is not None:
                     progress(month)
+                if check_stop:
+                    check_stop(force=True)
                 staged[month] = scratch / f"{month}.parquet"
                 source = local_sources[month]
                 # 검증 월은 사본을 사용한다. 학습 월은 공유 제한을 담은 manifest도 고정한다.
@@ -250,6 +262,8 @@ def prepare_model_c_data(
                     staged[month] = cache.path(month)
                     counts[month] = cached
                 else:
+                    if check_stop:
+                        check_stop(force=True)
                     counts[month] = stage_month(
                         db,
                         source,
@@ -264,6 +278,8 @@ def prepare_model_c_data(
                     raise ValueError(
                         f"학습 준비 중 {month} 입력 파일이 변경됐습니다. 다시 실행하세요."
                     )
+                if check_stop:
+                    check_stop(force=True)
                 if cache is not None and key is not None and cached is None:
                     staged[month] = cache.remember(
                         month, key, staged[month], counts[month], staged_columns
@@ -272,7 +288,11 @@ def prepare_model_c_data(
             train_files = [str(staged[month]) for month in training]
             if coverage and groups is not None:
                 check_target_samples(db, train_files, horizon.target_columns, groups, info["unified_schema"])
+            if check_stop:
+                check_stop(force=True)
             encoding = load_encoding(db, train_files, columns)
+            if check_stop:
+                check_stop(force=True)
 
             def total_rows(selected: tuple[str, ...]) -> dict[str, int]:
                 return {
@@ -281,6 +301,7 @@ def prepare_model_c_data(
                 }
 
             yield PreparedModelCData(
+                check_stop=check_stop,
                 region=region,
 
                 horizon=horizon,

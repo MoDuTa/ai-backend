@@ -5,6 +5,7 @@ import json
 import math
 import sqlite3
 import sys
+import traceback
 from collections import Counter
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
@@ -52,7 +53,7 @@ from ai_backend.training.training_settings import (
     training_schema,
 )
 from ai_backend.training.tuning_context import TuningContext
-from ai_backend.training.tuning_control import TuningControl
+from ai_backend.training.tuning_control import TuningControl, TuningStopRequested
 from ai_backend.training.tuning_space import TuningSpace, tuning_space_from_config
 from ai_backend.training.tuning_storage import (
     consumed_trials,
@@ -74,11 +75,15 @@ def _evaluate_trial(
 ) -> float:
     # Prepare and fingerprint the data outside the objective. Only fit and score per trial.
     try:
+        if data.check_stop:
+            data.check_stop(force=True)
         settings = space.sample(trial)
         trial.set_user_attr("training_settings", settings)
         models = fit_model_c(
             data, algorithm=space.algorithm, settings=settings, report=lambda _: None
         )
+        if data.check_stop:
+            data.check_stop(force=True)
         scores = score_model_c(
             data,
             models,
@@ -89,9 +94,13 @@ def _evaluate_trial(
         )
         # Reject numerical overflow in a single candidate before it can spoil the final JSON.
         json.dumps(scores, allow_nan=False)
-        trial.set_user_attr("validation", scores)
         if scores["selection_score"] is None:
+            trial.set_user_attr("validation", scores)
             raise ValueError("모든 타깃에 유효한 검증 점수가 필요합니다.")
+        # The last serialized check grants publication. Later requests keep this result.
+        if data.check_stop:
+            data.check_stop(final=True)
+        trial.set_user_attr("validation", scores)
         return scores["selection_score"]
     except (ValueError, CatBoostError, LightGBMError, XGBoostError) as exc:
         trial.set_user_attr("error", str(exc))
@@ -111,6 +120,19 @@ def _finalize_control(action: Callable[[], None]):
         raise
     else:
         action()
+
+
+@contextmanager
+def _preparation_stop(control, on_stop_acknowledged):
+    """A cancelled preparation has no new Study. Cleanup must have succeeded."""
+    try:
+        yield
+    except TuningStopRequested:
+        if not (control and not control.key.study_uuid and control.state.closed
+                and control.state.stop_acknowledged):
+            raise
+        if on_stop_acknowledged:
+            on_stop_acknowledged()
 
 
 @local_job()
@@ -139,14 +161,14 @@ def tune_model_c(
     on_trial_end: Callable[[optuna.Study, optuna.trial.FrozenTrial], None]
     | None = None,
     on_study_exit: Callable[[optuna.Study, str], None] | None = None,
-) -> optuna.Study:
+) -> optuna.Study | None:
     """Fit the selected regressors per trial. A separate final fit can use the recommended settings."""
     if control is not None:
         if study_name is None:
             study_name = control.key.study_id
         if (region, study_name) != (control.key.region, control.key.study_id):
             raise ValueError("중지 제어 실행 키와 튜닝 요청이 다릅니다.")
-    with ExitStack() as stack:
+    with _preparation_stop(control, on_stop_acknowledged), ExitStack() as stack:
         if control is not None:
             stack.enter_context(_finalize_control(control.close))
         if local_data.local_profile(selection.profile):
@@ -165,6 +187,11 @@ def tune_model_c(
         if sampler not in {"random", "tpe"}:
             raise ValueError("Sampler는 tpe 또는 random을 선택하세요.")
         notify = progress if progress is not None else lambda _: None
+        # A retry after a tracking error must reopen the Study to repair its runs.
+        retry_sync = resume and control and control.state.stop_acknowledged
+        check_stop = control.check_stop if control and not retry_sync else None
+        if check_stop:
+            check_stop(force=True)
         dataset_dir, sources, training, validation = TuningContext(region).inputs(
             dataset_dir, selection
         )
@@ -185,12 +212,15 @@ def tune_model_c(
                 region=region,
                 threads=space.fixed_settings[schema.thread_key],
                 progress=lambda month: notify(f"{month} 입력 준비"),
+                check_stop=check_stop,
                 expected_datasets=expected_datasets,
                 policy=selection.policy,
                 training_features=groups,
                 horizon=horizon,
             )
         )
+        if check_stop:
+            check_stop(force=True)
         for label, counts in (
             ("학습", data.training_rows),
             ("검증", data.validation_rows),
@@ -253,10 +283,18 @@ def tune_model_c(
 
         def objective(trial: optuna.Trial) -> float:
             try:
+                if check_stop:
+                    check_stop(force=True)
                 notify(
                     f"Trial {trial.number} 시작 · {space.algorithm} 모델 {bundle_size}개"
                 )
                 return _evaluate_trial(trial, data, space, metric)
+            except TuningStopRequested as stop:
+                # Optuna may retain the traceback for logging. Release the unwound
+                # learner frames (and their Windows memory maps) before handing it off.
+                traceback.clear_frames(stop.__traceback__)
+                trial.set_user_attr("interrupted", True)
+                raise
             except (_TrialFailure, optuna.TrialPruned):
                 raise  # An evaluated but invalid candidate consumes one Trial.
             except BaseException as exc:
@@ -276,7 +314,9 @@ def tune_model_c(
 
             # Optuna has already committed this FrozenTrial, even if reporting fails.
             with _finalize_control(confirmed):
-                if trial.state == TrialState.COMPLETE:
+                if trial.user_attrs.get("interrupted"):
+                    notify(f"Trial {trial.number} 중단 · 탐색 예산 미소비")
+                elif trial.state == TrialState.COMPLETE:
                     notify(
                         f"Trial {trial.number} 완료 · {metric.upper()} {trial.value:.6g} · 현재 최저 {current.best_value:.6g}"
                     )
@@ -287,6 +327,8 @@ def tune_model_c(
                 if on_trial_end is not None:
                     on_trial_end(current, trial)
 
+        if check_stop:
+            check_stop(force=True)
         with open_tuning_study(storage_dir, study_name, resume, metadata) as study:
             study.set_user_attr("status", "RUNNING")
             try:
@@ -312,7 +354,9 @@ def tune_model_c(
                         timeout=timeout_seconds,
                         n_jobs=1,
                         callbacks=[finished],
-                        catch=(_TrialFailure,),
+                        # Optuna persists FAIL and still invokes finished for caught
+                        # exceptions. The interrupted flag excludes it from the budget.
+                        catch=(_TrialFailure, TuningStopRequested),
                     )
                 report = study_summary(study)
                 if report["remaining_trials"]:

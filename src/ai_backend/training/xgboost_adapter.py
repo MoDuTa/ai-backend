@@ -69,6 +69,8 @@ class _TrainingBatches(xgb.DataIter):
 
     def next(self, input_data: Callable) -> bool:
         # QuantileDMatrix는 마지막 순회 뒤에도 reset한다. 실제 요청이 있을 때만 읽는다.
+        if self.data.check_stop:
+            self.data.check_stop()
         if self.reader is None:
             self.reader = self.data.db.sql(
                 f"SELECT {self.fields}, x.target_{self.target}{self.weight} FROM read_parquet(?) x "
@@ -100,6 +102,8 @@ def fit_xgboost_regressor(
         column: pd.Index(values, dtype="str" if column in data.encoding else "int64")
         for column, values in categories.items()
     }
+    if data.check_stop:
+        data.check_stop(force=True)
     batches = _TrainingBatches(data, target, typed)
     try:
         matrix = xgb.QuantileDMatrix(
@@ -110,6 +114,8 @@ def fit_xgboost_regressor(
         )
     finally:
         batches.reset()
+    if data.check_stop:
+        data.check_stop(force=True)
 
     class ProgressCallback(xgb.callback.TrainingCallback):
         def after_iteration(self, model, epoch, evals_log):

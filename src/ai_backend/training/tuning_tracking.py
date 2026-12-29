@@ -201,7 +201,7 @@ class TuningTracking:
             tags.append(RunTag("moduta.interrupted", "true"))
         if error := trial.user_attrs.get("error"):
             tags.append(RunTag(FAILURE_SUMMARY_TAG, redact_user_home(str(error))[:500]))
-        report = trial.user_attrs.get("validation", {})
+        report = {} if interrupted else trial.user_attrs.get("validation", {})
         mean_metric = PredictionHorizon(report.get("max_minutes", 60)).mean_metric
         scores = {
             f"validation/{target}/{metric}": value
