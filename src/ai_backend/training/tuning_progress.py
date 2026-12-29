@@ -1,11 +1,13 @@
 """Local Optuna execution identity and snapshots. Never exported with a Study."""
 
 import json
+import logging
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import Lock
 from uuid import uuid4
 
@@ -13,6 +15,16 @@ import psutil
 
 from ai_backend.features.regions import artifact_path, training_region
 from ai_backend.training.tuning_storage import local_study_database
+
+logger = logging.getLogger(__name__)
+
+
+def _busy(error):
+    # Extended SQLite codes keep the primary result in the low byte.
+    return (getattr(error, "sqlite_errorcode", 0) & 0xFF) in {
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+    }
 
 
 @dataclass(frozen=True)
@@ -81,6 +93,7 @@ class TuningRuntime:
         self.region = training_region(region)
         self.study_id = study_id
         self.path = None
+        self._pending = None
         self._memory = None
         self._lock = Lock()
         if storage_dir is None:
@@ -88,6 +101,7 @@ class TuningRuntime:
         else:
             folder = local_study_database(storage_dir, study_id, region=region).parent
             self.path = artifact_path(folder, "runtime.sqlite3")
+            self._pending = artifact_path(folder, "runtime-pending")
 
     @contextmanager
     def transaction(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
@@ -104,12 +118,26 @@ class TuningRuntime:
                 )
             try:
                 db.row_factory = sqlite3.Row
+                pending = []
                 with db:
                     db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                     if write:
                         db.execute(_ATTEMPTS)
                         db.execute(_TRIALS)
+                        pending = self._files()
+                        if pending:
+                            for event, summary, trial in self._checkpoints(
+                                self._latest(db), pending
+                            ):
+                                self._write(db, event, summary, trial)
                     yield db
+                # Keep the journal on rollback. A crash after commit is harmless
+                # because the already committed sequence numbers are ignored.
+                for path in pending:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        logger.warning("튜닝 진행 임시 기록 정리 지연 · %s", path)
             finally:
                 if self.path is not None:
                     db.close()
@@ -120,6 +148,65 @@ class TuningRuntime:
         ).fetchone():
             return None
         return db.execute("SELECT * FROM attempts ORDER BY id DESC LIMIT 1").fetchone()
+
+    def _files(self):
+        if self._pending is None or not self._pending.is_dir():
+            return []
+        return sorted(self._pending.glob("progress-*.json"))
+
+    def _defer(self, event, summary, trial):
+        # The reader may be a different process. Publish only closed files
+        # and never replace a checkpoint another transaction is cleaning up.
+        self._pending.mkdir(exist_ok=True)
+        with NamedTemporaryFile(
+            dir=self._pending, delete=False, mode="w", encoding="utf8"
+        ) as tmp:
+            json.dump([asdict(event), summary, trial], tmp)
+        path = Path(tmp.name)
+        path.rename(path.with_name(f"progress-{event.seq:020d}-{path.name}.json"))
+
+    def _checkpoints(self, row, paths):
+        if not row or not row["active"]:
+            return
+        key = Execution(
+            row["region"],
+            row["study_id"],
+            row["execution_id"],
+            row["attempt"],
+            row["study_uuid"],
+        )
+        seq = row["seq"]
+        for path in paths:
+            try:
+                data, summary, trial = json.loads(
+                    artifact_path(self._pending, path.name).read_text(encoding="utf8")
+                )
+                event = TuningProgress(**data)
+            except FileNotFoundError:
+                continue
+            if event.key != key or event.seq <= seq:
+                continue
+            yield event, summary, trial
+            seq = event.seq
+            if event.stage in {"done", "error"}:
+                break
+
+    def _snapshot(self, db):
+        """Overlay uncommitted checkpoints without taking a writer lock in the UI."""
+        row = self._latest(db)
+        trials = {}
+        for event, summary, trial in self._checkpoints(row, self._files()):
+            row = dict(row)
+            row.update(
+                seq=event.seq,
+                event=json.dumps(asdict(event)),
+                active=event.stage not in {"done", "error"},
+            )
+            if summary is not None:
+                row["summary"] = json.dumps(summary)
+            if trial is not None:
+                trials[event.trial_number] = trial
+        return row, trials
 
     def _active(self, row) -> Execution | None:
         if (
@@ -147,7 +234,7 @@ class TuningRuntime:
 
     def active(self, db: sqlite3.Connection | None = None) -> Execution | None:
         if db is not None:
-            return self._active(self._latest(db))
+            return self._active(self._snapshot(db)[0])
         if self.path is not None and not self.path.is_file():
             return None
         with self.transaction(write=False) as reader:
@@ -205,35 +292,63 @@ class TuningRuntime:
         summary: dict | None = None,
         trial: dict | None = None,
     ) -> bool:
-        """Commit a checkpoint and optional timings together. Terminal events release ownership."""
-        with self.transaction() as db:
-            row = self._latest(db)
-            if self._active(row) != event.key or event.seq <= row["seq"]:
-                return False
+        """Persist the snapshot and timings together, deferring critical writes on contention."""
+        try:
+            with self.transaction() as db:
+                row = self._latest(db)
+                if self._active(row) != event.key or event.seq <= row["seq"]:
+                    return False
+                self._write(db, event, summary, trial)
+        except sqlite3.OperationalError as exc:
+            if (
+                self._pending is None
+                or (trial is None and event.stage not in {"done", "error"})
+                or not _busy(exc)
+            ):
+                raise
+            # A reserved writer still allows reads. An exclusive lock postpones
+            # validation until replay, which always checks identity and sequence.
+            try:
+                with self.transaction(write=False) as db:
+                    row, _ = self._snapshot(db)
+                    if self._active(row) != event.key or event.seq <= row["seq"]:
+                        return False
+            except sqlite3.OperationalError as read_error:
+                if not _busy(read_error):
+                    raise
+            self._defer(event, summary, trial)
+            logger.warning("튜닝 진행 기록 임시 보관 · %s", exc)
+        return True
+
+    @staticmethod
+    def _write(db, event, summary, trial):
+        db.execute(
+            """UPDATE attempts SET seq=?,event=?,summary=coalesce(?,summary),active=?
+               WHERE execution_id=? AND attempt=?""",
+            (
+                event.seq,
+                json.dumps(asdict(event)),
+                json.dumps(summary) if summary is not None else None,
+                event.stage not in {"done", "error"},
+                event.execution_id,
+                event.attempt,
+            ),
+        )
+        if trial is not None:
             db.execute(
-                "UPDATE attempts SET seq=?,event=?,summary=coalesce(?,summary),active=? WHERE id=?",
+                "INSERT INTO trial_timings VALUES(?,?,?,?)",
                 (
-                    event.seq,
-                    json.dumps(asdict(event)),
-                    json.dumps(summary) if summary is not None else None,
-                    event.stage not in {"done", "error"},
-                    row["id"],
+                    event.execution_id,
+                    event.attempt,
+                    event.trial_number,
+                    json.dumps(trial),
                 ),
             )
-            if trial is not None:
-                db.execute(
-                    "INSERT INTO trial_timings VALUES(?,?,?,?)",
-                    (
-                        event.execution_id,
-                        event.attempt,
-                        event.trial_number,
-                        json.dumps(trial),
-                    ),
-                )
-            return True
 
     def finish(self, key: Execution) -> bool:
         """Idempotent fallback if emitting the terminal snapshot itself failed."""
+        if self.active() != key:
+            return False
         with self.transaction() as db:
             if self.active(db) != key:
                 return False
@@ -244,7 +359,7 @@ class TuningRuntime:
         if self.path is not None and not self.path.is_file():
             return None
         with self.transaction(write=False) as db:
-            row = self._latest(db)
+            row, _ = self._snapshot(db)
             if not row or not row["event"]:
                 return None
             event = TuningProgress(**json.loads(row["event"]))
@@ -260,16 +375,22 @@ class TuningRuntime:
         if self.path is not None and not self.path.is_file():
             return result
         with self.transaction(write=False) as db:
-            if not self._latest(db):
+            latest, pending = self._snapshot(db)
+            if not latest:
                 return result
             params = (self.region, self.study_id, study_uuid)
             for row in db.execute(
-                """SELECT execution_id,attempt,summary FROM attempts
-                   WHERE region=? AND study_id=? AND study_uuid=? AND summary IS NOT NULL ORDER BY id""",
+                """SELECT execution_id,attempt,summary,id FROM attempts
+                   WHERE region=? AND study_id=? AND study_uuid=? ORDER BY id""",
                 params,
             ):
+                summary = (
+                    latest["summary"] if row["id"] == latest["id"] else row["summary"]
+                )
+                if summary is None:
+                    continue
                 result["attempts"].append(
-                    {"execution_id": row[0], "attempt": row[1], **json.loads(row[2])}
+                    {"execution_id": row[0], "attempt": row[1], **json.loads(summary)}
                 )
             for row in db.execute(
                 """SELECT trial_number,t.summary FROM trial_timings t JOIN attempts a USING(execution_id,attempt)
@@ -277,4 +398,6 @@ class TuningRuntime:
                 params,
             ):
                 result["trials"][row[0]] = json.loads(row[1])
+            if (latest["region"], latest["study_id"], latest["study_uuid"]) == params:
+                result["trials"].update(pending)
         return result

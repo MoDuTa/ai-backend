@@ -1,4 +1,6 @@
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, nullcontext
 from dataclasses import asdict, replace
 from threading import Event
 
@@ -55,6 +57,148 @@ def test_execution_fencing_and_control_transaction(tmp_path, memory):
     with pytest.raises(ValueError):
         runtime.register(replace(key, attempt=3))
     assert runtime.finish(resumed)
+
+
+def locked_observer(tmp_path, monkeypatch, region):
+    from ai_backend.training.training_telemetry import TrainingTelemetry
+    from ai_backend.training.tuning_observer import TuningObserver
+
+    monkeypatch.setattr(TrainingTelemetry, "_watch", lambda _: None)
+    runtime = TuningRuntime(tmp_path, "demo", region=region)
+    return TuningObserver(
+        runtime, Execution(region, "demo"), 2, ("rental_0_30",), (5, 5)
+    )
+
+
+def record_trial(observer, number):
+    observer.begin(number)
+    observer.candidate(5)
+    observer.stage("fit", "rental_0_30")
+    observer.stage("record")
+    observer.recorded()
+
+
+def test_locked_confirmation_survives_next_trial(tmp_path, monkeypatch):
+    observer = locked_observer(tmp_path, monkeypatch, "daejeon")
+    with observer.observe():
+        observer.ready(
+            "uuid", {"remaining_trials": 2, "trial_counts": {}, "trials": []}
+        )
+        record_trial(observer, 4)
+        with closing(sqlite3.connect(observer.runtime.path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            observer.confirmed(
+                {"remaining_trials": 1, "trial_counts": {"COMPLETE": 1}}, "COMPLETE"
+            )
+        record_trial(observer, 7)
+        observer.confirmed(
+            {"remaining_trials": 0, "trial_counts": {"COMPLETE": 1, "FAIL": 1}}, "FAIL"
+        )
+        observer.status = "PARTIAL"
+
+    reader = TuningRuntime(tmp_path, "demo", region="daejeon")
+    trials = reader.timings("uuid")["trials"]
+    assert {number: row["state"] for number, row in trials.items()} == {
+        4: "COMPLETE",
+        7: "FAIL",
+    }
+    assert reader.read().status == "PARTIAL"
+    assert reader.active() is None
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_locked_exit_releases_owner_and_preserves_result(tmp_path, monkeypatch, fail):
+    observer = locked_observer(tmp_path, monkeypatch, "seoul")
+    reader = TuningRuntime(tmp_path, "demo", region="seoul")
+    with ExitStack() as stack:
+        with (
+            pytest.raises(RuntimeError, match="training failed")
+            if fail
+            else nullcontext(),
+            observer.observe(),
+        ):
+            observer.ready(
+                "uuid", {"remaining_trials": 2, "trial_counts": {}, "trials": []}
+            )
+            record_trial(observer, 3)
+            writer = stack.enter_context(
+                closing(sqlite3.connect(observer.runtime.path))
+            )
+            writer.execute("BEGIN IMMEDIATE")
+            observer.confirmed(
+                {"remaining_trials": 1, "trial_counts": {"COMPLETE": 1}}, "COMPLETE"
+            )
+            if fail:
+                raise RuntimeError("training failed")
+            observer.status = "PARTIAL"
+        assert reader.active() is None
+        assert reader.read().status == ("FAILED" if fail else "PARTIAL")
+        assert reader.timings("uuid")["trials"][3]["state"] == "COMPLETE"
+
+    assert reader.active() is None
+    with pytest.raises(RuntimeError), reader.transaction() as db:
+        assert db.execute("SELECT active FROM attempts").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM trial_timings").fetchone()[0] == 1
+        assert reader.active(db) is None
+        raise RuntimeError
+    assert reader.read().status == ("FAILED" if fail else "PARTIAL")
+    resumed = Execution("seoul", "demo")
+    reader.register(resumed)
+    assert reader.active() == resumed
+    assert not reader.save(replace(observer.event, seq=999))
+    with reader.transaction(write=False) as db:
+        assert db.execute("SELECT count(*) FROM trial_timings").fetchone()[0] == 1
+        assert db.execute("SELECT active FROM attempts ORDER BY id").fetchone()[0] == 0
+    assert len(reader.timings("uuid")["attempts"]) == 1
+    assert reader.timings("uuid")["trials"][3]["state"] == "COMPLETE"
+    assert reader.timings("other")["trials"] == {}
+
+
+def test_exclusive_lock_during_prepare_recovers_before_next_run(tmp_path):
+    runtime = TuningRuntime(tmp_path, "demo", region="daejeon")
+    first = Execution("daejeon", "demo")
+    runtime.register(first)
+    assert runtime.save(snapshot(first))
+    terminal = replace(snapshot(first, 2), stage="error", status="INTERRUPTED")
+    with closing(sqlite3.connect(runtime.path)) as writer:
+        writer.execute("BEGIN EXCLUSIVE")
+        assert runtime.save(terminal)
+    reader = TuningRuntime(tmp_path, "demo", region="daejeon")
+    assert reader.active() is None
+    assert reader.read() == terminal
+    resumed = Execution("daejeon", "demo")
+    reader.register(resumed)
+    assert reader.active() == resumed
+    assert reader.read() is None
+    assert not list((runtime.path.parent / "runtime-pending").glob("*.json"))
+
+
+def test_locked_commit_replays_once_and_ignores_late_attempt(tmp_path):
+    runtime = TuningRuntime(tmp_path, "demo", region="seoul")
+    first = Execution("seoul", "demo")
+    runtime.register(first)
+    assert runtime.save(snapshot(first))
+    with runtime.transaction() as db:
+        db.execute("CREATE TABLE control(value INTEGER)")
+        db.execute("INSERT INTO control VALUES(42)")
+    terminal = replace(snapshot(first, 2), stage="done", status="COMPLETE")
+    with closing(sqlite3.connect(runtime.path)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM attempts").fetchall()
+        # BEGIN IMMEDIATE succeeds, but COMMIT cannot acquire the exclusive lock.
+        assert runtime.save(terminal)
+        assert runtime.read() == terminal
+    retry = replace(first, attempt=2)
+    runtime.register(retry)
+    assert runtime.save(snapshot(retry))
+    with closing(sqlite3.connect(runtime.path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        assert not runtime.save(replace(terminal, seq=999))
+    assert runtime.active() == retry
+    assert runtime.read() == snapshot(retry)
+    with runtime.transaction() as db:
+        assert db.execute("SELECT value FROM control").fetchone()[0] == 42
+        assert db.execute("SELECT seq FROM attempts WHERE attempt=1").fetchone()[0] == 2
 
 
 def test_stale_owner_and_new_reader(tmp_path):
