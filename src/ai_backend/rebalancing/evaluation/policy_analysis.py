@@ -13,6 +13,8 @@ from .independent_metrics import (
 
 PAIRS = (
     ("B", "C"),
+    ("B", "E0-A"),
+    ("B", "T+E0-A"),
     ("C", "E0-A"),
     ("B", "T0"),
     ("C", "T"),
@@ -220,7 +222,21 @@ def analyze(batch, reports, criteria, expected):
                     pairs.append(compare((reference, name), (normal, name)))
                 if label != normal and (normal != reference or name not in ("B", "C")):
                     pairs.append(compare((normal, name), (label, name)))
-    return {"summary": summary, "pairs": pairs}
+    # 후보별로 실제로 검사한 조건만 요약한다. 미실행 편성으로 보간하지 않는다.
+    staffing = {}
+    if batch["region"] == "seoul":
+        for name in ("E0-A", "T0", "T", "T+E0-A"):
+            passed = [
+                batch["matrix"][p["condition"]]["staffing_percent"]
+                for p in pairs
+                if p["base_condition"] == reference
+                and p["base"] == "C"
+                and p["policy"] == name
+                and p["screen"] == "허용 범위"
+                and batch["matrix"][p["condition"]]["response_multiplier"] == 1
+            ]
+            staffing[name] = min(passed, default=None)
+    return {"summary": summary, "pairs": pairs, "min_tested_staffing": staffing}
 
 
 def pairs_csv(analysis):

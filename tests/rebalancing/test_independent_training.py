@@ -268,12 +268,15 @@ def test_truck_training_from_calendar(tmp_path, monkeypatch, region):
 
 
 def check_matrix(tmp_path, monkeypatch, region, ref, truck):
+    import os
+
     from ai_backend.rebalancing.evaluation import independent_comparison as compare
     from ai_backend.rebalancing.evaluation.recording import read_manifest
     from ai_backend.rebalancing.resource_scenario import ResourceScenario
 
     days = compare.validation_days(region)
-    monkeypatch.setattr(compare, "validation_days", lambda area: days[:2])
+    count = 14 if os.environ.get("MODUTA_MATRIX_14_DAYS") == "1" else 2
+    monkeypatch.setattr(compare, "validation_days", lambda area: days[:count])
     target = ResourceScenario(region, 80 if region == "seoul" else 100, 0.5)
     key = compare.compare_independent(
         tmp_path,
@@ -283,6 +286,11 @@ def check_matrix(tmp_path, monkeypatch, region, ref, truck):
         ref.checksum,
         purpose="development",
         resources=target,
+        sweep="selected"
+        if count == 14
+        else "staffing"
+        if region == "seoul"
+        else "response",
         truck={
             "run_id": truck.run_id,
             "steps": truck.steps,
@@ -293,15 +301,23 @@ def check_matrix(tmp_path, monkeypatch, region, ref, truck):
     assert key in compare.list_batches(region)
     analysis = batch["analysis"]
     assert len(analysis["summary"]) == 6 * len(batch["matrix"])
-    assert all(p["screen"] == "보류" for p in analysis["pairs"])
+    if count < 14:
+        assert all(p["screen"] == "보류" for p in analysis["pairs"])
     assert any(
         p["base"] == "C"
         and p["policy"] == "T+E0-A"
-        and p["condition"] == target.label
+        and p["condition"]
+        == (
+            ResourceScenario(region, 80).label
+            if count < 14 and region == "seoul"
+            else target.label
+        )
         and p["base_condition"] != target.label
         for p in analysis["pairs"]
     )
-    assert len(batch["rows"]) == 12 * (3 if region == "seoul" else 2)
+    assert len(batch["rows"]) == 6 * count * (
+        (3 if region == "seoul" else 2) + int(count < 14)
+    )
     assert len(batch["costs"]) == len(batch["matrix"]) * len(compare.PAIRS) * (
         4 if region == "seoul" else 1
     )
@@ -315,6 +331,38 @@ def check_matrix(tmp_path, monkeypatch, region, ref, truck):
             assert record["policy"]["mileage"] == ref.metadata()
             assert record["policy"]["checksum"] == truck.checksum
         assert row["active_peak"] >= 0
+    check_matrix_screen(batch)
+    path = compare._root(compare.get_region(region)) / key / "pairs.csv"
+    path.write_bytes(b"bad")
+    with pytest.raises(ValueError, match="정책 차이 CSV"):
+        compare.read_batch(region, key)
+
+
+def check_matrix_screen(batch):
+    import asyncio
+
+    from nicegui import ui
+    from nicegui.testing import user_simulation
+
+    from ai_backend.ui.independent_workspace import _report, daily_csv
+
+    opened = []
+
+    async def open_saved(key):
+        opened.append(key)
+
+    async def check():
+        async with user_simulation(lambda: _report(batch, open_saved)) as user:
+            await user.open("/")
+            await user.should_see("6개 정책 성능 분석")
+            await user.should_see("기본 편성의 규칙 C 대비 T+E0-A")
+            user.find(kind=ui.button, content="선택한 하루 지도 재생").click()
+            await asyncio.sleep(0.1)
+            assert opened == [batch["rows"][0]["replay_id"]]
+
+    asyncio.run(check())
+    assert "최대 동시 가동" in daily_csv(batch)
+    assert "T+E0-A" in daily_csv(batch)
 
     from ai_backend.rebalancing.version import check_checkpoint
 
@@ -780,3 +828,75 @@ def check_table(batch, region):
         )
         assert csv_row["정산 상태"] == ("정산 완료" if r["terminal"] else "이월")
         assert csv_row["마감 미결(건)"] == ("0" if r["terminal"] else "")
+
+
+def test_truck_sweeps_and_selector(tmp_path, monkeypatch):
+    import asyncio
+    from threading import Lock
+    from types import SimpleNamespace
+
+    from nicegui import ui
+    from nicegui.testing import user_simulation
+
+    from ai_backend.rebalancing.evaluation import independent_comparison as compare
+    from ai_backend.rebalancing.resource_scenario import (
+        ResourceScenario,
+        comparison_scenarios,
+    )
+    from ai_backend.ui import independent_workspace as workspace
+
+    target = ResourceScenario("seoul", 80, 0.5)
+    assert [r.staffing_percent for r in comparison_scenarios(target, "staffing")] == [
+        100,
+        90,
+        80,
+        70,
+    ]
+    assert [
+        (r.staffing_percent, r.response_multiplier)
+        for r in comparison_scenarios(target, "response")
+    ] == [(100, 1), (80, 1), (80, 0.5), (80, 0)]
+    with pytest.raises(ValueError):
+        comparison_scenarios(ResourceScenario("daejeon"), "staffing")
+    monkeypatch.chdir(tmp_path)
+    runs = [
+        SimpleNamespace(
+            run_id=p,
+            policy=p,
+            steps=144,
+            spec={"purpose": "development"},
+            checksum="a" * 64,
+        )
+        for p in ("E0-A", "T")
+    ]
+    monkeypatch.setattr(workspace, "list_runs", lambda region: (runs, []))
+
+    def capture(*args, **kwargs):
+        assert kwargs["truck"] == {"run_id": "T", "steps": 144, "checksum": "a" * 64}
+        assert kwargs["sweep"] == "staffing" and not kwargs["stress"]
+        raise ValueError("일괄 설정 전달 완료")
+
+    monkeypatch.setattr(compare, "compare_independent", capture)
+
+    def page():
+        workspace.independent_workspace("seoul", lambda: tmp_path, None, Lock(), None)
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            user.find(kind=ui.button, content="독립 정책·결과 불러오기").click()
+            await user.should_see("정책 2개")
+            [model] = user.find(kind=ui.select, content="이 지역의 E0-A 모델").elements
+            [truck] = user.find(kind=ui.select, content="트럭 T 모델").elements
+            with user:
+                model.set_value("E0-A")
+                truck.set_value("T")
+            await user.should_see("총 84건")
+            [sweep] = user.find(kind=ui.select, content="6개 정책 실험 범위").elements
+            with user:
+                sweep.set_value("staffing")
+            await user.should_see("총 336건")
+            user.find(kind=ui.button, content="14일 비교 시작").click()
+            await user.should_see("일괄 설정 전달 완료")
+
+    asyncio.run(check())

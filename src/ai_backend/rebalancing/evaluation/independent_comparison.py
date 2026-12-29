@@ -25,7 +25,7 @@ from ..experiment_settings import Experiment
 from ..fieldops.routing_settings import DispatchSettings
 from ..independent_run import IndependentDays, preregistration
 from ..regions import SEOUL, get_region
-from ..resource_scenario import RESOURCE_SCHEMA, ResourceScenario
+from ..resource_scenario import RESOURCE_SCHEMA, ResourceScenario, comparison_scenarios
 from ..truck_inference import TruckInference
 from ..truck_partner import MileageReference
 from ..version import code_hash, execution_version
@@ -534,6 +534,8 @@ def read_batch(region, key, *, verify=True):
                 if (
                     record.get("truck_model") != batch["truck_model"]
                     or record.get("matrix") != batch["matrix"]
+                    or record.get("sweep") != batch["sweep"]
+                    or record.get("model_steps") != batch["model_steps"]
                     or record["policy"].get("run_id") != row["model_id"]
                 ):
                     raise ValueError("재생 기록의 T 실행 정보가 다릅니다.")
@@ -613,11 +615,14 @@ def compare_independent(
     stress=False,
     resources: ResourceScenario | None = None,
     truck: dict | None = None,
+    sweep: str = "selected",
     progress=lambda message: None,
 ):
     """검증일을 임의로 교체하지 않는다. 마지막 시험 구간은 열지 않는다."""
     from ..policy_checkpoints import load_recorded_policy
 
+    if truck is None and sweep != "selected":
+        raise ValueError("일괄 진단에는 T 모델을 지정하세요.")
     if resources is not None and (
         not isinstance(resources, ResourceScenario)
         or resources.region != region
@@ -714,11 +719,8 @@ def compare_independent(
             mileage=MileageReference(run_id, steps, policy_sha256),
         )
         target = resources or ResourceScenario(region)
-        scenarios = (
-            ResourceScenario(region),
-            ResourceScenario(region, target.staffing_percent),
-            target,
-        )
+        scenarios = comparison_scenarios(target, sweep)
+        meta["sweep"] = sweep
         meta["matrix"] = {c.label: asdict(c) for c in scenarios}
         meta["truck_model"] = {**truck, "training_partner": joint.training_partner}
     elif resources is not None:
@@ -865,6 +867,11 @@ def _matrix_results(batch):
         or ResourceScenario(region).label not in batch["matrix"]
     ):
         raise ValueError("기준 편성·정책별 재생 기록을 확인하세요.")
+    target = ResourceScenario.restore(region, list(batch["matrix"].values())[-1])
+    if batch["matrix"] != {
+        s.label: asdict(s) for s in comparison_scenarios(target, batch["sweep"])
+    }:
+        raise ValueError("요청한 일괄 검증 조건이 누락되거나 섞였습니다.")
     for label, settings in batch["matrix"].items():
         if ResourceScenario.restore(region, settings).label != label:
             raise ValueError("편성 조건과 표시 이름이 다릅니다.")

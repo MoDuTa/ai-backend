@@ -19,11 +19,18 @@ from ai_backend.rebalancing.evaluation.independent_overlap import (
 )
 from ai_backend.rebalancing.fieldops.supply import STAFFING_PERCENTS
 from ai_backend.rebalancing.regions import SEOUL
-from ai_backend.rebalancing.resource_scenario import RESOURCE_SCHEMA, ResourceScenario
+from ai_backend.rebalancing.resource_scenario import (
+    RESOURCE_SCHEMA,
+    ResourceScenario,
+    comparison_scenarios,
+)
 
 from .rl_runs import list_runs
 
 LABELS = {"B": "B · 무지급", "C": "C · 규칙 지급", "E0-A": "E0-A · 학습 정책"}
+LABELS.update(
+    {"T0": "T0 · T 무지급", "T": "T · T 규칙 지급", "T+E0-A": "T+E0-A · 두 모델"}
+)
 CONDITIONS = {
     "baseline": "기본",
     "supply_60": "차량 공급 60%",
@@ -64,6 +71,13 @@ HEADINGS = {
 
 
 def _headings(batch):
+    if "matrix" in batch:
+        return HEADINGS | {
+            "available_peak": "최대 가용(대)",
+            "active_peak": "최대 동시 가동(대)",
+            "empty_minutes": "고갈(대여소·분)",
+            "excess_minutes": "과잉(대여소·분)",
+        }
     if "resources" in batch:
         return HEADINGS | {
             "staffing_percent": "편성 유지율(%)",
@@ -114,6 +128,10 @@ def _dispatch_label(saved):
 
 def _report(batch, open_saved):
     uid = batch["batch_id"]
+    if "matrix" in batch:
+        _matrix_report(batch)
+        _details(batch, open_saved)
+        return
     report = batch["reports"]["baseline"]
     decision = report["judgment"]
     ui.label(
@@ -205,6 +223,11 @@ def _report(batch, open_saved):
     ui.label(
         "잠재 지급액은 개인·예산 제한 전 거래당 최대 300P입니다. 각 검증 주는 별도 원장으로 시작하며 시작 잔액이 0P이면 자정으로 표시합니다. 잔액이 제안액보다 적으면 소진 전에도 표시가 중단됩니다."
     ).classes("subtle")
+    _details(batch, open_saved)
+
+
+def _details(batch, open_saved):
+    uid = batch["batch_id"]
     if batch["costs"]:
         with ui.expansion("비용 민감도와 손익분기점", icon="calculate").classes(
             "w-full"
@@ -223,7 +246,7 @@ def _report(batch, open_saved):
                 },
                 [
                     {
-                        "pair": f"{CONDITIONS[r['condition']]} · {r['baseline_id']} → {r['candidate_id']}",
+                        "pair": f"{CONDITIONS.get(r['condition'], r['condition'])} · {r['baseline_id']} → {r['candidate_id']}",
                         "price": r["rate_krw_per_km"]
                         if r["rate_krw_per_km"] is not None
                         else "미확정",
@@ -271,7 +294,7 @@ def _report(batch, open_saved):
     options = {
         r[
             "replay_id"
-        ]: f"{r['day']} · {CONDITIONS[r['condition']]} · {LABELS[r['policy']]}"
+        ]: f"{r['day']} · {CONDITIONS.get(r['condition'], r['condition'])} · {LABELS[r['policy']]}"
         for r in batch["rows"]
     }
     pick = ui.select(
@@ -284,7 +307,18 @@ def _report(batch, open_saved):
     ui.button("선택한 하루 지도 재생", icon="map", on_click=replay)
 
 
-def _execute(slot, drive, region, model, stress, stop, queue, resources=None):
+def _execute(
+    slot,
+    drive,
+    region,
+    model,
+    stress,
+    stop,
+    queue,
+    resources=None,
+    truck=None,
+    sweep="selected",
+):
     from ai_backend.rebalancing.evaluation.independent_comparison import (
         compare_independent,
     )
@@ -307,6 +341,8 @@ def _execute(slot, drive, region, model, stress, stop, queue, resources=None):
             purpose=model.spec["purpose"],
             stress=stress,
             resources=resources,
+            truck=truck,
+            sweep=sweep,
             progress=progress,
         )
     finally:
@@ -318,6 +354,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
     queue = SimpleQueue()
     stop = Event()
     models = {}
+    trucks = {}
     scenarios = [
         ResourceScenario(region, staffing, multiplier)
         for staffing in (STAFFING_PERCENTS if region == SEOUL else (100,))
@@ -342,6 +379,9 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         # 이전 작업이 중단 신호를 늦게 확인해도 다음 화면으로 진행 문구가 넘어가지 않는다.
         queue = SimpleQueue()
         models.clear()
+        trucks.clear()
+        sweep.set_value("selected")
+        truck.set_options({"": "T 제외"}, value="")
         resource.set_value("standard")
         stress.set_value(False)
         model.set_options({}, value=None)
@@ -359,6 +399,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         ):
             ui.notify("기록과 동일한 모델과 단계를 불러온 뒤 다시 시도하세요.")
             return
+        truck.set_value("")
         model.set_value(saved.run_id)
         stress.set_value(False)
         resource.set_value(ResourceScenario.restore(region, batch["resources"]).label)
@@ -392,6 +433,18 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                     return
                 models.clear()
                 models.update({r.run_id: r for r in runs if r.policy == "E0-A"})
+                trucks.clear()
+                trucks.update({r.run_id: r for r in runs if r.policy == "T"})
+                truck.set_options(
+                    {
+                        "": "T 제외",
+                        **{
+                            k: f"{k} · {r.steps:,}단계 · {'개발' if r.spec['purpose'] == 'development' else '본 실험'}"
+                            for k, r in trucks.items()
+                        },
+                    },
+                    value="",
+                )
                 model.set_options(
                     {
                         k: f"{k} · {r.steps:,}단계 · {_dispatch_label(r)} · {'개발' if r.spec['purpose'] == 'development' else '본 실험'}"
@@ -401,13 +454,23 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                 )
                 history.set_options(batches, value=next(iter(batches), None))
                 status.set_text(
-                    f"정책 {len(models)}개 · 비교 {len(batches)}건 · 읽기 오류 {len(errors)}건"
+                    f"정책 {len(models) + len(trucks)}개 · E0-A {len(models)}개 · T {len(trucks)}개 · 비교 {len(batches)}건 · 읽기 오류 {len(errors)}건"
                 )
                 return
             if kind == "run":
                 drive = get_drive()
                 if not drive or model.value not in models:
                     raise ValueError("Drive와 E0-A 저장 모델을 선택하세요.")
+                reference = None
+                if truck.value:
+                    saved = trucks[truck.value]
+                    if saved.spec["purpose"] != models[model.value].spec["purpose"]:
+                        raise ValueError("E0-A와 T의 개발·본 실험 용도를 맞추세요.")
+                    reference = {
+                        "run_id": saved.run_id,
+                        "steps": saved.steps,
+                        "checksum": saved.checksum,
+                    }
                 status.set_text("월 예산표와 검증일 확인 중")
                 key = await run.io_bound(
                     _execute,
@@ -419,6 +482,8 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                     stop,
                     queue,
                     None if resource.value == "standard" else choices[resource.value],
+                    reference,
+                    sweep.value if truck.value else "selected",
                 )
                 if current != version or not key:
                     return
@@ -478,6 +543,12 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
             "독립 정책·결과 불러오기", on_click=lambda: action("refresh")
         ).props("outline")
         model = ui.select({}, label="이 지역의 E0-A 모델").classes("w-full")
+        truck = ui.select(
+            {"": "T 제외"}, label="트럭 T 모델 · 선택하면 6개 정책 비교", value=""
+        ).classes("w-full")
+        ui.label(
+            "T0는 무지급, T는 규칙 지급, T+E0-A는 학습 지급입니다. 세 조합은 같은 T를 사용합니다."
+        ).classes("subtle")
         resource = ui.select(
             {"standard": "일반 비교", **{k: "자원 진단 · " + k for k in choices}},
             label="운영 자원 실험 조건",
@@ -489,7 +560,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                 if region == SEOUL
                 else "대전은 모의 차량 1대를 유지합니다. "
             )
-            + "자원 진단은 42건입니다. 수락 0배에서도 원래 이용에 따른 적립은 유지됩니다."
+            + "T 제외 시 자원 진단은 42건입니다. 수락 0배에서도 원래 이용에 따른 적립은 유지됩니다."
         ).classes("subtle")
         stress = ui.checkbox(
             "공급 60%·100%, 이동 지연 30% 포함 · 총 126건"
@@ -497,12 +568,43 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
             else "초기 재고 3·7대 포함 · 총 98건"
         )
 
-        def change_condition():
-            if resource.value != "standard":
-                stress.set_value(False)
-            stress.set_visibility(resource.value == "standard")
+        modes = {
+            "selected": "선택 조건과 기본 편성 대조",
+            "response": "선택한 편성에서 수락 1·0.5·0배 일괄 비교",
+        }
+        if region == SEOUL:
+            modes["staffing"] = "편성 100·90·80·70% 일괄 비교 · 수락 1배 고정"
+        sweep = ui.select(modes, label="6개 정책 실험 범위", value="selected").classes(
+            "w-full"
+        )
+        sweep.set_visibility(False)
+        estimate = ui.label().classes("subtle")
 
+        def change_condition():
+            standard = resource.value == "standard"
+            if not standard or truck.value:
+                stress.set_value(False)
+            stress.set_visibility(standard and not truck.value)
+            sweep.set_visibility(bool(truck.value))
+            resource.set_visibility(not truck.value or sweep.value != "staffing")
+            if truck.value and sweep.value == "response":
+                resource.set_label("기준 편성 선택 · 수락 배율은 1·0.5·0으로 대체")
+            else:
+                resource.set_label("운영 자원 실험 조건")
+            if truck.value:
+                target = (
+                    ResourceScenario(region) if standard else choices[resource.value]
+                )
+                count = len(comparison_scenarios(target, sweep.value))
+                estimate.set_text(
+                    f"기본 편성부터 {count}개 조건 · 총 {84 * count}건의 하루 재생을 저장합니다. 자원 진단은 공식 채택에서 제외됩니다."
+                )
+            else:
+                estimate.set_text("")
+
+        sweep.on_value_change(change_condition)
         resource.on_value_change(change_condition)
+        truck.on_value_change(change_condition)
         with ui.row():
             execute = ui.button(
                 "14일 비교 시작", icon="play_arrow", on_click=lambda: action("run")
@@ -514,6 +616,186 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         history.on_value_change(lambda: output.clear())
         show = ui.button("비교표 열기", on_click=lambda: action("show"))
         output = ui.column().classes("w-full gap-3")
-        controls = (model, history, show, execute, stress, refresh, resource)
+        controls = (
+            model,
+            truck,
+            sweep,
+            history,
+            show,
+            execute,
+            stress,
+            refresh,
+            resource,
+        )
         ui.timer(0.5, tick)
     return reset
+
+
+def _matrix_report(batch):
+    from ai_backend.rebalancing.evaluation.policy_analysis import pairs_csv
+
+    truck = batch["truck_model"]
+    analysis = batch["analysis"]
+    reference = ResourceScenario(batch["region"]).label
+    ui.label("6개 정책 성능 분석 · 공식 채택 제외").classes("text-lg font-semibold")
+    ui.label(
+        f"E0-A {batch['model_id']} ({batch['model_steps']:,}단계) · T {truck['run_id']} ({truck['steps']:,}단계) · T 학습 당시 지급 {truck['training_partner']['policy']} · 시드 {batch['seed']}"
+    )
+    ui.label(batch["batch_id"]).classes("font-mono select-all subtle")
+
+    def delta(x):
+        return "미산출" if x is None else f"{x:+.3f}"
+
+    if batch["sweep"] == "staffing":
+        ui.label("기본 편성 C 대비 허용 범위에 든 최저 시험 편성 · 수락 1배").classes(
+            "font-semibold"
+        )
+        ui.label(
+            "  /  ".join(
+                f"{name} {value}%" if value is not None else f"{name} 확인 안 됨"
+                for name, value in analysis["min_tested_staffing"].items()
+            )
+        )
+    ui.label("기본 편성의 규칙 C 대비 T+E0-A").classes("font-semibold")
+    for p in analysis["pairs"]:
+        if (
+            p["base_condition"] == reference
+            and p["base"] == "C"
+            and p["policy"] == "T+E0-A"
+        ):
+            ui.label(
+                f"{p['condition']} · {p['screen']} {p['reason']} · 대여 실패 {delta(p['rental_rate_pp'])}%p · 반납 실패 {delta(p['return_rate_pp'])}%p · 승인 {p['approved_delta']:+,}P · 거리 절감 {p['km_saved']:,.2f}km"
+            )
+    ui.label("트럭 T만 운용할 때 마일리지를 더한 효과").classes("font-semibold")
+    for p in analysis["pairs"]:
+        if (
+            p["base_condition"] == p["condition"]
+            and p["base"] == "T0"
+            and p["policy"] == "T+E0-A"
+        ):
+            ui.label(
+                f"{p['condition']} · 대여 실패 {delta(p['rental_rate_pp'])}%p · 반납 실패 {delta(p['return_rate_pp'])}%p · 포기 {delta(p['abandonment_rate_pp'])}%p · 승인 {p['approved_delta']:+,}P"
+            )
+    limits = batch["criteria"]
+    ui.label(
+        f"실패율 증가 허용 {limits['tolerance_pp']}%p(피크 포함) · 포기율 증가 불허 · 권역 {limits['max_center_pp']}%p · 추가 이동 {limits['max_extra_seconds']}초. 기준 충족만으로 인력 절감이나 운영 채택을 확정할 수 없습니다."
+    ).classes("subtle")
+    if any(
+        r["terminal"] and (r["unsettled_trips"] or r["unsettled_points"])
+        for r in batch["rows"]
+    ):
+        ui.label(
+            "마감 미결이 있습니다. 미정산 조건의 비용 합산은 제외하고 미결 운행의 비용은 참고로만 표시합니다."
+        ).classes("text-negative")
+
+    _table(
+        {
+            "condition": "조건",
+            "policy": "정책",
+            "rental_rate": "대여 실패",
+            "return_rate": "반납 실패",
+            "abandonment_rate": "포기율(공통 요청)",
+            "requests": "공통 요청",
+            "excluded_requests": "제외",
+            "approved_points": "승인(P)",
+            "potential_points": "잠재(P)",
+            "km": "주행(km)",
+            "work_seconds": "작업(초)",
+            "available_peak": "최대 가용",
+            "active_peak": "동시 가동 최고",
+            "seconds_per_request": "추가 이동(초/건)",
+            "empty_minutes": "고갈(분)",
+            "excess_minutes": "과잉(분)",
+            "first_exhausted_at": "잔액 0P 최초 관측",
+        },
+        [
+            {
+                **r,
+                "id": i,
+                **{
+                    k: _rate(r[k])
+                    for k in ("rental_rate", "return_rate", "abandonment_rate")
+                },
+                "seconds_per_request": round(r["seconds_per_request"], 2)
+                if r["seconds_per_request"] is not None
+                else "미산출",
+            }
+            for i, r in enumerate(analysis["summary"])
+        ],
+        "id",
+    )
+    ui.label(
+        "가용은 편성표 기준, 동시 가동은 실제 모의 주행·상하차 시간이 겹친 최대 대수입니다. 고갈·과잉은 대여소별 시간을 합산합니다."
+    ).classes("subtle")
+
+    with ui.expansion("정책별 차이와 권역별 결과", icon="compare_arrows").classes(
+        "w-full"
+    ):
+        ui.label(
+            "실패율과 승인액은 후보 − 기준입니다. 절감은 양수일 때 감소입니다. 대여 개선일은 공통 대여 시도가 있는 날만 셉니다."
+        )
+        pairs = []
+        centers = []
+        for i, r in enumerate(analysis["pairs"]):
+            label = (
+                f"{r['base_condition']} {r['base']} → {r['condition']} {r['policy']}"
+            )
+            pairs.append(
+                {
+                    **r,
+                    "id": i,
+                    "label": label,
+                    "days": f"{r['better_days']} / {r['valid_days']}",
+                    **{
+                        k: delta(r[k])
+                        for k in (
+                            "rental_rate_pp",
+                            "return_rate_pp",
+                            "abandonment_rate_pp",
+                            "peak_rental_pp",
+                            "peak_return_pp",
+                            "extra_seconds",
+                        )
+                    },
+                }
+            )
+            centers.extend(
+                {
+                    "id": f"{i}-{c}",
+                    "label": label,
+                    "center": c,
+                    **{k: delta(v) for k, v in values.items()},
+                }
+                for c, values in r["centers"].items()
+            )
+        changes = {
+            "rental_rate_pp": "대여(%p)",
+            "return_rate_pp": "반납(%p)",
+            "abandonment_rate_pp": "포기(%p)",
+        }
+        _table(
+            {
+                "label": "기준 → 후보",
+                "screen": "진단",
+                "reason": "이유",
+                **changes,
+                "days": "대여 개선일",
+                "peak_rental_pp": "피크 대여(%p)",
+                "peak_return_pp": "피크 반납(%p)",
+                "extra_seconds": "추가 이동 차이(초)",
+                "approved_delta": "승인 차이(P)",
+                "km_saved": "절감(km)",
+                "work_seconds_saved": "작업 절감(초)",
+            },
+            pairs,
+            "id",
+        )
+        _table({"label": "기준 → 후보", "center": "권역", **changes}, centers, "id")
+        ui.button(
+            "정책 차이 CSV",
+            icon="download",
+            on_click=lambda: ui.download(
+                pairs_csv(analysis).encode("utf-8-sig"),
+                f"pairs-{batch['batch_id']}.csv",
+            ),
+        )
