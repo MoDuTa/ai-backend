@@ -27,7 +27,8 @@ torch = pytest.importorskip("torch")
 from test_independent_api_cpu import AREAS, _local, _request, _rss
 from test_independent_bundle import AT, STEP, _dump, _parquet
 
-from ai_backend.api.independent_bundle import create_app
+from ai_backend.api.independent import create_independent_app
+from ai_backend.api.independent_bundle import BundleResolver, create_app, local_reader
 from ai_backend.rebalancing.adapters.base import return_options
 from ai_backend.rebalancing.contracts import CityBudget, Usage
 from ai_backend.rebalancing.contracts.independent import MileageStation, MileageView
@@ -154,11 +155,12 @@ def _city(folder, tenant, count):
         root + "forecast/a/average.parquet",
         _parquet(
             {
-                "sourceStationId": ids * 12,
-                "slot": [j for j in range(48, 60) for _ in ids],
-                "isoWeekday": [1] * 12 * count,
-                "rentals": [0.1] * 12 * count,
-                "returns": [0] * 12 * count,
+                # 08:00과 08:10 모두 전체 계획을 복구할 수 있는 13칸이다.
+                "sourceStationId": ids * 13,
+                "slot": [j for j in range(48, 61) for _ in ids],
+                "isoWeekday": [1] * 13 * count,
+                "rentals": [0.1] * 13 * count,
+                "returns": [0] * 13 * count,
             },
             month="2025-04",
             history_through="2025-03-31",
@@ -218,6 +220,104 @@ def _client(app, token, large):
             server.should_exit = True
             worker.join(15)
             assert not worker.is_alive()
+
+
+def _rollout(folder, case):
+    """체크섬이 정상인 새 판본을 게시하고 자료 제공 범위만 바꾼다."""
+    root = folder / "models/daejeon"
+    pointer = root / "active.json"
+    candidate = json.loads(pointer.read_bytes()) | {"version": "v2"}
+    ids = ["0001", "0002", "0003"]
+    slot = AT + STEP
+    if case in ("forecast", "station_change"):
+        old = root / "forecast/c"
+        new = root / "forecast/c2"
+        new.mkdir()
+        manifest = json.loads((old / "manifest.json").read_bytes())
+        manifest["run_id"] = "c2"
+        for name in old.glob("*.txt"):
+            (new / name.name).write_bytes(name.read_bytes())
+        keep = ids[:1] if case == "forecast" else ids[:2]
+        raw = _parquet(
+            {
+                "sourceStationId": keep,
+                "predictionAt": [slot] * len(keep),
+                "availableAt": [slot - timedelta(minutes=3)] * len(keep),
+                "slot": [49] * len(keep),
+            },
+            region="daejeon",
+            run_id="c2",
+        )
+        (new / "features.parquet").write_bytes(raw)
+        manifest["sha256"]["features.parquet"] = sha256(raw).hexdigest()
+        (new / "manifest.json").write_bytes(_dump(manifest))
+        candidate["forecast"] = {
+            "version": "c2",
+            "sha256": sha256(_dump(manifest)).hexdigest(),
+        }
+        if case == "station_change":
+            # 폐지된 서비스 ID의 자료 누락은 나머지 대여소의 교체를 막지 않는다.
+            path = folder / "stations/002/2025-04-01.csv"
+            raw = path.read_bytes().replace(b"service-3,", b"service-4,")
+            (path.parent / "2025-04-02.csv").write_bytes(raw)
+            candidate["stations"] = {
+                "day": "2025-04-02",
+                "sha256": sha256(raw).hexdigest(),
+            }
+    else:
+        keep = ids[:1] if case == "average" else ids
+        slots = 6 if case == "recovery" else 12
+        n = len(keep) * slots
+        raw = _parquet(
+            {
+                "sourceStationId": keep * slots,
+                "slot": [i for i in range(49, 49 + slots) for _ in keep],
+                "isoWeekday": [1] * n,
+                "rentals": [0.1] * n,
+                "returns": [0] * n,
+            },
+            month="2025-04",
+            history_through="2025-03-31",
+            region="daejeon",
+        )
+        path = root / "forecast/a2/average.parquet"
+        path.parent.mkdir()
+        path.write_bytes(raw)
+        candidate["average"] = {"version": "a2", "sha256": sha256(raw).hexdigest()}
+    pointer.write_bytes(_dump(candidate))
+
+
+@pytest.mark.parametrize("case", ["forecast", "average", "recovery", "station_change"])
+def test_rollout_preserves_each_station_and_recovery_range(tmp_path, case):
+    requests, _ = _city(tmp_path, "002", 3)
+    now = AT
+    read = local_reader(tmp_path)
+    resolver = BundleResolver(read, clock=lambda: now)
+    old = resolver("002")
+    assert old.version == "v1"
+    _rollout(tmp_path, case)
+    now += STEP
+    # 첫 기동에서는 자료 일부만 있는 후보도 파일·준비 검사를 통과한다.
+    fresh = BundleResolver(read, clock=lambda: now)("002")
+    assert fresh.version == "v2" and not fresh.missing_at(now)
+    if case == "station_change":
+        assert resolver("002").version == "v2"
+        return
+    assert resolver("002") is old
+    req = requests[now]
+    if case == "recovery":
+        req["planType"] = "FULL_PLAN"
+        for center in req["centers"]:
+            del center["currentPlan"]
+    token = secrets.token_hex()
+    app = create_independent_app(resolver, token=token, clock=lambda: now)
+    with TestClient(app, headers={"Authorization": f"Bearer {token}"}) as client:
+        assert client.get("/readyz/002").json()["bundleVersion"] == "v1"
+        response = client.post("/api/v2/tenants/002/predict", json=req)
+        assert response.status_code == 200, response.text
+        rows = response.json()["stations"]
+        assert len(rows) == 3
+        assert all(r["forecast"]["available"] and r["truck"]["available"] for r in rows)
 
 
 def test_independent_city_parity(tmp_path, monkeypatch):

@@ -77,6 +77,37 @@ class _Region:
     slot: datetime | None = None
 
 
+def _coverage(runtime: IndependentRuntime, slot: datetime, common: set[str]):
+    """원본 번호가 변경돼도 두 기준판에 남은 서비스 대여소별로 비교한다."""
+    forecast = runtime.forecast
+    average = runtime.average
+    predictions = forecast.coverage_at(slot) if forecast is not None else set()
+    targets = (
+        average.coverage_at(slot, full_plan=False) if average is not None else set()
+    )
+    # 중간 회차에도 직전 계획이 없으면 FULL_PLAN으로 복구할 수 있어야 한다.
+    plans = average.coverage_at(slot, full_plan=True) if average is not None else set()
+    return {
+        (service, capability)
+        for service in common
+        for capability, sources in (
+            ("forecast", predictions),
+            ("average_60", targets),
+            ("average_120", plans),
+        )
+        if runtime.stations[service].source_id in sources
+    }
+
+
+def _preserves_coverage(
+    active: IndependentRuntime, candidate: IndependentRuntime, slot: datetime
+) -> bool:
+    if set(candidate.missing_at(slot)).difference(active.missing_at(slot)):
+        return False
+    common = active.stations.keys() & candidate.stations.keys()
+    return _coverage(active, slot, common) <= _coverage(candidate, slot, common)
+
+
 class BundleResolver:
     """기준 시각 2분 전 경계에서만 교체한다. 진행 중인 요청은 같은 객체를 유지한다."""
 
@@ -104,8 +135,9 @@ class BundleResolver:
                 if not zone.active or zone.active.version != candidate.version:
                     prepared = load_release(self.read, tenant, candidate, slot=slot)
                     # 첫 기동의 부분 제공은 허용하되, 기존에 가능했던 기능을 잃는 교체는 보류한다.
-                    missing = set(prepared.missing_at(slot))
-                    if zone.active and missing.difference(zone.active.missing_at(slot)):
+                    if zone.active and not _preserves_coverage(
+                        zone.active, prepared, slot
+                    ):
                         raise ValueError(
                             "후보가 현재 회차의 기존 추론 기능을 제공하지 못합니다."
                         )

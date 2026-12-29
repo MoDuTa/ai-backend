@@ -261,15 +261,17 @@ class _Average:
         self.values = self.values.reshape(len(sources), 1008, 2)
         self.today = None
 
-    def ready_at(self, at):
+    def coverage_at(self, at, *, full_plan: bool) -> set[str]:
+        """실제 예측기와 같은 시작 칸부터 연속된 대여·반납 자료가 있는 원본 번호."""
         if at.strftime("%Y-%m") != self.month or (at - LEAD).month != at.month:
-            return False
+            return set()
         start = at.weekday() * 144 + at.hour * 6 + at.minute // 10
-        slots = (
-            np.arange(start, start + (12 if at.hour % 2 == 0 and at.minute == 0 else 6))
-            % 1008
-        )
-        return bool(np.isfinite(self.values[:, slots, 0]).all(axis=1).any())
+        slots = np.arange(start, start + (12 if full_plan else 6)) % 1008
+        complete = np.isfinite(self.values[:, slots, :]).all(axis=(1, 2))
+        return {self.sources[i] for i in np.flatnonzero(complete)}
+
+    def ready_at(self, at):
+        return bool(self.coverage_at(at, full_plan=at.hour % 2 == 0 and at.minute == 0))
 
     def _daily(self, day):
         start = day.weekday() * 144
@@ -359,6 +361,9 @@ class _Forecast:
             items[key] = i
         if not self.rows:
             raise ValueError("모델 C 피처가 없습니다.")
+
+    def coverage_at(self, at) -> set[str]:
+        return set(self.rows.get(at, ()))
 
     def ready_at(self, at):
         return at in self.rows
