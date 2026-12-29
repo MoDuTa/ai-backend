@@ -163,6 +163,50 @@ def test_midnight_walk_is_observed_once_and_retry_not_a_new_request(retry, compe
     assert not item.meta["terminal"]
 
 
+@pytest.mark.parametrize(
+    ("stock", "requests", "abandonments"),
+    [
+        (0, 2, [1, 1, 1]),  # 모두 당일 포기
+        (1, 2, [1, 1, 0]),  # E0-A만 대여 성공, 반납은 다음 날
+        (None, 1, [0, 0, 0]),  # 한 정책에서 대여 결과 미상
+    ],
+)
+def test_common_abandonment_depends_on_rental_not_next_day_return(
+    stock, requests, abandonments
+):
+    trips = [
+        Trip("day", AT + timedelta(hours=12), AT + timedelta(hours=13), "b", "b"),
+        Trip(
+            "late",
+            AT + timedelta(hours=23, minutes=59),
+            AT + timedelta(days=1, minutes=15),
+            "a",
+            "b",
+        ),
+    ]
+    samples = []
+    for policy in POLICIES:
+        initial = _engine(stock=stock if policy == "E0-A" else 0, trips=False).snapshot
+        engine = SimulationEngine(
+            initial,
+            trips,
+            response=CitizenResponse(region="seoul", seed=1),
+            policy=NoMileage(),
+        )
+        collector = SampleCollector(engine)
+        report = run_day(engine, mock=False, on_step=collector.on_step, terminal=False)
+        samples.append(collector.finish(report, day=DAY, seed=1, policy=policy))
+
+    rows = common_day(samples)
+    assert [r["abandonments"] for r in rows] == abandonments
+    for row in rows:
+        assert row["requests"] == requests
+        assert row["excluded_requests"] == 2 - requests
+        assert row["by_center"]["1"]["requests"] == requests - 1
+        assert row["return_attempts"] == 1
+        assert row["return_failures"] == 0
+
+
 @pytest.mark.parametrize("success", [True, False])
 def test_overnight_retry_has_one_original_across_both_days(success):
     minute = timedelta(minutes=1)
@@ -683,7 +727,7 @@ def test_review_cannot_override_adverse_service_reversal(region):
     pending = approved()
     assert pending["verdict"] == "보류"
     assert pending["unsettled"][0]["condition"] != "baseline"
-    for schema in (1, 2, 3):
+    for schema in (1, 2, 3, 4):
         with pytest.raises(ValueError, match="조회 전용"):
             review.review_template(dict(batch, schema=schema))
 

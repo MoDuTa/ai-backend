@@ -24,7 +24,7 @@ from .request_samples import (
 )
 
 POLICIES = ("B", "C", "E0-A")
-BATCH_SCHEMA = 4
+BATCH_SCHEMA = 5
 # 실행 코드에서 검증할 항목과 별도 민감도·시민 부담 검토가 필요한 항목이다.
 SAFETY_CHECKS = (
     "registration",
@@ -321,15 +321,13 @@ def common_day(samples: Iterable[DaySample], *, policies=POLICIES) -> list[dict]
         common[name] = (bands[kind] >= 0) & (values >= SUCCESS).all(axis=0)
         failures[name] = values == FAILED
 
-    # 재대여 성공은 포기로 세지 않는다. 반납 보류와 미확정 이동도 확정 실패가 아니다.
-    complete = (bands[RENT] >= 0) & (bands[RETURN] >= 0)
+    # 대여 결말만 비교한다. 예정 반납일과 반납 권역은 반납 지표에만 적용한다.
+    complete = bands[RENT] >= 0
     abandoned = []
     for d, pos in zip(days, positions, strict=True):
         sample = d.sample
-        rented = sample._successful(RENT)[pos]
-        returned = sample._resolved(RETURN)[pos] & sample._successful(RETURN)[pos]
-        complete &= sample._resolved(RENT)[pos] & (~rented | returned)
-        abandoned.append(~rented)
+        complete &= sample._resolved(RENT)[pos]
+        abandoned.append(~sample._successful(RENT)[pos])
     rows = []
     for i, d in enumerate(days):
 
