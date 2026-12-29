@@ -578,19 +578,32 @@ def test_reconnected_workspace_follows_retry_and_recovers_last_busy_read(
                 publish(replace(fit, seq=2, stage="error", status="FAILED"))
                 await view.poll()
                 assert view.timer.active
-                # The live notification may arrive before a reader sees the new attempt.
+                deadline = view._retry_until
+                assert deadline > 0
                 second = replace(fit, attempt=2, iteration=8)
-                send(second)
-                await view.poll()
-                assert "시도 1" in view.panel.live.text and view.timer.active
-                assert view.reader.timings["attempts"][-1]["attempt"] == 1
+                if live_terminal:
+                    # A live update can precede the reader's view of the next attempt.
+                    send(second)
+                    await view.poll()
+                    assert "시도 1" in view.panel.live.text and view.timer.active
+                    assert view.reader.timings["attempts"][-1]["attempt"] == 1
                 retry = replace(key, attempt=2)
                 runtime.register(retry)
+                # Registration and the first saved event are separate transactions.
+                await view.poll()
+                assert view.reader.event is None and view.timer.active
+                assert view._retry_until == deadline
+                assert view.panel.status.text == "시도 2 · 입력 준비 중"
+                # The active owner must keep polling even after the grace period.
+                view._retry_until = 0
+                await view.poll()
+                assert view.timer.active
                 runtime.ready(retry, uuid)
                 study.set_user_attr("status", "RUNNING")
                 publish(second)
                 await user.should_see("반복 8/100", retries=60)
                 assert view.reader.event == second
+                assert view.panel.status.text == "탐색 중"
                 view.timer.deactivate()
                 await view.refresh_local()
                 assert view.timer.active

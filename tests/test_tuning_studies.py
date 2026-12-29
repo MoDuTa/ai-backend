@@ -124,6 +124,20 @@ def test_final_checkpoint_racing_with_running_report(tmp_path, monkeypatch):
     assert reader.event.stage == "done"
 
 
+def test_registration_gap_follows_only_a_live_matching_attempt(tmp_path):
+    runtime = TuningRuntime(tmp_path, "demo", region="daejeon")
+    key = Execution("daejeon", "demo", attempt=2)
+    runtime.register(key)
+    assert runtime.read() is None
+    assert runtime.read_snapshot()[1]["preparing_attempt"] == 2
+    assert runtime.read_snapshot("uuid")[1]["preparing_attempt"] == 2
+    bound = runtime.ready(key, "uuid")
+    assert "preparing_attempt" not in runtime.read_snapshot("other")[1]
+    assert runtime.read_snapshot("uuid")[1]["preparing_attempt"] == 2
+    assert runtime.finish(bound)
+    assert "preparing_attempt" not in runtime.read_snapshot("uuid")[1]
+
+
 def test_retry_between_event_and_timings_keeps_one_snapshot(tmp_path, monkeypatch):
     import sqlite3
     from contextlib import closing

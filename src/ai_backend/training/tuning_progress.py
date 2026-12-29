@@ -396,6 +396,13 @@ class TuningRuntime:
             row, pending = self._snapshot(db)
             event = self._event(row)
             timings = self._timings(db, row, pending, study_uuid) if study_uuid else {}
+            # Registration and the first event are separate writes.
+            if (
+                event is None
+                and (owner := self._active(row)) is not None
+                and owner.study_uuid in (None, study_uuid)
+            ):
+                timings["preparing_attempt"] = owner.attempt
             return event, timings
 
     def _event(self, row):

@@ -349,6 +349,7 @@ class TuningWorkspace:
         if reader is None:
             return
         previous = reader.event
+        previous_preparing = reader.timings.get("preparing_attempt")
         try:
             report = await run.io_bound(reader.read)
         except (OSError, ValueError) as exc:
@@ -375,10 +376,11 @@ class TuningWorkspace:
             event = live
         self.panel.show_progress(event, reader.timings)
         # A failed Prefect attempt is visible before the next attempt starts.
-        if not event or event.status != "FAILED":
+        if event and event.status != "FAILED":
             self._retry_until = 0.0
         elif (
-            not self._retry_until
+            event
+            and not self._retry_until
             and previous
             and previous.status == "RUNNING"
             and previous.execution_id == event.execution_id
@@ -387,12 +389,14 @@ class TuningWorkspace:
             # Cover the four-second Prefect delay plus two polling ticks.
             self._retry_until = monotonic() + 6
         retrying = bool(
-            event
-            and event.status == "FAILED"
+            (event is None or event.status == "FAILED")
             and not reader.busy_reads
             and (monotonic() < self._retry_until or (same_run and self.job.occupied))
         )
-        running = bool(event and event.status == "RUNNING" and not reader.busy_reads)
+        preparing = reader.timings.get("preparing_attempt")
+        running = bool(
+            not reader.busy_reads and (preparing or (event and event.status == "RUNNING"))
+        )
         watching = bool(
             self.active_name
             or running
@@ -409,6 +413,8 @@ class TuningWorkspace:
                 self.info.set_text(
                     "입력 준비 실패" if event.status == "FAILED" else "입력 준비 중단"
                 )
+            elif retrying:
+                self.info.set_text("재시도 대기 중")
             elif not self.active_name:
                 self.info.set_text("선택한 Study를 찾을 수 없습니다.")
             self.timer.active = watching and self.visible
@@ -417,8 +423,14 @@ class TuningWorkspace:
         active = bool(self.active_name or running)
         pending = report.get("status") in {"PREPARING", "RUNNING"}
         watching = watching or (pending and (event is None or reader.busy_reads > 0))
-        if self.snapshot != report or self.panel.active != (active or pending):
+        if (
+            self.snapshot != report
+            or self.panel.active != (active or pending)
+            or previous_preparing != preparing
+        ):
             self.panel.update(report, active=active)
+            if preparing:
+                self.panel.status.set_text(f"시도 {preparing} · 입력 준비 중")
             self.snapshot = report
             self._drive_controls()
         self.timer.active = watching and self.visible
