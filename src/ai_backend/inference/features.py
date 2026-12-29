@@ -4,6 +4,7 @@ from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pyarrow as pa
@@ -26,7 +27,9 @@ from ai_backend.rebalancing.evaluation.dynamic_features import (
 )
 
 from .auth import TENANT_REGIONS
-from .releases import Bundle
+
+if TYPE_CHECKING:
+    from .releases import Bundle
 
 type Row = Mapping[str, int | float | str | None]
 type Grid = tuple[int, int, datetime]
@@ -182,8 +185,37 @@ def _encode(name, values, manifest):
     return array
 
 
+def feature_layout(region: str, columns: list[str], at: datetime):
+    """배포 검사와 실시간 변환에 같은 열 구성을 쓴다. 자료 수신 여부는 요청 시 판정한다."""
+    common = {
+        "weekday": at.isoweekday(),
+        "slot_10min": at.hour * 6 + at.minute // 10,
+        "month_of_year": at.month,
+        "season": (at.month % 12) // 3 or 4,
+        "is_weekend": at.isoweekday() >= 6,
+    }
+    selected = set(columns)
+    profiles = _columns(
+        DAEJEON_PROFILE if region == "daejeon" else (*RENTAL_PROFILE_GROUPS, "usual_pf")
+    )
+    static = STATIC | ({"model_station_id"} if region == "daejeon" else {"rack_count"})
+    dynamic = selected & dynamic_columns(region)
+    unknown = selected - (
+        common.keys()
+        | static
+        | profiles
+        | dynamic
+        | HOLIDAY
+        | WEATHER
+        | {"station_no", PRESSURE}
+    )
+    if unknown:
+        raise MissingFeatures(f"공급 방식이 없는 모델 입력 · {sorted(unknown)}")
+    return common, profiles, static, dynamic
+
+
 def build_features(
-    request: PredictRequest, bundle: Bundle, sources: FeatureInputs | None = None
+    request: PredictRequest, bundle: "Bundle", sources: FeatureInputs | None = None
 ) -> ForecastBatch:
     """infer_mapped 안에서 호출한다. 반환한 번호 순서로만 회귀 결과를 결합한다."""
     at = request.base_time
@@ -211,33 +243,11 @@ def build_features(
         )
 
     # 월별 학습셋과 같은 ISO 요일, 10분 슬롯, 직전 정각 실황을 사용한다.
-    weekday, slot = at.isoweekday(), at.hour * 6 + at.minute // 10
     hour = at.replace(minute=0) - timedelta(hours=1)
-    common = {
-        "weekday": weekday,
-        "slot_10min": slot,
-        "month_of_year": at.month,
-        "season": (at.month % 12) // 3 or 4,
-        "is_weekend": weekday >= 6,
-    }
     columns = manifest["feature_columns"]
     selected = set(columns)
-    profiles = _columns(
-        DAEJEON_PROFILE if region == "daejeon" else (*RENTAL_PROFILE_GROUPS, "usual_pf")
-    )
-    static = STATIC | ({"model_station_id"} if region == "daejeon" else {"rack_count"})
-    dynamic = selected & dynamic_columns(region)
-    unknown = selected - (
-        common.keys()
-        | static
-        | profiles
-        | dynamic
-        | HOLIDAY
-        | WEATHER
-        | {"station_no", PRESSURE}
-    )
-    if unknown:
-        raise MissingFeatures(f"공급 방식이 없는 모델 입력 · {sorted(unknown)}")
+    common, profiles, static, dynamic = feature_layout(region, columns, at)
+    weekday, slot = common["weekday"], common["slot_10min"]
     excluded = {}
     observed = _observations(request, sources, dynamic, cutoff, excluded)
     version = sources.version if sources else None

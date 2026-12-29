@@ -16,6 +16,7 @@ from ai_backend.api.prediction_input import Identifier, Kst, WireModel
 
 from .artifacts import Component, Read, Reference, Version, load_component, read_s3
 from .auth import TENANT_REGIONS
+from .features import feature_layout
 from .stations import StationStore, StationTable
 
 LOG = logging.getLogger(__name__)
@@ -155,11 +156,15 @@ class RegionalModels:
                     policy.manifest["spec"]["policy"]["center_ids"]
                 ):
                     raise ValueError("정책 입력에 없는 센터가 매핑됐습니다.")
-                ready[release.valid_from] = Bundle(
+                forecast = component("forecast", release.forecast)
+                # 모델 파일이 정상이어도 운영 변환기가 없는 열이면 기존 판본을 유지한다.
+                feature_layout(
                     self.region,
-                    release,
-                    component("forecast", release.forecast),
-                    policy,
+                    forecast.manifest["feature_columns"],
+                    release.valid_from,
+                )
+                ready[release.valid_from] = Bundle(
+                    self.region, release, forecast, policy
                 )
             except Exception as exc:  # noqa: BLE001 - 개별 판본 로딩 실패 격리
                 LOG.warning(

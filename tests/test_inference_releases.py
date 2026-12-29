@@ -42,9 +42,22 @@ def schedule(*items):
 
 @pytest.fixture
 def loader(monkeypatch):
-    load = Mock(side_effect=lambda read, region, kind, ref: Component(ref, {}, {}))
+    load = Mock(
+        side_effect=lambda read, region, kind, ref: Component(
+            ref, {"feature_columns": ["slot_10min"]}, {}
+        )
+    )
     monkeypatch.setattr(releases, "load_component", load)
     return load
+
+
+def test_supported_external_features_do_not_require_live_data_at_load(loader):
+    loader.side_effect = lambda read, region, kind, ref: Component(
+        ref, {"feature_columns": ["sea_level_pressure_hpa", "is_holiday"]}, {}
+    )
+    store = RegionalModels("001")
+    assert store.refresh(lambda *_: schedule(release(0)))
+    assert store.select(START).release.version == "v0"
 
 
 def test_boundary_reuse_and_explicit_rollback(loader):
@@ -190,7 +203,9 @@ def test_bad_schedule_never_loads(loader, change):
 
 def test_unknown_model_center_rejects_new_release(loader):
     loader.side_effect = lambda read, region, kind, ref: Component(
-        ref, {"spec": {"policy": {"center_ids": ["c1"]}}}, {}
+        ref,
+        {"spec": {"policy": {"center_ids": ["c1"]}}, "feature_columns": ["slot_10min"]},
+        {},
     )
     store = RegionalModels("001")
     first = {**release(0), "centerMap": {"service": "c1"}}

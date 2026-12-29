@@ -292,7 +292,12 @@ def test_s3_lifespan_serves_healthy_region_only(monkeypatch):
         releases,
         "load_component",
         lambda read, region, kind, ref: Component(
-            ref, {"spec": {"policy": {"center_ids": ["C01"]}}}, {}
+            ref,
+            {
+                "spec": {"policy": {"center_ids": ["C01"]}},
+                "feature_columns": ["slot_10min"],
+            },
+            {},
         ),
     )
 

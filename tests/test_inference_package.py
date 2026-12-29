@@ -54,6 +54,10 @@ def reload_package(root, folder, kind):
 
 @pytest.fixture
 def forecast(tmp_path):
+    return _forecast_candidate(tmp_path, "slot_10min")
+
+
+def _forecast_candidate(tmp_path, column):
     folder = tmp_path / "후보" / "artifacts"
     folder.mkdir(parents=True)
     record = {
@@ -63,7 +67,7 @@ def forecast(tmp_path):
         "region": "seoul",
         "profile": "basic",
         "algorithm": "lightgbm",
-        "feature_columns": ["slot", "station_no"],
+        "feature_columns": [column, "station_no"],
         "categorical": ["station_no"],
         "category_values": {"station_no": ["003", "101"]},
         "max_minutes": 120,
@@ -104,7 +108,7 @@ def test_export_forecast(tmp_path, forecast):
     assert len(saved["sha256"]) == 6
     restored = reload_package(out, path, "forecast")
     batch = ForecastBatch(
-        ("101",), pa.record_batch({"slot": [48.0], "station_no": [1.0]}), {}, None
+        ("101",), pa.record_batch({"slot_10min": [48.0], "station_no": [1.0]}), {}, None
     )
     assert predict_intervals(restored, batch) == {
         "101": StationForecast(Demand(1, 2), Demand(3, 4), Demand(5, 6))
@@ -375,6 +379,92 @@ def test_complete_release_recovery(tmp_path, forecast, mileage):
     write.write_bytes(b"partial")
     assert not store.refresh(read)
     assert store.select(at) is bundle
+
+
+def test_unsupported_candidate_keeps_ready_forecast(
+    tmp_path, forecast, mileage, monkeypatch
+):
+    from contextlib import asynccontextmanager
+    from datetime import datetime
+
+    from fastapi.testclient import TestClient
+    from test_inference_server import SAMPLES, TOKENS, URL, headers
+
+    from ai_backend.inference import releases
+    from ai_backend.inference.server import create_server
+    from ai_backend.inference.stations import parse_table
+
+    store = releases.RegionalModels("002")
+    body = {**SAMPLES["full"]["request"], "tenantId": "002"}
+    at = datetime.fromisoformat(body["baseTime"])
+    table = parse_table(
+        "002",
+        at.date(),
+        b"stationId,stationNo,centerId,changedAt\n101,ST0003,C01,2027-01-09T00:00:00+09:00\n",
+    )
+    monkeypatch.setattr(store.stations, "select", lambda _: table)
+    monkeypatch.setattr("ai_backend.inference.health.current_round", lambda: at)
+    monkeypatch.setenv("MODUTA_MODEL_BUCKET", "test")
+    for tenant, token in TOKENS.items():
+        monkeypatch.setenv(
+            "MODUTA_AI_TOKEN_SHA256_" + tenant, sha256(token.encode()).hexdigest()
+        )
+
+    @asynccontextmanager
+    async def open_models(_):
+        yield {"daejeon": store}
+
+    monkeypatch.setattr(releases, "open_models", open_models)
+
+    def publish(pair, version, kind="forecast"):
+        folder, record = pair
+        record["region"] = "daejeon"
+        write_record(folder, record)
+        path = build_package(folder, tmp_path, "daejeon", kind, version)
+        return {"version": version, "sha256": digest(path / "manifest.json")}
+
+    first = {
+        "approved": True,
+        "version": "r1",
+        "centerMap": {"C01": "c"},
+        "validFrom": at.replace(hour=7).isoformat(),
+        "validUntil": at.replace(hour=9).isoformat(),
+        "forecast": publish(forecast, "ok"),
+        "mileage": publish(mileage, "e1", "mileage"),
+    }
+    second = {
+        **first,
+        "version": "r2",
+        "validFrom": at.isoformat(),
+        "forecast": publish(_forecast_candidate(tmp_path / "bad", "slot"), "bad"),
+    }
+    plan = {
+        "format": "inference-v1",
+        "tenantId": "002",
+        "region": "daejeon",
+        "releases": [first],
+    }
+
+    def read(key, limit):
+        if key == "models/daejeon/active.json":
+            return json.dumps(plan).encode()
+        return (tmp_path / key).read_bytes()
+
+    assert store.refresh(read)
+    plan["releases"].append(second)
+    # 교체 전 해당 회차를 고정하지 않는다. 구판 선택은 오직 후보 검증 결과여야 한다.
+    assert not store.refresh(read)
+    with TestClient(create_server()) as client:
+        assert client.get("/ready").json()["regions"]["daejeon"] == "ready"
+        response = client.post(URL.format("002"), json=body, headers=headers("002"))
+        assert response.status_code == 200, response.text
+        assert response.json()["forecastVersion"] == "ok"
+        assert response.json()["stations"][0]["predictionAvailable"]
+    plan["releases"] = [second]
+    cold = releases.RegionalModels("002")
+    assert not cold.refresh(read)
+    with pytest.raises(releases.ServiceUnavailable):
+        cold.select(at)
 
 
 def test_loaded_mileage_actor_matches_original(tmp_path, mileage):
