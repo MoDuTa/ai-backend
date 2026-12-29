@@ -1,7 +1,7 @@
 """E0-A 학습과 검증에서 같은 자료·월 예산·차량 조건으로 하루를 구성한다."""
 
 import json
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 from .engine import CitizenResponse
@@ -53,9 +53,16 @@ class IndependentDays:
         self.supply = supply
         self.delay = delay
         self.fleets = {}
+        # 독립일 종료 정산은 다음 날 자정부터 24시간 미만이다. 월말에는
+        # 반납 처리 월의 표도 미리 확정해 원장과 재개 명세에 함께 넣는다.
+        days = tuple(days)
+        months = {
+            at.strftime("%Y-%m")
+            for day in days
+            for at in (day, day + timedelta(days=1))
+        }
         self.plans = tuple(
-            load_plan(self.root / "budgets", month)
-            for month in sorted({d.strftime("%Y-%m") for d in days})
+            load_plan(self.root / "budgets", month) for month in sorted(months)
         )
         self.holidays = set()
         for year in sorted({d.year for d in days}):

@@ -116,6 +116,8 @@ def test_annual_rollover_manual_changes_and_truncation():
         {"annual_budget": None},
         {"annual_budget": -1},
         {"previous_potential": {"x": -1}},
+        {"previous_allocations": ["seoul", " daejeon"]},
+        {"previous_potential": {"seoul": 80, "daejeon ": 20}},
         {"expired_ytd": 2},
         {"month": "2025/01"},
         {"adjustments": {"seoul": -9_000_000}},

@@ -41,6 +41,46 @@ ACTIONS = {
 }
 
 
+def test_month_end_loads_settlement_plan_and_charges_next_month(tmp_path, monkeypatch):
+    from ai_backend.rebalancing import independent_run
+    from ai_backend.rebalancing.engine.budget import allocate_month, save_plan
+    from ai_backend.rebalancing.engine.mileage import planned_limits
+    from ai_backend.rebalancing.regions import get_region
+
+    monkeypatch.setattr(independent_run, "_holidays", lambda *_: (set(), True))
+    root = tmp_path / "config" / "rebalancing" / "budgets"
+    area = get_region("seoul")
+
+    def prepare(day):
+        return independent_run.IndependentDays(
+            tmp_path, area, [day], "development", None, None
+        )
+
+    def publish(at):
+        plan = allocate_month(
+            at.strftime("%Y-%m"), {"seoul": 1}, source="fixture", as_of=at
+        )
+        save_plan(root, plan)
+        return plan
+
+    january = publish(AT.replace(day=1))
+    assert prepare(AT.date().replace(day=30)).plans == (january,)
+    with pytest.raises(FileNotFoundError):
+        prepare(AT.date())
+    february = publish(END)
+    days = prepare(AT.date())
+    assert days.plans == (january, february)
+    sim = SimulationEngine(
+        replace(CITY, at=END - 10 * M),
+        [replace(RIDE, end=END + 5 * M)],
+        mileage_limits=planned_limits(area.id, AT, days.plans),
+    )
+    sim.step(ACTIONS)
+    closed = sim.settle_day()
+    assert closed.final.ledger.city_potential == closed.final.ledger.city_spent == 200
+    assert closed.reward.seoul.approved_points == 200
+
+
 def test_month_end_payment_no_new_requests_and_no_next_day_denominators():
     class Policy:
         calls = 0

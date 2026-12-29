@@ -151,12 +151,16 @@ def allocate_month(
     total_stations = sum(station_counts.values())
     if not total_stations:
         raise ValueError("배정 대상 대여소 수 합계가 0입니다.")
-    prior = frozenset(previous_allocations)
+    prior = set()
+    for region in previous_allocations:
+        _identifier(region)
+        prior.add(region)
     potentials = previous_potential or {}
     adjustments = adjustments or {}
     if adjustments.keys() - station_counts.keys():
         raise ValueError("월초 계획 밖의 조정은 별도 원장에 기록하세요.")
-    for points in potentials.values():
+    for region, points in potentials.items():
+        _identifier(region)
         _count(points)
     known = station_counts.keys() & prior & potentials.keys()
     observed = sum(potentials[r] for r in known)
