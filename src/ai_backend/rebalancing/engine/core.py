@@ -1,8 +1,8 @@
 """10분 단위 서울 전역 정책 결정과 사건 실행. 외부 서비스나 파일 경로를 참조하지 않는다."""
 
 from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from itertools import chain
@@ -323,6 +323,8 @@ class SimulationEngine:
         if dispatcher is not None and vehicles is not None:
             raise ValueError("모의 배차와 차량 배차는 동시에 사용할 수 없습니다.")
         self._dispatcher = dispatcher
+        # 실행 시간은 관측·행동·체크포인트 입력과 분리한다.
+        self.measure: Callable = nullcontext
         self._vehicles = vehicles
         self._observation: PolicyInput | None = None
         self._plan: StepPlan | None = None
@@ -584,7 +586,7 @@ class SimulationEngine:
         ):
             raise ValueError("중간 점검은 규칙 배차에만 적용합니다.")
         # 행동 검증 오류는 수정 후 재시도할 수 있다. 차량 상태 변경은 여기서 시작한다.
-        with self._mutating():
+        with self._mutating(), self.measure("dispatch"):
             return self._dispatch(decision, independent)
 
     def _dispatch(
@@ -643,9 +645,10 @@ class SimulationEngine:
         handling = Counter()
         plans = [plan]
         events = self._interval_events(plans, interval, stop, distance, handling)
-        results, choices, opportunities, payments, completed, ongoing = (
-            self._apply_events(interval, events, plan.decision.actions)
-        )
+        with self.measure("citizen_and_vehicle_events"):
+            results, choices, opportunities, payments, completed, ongoing = (
+                self._apply_events(interval, events, plan.decision.actions)
+            )
 
         # 아직 시도하지 못한 우회는 미결로 남긴다. 실제 도착 때에만 결과를 판정한다.
         midnight_pending = ()
@@ -754,7 +757,7 @@ class SimulationEngine:
         self._ensure_usable()
         if self._midnight_ledger is None or self._observation is not None:
             raise ValueError("마지막 자정 도달 직후에만 종료 정산을 할 수 있습니다.")
-        with self._mutating():
+        with self._mutating(), self.measure("settlement"):
             midnight = self._closing_state(self._midnight_ledger)
             start = self.snapshot.at
             stop = start + timedelta(minutes=self._settlement_minutes)

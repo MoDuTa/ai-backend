@@ -1,6 +1,7 @@
 """모델 E/F의 단일 환경 PPO. 시뮬레이션은 CPU, 신경망은 CPU 또는 CUDA에서 실행한다."""
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from math import isfinite, sqrt
 
@@ -420,12 +421,22 @@ def train_mileage(
     checkpoint: CheckpointRun | None = None,
     resume: bool = False,
     device: str = "cpu",
+    measure: Callable = nullcontext,
 ) -> tuple[MileageModel, list[Update]]:
     """학습 날짜만 담은 E 환경을 받는다. 결과 모델은 엔진의 policy로 바로 쓸 수 있다."""
     if env.space is not MileageModel.space:
         raise ValueError("모델 E는 마일리지 전용 환경에서만 학습합니다.")
     return _train(
-        env, MileageModel, steps, seed, settings, on_update, checkpoint, resume, device
+        env,
+        MileageModel,
+        steps,
+        seed,
+        settings,
+        on_update,
+        checkpoint,
+        resume,
+        device,
+        measure,
     )
 
 
@@ -458,6 +469,7 @@ def _train[T: StationPolicy](
     checkpoint: CheckpointRun | None,
     resume: bool,
     device: str,
+    measure: Callable = nullcontext,
 ) -> tuple[T, list[Update]]:
     if type(steps) is not int or steps < 1 or type(seed) is not int or seed < 0:
         raise ValueError("학습 단계는 양의 정수, 시드는 음이 아닌 정수여야 합니다.")
@@ -471,11 +483,15 @@ def _train[T: StationPolicy](
     optimizer = torch.optim.Adam(model.parameters(), lr=settings.learning_rate)
     reports: list[Update] = []
     prefix = [] if checkpoint else None
-    spec = checkpoint.prepare(env, settings, seed, resume) if checkpoint else None
+    with measure("checkpoint_prepare"):
+        spec = checkpoint.prepare(env, settings, seed, resume) if checkpoint else None
     if resume:
         if checkpoint is None:
             raise ValueError("재개하려면 체크포인트 실행을 지정하세요.")
-        prefix, updates = checkpoint.restore(spec, env, model, optimizer, rng, steps)
+        with measure("checkpoint_restore"):
+            prefix, updates = checkpoint.restore(
+                spec, env, model, optimizer, rng, steps
+            )
         for row in updates:
             reports.append(
                 Update(
@@ -492,7 +508,8 @@ def _train[T: StationPolicy](
                 )
             )
     else:
-        _calibrate(env, model, seed)
+        with measure("calibrate"):
+            _calibrate(env, model, seed)
         model.check_training_coverage()
         env.reset(seed=seed)
     remaining = steps - sum(report.steps for report in reports)
@@ -501,7 +518,8 @@ def _train[T: StationPolicy](
         samples = []
         count = min(settings.rollout_steps, remaining)
         for i in range(count):
-            sample = _collect(env, model, rng, prefix)
+            with measure("collect"):
+                sample = _collect(env, model, rng, prefix)
             samples.append(sample)
             remaining -= 1
             if sample.boundary_value is not None and i + 1 < count:
@@ -511,7 +529,8 @@ def _train[T: StationPolicy](
             with torch.no_grad():
                 current = model.active_rows(env.current)
                 next_value = model.value(current).item()
-        report = _update(model, optimizer, samples, next_value, settings, rng)
+        with measure("ppo_update"):
+            report = _update(model, optimizer, samples, next_value, settings, rng)
         reports.append(report)
         # 타슈의 자정 직후처럼 직전 실적이 부족하면 첫 행동이 나올 때까지 저장을 미룬다.
         has_actions = has_actions or any(report.actions)
@@ -520,7 +539,8 @@ def _train[T: StationPolicy](
                 "수집한 단계에 활성 지점이 없습니다. 학습 구간을 늘리세요."
             )
         if has_actions and checkpoint is not None:
-            checkpoint.save(spec, env, model, optimizer, rng, prefix, reports)
+            with measure("checkpoint_save"):
+                checkpoint.save(spec, env, model, optimizer, rng, prefix, reports)
         if has_actions and on_update is not None:
             on_update(report)
         if remaining and samples[-1].boundary_value is not None:
