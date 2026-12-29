@@ -65,7 +65,7 @@ class IndependentDays:
         self.delay = delay
         self.fleets = {}
         # 독립일 종료 정산은 다음 날 자정부터 24시간 미만이다. 월말에는
-        # 반납 처리 월의 표도 미리 확정해 원장과 재개 명세에 함께 넣는다.
+        # 제한 예산 평가에서만 다음 달 표를 미리 읽고 검증 조건에 기록한다.
         days = tuple(days)
         months = {
             at.strftime("%Y-%m")

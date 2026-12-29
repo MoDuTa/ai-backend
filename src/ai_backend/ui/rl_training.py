@@ -336,7 +336,7 @@ def _train(drive, request, report, stop, store, timing=None):
     layout = store.layout
     process = psutil.Process()
     started = None
-    limits = experiment_limits(request.budget)
+    limits = None if independent else experiment_limits(request.budget)
     report(stage="입력 판본 대조" if request.completed else "관측 통계 준비")
 
     def build(day, seed):

@@ -29,7 +29,7 @@ class RunRequest:
     steps: int
     completed: int = 0
     region: str = SEOUL
-    budget: int = DEFAULT_MONTHLY_BUDGET
+    budget: int | None = DEFAULT_MONTHLY_BUDGET
     model_id: str | None = None
     models_dir: Path = Path("data/models")
     intercept: float | None = -1.5
@@ -66,10 +66,9 @@ class RunRequest:
                 raise ValueError(
                     "E0-A의 2분 마감·R2·기준 보상·규칙 차량·과거 평균 설정을 확인하세요."
                 )
-            object.__setattr__(
-                self, "budget", 0
-            )  # 기존 요청 형식의 자리값. E0-A 원장에는 전달하지 않는다.
-        experiment_limits(self.budget)
+            object.__setattr__(self, "budget", None)
+        else:
+            experiment_limits(self.budget)
         CitizenResponse(self.seed, self.intercept)
         if self.model_id is not None and not re.fullmatch(
             r"model-[0-9a-f]{64}", self.model_id
@@ -135,7 +134,7 @@ class SavedRun:
         if not isinstance(days, dict):
             raise TypeError("날짜별 입력 명세가 없습니다.")
         if self.policy == "E0-A":
-            return 0
+            return None
         limits = {day["limits"].get("city_monthly") for day in days.values()}
         if len(limits) != 1:
             raise ValueError("날짜별 도시 월 예산이 서로 다릅니다.")
@@ -174,7 +173,7 @@ class SavedRun:
         self, target: int, *, models_dir=Path("data/models"), device="auto"
     ) -> RunRequest:
         budget = self.budget
-        if budget is None:
+        if budget is None and self.policy != "E0-A":
             raise ValueError(
                 "도시 예산 없이 학습한 이전 기록입니다. 새 학습을 시작하세요."
             )

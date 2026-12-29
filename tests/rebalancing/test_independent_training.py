@@ -123,6 +123,7 @@ def test_e0a_training_from_calendar(tmp_path, monkeypatch, region):
     run = get_region(region).run_path(req.run_id)
     saved = read_latest(run, region=region)
     assert saved.steps == 8 and saved.policy == "E0-A"
+    assert req.budget is saved.budget is saved.request(12).budget is None
     assert "지자체 예산 제한 없음" in saved.budget_label
     assert saved.spec["independent"]["budget_mode"] == "uncapped-training"
     for day in saved.spec["inputs"]["days"].values():

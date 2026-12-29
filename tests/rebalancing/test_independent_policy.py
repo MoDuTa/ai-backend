@@ -103,6 +103,35 @@ def test_post_cutoff_approval_not_visible_until_next_window(minute):
     assert engine.policy_budget.remaining == initial - 100
 
 
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_raw_offer_is_independent_of_ledger_and_cost_uses_approval(region):
+    from ai_backend.rebalancing.engine import CitizenResponse, MileageState
+    from ai_backend.rebalancing.engine.mileage import TrainingLimits
+    from ai_backend.rebalancing.engine.rewards import REWARD_WEIGHTS
+
+    policy = IndependentPolicy(lambda _: {"001": Mileage.RENTAL_100})
+    training = TrainingLimits(region=region, month="2025-01")
+    for limits, paid in (
+        (training, 100),
+        (MileageLimits(city_monthly=0), 0),
+        (LIMITS, 100),
+    ):
+        engine = SimulationEngine(
+            CITY,
+            [Trip("id", AT + M, AT + 8 * M, "001", "002")],
+            response=CitizenResponse(seed=1, region=region),
+            independent_policy=policy,
+            mileage_limits=limits,
+            mileage_opening=MileageState(AT, {}),
+        )
+        result = engine.step()
+        assert result.plan.independent.offers["001"] is Mileage.RENTAL_100
+        assert sum(p.potential for p in result.payments) == 100
+        assert result.reward.seoul.approved_points == paid
+        assert REWARD_WEIGHTS["approved_points"] == 0.0002
+        assert MileageState.from_dict(engine.mileage_state.to_dict()).limits == limits
+
+
 def test_month_boundary_does_not_expose_previous_balance():
     state = replace(CITY, at=AT.replace(day=31, hour=23, minute=50))
     engine = SimulationEngine(state, [], lead_minutes=2, mileage_limits=LIMITS)

@@ -245,7 +245,7 @@ def rl_workspace(
                     _integer(seed.value),
                     _integer(steps.value),
                     region=region,
-                    budget=0 if independent else _integer(budget.value),
+                    budget=None if independent else _integer(budget.value),
                     model_id=None
                     if independent or predictor.value == "average"
                     else predictor.value,
@@ -342,7 +342,7 @@ def rl_workspace(
         resume.set_enabled(
             enabled
             and saved is not None
-            and saved.budget is not None
+            and (saved.policy == "E0-A" or saved.budget is not None)
             and saved.has_date_split
         )
         if not ready:

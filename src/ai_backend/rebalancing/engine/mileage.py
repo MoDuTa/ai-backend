@@ -145,6 +145,11 @@ def _limits_data(limits: MileageLimits) -> dict:
 
 
 def _restore_limits(data: dict) -> MileageLimits:
+    if data.get("budget_mode") == TRAINING_BUDGET_MODE:
+        limits = TrainingLimits(region=data["region"], month=data["month"])
+        if data != asdict(limits):
+            raise ValueError("학습 원장의 한도 설정이 다릅니다.")
+        return limits
     if "schedule" not in data:
         return MileageLimits(**data)
     return PlannedLimits(
