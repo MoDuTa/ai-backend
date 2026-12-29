@@ -377,7 +377,7 @@ class SimulationEngine:
     def observation_cutoff(self) -> datetime:
         return self.snapshot.at - timedelta(minutes=self.lead_minutes)
 
-    def input_signature(self) -> dict:
+    def input_signature(self, *, include_opening_evidence: bool = False) -> dict:
         """학습 재개 전 초기 상태와 실제 운행·배차 입력을 대조한다. 원본 행은 남기지 않는다."""
         from hashlib import sha256
 
@@ -394,6 +394,12 @@ class SimulationEngine:
             "lead_minutes": self.lead_minutes,
             "settlement_minutes": self._settlement_minutes,
             "excess_percent": self.excess_percent,
+            # 기존 E/F 체크포인트의 입력 식별값은 유지한다.
+            **(
+                {"opening_evidence": self._opening.evidence()}
+                if include_opening_evidence
+                else {}
+            ),
             "opening_sha256": digest(
                 (
                     self._opening.observed_at,

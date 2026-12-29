@@ -7,10 +7,17 @@ from datetime import date, datetime, time, timedelta
 import pytest
 
 from ai_backend.rebalancing.contracts import Demand, NetworkSnapshot, StationState
-from ai_backend.rebalancing.engine import CitizenResponse, SimulationEngine, Trip
+from ai_backend.rebalancing.engine import (
+    CitizenResponse,
+    Opening,
+    SimulationEngine,
+    Trip,
+)
 from ai_backend.rebalancing.engine.budget import KST, allocate_month
 from ai_backend.rebalancing.engine.mileage import planned_limits
 from ai_backend.rebalancing.evaluation.independent_preflight import (
+    _check_inputs,
+    _digest,
     load_independent_preflight,
     run_independent_preflight,
 )
@@ -22,7 +29,17 @@ CRITERIA = Criteria(1, 0.9, 0.9, 0.9, 30, 1, 10000, 300)
 DAY = date(2025, 1, 2)
 
 
-def build(day, seed, policy, *, region="seoul", stock=10, plan=True, no_trips=False):
+def build(
+    day,
+    seed,
+    policy,
+    *,
+    region="seoul",
+    stock=10,
+    plan=True,
+    no_trips=False,
+    opening=None,
+):
     at = datetime.combine(day, time(), KST)
     initial = NetworkSnapshot(
         at,
@@ -62,11 +79,85 @@ def build(day, seed, policy, *, region="seoul", stock=10, plan=True, no_trips=Fa
     return SimulationEngine(
         initial,
         trips,
+        lead_minutes=2 if opening else 0,
+        opening=opening,
         response=CitizenResponse(region=region, seed=seed),
         mileage_limits=planned_limits(region, at, [month]) if plan else None,
         predictor=predictor,
         policy=NoMileage() if policy == "B" else ForecastMileage(),
     )
+
+
+def test_main_checks_observed_stock_and_receipt_before_baselines(tmp_path):
+    days = [date(2026, 1, d) for d in range(2, 9)]
+    path = tmp_path / "registration.json"
+    cutoff = datetime.combine(days[0], time(), KST) - timedelta(minutes=2)
+    opening = Opening(
+        observed_at=cutoff,
+        received_at=cutoff,
+        stations=(StationState("A", None, 10, 0, True),),
+    )
+
+    def factory(day, seed, policy):
+        return build(day, seed, policy, region="daejeon", opening=current)
+
+    current = opening
+    signature = factory(days[0], 17, "B").input_signature(include_opening_evidence=True)
+    signature["routes"] = {"schedule": {"region": "daejeon", "day": str(days[0])}}
+    _check_inputs(signature, "daejeon", days[0], 17, True)
+    for current in (
+        replace(opening, assumed_receipt=True),
+        replace(opening, stations=(replace(opening.stations[0], inventory=None),)),
+        Opening(assumed_receipt=True),
+    ):
+        with pytest.raises(ValueError, match="전날"):
+            run_independent_preflight(
+                factory,
+                days,
+                17,
+                region="daejeon",
+                criteria=CRITERIA,
+                registration=path,
+                purpose="main",
+            )
+        assert not path.exists()
+    report = run_independent_preflight(
+        factory, days[:1], 17, region="daejeon", criteria=CRITERIA, registration=path
+    )
+    assert not report["main_ready"]
+
+
+def test_reload_rejects_missing_or_assumed_opening_even_with_matching_hash(tmp_path):
+    path = tmp_path / "registration.json"
+    days = [date(2025, 1, d) for d in range(2, 9)]
+    record = run_independent_preflight(
+        build, days, 17, region="seoul", criteria=CRITERIA, registration=path
+    )
+    # 개발 판정표를 본 진단으로 바꿔 해시까지 다시 계산해도 근거를 검사한다.
+    record.update(purpose="main", main_ready=True)
+    record.pop("sha256")
+    data = record["inputs"][str(days[0])]
+    data.update(lead_minutes=2, opening_sha256="a" * 64)
+    cutoff = "2025-01-01T23:58:00+09:00"
+    evidence = Opening(
+        observed_at=datetime.fromisoformat(cutoff),
+        received_at=datetime.fromisoformat(cutoff),
+        stations=(StationState("A", None, 10, 0, True),),
+    ).evidence()
+    for invalid in (
+        None,
+        dict(evidence, first_stock_count=0),
+        dict(evidence, assumed_receipt=True),
+        dict(evidence, observed_at=None),
+        dict(evidence, received_at="2025-01-01T23:59:00+09:00"),
+    ):
+        data["opening_evidence"] = invalid
+        record["input_sha256"] = _digest(record["inputs"])
+        path.write_text(
+            json.dumps({**record, "sha256": _digest(record)}), encoding="utf8"
+        )
+        with pytest.raises(ValueError, match="전날"):
+            load_independent_preflight(path, region="seoul")
 
 
 @pytest.mark.parametrize("region,day", [("seoul", DAY), ("daejeon", date(2026, 1, 2))])

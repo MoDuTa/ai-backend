@@ -13,6 +13,7 @@ from statistics import pstdev
 from ..date_split import load_registered_split
 from ..engine import CitizenResponse, EventKind, Outcome, SimulationEngine
 from ..engine.budget import KST, _encoded, _publish_once
+from ..engine.cutoff import LEAD, opening_issues
 from ..engine.rewards import REWARD_WEIGHTS
 from ..policies import ForecastMileage, NoMileage
 from .day import STEPS, run_day
@@ -75,6 +76,12 @@ def _check_inputs(data, region, day, seed, main):
     if main:
         if data["lead_minutes"] != 2 or not data["opening_sha256"]:
             raise ValueError("본 진단은 적용 2분 전 관측 근거가 필요합니다.")
+        evidence = data.get("opening_evidence")
+        if not isinstance(evidence, dict):
+            raise ValueError("본 진단에 전날 23:58 관측 근거가 없습니다.")
+        issues = opening_issues(evidence, datetime.combine(day, time(), KST) - LEAD)
+        if issues:
+            raise ValueError(" · ".join(issues))
         routes = data["routes"]
         schedule = routes.get("schedule", {}) if isinstance(routes, dict) else {}
         if schedule.get("region") != region or schedule.get("day") != day.isoformat():
@@ -230,7 +237,7 @@ def run_independent_preflight(
             engine = factory(day, seed, policy)
             if engine.snapshot.at != datetime.combine(day, time(), KST):
                 raise ValueError("진단 날짜와 초기 재고 시각이 다릅니다.")
-            data = engine.input_signature()
+            data = engine.input_signature(include_opening_evidence=main)
             _check_inputs(data, region, day, seed, main)
             if inputs.setdefault(key, data) != data:
                 raise ValueError(f"{day} B/C 입력·차량 설정이 다릅니다.")

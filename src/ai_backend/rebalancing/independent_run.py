@@ -147,7 +147,7 @@ class IndependentDays:
         for key, expected in report["inputs"].items():
             current = self.engine(
                 date.fromisoformat(key), request.seed
-            ).input_signature()
+            ).input_signature(include_opening_evidence=main)
             if json.loads(json.dumps(current)) != expected:
                 raise ValueError(f"{key} 기준선과 학습의 입력·차량 조건이 다릅니다.")
         return {
