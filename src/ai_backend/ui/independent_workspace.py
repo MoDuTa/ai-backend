@@ -43,7 +43,8 @@ HEADINGS = {
     "distance_m": "실주행(m)",
     "work_seconds": "작업(초)",
     "overlap_slots": "겹침 회차",
-    "matched_qr_slots": "10분 내 완료",
+    "matched_qr_slots": "10분 내 QR 처리 회차",
+    "completed_visits": "10분 내 작업 완료(건)",
     "overlap_approved_points": "겹침 승인(P)",
     "pending_trips": "자정 미결",
     "unsettled_trips": "마감 미결(건)",
@@ -193,6 +194,10 @@ def _report(batch, open_saved):
     with ui.expansion("일별 표와 중복 대응", icon="table_view").classes("w-full"):
         ui.label(
             "겹침은 같은 방향의 트럭 잔량과 마일리지 제안이 겹친 대여소·회차입니다. 겹친 승인액 전체를 낭비로 해석하지 않습니다."
+        ).classes("subtle")
+        ui.label(
+            "10분 안에 일부만 처리한 경우도 QR 처리 회차에 포함합니다. "
+            "작업 완료 건수는 마감 당시 잔량을 모두 처리한 방문만 셉니다."
         ).classes("subtle")
         _table(HEADINGS, daily_rows(batch), "replay_id")
         ui.button(

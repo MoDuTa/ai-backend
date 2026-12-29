@@ -349,6 +349,11 @@ def check_table(batch, region):
             await user.should_see("선택한 하루 지도 재생", retries=60)
             await user.should_see(batch["batch_id"])
             assert any(
+                {"10분 내 QR 처리 회차", "10분 내 작업 완료(건)"}
+                <= {c["label"] for c in table.columns}
+                for table in user.find(kind=ui.table).elements
+            )
+            assert any(
                 row.get("pair") == "기본 · B → C"
                 for table in user.find(kind=ui.table).elements
                 for row in table.rows
@@ -370,5 +375,7 @@ def check_table(batch, region):
         assert csv_row["재생 ID"] == r["replay_id"]
         assert int(csv_row["승인(P)"]) == r["approved_points"]
         assert int(csv_row["실주행(m)"]) == r["distance_m"]
+        assert int(csv_row["10분 내 QR 처리 회차"]) == r["overlap"]["matched_qr_slots"]
+        assert int(csv_row["10분 내 작업 완료(건)"]) == r["overlap"]["completed_visits"]
         assert csv_row["정산 상태"] == ("정산 완료" if r["terminal"] else "이월")
         assert csv_row["마감 미결(건)"] == ("0" if r["terminal"] else "")

@@ -70,6 +70,22 @@ def fleet_engine(*, delivery, duration, lead=0, units=1):
 
 @pytest.mark.parametrize("delivery", [True, False])
 def test_pending_pickup_or_delivery_and_partial_qr(delivery):
+    import csv
+    from io import StringIO
+
+    from ai_backend.ui.independent_workspace import HEADINGS, daily_csv, daily_rows
+
+    def check_display(overlap, slots, visits):
+        item = dict.fromkeys(HEADINGS.keys() - overlap.keys(), 0)
+        item.update(overlap=overlap, terminal=False)
+        batch = {"rows": [item]}
+        [display] = daily_rows(batch)
+        assert display["matched_qr_slots"] == slots
+        assert display["completed_visits"] == visits
+        [export] = csv.DictReader(StringIO(daily_csv(batch)))
+        assert export["10분 내 QR 처리 회차"] == str(slots)
+        assert export["10분 내 작업 완료(건)"] == str(visits)
+
     engine, _ = fleet_engine(delivery=delivery, duration=305, units=2)
     diag = OverlapDiagnostic(engine)
     diag.on_step(engine.step(ACTIONS))
@@ -81,8 +97,10 @@ def test_pending_pickup_or_delivery_and_partial_qr(delivery):
     assert row["completed_units"] == 1
     assert row["completed_visits"] == 0
     assert row["pending_visits"] == 1
+    check_display(row, 1, 0)
     diag.on_step(engine.step(ACTIONS))
     assert diag.summary()["completed_visits"] == 1
+    check_display(diag.summary(), 2, 1)
 
 
 def test_wrong_visit_or_direction_is_not_completion():
