@@ -59,6 +59,32 @@ class RequestSample:
         self.meters = np.zeros(size)
         self.paid = np.zeros(size, dtype=np.int64)
         self.active = self.slots = 0
+        self.opening_walks = np.empty(0)
+
+    def collect_opening(self, opening, pending):
+        """전날 수락한 이동의 오늘 몫만 반영한다. 완료된 반납은 새 요청으로 세지 않는다."""
+        for move in pending:
+            self._record_move(move, opening.at)
+        # 이미 반납한 뒤 남은 보행은 운행 ID 없이 인계된다.
+        self.opening_walks = np.array(
+            [
+                (min(end, self.source.end) - opening.at).total_seconds()
+                for _, end, _ in opening.walks
+            ]
+        )
+
+    def _record_move(self, move, start):
+        i = self.source.index[move.trip_id]
+        arrival = move.at + move.alternative.delay
+        seconds = max(
+            0, (min(arrival, self.source.end) - max(start, move.at)).total_seconds()
+        )
+        self.seconds[i] += seconds
+        self.meters[i] += (
+            move.alternative.meters * seconds / move.alternative.delay.total_seconds()
+        )
+        if arrival >= self.source.end:
+            (self.retry if move.retry else self.first)[move.kind][i] = PENDING
 
     def collect(self, step):
         index, end = self.source.index, self.source.end
@@ -67,13 +93,7 @@ class RequestSample:
         for move in step.choices:
             if not move.accepted:
                 continue
-            i = index[move.trip_id]
-            delay = move.alternative.delay.total_seconds()
-            seconds = min(delay, (end - move.at).total_seconds())
-            self.seconds[i] += seconds
-            self.meters[i] += move.alternative.meters * seconds / delay
-            if move.at + move.alternative.delay >= end:
-                (self.retry if move.retry else self.first)[move.kind][i] = PENDING
+            self._record_move(move, move.at)
         for event in step.events:
             if event.kind is EventKind.TRUCK:
                 continue
@@ -133,7 +153,12 @@ class RequestSample:
         abandoned = _count(resolved & ~self._successful(RENT))
         if abandoned != report["reward"]["seoul"]["abandonments"]:
             raise ValueError("원본 요청과 최종 대여 포기 합계가 다릅니다.")
-        moved = self.seconds > 0
+        moved = self.seconds[self.seconds > 0]
+        if self.opening_walks.size:
+            moved = np.concatenate((moved, self.opening_walks))
+        carried = float(self.opening_walks.sum())
+        seconds = float(self.seconds.sum()) + carried
+        meters = float(self.meters.sum()) + carried / SECONDS_PER_METER
         requests = _count(
             (self.source.group[RENT] >= 0) | (self.source.group[RETURN] >= 0)
         )
@@ -146,13 +171,13 @@ class RequestSample:
             "slots": self.slots,
             "application_rate": ratio(self.active, self.slots),
             "requests": requests,
-            "moved": _count(moved),
-            "extra_seconds": float(self.seconds.sum()),
-            "extra_meters": float(self.meters.sum()),
-            "seconds_per_request": ratio(float(self.seconds.sum()), requests),
-            "meters_per_request": ratio(float(self.meters.sum()), requests),
-            "mover_seconds_p95": float(np.percentile(self.seconds[moved], 95))
-            if moved.any()
+            "moved": int(moved.size),
+            "extra_seconds": seconds,
+            "extra_meters": meters,
+            "seconds_per_request": ratio(seconds, requests),
+            "meters_per_request": ratio(meters, requests),
+            "mover_seconds_p95": float(np.percentile(moved, 95))
+            if moved.size
             else None,
         }
 

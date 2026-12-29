@@ -16,6 +16,7 @@ from ai_backend.rebalancing.contracts import (
 from ai_backend.rebalancing.date_split import DateRole, load_registered_split
 from ai_backend.rebalancing.engine import (
     CitizenResponse,
+    EventKind,
     ReturnOption,
     SimulationEngine,
     Trip,
@@ -139,7 +140,67 @@ def test_midnight_walk_is_observed_once_and_retry_not_a_new_request(retry):
     assert full["carried_retry_abandonments"] == int(retry)
     assert full["rental"]["known"] == 1 + int(not retry)
     assert full["abandoned"] == int(not retry)
+    assert full["extra_seconds"] == 15
+    assert full["extra_meters"] == 20
+    assert full["seconds_per_request"] == 15 / full["requests"]
+    key = "retry_minutes" if retry else "detour_minutes"
+    assert report["reward"]["seoul"][key] * 60 == pytest.approx(15)
     assert not item.meta["terminal"]
+
+
+@pytest.mark.parametrize("retry", [True, False])
+def test_midnight_return_keeps_original_center_and_only_remaining_travel(retry):
+    minute = timedelta(minutes=1)
+    initial = NetworkSnapshot(
+        AT - 10 * minute,
+        tuple(
+            StationState(k, k, 3, stock, True)
+            for k, stock in zip("ABCD", (1, 0, 1, 2), strict=True)
+        ),
+        tuple(CenterState(k) for k in "ABCD"),
+    )
+    config = {
+        "response": CitizenResponse(intercept=100, awareness=1, seed=1),
+        "return_options": {
+            "B": [ReturnOption.from_meters("D", 100)],
+            "D": [ReturnOption.from_meters("C", 100)],
+        },
+    }
+    # B → D 도착은 23:59:49. D가 차면 C까지 24초 재이동, 아니면 75초 보행.
+    ride = Trip("ride", AT - 9 * minute, AT - timedelta(seconds=35), "A", "B")
+    trips = [ride]
+    if retry:
+        trips.append(
+            Trip("fill", AT - 8 * minute, ride.end + timedelta(seconds=5), "C", "D")
+        )
+    before = SimulationEngine(initial, trips, **config)
+    before.step({"D": StationAction(Mileage.RETURN_100)})
+    engine = SimulationEngine(
+        before.snapshot,
+        [],
+        carry_in=before.in_transit.values(),
+        walk_opening=before.walk_opening,
+        mileage_opening=before.mileage_state,
+        **config,
+    )
+    collector = SampleCollector(engine)
+    report = run_day(engine, mock=False, on_step=collector.on_step, terminal=False)
+    item = collector.finish(report, day=DAY, seed=1, policy="B")
+    full = item.meta["full"]
+    city = report["reward"]["seoul"]
+    assert full["extra_seconds"] == pytest.approx(
+        60 * (city["retry_minutes"] + city["detour_minutes"])
+    )
+    assert full["requests"] == int(retry)
+    if retry:
+        source = item.sample.source
+        assert (
+            source.centers[source.group[EventKind.RETURN][source.index["ride"]]] == "B"
+        )
+        assert full["extra_seconds"] >= 13
+    else:
+        assert full["extra_seconds"] == 64
+        assert full["extra_meters"] == pytest.approx(64 / 0.75)
 
 
 def test_sensitivity_pair_and_unfinalized_ledger():

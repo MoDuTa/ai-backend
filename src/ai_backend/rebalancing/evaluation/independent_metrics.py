@@ -77,11 +77,16 @@ class SampleCollector:
         self.inputs = engine.input_signature() if signature is None else signature
         # 전날 걸어오던 대여자는 아직 운행 중이 아니다. 실제 도착일에 결과를
         # 대조하되 어제 실패한 뒤의 재시도까지 오늘의 첫 시도로 세지 않는다.
-        walks = engine.walk_opening.rentals
+        opening = engine.walk_opening
+        walks = opening.rentals
         carry = []
         for trip in engine.in_transit.values():
             move = engine.pending_choices.get(trip.trip_id)
             destination = move.original if move else trip.destination
+            # 유도 지점에서 다시 출발한 경우 move.original은 중간 지점이다.
+            context = getattr(trip, "retry_context", None)
+            if context:
+                destination = context[0]
             carry.append(
                 Trip(trip.trip_id, trip.start, trip.end, trip.origin, destination)
             )
@@ -105,6 +110,7 @@ class SampleCollector:
             if w.retry_context and w.retry_context[1]
         ]
         self._sample = RequestSample(source)
+        self._sample.collect_opening(opening, engine.pending_choices.values())
         self.peaks = {
             k: np.zeros(len(source.index), dtype=bool) for k in DIRECTIONS.values()
         }
