@@ -381,14 +381,32 @@ def test_mixed_hash_or_condition_denied_and_weekly_settlement_required():
     assert _judge(rows, expected)["verdict"] == "보류"
 
 
-@pytest.mark.parametrize("region", ["seoul", "daejeon"])
-def test_review_bound_to_analysis_and_registered_thresholds(
-    region, monkeypatch, tmp_path, capsys
-):
-    import json
+@pytest.mark.parametrize("field", ["return_failures", "abandonments"])
+def test_preview_checks_both_protections_even_before_safety_review(field):
+    rows, expected = _period("seoul")
+    for row in rows:
+        row.update(
+            rental_attempts=100,
+            requests=100,
+            return_attempts=100,
+            rental_failures=10,
+            abandonments=0,
+        )
+        if row["policy"] == "E0-A":
+            row.update(rental_failures=8, approved_points=900)
+    assert _judge(rows, expected, safety=None)["candidate_service"]
+    assert _judge(rows, expected, safety=None)["candidate_efficiency"]
+    for row in rows:
+        if row["policy"] == "E0-A":
+            row[field] += 1
+    preview = _judge(rows, expected, safety=None)
+    assert not preview["candidate_service"] and not preview["candidate_efficiency"]
+    assert _judge(rows, expected)["verdict"] == "미통과"
+
+
+def _review_input(region):
     from dataclasses import asdict
 
-    from ai_backend.rebalancing.evaluation import independent_review as review
     from ai_backend.rebalancing.evaluation.independent_overlap import (
         _CASES,
         compare_sensitivity,
@@ -402,7 +420,7 @@ def test_review_bound_to_analysis_and_registered_thresholds(
                 continue
             rows.append(
                 dict(
-                    row,
+                    deepcopy(row),
                     condition=case,
                     supply_percent=supply,
                     delay_percent=delay,
@@ -426,6 +444,49 @@ def test_review_bound_to_analysis_and_registered_thresholds(
         "rows": rows,
         "sensitivity": compare_sensitivity(region, rows),
     }
+    return batch, reg
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_review_cannot_override_adverse_service_reversal(region):
+    from ai_backend.rebalancing.evaluation import independent_review as review
+    from ai_backend.rebalancing.evaluation.independent_overlap import (
+        compare_sensitivity,
+    )
+
+    batch, reg = _review_input(region)
+    for row in batch["rows"]:
+        if row["policy"] == "E0-A":
+            row["approved_points"] = 900
+            row["full"]["rental"]["failures"] = (
+                0 if row["condition"] == "baseline" else 2
+            )
+
+    def approved():
+        batch["sensitivity"] = compare_sensitivity(region, batch["rows"])
+        evidence = review.review_template(batch)
+        evidence["reviewer"] = "synthetic"
+        for item in evidence["checks"].values():
+            item.update(passed=True, evidence="fixture")
+        return review._review(batch, evidence, reg)["judgment"]
+
+    result = approved()
+    assert result["verdict"] == "보류" and not result["B"]
+    assert {r["metric"] for r in result["service_reversals"]} == {"rental_failure_rate"}
+    for row in batch["rows"]:
+        if row["policy"] == "E0-A" and row["condition"] != "baseline":
+            row["full"]["rental"]["failures"] = 0
+            row["approved_points"] = 1100
+    assert approved()["verdict"] == "통과"  # 비용 반전은 별도 경제성 진단이다.
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_review_bound_to_analysis_and_registered_thresholds(
+    region, monkeypatch, tmp_path, capsys
+):
+    from ai_backend.rebalancing.evaluation import independent_review as review
+
+    batch, reg = _review_input(region)
     evidence = review.review_template(batch)
     with pytest.raises(ValueError, match="검토자"):
         review._review(batch, evidence, reg)

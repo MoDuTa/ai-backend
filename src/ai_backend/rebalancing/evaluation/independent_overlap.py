@@ -186,6 +186,21 @@ _COUNTS = (
     "distance_m",
 )
 _POLICIES = ("B", "C", "E0-A")
+SERVICE_RATES = {
+    "rental_failure_rate": "최초 대여 실패율",
+    "return_failure_rate": "최초 반납 실패율",
+    "abandonment_rate": "최종 포기율",
+}
+
+
+def service_reversals(sensitivity):
+    """기본 조건에서 C보다 낮았던 실패·포기율이 추가 조건에서 높아진 경우만 보류한다."""
+    return [
+        (condition, key)
+        for condition, row in sensitivity["conditions"].items()
+        for key in row.get("reversals", ())
+        if key in SERVICE_RATES and row["e_minus_c"][key] > 0
+    ]
 
 
 def _full_counts(row):
@@ -251,6 +266,8 @@ def compare_sensitivity(region, rows):
         ):
             raise ValueError("지역별 공급·지연·초기 재고 조건을 확인하세요.")
         name = next(k for k, v in cases.items() if v == setting)
+        if row.get("condition", name) != name:
+            raise ValueError("민감도 조건 이름과 실제 설정이 다릅니다.")
         if row["policy"] not in _POLICIES or type(row["seed"]) is not int:
             raise ValueError("시드 또는 기준 정책이 올바르지 않습니다.")
         day = date.fromisoformat(row["day"])

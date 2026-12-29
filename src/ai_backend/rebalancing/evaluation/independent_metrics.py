@@ -452,8 +452,13 @@ def _judge(rows, metrics, criteria, safety, expected, center_changes):
         return model[metric] - base[metric] <= base[denominator] * tolerance
 
     costs = ("approved_points", "distance_m")
+    protected = (
+        within("return_failures", "return_attempts")
+        and model["abandonments"] <= base["abandonments"]
+    )
     service = (
-        base["rental_failures"] > 0
+        protected
+        and base["rental_failures"] > 0
         and model["rental_failures"]
         <= base["rental_failures"] * (1 - Fraction(str(criteria.rental_reduction)))
         and all(
@@ -462,7 +467,8 @@ def _judge(rows, metrics, criteria, safety, expected, center_changes):
         )
     )
     efficiency = (
-        within("rental_failures", "rental_attempts")
+        protected
+        and within("rental_failures", "rental_attempts")
         and all(model[k] <= base[k] for k in costs)
         and any(
             base[k] > 0
@@ -535,10 +541,7 @@ def _judge(rows, metrics, criteria, safety, expected, center_changes):
         > criteria.max_extra_seconds
     ):
         return hold | {"reason": "권역·운영량·추가 이동 허용선 초과"}
-    if (
-        not within("return_failures", "return_attempts")
-        or model["abandonments"] > base["abandonments"]
-    ):
+    if not protected:
         return {
             "verdict": "미통과",
             "reason": "최초 반납 실패 또는 최종 포기 악화",

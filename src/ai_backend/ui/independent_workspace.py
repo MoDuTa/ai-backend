@@ -8,6 +8,10 @@ from threading import Event
 from nicegui import run, ui
 
 from ai_backend.rebalancing.evaluation.economics import costs_csv
+from ai_backend.rebalancing.evaluation.independent_overlap import (
+    SERVICE_RATES,
+    service_reversals,
+)
 from ai_backend.rebalancing.regions import SEOUL
 
 from .rl_runs import list_runs
@@ -82,6 +86,10 @@ def _report(batch, open_saved):
         ui.label("비교 ID").classes("subtle")
         ui.label(uid).classes("font-mono select-all")
     ui.label(f"규칙 C 대비 E0-A   {decision['verdict']} · {decision['reason']}")
+    for case, key in service_reversals(batch["sensitivity"]):
+        ui.label(
+            f"채택 보류 · {CONDITIONS[case]}에서 {SERVICE_RATES[key]} 개선 효과 반전"
+        ).classes("text-negative")
     if "candidate_service" in decision and decision["verdict"] == "보류":
         service = "충족" if decision["candidate_service"] else "미달"
         efficiency = "충족" if decision["candidate_efficiency"] else "미달"

@@ -9,7 +9,7 @@ from ..independent_run import preregistration
 from ..regions import get_region
 from .independent_comparison import POLICIES, read_batch, validation_days
 from .independent_metrics import SAFETY_CHECKS, aggregate_days
-from .independent_overlap import _CASES, compare_sensitivity
+from .independent_overlap import _CASES, compare_sensitivity, service_reversals
 from .independent_preflight import load_independent_preflight
 from .p68 import Criteria
 from .recording import encode
@@ -85,6 +85,17 @@ def _review(batch, evidence, registration):
         )
         if baseline:
             decision = report["judgment"]
+    reversals = service_reversals(sensitivity)
+    if reversals:
+        decision = {
+            "verdict": "보류",
+            "A": False,
+            "B": False,
+            "reason": "민감도 조건에서 서비스 개선 효과 반전",
+            "service_reversals": [
+                {"condition": case, "metric": key} for case, key in reversals
+            ],
+        }
     return {"review": evidence, "model_id": batch["model_id"], "judgment": decision}
 
 
