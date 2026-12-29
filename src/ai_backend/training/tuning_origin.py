@@ -67,8 +67,15 @@ def trial_origin(report: dict, number: int) -> dict:
             )
         }
         origin.update(study_inputs(report))
-        if "tuning_options" in report:
-            origin["tuning_options"] = saved_tuning_options(report).to_dict()
+        options = saved_tuning_options(report)
+        if options.version == 2:
+            origin["tuning_options"] = options.to_dict()
+        # Complete snapshots validate all trials when computing their digest below.
+        if report.get("status") != "COMPLETE" and (
+            options.version == 2 or "search_space" in report
+        ):
+            space = options.space(report["algorithm"], report["search_space"])
+            space.validate_trial(trial.get("params"), trial["training_settings"])
         if "max_minutes" in report:
             origin["max_minutes"] = report["max_minutes"]
         if "target_boundaries" in report:

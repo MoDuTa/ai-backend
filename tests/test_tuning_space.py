@@ -45,6 +45,7 @@ def test_common_space_samples_each_loss_and_replays_on_locked_engine_settings(
     assert [t.params["objective"] for t in study.trials] == list(schema.objectives)
     for trial in study.trials:
         assert space.sample(FixedTrial(trial.params)) == trial.user_attrs["settings"]
+        space.validate_trial(trial.params, trial.user_attrs["settings"])
     default = build_tuning_space(algorithm)
     if algorithm == "random_forest":
         assert set(default.ranges) == {
@@ -109,6 +110,8 @@ def test_inactive_catboost_selectors_never_generate_invalid_settings():
         return 1.0
 
     study.optimize(evaluate, n_trials=4)
+    for trial in study.trials:
+        space.validate_trial(trial.params, space.sample(FixedTrial(trial.params)))
 
 
 def test_lightgbm_only_proposes_jointly_valid_bagging_values():
@@ -131,6 +134,8 @@ def test_lightgbm_only_proposes_jointly_valid_bagging_values():
         return 0.0
 
     study.optimize(evaluate, n_trials=2)
+    for trial in study.trials:
+        space.validate_trial(trial.params, space.sample(FixedTrial(trial.params)))
 
 
 @pytest.mark.parametrize(

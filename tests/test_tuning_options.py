@@ -186,7 +186,7 @@ def test_edited_space_and_startup_survive_sqlite_resume_and_share(
 )
 def test_legacy_compatibility_and_no_evidence_backfill(revision):
     study = optuna.create_study()
-    current = {"commit": "current", "dirty": False}
+    current = {"commit": "1" * 40, "dirty": False}
     old = (
         current
         if revision is None
@@ -223,6 +223,21 @@ def test_legacy_compatibility_and_no_evidence_backfill(revision):
     assert "target_boundaries" not in study.user_attrs
     assert "tuning_options" not in study.user_attrs
     assert study.user_attrs["local_only"] and study.user_attrs["code_version"] == old
+
+
+@pytest.mark.parametrize(
+    "version",
+    [{}, {"commit": None, "dirty": None}, {"commit": "1" * 40, "dirty": True}],
+)
+def test_legacy_unverifiable_revision_cannot_mix_trials(version):
+    study = optuna.create_study()
+    attrs = {"n_trials": 1, "code_version": version}
+    _configure(study, attrs, resume=False)
+    study.tell(study.ask(), 1.0)
+    before = study.user_attrs
+    with pytest.raises(ValueError, match="code_version"):
+        _configure(study, {**attrs, "n_trials": 2}, resume=True)
+    assert study.user_attrs == before and len(study.trials) == 1
 
 
 def test_v1_manifest_and_digest_are_unchanged(tmp_path):
@@ -402,8 +417,15 @@ def test_runtime_metadata_never_changes_search_identity_or_shared_settings(tmp_p
         "tuning_options": controls,
         "sampler": "tpe",
         "seed": 42,
-        "search_space": build_tuning_space("catboost").to_dict(),
+        "search_space": build_tuning_space(
+            "catboost",
+            objectives=["Huber"],
+            ranges={"rounds": [1, 2], "delta": [1.5, 2.0]},
+            fixed_settings={"thread_count": 1},
+        ).to_dict(),
     }
+    for trial in report["trials"]:
+        trial["params"].update(objective="Huber", delta=1 + trial["score"])
     runtime = {
         "execution_id": "first",
         "attempt": 1,
@@ -437,6 +459,7 @@ def test_runtime_metadata_never_changes_search_identity_or_shared_settings(tmp_p
             "seed",
         )
     }
+    config["code_version"] = {"commit": "1" * 40, "dirty": False}
     _configure(study, config, resume=False)
     study.tell(study.ask(), 1.0)
     digest = study_sharing.study_snapshot_digest(report)

@@ -39,6 +39,77 @@ def search(tmp_path):
     )
 
 
+@pytest.mark.parametrize(
+    "version",
+    [{"commit": "a" * 40, "dirty": True}, {"commit": None, "dirty": None}],
+    ids=["dirty", "unknown"],
+)
+def test_resume_checks_actual_sources_when_git_cannot_prove_identity(
+    search, tmp_path, monkeypatch, version
+):
+    from ai_backend.training import tuning_storage
+
+    module = tmp_path / "src/ai_backend/training/tuning_storage.py"
+    module.parent.mkdir(parents=True)
+    module.write_text("value = 1", encoding="utf-8")
+    monkeypatch.setattr(tuning_storage, "__file__", str(module))
+    monkeypatch.setattr(tuning, "code_version", lambda: version)
+    first = search(n_trials=1)
+    saved = first.user_attrs["code_version"]
+    assert len(saved["source_sha256"]) == 64
+    assert str(tmp_path) not in json.dumps(saved)
+    module.write_text("value = 2", encoding="utf-8")
+    with pytest.raises(ValueError, match="code_version"):
+        search(resume=True)
+    assert first.user_attrs["n_trials"] == 1 and len(first.trials) == 1
+    module.write_text("value = 1", encoding="utf-8")
+    resumed = search(resume=True)
+    assert len(resumed.trials) == 2
+    assert resumed.user_attrs["resume_code_version"] == saved
+
+
+@pytest.mark.parametrize("change", ["rounds", "fixed", "params"])
+def test_shared_trial_must_replay_in_the_recorded_space(search, tmp_path, change):
+    from hashlib import sha256
+
+    report = tuning.study_summary(search(n_trials=1))
+    trial = report["trials"][0]
+    assert trial["training_settings"]["rounds"] == 1
+    digest = study_sharing.publish_study(tmp_path, report)
+    space = report["search_space"]
+    if change == "rounds":
+        del space["fixed_settings"]["rounds"]
+        space["ranges"]["rounds"] = {"low": 120, "high": 300, "log": False}
+        trial["params"]["rounds"] = 1
+    elif change == "fixed":
+        space["fixed_settings"]["num_threads"] = 2
+    else:
+        trial["params"]["ignored"] = 1
+
+    with pytest.raises(ValueError, match="탐색"):
+        study_sharing.publish_study(tmp_path, report)
+    with pytest.raises(ValueError, match="탐색"):
+        trial_origin(report, 0)
+    with pytest.raises(ValueError, match="추천 Trial"):
+        trial_origin({**report, "status": "PARTIAL"}, 0)
+
+    # A consistent file checksum alone is not sufficient proof of a valid trial.
+    uuid = report["study_uuid"]
+    root = tmp_path / "tuning_studies" / uuid
+    manifest = json.loads((root / digest / "study.json").read_bytes())
+    manifest["study"]["search_space"] = space
+    trials = json.dumps(report["trials"]).encode()
+    manifest["trials_sha256"] = sha256(trials).hexdigest()
+    summary = json.dumps(manifest).encode()
+    altered = sha256(summary).hexdigest()
+    folder = root / altered
+    folder.mkdir()
+    (folder / "study.json").write_bytes(summary)
+    (folder / "trials.json").write_bytes(trials)
+    with pytest.raises(ValueError, match="탐색"):
+        study_sharing.read_shared_study(tmp_path, uuid, altered)
+
+
 def test_cli_resume_retains_timeout_until_explicitly_overridden(
     search, monkeypatch, capsys
 ):

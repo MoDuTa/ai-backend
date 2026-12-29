@@ -59,7 +59,11 @@ from ai_backend.training.tuning_options import (
     search_budget,
 )
 from ai_backend.training.tuning_space import TuningSpace
-from ai_backend.training.tuning_storage import count_budgeted_trials, open_tuning_study
+from ai_backend.training.tuning_storage import (
+    count_budgeted_trials,
+    open_tuning_study,
+    study_code_version,
+)
 
 
 class _TrialFailure(Exception):
@@ -233,7 +237,7 @@ def tune_model_c(
                 else space.algorithm
             ),
             "optuna_version": optuna.__version__,
-            "code_version": code_version(),
+            "code_version": study_code_version(code_version()),
         }
 
         if region == SEOUL and "selected_policy" in metadata["datasets"][0]:

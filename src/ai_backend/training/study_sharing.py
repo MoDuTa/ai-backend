@@ -44,9 +44,10 @@ def _validate(report: dict) -> None:
     """Refuse incomplete or inconsistent recommendations before another PC can use them."""
     study_inputs(report)
     controls = saved_tuning_options(report)
-    if controls.version == 2:
+    space = None
+    if controls.version == 2 or "search_space" in report:
         space = controls.space(report["algorithm"], report["search_space"])
-        if space.to_dict() != report["search_space"]:
+        if controls.version == 2 and space.to_dict() != report["search_space"]:
             raise ValueError("Study의 실제 탐색 공간 전체가 필요합니다.")
     if report["status"] != "COMPLETE" or report["remaining_trials"] != 0:
         raise ValueError("완료한 Study만 공유할 수 있습니다.")
@@ -109,6 +110,8 @@ def _validate(report: dict) -> None:
         settings = trial["training_settings"]
         if resolve_training_settings(report["algorithm"], settings) != settings:
             raise ValueError("추천 Trial에 실제 적용한 설정 전체가 필요합니다.")
+        if space is not None:
+            space.validate_trial(trial.get("params"), settings)
         scores = trial["validation"]
         for metric in SELECTION_METRICS:
             if scores.get("max_minutes", 60) != report.get("max_minutes", 60):

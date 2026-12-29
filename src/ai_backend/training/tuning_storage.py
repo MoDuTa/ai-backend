@@ -3,6 +3,7 @@
 import re
 import sqlite3
 from contextlib import closing, contextmanager
+from hashlib import sha256
 from ntpath import isreserved
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -74,6 +75,42 @@ def count_budgeted_trials(study: optuna.Study) -> int:
     )
 
 
+def _clean_commit(version: dict) -> bool:
+    return (
+        version.get("dirty") is False
+        and isinstance(version.get("commit"), str)
+        and re.fullmatch(r"[0-9a-f]{40}", version["commit"]) is not None
+    )
+
+
+def study_code_version(version: dict) -> dict:
+    """Supplement Git metadata only when a commit cannot identify the running sources."""
+    if _clean_commit(version):
+        return version
+
+    package = Path(__file__).resolve().parents[1]
+    root = package.parent.parent if package.parent.name == "src" else package
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    paths = [
+        folder / name
+        for folder, _, names in package.walk(on_error=fail)
+        for name in names
+        if name.endswith((".py", ".toml"))
+    ]
+    if not paths:
+        raise ValueError("Study code_version을 확인할 소스가 없습니다.")
+    if root != package:
+        paths.extend(p for p in (root / "pyproject.toml", root / "uv.lock") if p.is_file())
+    digest = sha256()
+    for path in sorted(paths):
+        digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+        digest.update(sha256(path.read_bytes()).digest())
+    return {**version, "source_sha256": digest.hexdigest()}
+
+
 def _configure(study: optuna.Study, metadata: dict, resume: bool) -> None:
     saved = study.user_attrs
     adjustable = {"n_trials", "planned_trial_fits", "timeout_seconds", "local_only"}
@@ -97,6 +134,15 @@ def _configure(study: optuna.Study, metadata: dict, resume: bool) -> None:
         saved = {"max_minutes": 60, **saved}
         # Only a study interrupted before its first trial can have partially written metadata.
         has_trials = bool(study.get_trials(deepcopy=False))
+        if has_trials:
+            original = saved.get("code_version")
+            if not isinstance(original, dict) or not (
+                _clean_commit(original)
+                or re.fullmatch(r"[0-9a-f]{64}", str(original.get("source_sha256")))
+            ):
+                raise ValueError(
+                    "기존 Trial의 code_version을 확인할 수 없습니다. 새 Study를 만드세요."
+                )
         if has_trials and "target_boundaries" not in saved:
             # 기존 Trial에 당시 저장하지 않은 근거를 소급해 붙이지 않는다.
             metadata = {

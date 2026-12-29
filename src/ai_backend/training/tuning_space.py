@@ -5,7 +5,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from types import MappingProxyType
 
-from optuna.trial import Trial
+from optuna.trial import FixedTrial, Trial
 
 from ai_backend.training.settings_schema import NumericSetting
 from ai_backend.training.training_settings import (
@@ -20,7 +20,7 @@ class NumericRange:
     high: int | float
     log: bool = False
 
-    def suggest(self, trial: Trial, name: str, *, low=None, high=None):
+    def suggest(self, trial: Trial | FixedTrial, name: str, *, low=None, high=None):
         lower = self.low if low is None else low
         upper = self.high if high is None else high
         if isinstance(self.low, int):
@@ -77,7 +77,22 @@ class TuningSpace:
             "choices": {key: list(value) for key, value in self.choices.items()},
         }
 
-    def sample(self, trial: Trial) -> dict:
+    def validate_trial(self, params: dict | None, settings: dict) -> None:
+        """Replay only the recorded draws, including conditional and fixed settings."""
+        if not isinstance(params, dict) or not params:
+            raise ValueError("Trial의 탐색 파라미터가 필요합니다.")
+        # FixedTrial only warns about out-of-range numeric values.
+        schema = training_schema(self.algorithm)
+        for name, interval in self.ranges.items():
+            if name in params:
+                value = schema.numeric[name].validate(name, params[name])
+                if not interval.low <= value <= interval.high:
+                    raise ValueError(f"Trial의 {name} 값이 탐색 범위를 벗어났습니다.")
+        replay = FixedTrial(params)
+        if self.sample(replay) != settings or replay.params != params:
+            raise ValueError("Trial의 실제 학습 설정이 탐색 범위·고정값과 일치하지 않습니다.")
+
+    def sample(self, trial: Trial | FixedTrial) -> dict:
         schema = training_schema(self.algorithm)
         selected = {
             "objective": trial.suggest_categorical("objective", self.objectives)
@@ -110,7 +125,7 @@ class TuningSpace:
             self._sample_bagging(trial, selected)
         return resolve_training_settings(self.algorithm, selected)
 
-    def _sample_bagging(self, trial: Trial, selected: dict) -> None:
+    def _sample_bagging(self, trial: Trial | FixedTrial, selected: dict) -> None:
         # LightGBM enables bagging only when BOTH frequency > 0 and fraction < 1.
         freq = self.ranges.get("bagging_freq")
         fraction = self.ranges.get("bagging_fraction")
