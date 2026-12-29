@@ -1,6 +1,7 @@
 """서울·대전 운영 추론 서버. 학습 플랫폼과 지정일 검증 CLI에서 독립적으로 실행한다."""
 
 import argparse
+import logging
 import os
 from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
@@ -15,6 +16,7 @@ from .auth import TENANT_REGIONS, prediction_router
 
 if TYPE_CHECKING:
     from .features import FeatureInputs
+    from .mileage import MileageProvider
     from .releases import Bundle
 
 type Predictor = Callable[[PredictRequest], dict]
@@ -27,17 +29,18 @@ def create_server(
     infer: Callable[[PredictRequest, "Bundle"], dict] | None = None,
     feature_provider: Callable[[PredictRequest, "Bundle"], "FeatureInputs"]
     | None = None,
+    mileage_provider: "MileageProvider | None" = None,
 ) -> FastAPI:
     """프로세스 기동 시 지역별 추론기를 열고 종료할 때 자원을 반납한다.
 
     공급자는 지역명으로 추론기를 제공한다. 모델이 없는 지역은 비워 둔다.
     앱을 만들 때 두 지역의 인증 설정을 검사한다. 모델이 없는 지역은 인증 후 503이다.
     """
-    if feature_provider is not None and (
+    if (feature_provider is not None or mileage_provider is not None) and (
         open_predictors is not None or infer is not None
     ):
         raise ValueError(
-            "실시간 피처 공급자는 기본 운영 추론기에만 연결할 수 있습니다."
+            "실시간 입력 공급자는 기본 운영 추론기에만 연결할 수 있습니다."
         )
     predictors: dict[str, Predictor] = {}
     bucket = os.environ.get("MODUTA_MODEL_BUCKET", "").strip()
@@ -45,6 +48,7 @@ def create_server(
     @asynccontextmanager
     async def regional_predictors(app: FastAPI):
         from .forecast import forecast_response
+        from .mileage import predict_mileage
         from .releases import open_models
         from .station_mapping import infer_mapped
 
@@ -54,7 +58,17 @@ def create_server(
                 if feature_provider is not None
                 else None
             )
-            return forecast_response(request, bundle, sources)
+            response = forecast_response(request, bundle, sources)
+            mileage = predict_mileage(request, bundle, mileage_provider)
+            # v1은 트럭 목표와 함께만 게시한다. 목표 연결 전에는 내부 제안만 검증한다.
+            logging.getLogger(__name__).info(
+                "E0-A region=%s version=%s status=%s stations=%d",
+                bundle.region,
+                mileage.version,
+                mileage.status,
+                len(mileage.offers),
+            )
+            return response
 
         async with open_models(bucket) as models:
             app.state.models = models

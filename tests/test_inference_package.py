@@ -377,6 +377,38 @@ def test_complete_release_recovery(tmp_path, forecast, mileage):
     assert store.select(at) is bundle
 
 
+def test_loaded_mileage_actor_matches_original(tmp_path, mileage):
+    import torch
+
+    from ai_backend.inference.mileage import _actions
+
+    folder, _ = mileage
+    path = build_package(folder, tmp_path, "daejeon", "mileage", "v1")
+    component = reload_package(tmp_path, path, "mileage")
+    original = torch.load(folder / "policy.pt", map_location="cpu", weights_only=True)
+    encoder = torch.nn.Sequential(torch.nn.Linear(26, 128), torch.nn.Tanh())
+    actor = torch.nn.Sequential(
+        torch.nn.Linear(256, 128), torch.nn.Tanh(), torch.nn.Linear(128, 5)
+    )
+    for prefix, layer in (("encoder.", encoder), ("actor.", actor)):
+        layer.load_state_dict(
+            {
+                k.removeprefix(prefix): v
+                for k, v in original.items()
+                if k.startswith(prefix)
+            }
+        )
+    # 정규화가 항등이고 이웃·최근 실적이 모두 유효한 단일 지점.
+    rows = np.ones((1, 26), dtype=np.float32)
+    features = torch.tensor(rows)
+    features[:, 4:10] = features[:, 4:10].log1p()
+    with torch.inference_mode():
+        encoded = encoder(features)
+        expected = actor(torch.cat((encoded, encoded), dim=1)).argmax(dim=1).tolist()
+    assert _actions(component, rows, [0]) == expected
+    assert _actions(component, rows, [0]) == expected
+
+
 @pytest.mark.parametrize(
     "problem",
     ["local", "development", "order", "scale", "hash", "complete", "weights", "region"],

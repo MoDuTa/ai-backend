@@ -132,9 +132,16 @@ def test_default_forecast(monkeypatch, tenant, region, number, kind):
     with TestClient(create_server()) as server:
         assert server.post(path, json=body, headers=headers(tenant)).status_code == 503
         scorer.predict.assert_not_called()
-    with TestClient(create_server(feature_provider=provide)) as server:
+    budget = Mock(side_effect=OSError("unavailable"))
+    with TestClient(
+        create_server(feature_provider=provide, mileage_provider=budget)
+    ) as server:
         response = server.post(path, json=body, headers=headers(tenant))
         assert response.status_code == 200, response.text
+        budget.assert_called_once()
+        mapped, selected = budget.call_args.args
+        assert mapped.stations[0].station_id == number
+        assert selected.stations.digest == table.digest
         scorer.predict.assert_called_once()
         batch = scorer.predict.call_args.args[0]
         assert batch.schema.names == columns
