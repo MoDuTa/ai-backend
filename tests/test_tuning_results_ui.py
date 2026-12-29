@@ -3,6 +3,9 @@
 import asyncio
 import json
 import sys
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
 import pytest
@@ -791,5 +794,236 @@ def test_stop_during_retry_preserves_request_and_fences_other_region(tmp_path, r
                     assert "이어 실행" in view.stop_panel.info.text
                     assert view.resumable_study == view.snapshot
                     assert view.resume_button.enabled and not view.timer.active
+
+    asyncio.run(interact())
+
+
+@pytest.fixture
+def partial_run(tmp_path):
+    """One durable recommendation while the local worker is still syncing."""
+    from dataclasses import asdict
+
+    from ai_backend.training.tuning_control import TuningControl
+    from ai_backend.training.tuning_progress import (
+        Execution,
+        TuningProgress,
+        TuningRuntime,
+    )
+    from ai_backend.training.tuning_storage import open_tuning_study
+
+    runtime = TuningRuntime(tmp_path, "demo", region="seoul")
+    key = Execution("seoul", "demo")
+    runtime.register(key)
+    control = TuningControl(runtime, key)
+    metadata = {
+        "sampler": "random",
+        "seed": 42,
+        "n_trials": 2,
+        "selection_metric": "rmse",
+        "algorithm": "catboost",
+    }
+    with open_tuning_study(tmp_path, "demo", False, metadata) as study:
+        uuid = study.user_attrs["study_uuid"]
+        ready = runtime.ready(key, uuid)
+        control.bind("demo", uuid)
+        trial = study.ask()
+        record = scored_trial(0)
+        for field in ("training_settings", "validation"):
+            trial.set_user_attr(field, record[field])
+        study.tell(trial, record["score"])
+        study.set_user_attr("status", "PARTIAL")
+        event = TuningProgress(
+            **asdict(ready),
+            seq=1,
+            stage="record",
+            total=2,
+            remaining=1,
+            model_count=4,
+            updated_at_utc="",
+        )
+        assert runtime.save(event)
+        yield runtime, control, event
+
+
+@asynccontextmanager
+async def opened_local_study(tmp_path):
+    from ai_backend.ui.tuning_workspace import TuningWorkspace
+
+    views = []
+
+    def page():
+        view = TuningWorkspace(
+            tmp_path, lambda *_: None, on_resume=lambda: asyncio.sleep(0)
+        )
+        views.append(view)
+        view.show(True)
+
+    async with user_simulation(page) as user:
+        await user.open("/")
+        await user.should_see("demo", retries=100)
+        view = views[0]
+        with user:
+            # Drive each poll explicitly, including the overlapping reads.
+            view.timer.interval = 60
+            await view.open_selected()
+            assert view.snapshot["ranking"]
+            yield view
+
+
+def assert_following(view):
+    assert view.timer.active
+    assert not view.panel.apply.enabled
+    assert not view.resume_button.enabled
+    assert view.resumable_study is None
+
+
+def test_progress_error_during_stop_keeps_actions_locked(
+    tmp_path, partial_run, monkeypatch
+):
+    from ai_backend.training.tuning_control import request_stop
+
+    runtime, control, event = partial_run
+    request_stop(runtime, event.key)
+    assert not control.boundary(0)
+
+    async def interact():
+        async with opened_local_study(tmp_path) as view:
+            assert_following(view)
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    view.reader.runtime,
+                    "read_snapshot",
+                    Mock(side_effect=OSError("read")),
+                )
+                await view.poll()
+                assert_following(view)
+                assert view.reader.event == event
+                assert "조회" in view.info.text
+            await view.poll()
+            assert_following(view)
+            assert "중지 승인" in view.panel.status.text
+            control.close()
+            assert runtime.save(replace(event, seq=2, stage="done", status="PARTIAL"))
+            await view.poll()
+            assert not view.timer.active
+            assert view.panel.apply.enabled and view.resume_button.enabled
+
+    asyncio.run(interact())
+
+
+def test_overlapping_polls_keep_failed_transition(tmp_path, partial_run, monkeypatch):
+    from ai_backend.ui import tuning_workspace
+
+    runtime, control, event = partial_run
+
+    async def interact():
+        async with opened_local_study(tmp_path) as view:
+            assert_following(view)
+            control.close()
+            # No timestamp fallback. Only the last displayed event proves the transition.
+            failed = replace(event, seq=2, stage="error", status="FAILED")
+            assert runtime.save(failed)
+            read, release = asyncio.Event(), asyncio.Event()
+            io_bound = tuning_workspace.run.io_bound
+
+            async def delay_first_result(fn, *args, **kwargs):
+                result = await io_bound(fn, *args, **kwargs)
+                if fn == view.reader.read and not read.is_set():
+                    read.set()
+                    await release.wait()
+                return result
+
+            monkeypatch.setattr(tuning_workspace.run, "io_bound", delay_first_result)
+            first = asyncio.create_task(view.poll())
+            try:
+                await asyncio.wait_for(read.wait(), timeout=10)
+                assert view.reader.event == failed
+                await view.poll()
+            finally:
+                release.set()
+                await first
+            assert_following(view)
+            assert view.panel.status.text == "재시도 대기 중"
+            runtime.register(replace(event.key, attempt=2, study_uuid=None))
+            await view.poll()
+            assert_following(view)
+            assert view.panel.status.text == "시도 2 · 입력 준비 중"
+
+    asyncio.run(interact())
+
+
+@pytest.mark.parametrize("retry", [True, False])
+def test_first_open_during_external_retry(tmp_path, partial_run, monkeypatch, retry):
+    from ai_backend.ui import tuning_workspace
+
+    runtime, control, event = partial_run
+    control.close()
+    now = datetime.now(UTC)
+    wall_clock = Mock(wraps=datetime)
+    wall_clock.now.return_value = now
+    monkeypatch.setattr(tuning_workspace, "datetime", wall_clock)
+    failed = replace(
+        event,
+        seq=2,
+        stage="error",
+        status="FAILED",
+        updated_at_utc=(now - timedelta(seconds=2)).isoformat(),
+    )
+    assert runtime.save(failed)
+    clock = Mock(return_value=100.0)
+    monkeypatch.setattr(tuning_workspace, "monotonic", clock)
+
+    async def interact():
+        async with opened_local_study(tmp_path) as view:
+            assert_following(view)
+            assert view.panel.status.text == "재시도 대기 중"
+            assert view.snapshot["status"] == "PARTIAL"
+            assert view._retry_until == 104
+            if retry:
+                runtime.register(replace(event.key, attempt=2, study_uuid=None))
+                await view.poll()
+                assert_following(view)
+                assert view.panel.status.text == "시도 2 · 입력 준비 중"
+            else:
+                clock.return_value = 105
+                for _ in range(2):
+                    await view.poll()
+                    assert not view.timer.active
+                    assert view.panel.status.text == "일부 완료"
+                    assert view.panel.apply.enabled and view.resume_button.enabled
+
+    asyncio.run(interact())
+
+
+@pytest.mark.parametrize("age,attempt", [(60, 1), (-60, 1), (None, 1), (0, 2)])
+def test_external_failure_without_retry_window(tmp_path, partial_run, age, attempt):
+    runtime, control, event = partial_run
+    control.close()
+    if attempt == 2:
+        assert runtime.save(replace(event, seq=2, stage="error", status="FAILED"))
+        key = replace(event.key, attempt=2, study_uuid=None)
+        runtime.register(key)
+        runtime.ready(key, event.study_uuid)
+    stamp = (
+        "bad"
+        if age is None
+        else (datetime.now(UTC) - timedelta(seconds=age)).isoformat()
+    )
+    assert runtime.save(
+        replace(
+            event,
+            attempt=attempt,
+            seq=2,
+            stage="error",
+            status="FAILED",
+            updated_at_utc=stamp,
+        )
+    )
+
+    async def interact():
+        async with opened_local_study(tmp_path) as view:
+            assert not view.timer.active
+            assert view.panel.status.text == "일부 완료"
+            assert view.panel.apply.enabled and view.resume_button.enabled
 
     asyncio.run(interact())

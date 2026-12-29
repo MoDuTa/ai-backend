@@ -209,3 +209,25 @@ def test_busy_timings_keep_matching_snapshot_with_bounded_retries(
     snapshot.return_value = (None, {})
     reader.read_progress("other")
     assert reader.event is None and not reader.timings and not reader.retry_progress
+
+
+def test_progress_io_error_is_not_an_empty_snapshot(tmp_path, monkeypatch):
+    reader = tuning_studies.StudyReader(tmp_path, "demo")
+    snapshot = Mock(side_effect=OSError("temporarily unavailable"))
+    monkeypatch.setattr(reader.runtime, "read_snapshot", snapshot)
+    for _ in range(7):
+        reader.read_progress("alpha")
+        assert reader.retry_progress and reader.progress_unavailable
+    snapshot.side_effect = None
+    event = Mock(study_uuid="alpha")
+    snapshot.return_value = (event, {"attempts": []})
+    reader.read_progress("alpha")
+    assert reader.event is event and not reader.progress_unavailable
+
+    snapshot.side_effect = OSError("new study")
+    reader.read_progress("beta")
+    assert reader.event is None and reader.timings == {} and reader.retry_progress
+    snapshot.side_effect = None
+    snapshot.return_value = (None, {})
+    reader.read_progress("beta")
+    assert not reader.progress_unavailable and not reader.retry_progress

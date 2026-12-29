@@ -76,11 +76,13 @@ class StudyReader:
         self.event = None
         self.timings = {}
         self._progress_uuid = None
+        self.progress_unavailable = False
         self.busy_reads = 0
 
     @property
     def retry_progress(self) -> bool:
-        return 0 < self.busy_reads <= 5
+        # Only SQLite lock contention has the five-retry limit.
+        return self.progress_unavailable and self.busy_reads <= 5
 
     def read_progress(self, study_uuid=None):
         """Keep local observability out of the portable report and its digest."""
@@ -104,12 +106,13 @@ class StudyReader:
                 ):
                     event = None
         except (sqlite3.Error, ValueError, TypeError, KeyError, OSError) as exc:
-            if isinstance(exc, sqlite3.Error) and is_sqlite_busy(exc):
-                # Keep the last matching pair, even if only the timings read failed.
-                self.busy_reads += 1
-                return
-            event, timings = None, {}
+            # A failed read is not an empty runtime. Keep only the last matching pair.
+            self.progress_unavailable = True
+            busy = isinstance(exc, sqlite3.Error) and is_sqlite_busy(exc)
+            self.busy_reads = self.busy_reads + 1 if busy else 0
+            return
         self.event, self.timings = event, timings
+        self.progress_unavailable = False
         self.busy_reads = 0
 
     def read(self) -> dict | None:

@@ -2,6 +2,7 @@
 
 import sqlite3
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
 from uuid import uuid4
@@ -13,6 +14,7 @@ from prefect.exceptions import PrefectException
 
 from ai_backend.features import local_data
 from ai_backend.features.regions import SEOUL
+from ai_backend.flows.training_pipeline import IO_TASK
 from ai_backend.flows.tuning_pipeline import NoRankedTrials, run_tuning_flow
 from ai_backend.training.run_history import HISTORY_ERRORS, Operator, redact_user_home
 from ai_backend.training.study_sharing import (
@@ -22,11 +24,25 @@ from ai_backend.training.study_sharing import (
 from ai_backend.training.train_model_c import Selection
 from ai_backend.training.tuning_context import TuningContext
 from ai_backend.training.tuning_control import Runtime
+from ai_backend.training.tuning_progress import TuningProgress
 from ai_backend.training.tuning_space import TuningSpace, tuning_space_from_config
 from ai_backend.ui.training_job import TrainingJob
 from ai_backend.ui.tuning_results import TuningResults
 from ai_backend.ui.tuning_stop import CONTROL_ERRORS, StopPanel, stop_message, stop_view
 from ai_backend.ui.tuning_studies import StudyReader, list_local_studies
+
+# Allow two one-second polls after Prefect's configured delay.
+_RETRY_WINDOW = IO_TASK["retry_delay_seconds"] + 2
+
+
+def _remaining_retry_window(event: TuningProgress) -> float:
+    """A CLI run has no dashboard job. Never restart its window on reconnect."""
+    try:
+        updated = datetime.fromisoformat(event.updated_at_utc)
+        age = (datetime.now(UTC) - updated).total_seconds()
+    except (ValueError, TypeError, OverflowError):
+        return 0.0
+    return _RETRY_WINDOW - age if 0 <= age < _RETRY_WINDOW else 0.0
 
 
 class TuningWorkspace:
@@ -57,6 +73,7 @@ class TuningWorkspace:
         self.active_name: str | None = None
         self.snapshot: dict | None = None
         self.visible = False
+        self._last_event: TuningProgress | None = None
         self._retry_until = 0.0
 
         self.container = ui.column().classes("w-full items-stretch gap-4")
@@ -276,6 +293,7 @@ class TuningWorkspace:
         self.shared_open = False
         self.stop_panel.clear()
         self.control_busy = False
+        self._last_event = None
         self._retry_until = 0.0
         self.reader = StudyReader(
             self.storage, self.studies.value, region=self.context.region
@@ -374,6 +392,24 @@ class TuningWorkspace:
             self.sharing = False
             self._drive_controls()
 
+    def _track_retry(self, event: TuningProgress, *, local_job: bool) -> None:
+        # reader.event can already reflect an overlapping, discarded poll.
+        previous = self._last_event
+        self._last_event = event
+        if event.status != "FAILED" or not 1 <= event.attempt <= IO_TASK["retries"]:
+            self._retry_until = 0.0
+            return
+        if (
+            previous
+            and previous.execution_id == event.execution_id
+            and previous.attempt == event.attempt
+        ):
+            if previous.status == "RUNNING":
+                self._retry_until = monotonic() + _RETRY_WINDOW
+            return
+        remaining = 0.0 if local_job else _remaining_retry_window(event)
+        self._retry_until = monotonic() + remaining if remaining else 0.0
+
     async def poll(self) -> None:
         reader = self.reader
         if reader is None:
@@ -384,7 +420,6 @@ class TuningWorkspace:
         def stale():
             return self.reader is not reader or sequence != self.poll_sequence
 
-        previous = reader.event
         try:
             report = await run.io_bound(reader.read)
             if stale():
@@ -395,7 +430,8 @@ class TuningWorkspace:
                 runtime = self.runtime_factory(
                     self.storage, reader.study_name, region=reader.region
                 )
-            if not reader.busy_reads and (
+            unavailable = reader.progress_unavailable
+            if not unavailable and (
                 self.runtime_factory
                 or reader.event
                 or reader.timings.get("preparing_attempt")
@@ -441,30 +477,14 @@ class TuningWorkspace:
         )
         same_run = same_study and event and live.execution_id == event.execution_id
         # Never display a newer attempt with the previous attempt's timings.
-        newer_attempt = (
-            same_run and not reader.busy_reads and live.attempt > event.attempt
-        )
+        newer_attempt = same_run and not unavailable and live.attempt > event.attempt
         if same_run and live.attempt == event.attempt and live.seq > event.seq:
             event = live
-        # A failed Prefect attempt is visible before the next attempt starts.
-        if event and (
-            event.status != "FAILED"
-            or (previous and previous.execution_id != event.execution_id)
-        ):
-            self._retry_until = 0.0
-        elif (
-            event
-            and not self._retry_until
-            and previous
-            and previous.status == "RUNNING"
-            and previous.execution_id == event.execution_id
-            and previous.attempt == event.attempt
-        ):
-            # Cover the four-second Prefect delay plus two polling ticks.
-            self._retry_until = monotonic() + 6
+        if event and not unavailable:
+            self._track_retry(event, local_job=bool(same_run))
         retrying = bool(
             (event is None or event.status == "FAILED")
-            and not reader.busy_reads
+            and not unavailable
             and (
                 monotonic() < self._retry_until
                 or (
@@ -484,11 +504,9 @@ class TuningWorkspace:
             preparing = event.attempt
         waiting = bool((retrying or newer_attempt) and not preparing)
         running = bool(preparing or (event and event.status == "RUNNING"))
-        self.panel.show_progress(
-            event, reader.timings, retrying=waiting or bool(reader.busy_reads)
-        )
+        self.panel.show_progress(event, reader.timings, retrying=waiting or unavailable)
         selected = self.active_name or self.studies.value
-        if reader.busy_reads or newer_attempt:
+        if unavailable or newer_attempt:
             self.stop_panel.clear()
         elif self.visible and selected == reader.study_name:
             if waiting and view and view.failed:
@@ -496,21 +514,19 @@ class TuningWorkspace:
             else:
                 self.stop_panel.show(runtime, view, (report or {}).get("status"))
 
-        self.control_busy = bool(
-            reader.busy_reads or waiting or running or (view and view.active)
-        )
+        self.control_busy = bool(unavailable or waiting or running or (view and view.active))
         watching = bool(
             self.active_name
             or reader.retry_progress
-            or (self.control_busy and not reader.busy_reads)
+            or (self.control_busy and not unavailable)
         )
         notice = "재시도 대기 중" if waiting else ""
-        if reader.busy_reads:
+        if unavailable:
             notice = "진행 기록 조회 지연"
 
         # Retry expiry and stop requests need not change the saved Optuna report.
         label = notice
-        if not reader.busy_reads:
+        if not unavailable:
             if preparing:
                 label = f"시도 {preparing} · 입력 준비 중"
             elif running and not waiting:
@@ -524,7 +540,7 @@ class TuningWorkspace:
         active = bool(self.active_name or self.control_busy)
         if report is not None:
             pending = report["status"] in {"PREPARING", "RUNNING"}
-            watching = watching or (pending and event is None and not reader.busy_reads)
+            watching = watching or (pending and event is None and not unavailable)
             if self.snapshot != report or self.panel.active != (active or pending):
                 self.panel.update(report, active=active)
                 self.snapshot = report
@@ -586,6 +602,7 @@ class TuningWorkspace:
         self.stop_panel.clear()
         self.control_busy = False
         self.active_name = name
+        self._last_event = None
         self._retry_until = 0.0
         self._drive_controls()
         reader = self.reader = StudyReader(self.storage, name, region=self.context.region)
@@ -672,11 +689,13 @@ class TuningWorkspace:
             self.stop_panel.clear(stop_message("STOPPED"))
         elif report is not None:
             self.snapshot = report
-            self.panel.update(report)
+            self.control_busy = reader.progress_unavailable
+            self.panel.update(report, active=self.control_busy)
             if report.get("stop_acknowledged"):
                 self.stop_panel.clear(stop_message(report["status"]))
             self.panel.show_progress(reader.event, reader.timings)
-            if reader.retry_progress:
+            if reader.progress_unavailable:
                 self.reader = reader
-                self.timer.active = self.visible
+                self.info.set_text("진행 기록 조회 지연")
+                self.timer.active = reader.retry_progress and self.visible
         self._drive_controls()
