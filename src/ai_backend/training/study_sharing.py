@@ -12,15 +12,11 @@ from ai_backend.features.regions import SEOUL, shared_artifact_dir, training_reg
 from ai_backend.features.sharing_policy import NOTICE, restricted
 from ai_backend.training.experiment_metadata import study_inputs
 from ai_backend.training.model_c_data import validation_months
-from ai_backend.training.model_c_metrics import (
-    SELECTION_METRICS,
-    rank_reports,
-    target_average,
-)
+from ai_backend.training.model_c_metrics import SELECTION_METRICS, target_average
 from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.run_history import redact_user_home
 from ai_backend.training.training_settings import resolve_training_settings
-from ai_backend.training.tuning_storage import local_study_database
+from ai_backend.training.tuning_storage import local_study_database, rank_trial_records
 
 UUID = re.compile(r"[a-f0-9]{32}")
 DIGEST = re.compile(r"[a-f0-9]{64}")
@@ -96,7 +92,7 @@ def _validate(report: dict) -> None:
     ):
         raise ValueError("공유 Study의 Trial 목록과 완료 건수가 일치하지 않습니다.")
 
-    successes = {}
+    # Every completed trial is part of the shared snapshot, even if unranked.
     for trial in trials:
         if trial["state"] != "COMPLETE":
             continue
@@ -104,14 +100,10 @@ def _validate(report: dict) -> None:
         if resolve_training_settings(report["algorithm"], settings) != settings:
             raise ValueError("추천 Trial에 실제 적용한 설정 전체가 필요합니다.")
         scores = trial["validation"]
+        if scores.get("max_minutes", 60) != horizon.max_minutes:
+            raise ValueError("Trial과 Study의 예측 시간이 다릅니다.")
         for metric in SELECTION_METRICS:
-            if scores.get("max_minutes", 60) != report.get("max_minutes", 60):
-                raise ValueError("Trial과 Study의 예측 시간이 다릅니다.")
-            value = target_average(
-                scores["overall"],
-                metric,
-                PredictionHorizon(report.get("max_minutes", 60)),
-            )
+            value = target_average(scores["overall"], metric, horizon)
             if value is None or scores["target_averages"]["overall"][metric] != value:
                 raise ValueError(
                     "Trial의 타깃별 점수와 전체 검증 점수가 일치하지 않습니다."
@@ -121,8 +113,7 @@ def _validate(report: dict) -> None:
             != scores["target_averages"]["overall"][report["selection_metric"]]
         ):
             raise ValueError("Trial의 점수가 선택한 지표와 일치하지 않습니다.")
-        successes[trial["number"]] = scores
-    ranked = rank_reports(successes, report["selection_metric"])
+    ranked = rank_trial_records(trials, report)
     if not ranked or report["ranking"] != [{"trial": n, "score": v} for n, v in ranked]:
         raise ValueError("추천 순위와 완료한 Trial의 점수가 일치하지 않습니다.")
 

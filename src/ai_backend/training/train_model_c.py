@@ -271,6 +271,8 @@ def _fit_targets(
     labels = data.horizon.model_labels
     model_count = len(labels)
     for index, (target, title) in enumerate(labels.items()):
+        if data.check_stop:
+            data.check_stop(force=True)
         if boundary:
             boundary()
         if artifacts is not None and target in artifacts.completed:
@@ -307,6 +309,9 @@ def _fit_targets(
         )
 
         def fit_progress(iteration, title=title, index=index, target=target):
+            # The CatBoost adapter drains its worker before propagating a stop.
+            if data.check_stop and algorithm != "catboost":
+                data.check_stop(force=algorithm == "random_forest")
             if data.on_stage or iteration == 1 or iteration % 10 == 0 or iteration == rounds:
                 emit(
                     Progress(
@@ -321,6 +326,8 @@ def _fit_targets(
                     )
                 )
 
+        if data.check_stop:
+            data.check_stop(force=True)
         if artifacts is not None and algorithm != "catboost":
             _fit_in_worker(
                 data, target, algorithm, rounds, engine_params, fit_progress, artifacts
@@ -349,6 +356,8 @@ def _fit_targets(
                     on_memory=record,
                 )
                 checkpoints.save(target, model)
+        if data.check_stop:
+            data.check_stop(force=True)
         on_model(target, model)
         del model
     return restored_targets
@@ -433,6 +442,7 @@ def score_model_c(
         selection_metric=selection_metric,
         include_inventory=include_inventory and data.region == SEOUL,
         demand_region=data.region if include_inventory else None,
+        check_stop=data.check_stop,
         checkpoint=checkpoint,
         horizon=data.horizon,
     )

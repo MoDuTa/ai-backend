@@ -3,6 +3,9 @@
 import asyncio
 import json
 import sys
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
 import pytest
@@ -446,13 +449,20 @@ def test_reopen_failed_preparation_without_optuna_db(tmp_path, state):
                 if state == "waiting":
                     await user.should_see("재시도 대기 중", retries=50)
                     assert view.reader.event == failed and view.timer.active
-                    retry = replace(key, attempt=2)
-                    runtime.register(retry)
+                    with user:
+                        view.panel.start("early", "lightgbm", "mae", 1)
+                        await view.poll()
+                        assert view.panel.status.text == "재시도 대기 중"
+                        retry = replace(key, attempt=2)
+                        runtime.register(retry)
+                        await view.poll()
+                        assert view.panel.status.text == "시도 2 · 입력 준비 중"
                     running = replace(failed, attempt=2, stage="prepare", status="RUNNING")
                     assert runtime.save(running)
                     send(running)
                     await user.should_see("목표 1 Trial", retries=60)
                     assert view.reader.event == running and view.timer.active
+                    assert view.panel.status.text == "시도 2 · 입력 준비 중"
                     await user.should_not_see("재시도 대기 중")
                     return
                 await view.refresh_local()
@@ -608,14 +618,33 @@ def test_reconnected_workspace_follows_retry_and_recovers_last_busy_read(
                 await view.poll()
                 assert view.timer.active
                 assert view.info.text == "재시도 대기 중"
+                assert view.panel.status.text == "재시도 대기 중"
+                assert "실행 실패" not in view.panel.live.text
+                assert view.snapshot["status"] == "FAILED"
+                assert view.resumable_study is None and view.panel.active
                 deadline = view._retry_until
                 assert deadline > 0
-                second = replace(fit, attempt=2, iteration=8)
+                if not live_terminal:
+                    # Expiry must restore a genuine failure even if Optuna is unchanged.
+                    view._retry_until = 0
+                    await view.poll()
+                    assert view.panel.status.text == "실행 실패"
+                    assert "실행 실패" in view.panel.live.text
+                    assert not view.timer.active
+                    assert view.resumable_study == view.snapshot
+                    view._retry_until = deadline
+                preparing = replace(
+                    fit, attempt=2, stage="prepare", study_uuid=None,
+                    target=None, iteration=None, trial_number=None,
+                )
+                second = replace(fit, attempt=2, seq=2, iteration=8)
                 if live_terminal:
                     # A live update can precede the reader's view of the next attempt.
-                    send(second)
+                    send(preparing)
                     await view.poll()
                     assert "시도 1" in view.panel.live.text and view.timer.active
+                    assert view.panel.status.text == "재시도 대기 중"
+                    assert "실행 실패" not in view.panel.live.text
                     assert view.reader.timings["attempts"][-1]["attempt"] == 1
                 retry = replace(key, attempt=2)
                 runtime.register(retry)
@@ -628,6 +657,12 @@ def test_reconnected_workspace_follows_retry_and_recovers_last_busy_read(
                 view._retry_until = 0
                 await view.poll()
                 assert view.timer.active
+                # The prepare event can arrive before Optuna replaces FAILED.
+                publish(preparing)
+                await view.poll()
+                assert view.panel.status.text == "시도 2 · 입력 준비 중"
+                assert view.snapshot["status"] == "FAILED"
+                assert view.timer.active
                 runtime.ready(retry, uuid)
                 study.set_user_attr("status", "RUNNING")
                 publish(second)
@@ -637,8 +672,10 @@ def test_reconnected_workspace_follows_retry_and_recovers_last_busy_read(
                 view.timer.deactivate()
                 await view.refresh_local()
                 assert view.timer.active
+                # Control the lock's first poll, then let the timer recover on its own.
+                view.timer.deactivate()
                 study.set_user_attr("status", "PARTIAL")
-                terminal = replace(second, seq=2, stage="done", status="PARTIAL")
+                terminal = replace(second, seq=3, stage="done", status="PARTIAL")
                 assert runtime.save(terminal, summary={"seconds": {"fit": 2}})
                 if live_terminal:
                     send(terminal)
@@ -648,12 +685,345 @@ def test_reconnected_workspace_follows_retry_and_recovers_last_busy_read(
                     assert view.reader.event == second
                     assert view.panel.live.visible and view.panel.timing.visible
                     assert view.timer.active
-                    await user.should_see("진행 기록 조회 지연")
+                    await user.should_see("진행 기록 조회 지연", retries=60)
                 # The live callback can show the final status before SQLite recovers.
                 await user.should_not_see("진행 기록 조회 지연", retries=120)
                 await user.should_see("실행 종료", retries=60)
                 assert view.reader.event == terminal
+                assert view.panel.status.text == "일부 완료"
+                assert view.resumable_study == view.snapshot
                 assert view.reader.timings["attempts"][-1]["seconds"]["fit"] == 2
                 assert not view.timer.active
+
+    asyncio.run(interact())
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_stop_during_retry_preserves_request_and_fences_other_region(tmp_path, region):
+    from dataclasses import asdict, replace
+
+    from ai_backend.training.tuning_control import TuningControl, request_stop
+    from ai_backend.training.tuning_progress import (
+        Execution,
+        TuningProgress,
+        TuningRuntime,
+    )
+    from ai_backend.training.tuning_storage import open_tuning_study
+    from ai_backend.ui.training_job import TrainingJob
+    from ai_backend.ui.tuning_workspace import TuningWorkspace
+
+    runtime = TuningRuntime(tmp_path, "demo", region=region)
+    job = TrainingJob()
+    send = job.tuning_sink()
+    key = Execution(region, "demo")
+    views = []
+
+    def page():
+        view = TuningWorkspace(tmp_path, lambda *_: None, job=job, region=region)
+        views.append(view)
+        view.show(True)
+
+    async def interact():
+        metadata = {
+            "region": region,
+            "sampler": "random",
+            "seed": 42,
+            "n_trials": 2,
+            "selection_metric": "mae",
+            "algorithm": "lightgbm",
+        }
+        runtime.register(key)
+        control = TuningControl(runtime, key)
+        with open_tuning_study(tmp_path, "demo", False, metadata) as study:
+            uuid = study.user_attrs["study_uuid"]
+            ready = runtime.ready(key, uuid)
+            control.bind("demo", uuid)
+            fit = TuningProgress(
+                **asdict(ready),
+                seq=1,
+                stage="fit",
+                total=2,
+                remaining=2,
+                model_count=2,
+                updated_at_utc="",
+            )
+            study.set_user_attr("status", "RUNNING")
+            assert runtime.save(fit)
+            # Even identical Study and execution identifiers cannot cross regions.
+            other = "daejeon" if region == "seoul" else "seoul"
+            send(replace(fit, region=other, seq=10, stage="error", status="FAILED"))
+            async with user_simulation(page) as user:
+                await user.open("/")
+                view = views[0]
+                # Let show() finish its scheduled refresh before requesting another poll.
+                await user.should_see("demo", retries=100)
+                user.find(marker="open-study").click()
+                await user.should_see("현재 Trial 완료 후 중지", retries=100)
+                with user:
+                    assert view.panel.status.text == "탐색 중"
+                    request_stop(runtime, ready)
+                    await view.poll()
+                    assert view.panel.status.text == "중지 예약됨"
+                    control.close()
+                    study.set_user_attr("status", "FAILED")
+                    assert runtime.save(
+                        replace(fit, seq=2, stage="error", status="FAILED")
+                    )
+                    await view.poll()
+                    assert view.panel.status.text == "중지 승인 · 재시도 대기 중"
+                    assert "시도 1 실패" in view.panel.live.text
+                    assert "오류" not in view.stop_panel.info.text
+                    assert view.resumable_study is None and view.timer.active
+
+                    retry = replace(key, attempt=2)
+                    runtime.register(retry)
+                    control = TuningControl(runtime, retry)
+                    await view.poll()
+                    assert view.panel.status.text == "중지 승인 · 종료 처리 중"
+                    assert view.resumable_study is None
+                    runtime.ready(retry, uuid)
+                    control.bind("demo", uuid)
+                    assert not control.boundary(None)
+                    control.close()
+                    study.set_user_attr("status", "PARTIAL")
+                    assert runtime.save(
+                        replace(fit, attempt=2, stage="done", status="PARTIAL")
+                    )
+                    await view.poll()
+                    assert view.panel.status.text == "일부 완료"
+                    assert "이어 실행" in view.stop_panel.info.text
+                    assert view.resumable_study == view.snapshot
+                    assert view.resume_button.enabled and not view.timer.active
+
+    asyncio.run(interact())
+
+
+@pytest.fixture
+def partial_run(tmp_path):
+    """One durable recommendation while the local worker is still syncing."""
+    from dataclasses import asdict
+
+    from ai_backend.training.tuning_control import TuningControl
+    from ai_backend.training.tuning_progress import (
+        Execution,
+        TuningProgress,
+        TuningRuntime,
+    )
+    from ai_backend.training.tuning_storage import open_tuning_study
+
+    runtime = TuningRuntime(tmp_path, "demo", region="seoul")
+    key = Execution("seoul", "demo")
+    runtime.register(key)
+    control = TuningControl(runtime, key)
+    metadata = {
+        "sampler": "random",
+        "seed": 42,
+        "n_trials": 2,
+        "selection_metric": "rmse",
+        "algorithm": "catboost",
+    }
+    with open_tuning_study(tmp_path, "demo", False, metadata) as study:
+        uuid = study.user_attrs["study_uuid"]
+        ready = runtime.ready(key, uuid)
+        control.bind("demo", uuid)
+        trial = study.ask()
+        record = scored_trial(0)
+        for field in ("training_settings", "validation"):
+            trial.set_user_attr(field, record[field])
+        study.tell(trial, record["score"])
+        study.set_user_attr("status", "PARTIAL")
+        event = TuningProgress(
+            **asdict(ready),
+            seq=1,
+            stage="record",
+            total=2,
+            remaining=1,
+            model_count=4,
+            updated_at_utc="",
+        )
+        assert runtime.save(event)
+        yield runtime, control, event
+
+
+@asynccontextmanager
+async def opened_local_study(tmp_path):
+    from ai_backend.ui.tuning_workspace import TuningWorkspace
+
+    views = []
+
+    def page():
+        view = TuningWorkspace(
+            tmp_path, lambda *_: None, on_resume=lambda: asyncio.sleep(0)
+        )
+        views.append(view)
+        view.show(True)
+
+    async with user_simulation(page) as user:
+        await user.open("/")
+        await user.should_see("demo", retries=100)
+        view = views[0]
+        with user:
+            # Drive each poll explicitly, including the overlapping reads.
+            view.timer.interval = 60
+            await view.open_selected()
+            assert view.snapshot["ranking"]
+            yield view
+
+
+def assert_following(view):
+    assert view.timer.active
+    assert not view.panel.apply.enabled
+    assert not view.resume_button.enabled
+    assert view.resumable_study is None
+
+
+def test_progress_error_during_stop_keeps_actions_locked(
+    tmp_path, partial_run, monkeypatch
+):
+    from ai_backend.training.tuning_control import request_stop
+
+    runtime, control, event = partial_run
+    request_stop(runtime, event.key)
+    assert not control.boundary(0)
+
+    async def interact():
+        async with opened_local_study(tmp_path) as view:
+            assert_following(view)
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    view.reader.runtime,
+                    "read_snapshot",
+                    Mock(side_effect=OSError("read")),
+                )
+                await view.poll()
+                assert_following(view)
+                assert view.reader.event == event
+                assert "조회" in view.info.text
+            await view.poll()
+            assert_following(view)
+            assert "중지 승인" in view.panel.status.text
+            control.close()
+            assert runtime.save(replace(event, seq=2, stage="done", status="PARTIAL"))
+            await view.poll()
+            assert not view.timer.active
+            assert view.panel.apply.enabled and view.resume_button.enabled
+
+    asyncio.run(interact())
+
+
+def test_overlapping_polls_keep_failed_transition(tmp_path, partial_run, monkeypatch):
+    from ai_backend.ui import tuning_workspace
+
+    runtime, control, event = partial_run
+
+    async def interact():
+        async with opened_local_study(tmp_path) as view:
+            assert_following(view)
+            control.close()
+            # No timestamp fallback. Only the last displayed event proves the transition.
+            failed = replace(event, seq=2, stage="error", status="FAILED")
+            assert runtime.save(failed)
+            read, release = asyncio.Event(), asyncio.Event()
+            io_bound = tuning_workspace.run.io_bound
+
+            async def delay_first_result(fn, *args, **kwargs):
+                result = await io_bound(fn, *args, **kwargs)
+                if fn == view.reader.read and not read.is_set():
+                    read.set()
+                    await release.wait()
+                return result
+
+            monkeypatch.setattr(tuning_workspace.run, "io_bound", delay_first_result)
+            first = asyncio.create_task(view.poll())
+            try:
+                await asyncio.wait_for(read.wait(), timeout=10)
+                assert view.reader.event == failed
+                await view.poll()
+            finally:
+                release.set()
+                await first
+            assert_following(view)
+            assert view.panel.status.text == "재시도 대기 중"
+            runtime.register(replace(event.key, attempt=2, study_uuid=None))
+            await view.poll()
+            assert_following(view)
+            assert view.panel.status.text == "시도 2 · 입력 준비 중"
+
+    asyncio.run(interact())
+
+
+@pytest.mark.parametrize("retry", [True, False])
+def test_first_open_during_external_retry(tmp_path, partial_run, monkeypatch, retry):
+    from ai_backend.ui import tuning_workspace
+
+    runtime, control, event = partial_run
+    control.close()
+    now = datetime.now(UTC)
+    wall_clock = Mock(wraps=datetime)
+    wall_clock.now.return_value = now
+    monkeypatch.setattr(tuning_workspace, "datetime", wall_clock)
+    failed = replace(
+        event,
+        seq=2,
+        stage="error",
+        status="FAILED",
+        updated_at_utc=(now - timedelta(seconds=2)).isoformat(),
+    )
+    assert runtime.save(failed)
+    clock = Mock(return_value=100.0)
+    monkeypatch.setattr(tuning_workspace, "monotonic", clock)
+
+    async def interact():
+        async with opened_local_study(tmp_path) as view:
+            assert_following(view)
+            assert view.panel.status.text == "재시도 대기 중"
+            assert view.snapshot["status"] == "PARTIAL"
+            assert view._retry_until == 104
+            if retry:
+                runtime.register(replace(event.key, attempt=2, study_uuid=None))
+                await view.poll()
+                assert_following(view)
+                assert view.panel.status.text == "시도 2 · 입력 준비 중"
+            else:
+                clock.return_value = 105
+                for _ in range(2):
+                    await view.poll()
+                    assert not view.timer.active
+                    assert view.panel.status.text == "일부 완료"
+                    assert view.panel.apply.enabled and view.resume_button.enabled
+
+    asyncio.run(interact())
+
+
+@pytest.mark.parametrize("age,attempt", [(60, 1), (-60, 1), (None, 1), (0, 2)])
+def test_external_failure_without_retry_window(tmp_path, partial_run, age, attempt):
+    runtime, control, event = partial_run
+    control.close()
+    if attempt == 2:
+        assert runtime.save(replace(event, seq=2, stage="error", status="FAILED"))
+        key = replace(event.key, attempt=2, study_uuid=None)
+        runtime.register(key)
+        runtime.ready(key, event.study_uuid)
+    stamp = (
+        "bad"
+        if age is None
+        else (datetime.now(UTC) - timedelta(seconds=age)).isoformat()
+    )
+    assert runtime.save(
+        replace(
+            event,
+            attempt=attempt,
+            seq=2,
+            stage="error",
+            status="FAILED",
+            updated_at_utc=stamp,
+        )
+    )
+
+    async def interact():
+        async with opened_local_study(tmp_path) as view:
+            assert not view.timer.active
+            assert view.panel.status.text == "일부 완료"
+            assert view.panel.apply.enabled and view.resume_button.enabled
 
     asyncio.run(interact())

@@ -1,6 +1,7 @@
 """Read persistent local Study progress from the dashboard's background I/O worker."""
 
 import sqlite3
+from collections.abc import Callable
 from pathlib import Path
 from stat import S_ISREG
 from threading import Lock
@@ -11,13 +12,20 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from ai_backend.features.regions import SEOUL, regional_output
 from ai_backend.training.tune_model_c import study_summary
+from ai_backend.training.tuning_control import Runtime
 from ai_backend.training.tuning_progress import TuningRuntime, is_sqlite_busy
 from ai_backend.training.tuning_storage import load_local_study, local_study_database
 
 
-def list_local_studies(storage_dir: Path, *, region: str = SEOUL) -> list[str]:
-    """List published DBs newest first without opening a connection for each study."""
+def list_local_studies(
+    storage_dir: Path,
+    *,
+    region: str = SEOUL,
+    runtime_factory: Callable[..., Runtime] | None = None,
+) -> list[str]:
+    """Read runtime ownership only for a folder without a published Study yet."""
     items = []
+    preparing = []
     try:
         for folder in regional_output(storage_dir, region).iterdir():
             try:
@@ -27,9 +35,13 @@ def list_local_studies(storage_dir: Path, *, region: str = SEOUL) -> list[str]:
             except FileNotFoundError:
                 # A newly preparing Study has no published Optuna DB yet.
                 try:
-                    runtime = TuningRuntime(storage_dir, folder.name, region=region)
+                    runtime = (runtime_factory or TuningRuntime)(
+                        storage_dir, folder.name, region=region
+                    )
                     # Preparation can fail before the Optuna DB exists.
-                    if runtime.active() or (
+                    if runtime.active():
+                        preparing.append(folder.name)
+                    elif not runtime_factory and (
                         (event := runtime.read())
                         and event.study_uuid is None
                         and event.status in {"FAILED", "INTERRUPTED"}
@@ -44,9 +56,9 @@ def list_local_studies(storage_dir: Path, *, region: str = SEOUL) -> list[str]:
                 items.append((stat.st_mtime_ns, folder.name))
     except FileNotFoundError:
         return []
-    except OSError as exc:
+    except (OSError, sqlite3.Error) as exc:
         raise ValueError("로컬 Study 저장 폴더를 읽을 수 없습니다.") from exc
-    return [name for _, name in sorted(items, reverse=True)]
+    return preparing + [name for _, name in sorted(items, reverse=True)]
 
 
 class StudyReader:
@@ -64,11 +76,13 @@ class StudyReader:
         self.event = None
         self.timings = {}
         self._progress_uuid = None
+        self.progress_unavailable = False
         self.busy_reads = 0
 
     @property
     def retry_progress(self) -> bool:
-        return 0 < self.busy_reads <= 5
+        # Only SQLite lock contention has the five-retry limit.
+        return self.progress_unavailable and self.busy_reads <= 5
 
     def read_progress(self, study_uuid=None):
         """Keep local observability out of the portable report and its digest."""
@@ -92,12 +106,13 @@ class StudyReader:
                 ):
                     event = None
         except (sqlite3.Error, ValueError, TypeError, KeyError, OSError) as exc:
-            if isinstance(exc, sqlite3.Error) and is_sqlite_busy(exc):
-                # Keep the last matching pair, even if only the timings read failed.
-                self.busy_reads += 1
-                return
-            event, timings = None, {}
+            # A failed read is not an empty runtime. Keep only the last matching pair.
+            self.progress_unavailable = True
+            busy = isinstance(exc, sqlite3.Error) and is_sqlite_busy(exc)
+            self.busy_reads = self.busy_reads + 1 if busy else 0
+            return
         self.event, self.timings = event, timings
+        self.progress_unavailable = False
         self.busy_reads = 0
 
     def read(self) -> dict | None:

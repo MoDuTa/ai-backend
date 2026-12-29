@@ -90,8 +90,6 @@ def search_trials(
     def trial_end(study, trial):
         with measure_tracking():
             tracker.record_trial(study, trial)
-        if workflow_job and workflow_job.stopping():
-            study.stop()
 
     def progress(message):
         log.info(message)
@@ -114,8 +112,21 @@ def search_trials(
         on_study_ready=ready,
         on_trial_end=trial_end,
         on_study_exit=finished,
+        on_stop_acknowledged=lambda: summary.update(stop_acknowledged=True),
     )
+    if summary.get("stop_acknowledged") and "status" not in summary:
+        # Preparation stopped before a new Study could be registered.
+        if resume:
+            existing = TuningContext(request.get("region", SEOUL)).local(
+                storage_dir, study_name
+            )
+            summary.update(study_summary(existing))
+        else:
+            summary.update(status="STOPPED", study_id=study_name)
+        return summary
     if workflow_job and workflow_job.stopping():
+        summary["stop_acknowledged"] = True
+    if summary.get("stop_acknowledged") and summary["status"] != "FAILED":
         return summary
     if not summary["ranking"]:
         raise NoRankedTrials(summary)

@@ -21,6 +21,7 @@ STUDY_STATUS = {
     "RUNNING": "탐색 중",
     "COMPLETE": "탐색 완료",
     "PARTIAL": "일부 완료",
+    "STOPPED": "중지 완료",
     "INTERRUPTED": "실행 중단",
     "FAILED": "실행 실패",
 }
@@ -240,8 +241,13 @@ class TuningResults:
                     )
         self.clear()
 
-    def show_progress(self, event: TuningProgress | None, timings: dict) -> None:
-        text = progress_text(event) if event else ""
+    def show_progress(
+        self, event: TuningProgress | None, timings: dict, *, retrying: bool = False
+    ) -> None:
+        if retrying and event and event.status == "FAILED":
+            text = f"{event.study_id} · 시도 {event.attempt} 실패"
+        else:
+            text = progress_text(event) if event else ""
         attempts = timings.get("attempts", [])
         if (
             event
@@ -333,6 +339,13 @@ class TuningResults:
         )
         self.status.set_text("입력 준비 중")
 
+    def show_status(self, *, active: bool, override: str | None = None) -> None:
+        status = self.report["status"]
+        label = STUDY_STATUS.get(status, status)
+        if not active and status == "RUNNING":
+            label = "실행 중으로 기록됨"
+        self.status.set_text(override or label)
+
     def update(self, summary: dict, *, active: bool = False) -> None:
         """Refresh using one Optuna snapshot; the ranking and each detail share that snapshot."""
         if self.report.get("study_id") != summary["study_id"]:
@@ -340,12 +353,7 @@ class TuningResults:
         self.report = summary
         self.active = active or summary["status"] in {"PREPARING", "RUNNING"}
         self.panel.set_visibility(True)
-        label = STUDY_STATUS.get(summary["status"], summary["status"])
-        self.status.set_text(
-            "실행 중으로 기록됨"
-            if not active and summary["status"] == "RUNNING"
-            else label
-        )
+        self.show_status(active=active)
         self.feedback.set_text("")
         self.feedback.set_visibility(False)
         metric = summary["selection_metric"].upper()

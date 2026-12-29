@@ -2,6 +2,7 @@
 
 import re
 import sqlite3
+from collections.abc import Iterable
 from contextlib import closing, contextmanager
 from ntpath import isreserved
 from pathlib import Path
@@ -57,15 +58,71 @@ def load_local_study(storage_dir: Path, study_name: str, *, region: str = SEOUL)
         raise FileNotFoundError(f"저장된 Study가 없습니다. {study_name}") from exc
 
 
-def count_budgeted_trials(study: optuna.Study) -> int:
-    """Completed evaluations and failed candidates count; interrupted attempts can retry."""
-    interrupted = set(study.user_attrs.get("interrupted_trial_numbers", ()))
-    return sum(
-        trial.state.is_finished()
-        and trial.number not in interrupted
-        and not trial.user_attrs.get("interrupted", False)
-        for trial in study.get_trials(deepcopy=False)
+BUDGETED_STATES = frozenset({"COMPLETE", "FAIL", "PRUNED"})
+
+
+def trial_state(trial: optuna.trial.FrozenTrial, interrupted: set[int]) -> str:
+    """Recovery marks override Optuna's terminal state, including a repaired FAIL."""
+    if trial.number in interrupted or trial.user_attrs.get("interrupted"):
+        return "INTERRUPTED"
+    return trial.state.name
+
+
+def trial_states(trials: list[optuna.trial.FrozenTrial], attrs: dict) -> dict[int, str]:
+    interrupted = set(attrs.get("interrupted_trial_numbers", ()))
+    return {t.number: trial_state(t, interrupted) for t in trials}
+
+
+def ranked_trials(
+    trials: list[optuna.trial.FrozenTrial], states: dict[int, str], attrs: dict
+) -> list[tuple[int, float]]:
+    """Adapt Optuna trials to the same records used by shared Study snapshots."""
+    records = (
+        {
+            "number": trial.number,
+            "state": states[trial.number],
+            "score": trial.value,
+            "training_settings": trial.user_attrs.get("training_settings"),
+            "validation": trial.user_attrs.get("validation"),
+        }
+        for trial in trials
     )
+    return rank_trial_records(records, attrs)
+
+
+def rank_trial_records(trials: Iterable[dict], attrs: dict) -> list[tuple[int, float]]:
+    """Rank eligible candidates without removing excluded trials from the history."""
+    from ai_backend.training.model_c_metrics import rank_reports
+
+    metric = attrs["selection_metric"]
+    records = {}
+    values = {}
+    for trial in trials:
+        if trial["state"] != "COMPLETE":
+            continue
+        report = trial.get("validation")
+        if (
+            not isinstance(report, dict)
+            or not isinstance(trial.get("training_settings"), dict)
+            or report.get("max_minutes", 60) != attrs.get("max_minutes", 60)
+            or report.get("selection_metric", metric) != metric
+        ):
+            continue
+        records[trial["number"]] = report
+        values[trial["number"]] = trial["score"]
+    return [
+        (number, score)
+        for number, score in rank_reports(records, metric)
+        if values[number] == score
+    ]
+
+
+def consumed_trials(states: dict[int, str]) -> int:
+    return sum(state in BUDGETED_STATES for state in states.values())
+
+
+def count_budgeted_trials(study: optuna.Study) -> int:
+    return consumed_trials(trial_states(study.get_trials(deepcopy=False), study.user_attrs))
 
 
 def _configure(study: optuna.Study, metadata: dict, resume: bool) -> None:
