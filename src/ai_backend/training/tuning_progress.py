@@ -3,6 +3,7 @@
 import json
 import logging
 import sqlite3
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
@@ -18,6 +19,18 @@ from ai_backend.features.regions import artifact_path, training_region
 from ai_backend.training.tuning_storage import local_study_database
 
 logger = logging.getLogger(__name__)
+
+
+def valid_stage_seconds(values) -> bool:
+    """A malformed local sample must not affect other Trials or the ETA."""
+    return (
+        isinstance(values, dict)
+        and bool(values)
+        and all(
+            type(value) in (int, float) and 0 <= value <= sys.maxsize
+            for value in values.values()
+        )
+    )
 
 
 def is_sqlite_busy(error: sqlite3.Error) -> bool:
@@ -371,64 +384,79 @@ class TuningRuntime:
             return True
 
     def read(self) -> TuningProgress | None:
+        return self.read_snapshot()[0]
+
+    def read_snapshot(
+        self, study_uuid: str | None = None
+    ) -> tuple[TuningProgress | None, dict]:
+        """Read the event and optional Study timings from one DB and journal snapshot."""
         if self.path is not None and not self.path.is_file():
-            return None
+            return None, {"attempts": [], "trials": {}} if study_uuid else {}
         with self.transaction(write=False) as db:
-            row, _ = self._snapshot(db)
-            if not row or not row["event"]:
-                return None
-            event = TuningProgress(**json.loads(row["event"]))
-            if (event.region, event.study_id) != (self.region, self.study_id):
-                return None
-            if event.stage not in {"done", "error"} and not self._active(row):
-                return replace(event, status="INTERRUPTED")
-            return event
+            row, pending = self._snapshot(db)
+            event = self._event(row)
+            timings = self._timings(db, row, pending, study_uuid) if study_uuid else {}
+            return event, timings
+
+    def _event(self, row):
+        if not row or not row["event"]:
+            return None
+        event = TuningProgress(**json.loads(row["event"]))
+        if (event.region, event.study_id) != (self.region, self.study_id):
+            return None
+        if event.stage not in {"done", "error"} and not self._active(row):
+            return replace(event, status="INTERRUPTED")
+        return event
 
     def timings(self, study_uuid: str) -> dict:
         """Local attempt and trial summaries for this persistent Study only."""
-        result = {"attempts": [], "trials": {}}
         if self.path is not None and not self.path.is_file():
-            return result
+            return {"attempts": [], "trials": {}}
         with self.transaction(write=False) as db:
             latest, pending = self._snapshot(db)
-            if not latest:
-                return result
-            params = (self.region, self.study_id, study_uuid)
-            for row in db.execute(
-                """SELECT execution_id,attempt,summary,id FROM attempts
-                   WHERE region=? AND study_id=? AND study_uuid=? ORDER BY id""",
-                params,
-            ):
-                summary = (
-                    latest["summary"] if row["id"] == latest["id"] else row["summary"]
-                )
-                if summary is None:
-                    continue
+            return self._timings(db, latest, pending, study_uuid)
+
+    def _timings(self, db, latest, pending, study_uuid):
+        result = {"attempts": [], "trials": {}}
+        if not latest:
+            return result
+        params = (self.region, self.study_id, study_uuid)
+        for row in db.execute(
+            """SELECT execution_id,attempt,summary,id FROM attempts
+               WHERE region=? AND study_id=? AND study_uuid=? ORDER BY id""",
+            params,
+        ):
+            summary = latest["summary"] if row["id"] == latest["id"] else row["summary"]
+            if summary is None:
+                continue
+            result["attempts"].append(
+                {"execution_id": row[0], "attempt": row[1], **json.loads(summary)}
+            )
+        # Only a verified, explicit resume may link an unbound failure to a Study.
+        if (
+            latest["study_uuid"] is None
+            and latest["summary"]
+            and (latest["region"], latest["study_id"]) == params[:2]
+            and study_uuid
+        ):
+            summary = json.loads(latest["summary"])
+            if summary.get("resume_uuid") == study_uuid:
                 result["attempts"].append(
-                    {"execution_id": row[0], "attempt": row[1], **json.loads(summary)}
+                    {
+                        "execution_id": latest["execution_id"],
+                        "attempt": latest["attempt"],
+                        **summary,
+                    }
                 )
-            # Only a verified, explicit resume may link an unbound failure to a Study.
-            if (
-                latest["study_uuid"] is None
-                and latest["summary"]
-                and (latest["region"], latest["study_id"]) == params[:2]
-                and study_uuid
-            ):
-                summary = json.loads(latest["summary"])
-                if summary.get("resume_uuid") == study_uuid:
-                    result["attempts"].append(
-                        {
-                            "execution_id": latest["execution_id"],
-                            "attempt": latest["attempt"],
-                            **summary,
-                        }
-                    )
-            for row in db.execute(
-                """SELECT trial_number,t.summary FROM trial_timings t JOIN attempts a USING(execution_id,attempt)
-                   WHERE region=? AND study_id=? AND study_uuid=? ORDER BY a.id,trial_number""",
-                params,
-            ):
+        for row in db.execute(
+            """SELECT trial_number,t.summary FROM trial_timings t JOIN attempts a USING(execution_id,attempt)
+               WHERE region=? AND study_id=? AND study_uuid=? ORDER BY a.id,trial_number""",
+            params,
+        ):
+            try:
                 result["trials"][row[0]] = json.loads(row[1])
-            if (latest["region"], latest["study_id"], latest["study_uuid"]) == params:
-                result["trials"].update(pending)
+            except json.JSONDecodeError:
+                logger.warning("손상된 Trial 계측 기록 제외 · %s", row[0])
+        if (latest["region"], latest["study_id"], latest["study_uuid"]) == params:
+            result["trials"].update(pending)
         return result

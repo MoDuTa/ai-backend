@@ -131,8 +131,9 @@ def test_notification_failure_preserves_frozen_trial(search):
     assert runtime.active() is None
 
 
+@pytest.mark.parametrize("failures", [1, 2])
 def test_failed_pending_write_retries_telemetry_without_repeating_trial(
-    search, monkeypatch
+    search, monkeypatch, failures
 ):
     from contextlib import ExitStack, closing
 
@@ -142,6 +143,7 @@ def test_failed_pending_write_retries_telemetry_without_repeating_trial(
         search.keywords["storage_dir"], "test-1", region="seoul"
     )
     calls = []
+    writes = []
 
     def lock(current, trial):
         calls.append(trial.number)
@@ -149,19 +151,56 @@ def test_failed_pending_write_retries_telemetry_without_repeating_trial(
             writer = stack.enter_context(closing(sqlite3.connect(runtime.path)))
             writer.execute("BEGIN IMMEDIATE")
 
-            def fail_once(**kwargs):
-                writer.rollback()
+            def fail_write(**kwargs):
+                writes.append(trial.number)
+                if len(writes) == failures:
+                    writer.rollback()
                 raise OSError("pending write failed")
 
-            monkeypatch.setattr(tuning_progress, "NamedTemporaryFile", fail_once)
+            monkeypatch.setattr(tuning_progress, "NamedTemporaryFile", fail_write)
 
     with ExitStack() as stack:
         study = search(on_trial_end=lock)
     assert calls == [0, 1]
+    assert writes == [0] * failures
     assert study.user_attrs["status"] == "COMPLETE"
     trials = runtime.timings(study.user_attrs["study_uuid"])["trials"]
     assert {n: t["state"] for n, t in trials.items()} == {0: "COMPLETE", 1: "COMPLETE"}
     assert runtime.active() is None
+    resumed = search(resume=True, n_trials=3)
+    restored = runtime.timings(resumed.user_attrs["study_uuid"])["trials"]
+    assert set(restored) == {0, 1, 2}
+    assert restored[0] == trials[0]
+
+
+def test_resume_skips_incomplete_eta_row_and_keeps_valid_history(search):
+    from ai_backend.training.tuning_progress import TuningRuntime
+
+    def stop_after_three(current, trial):
+        if trial.number == 2:
+            current.stop()
+
+    first = search(n_trials=4, on_trial_end=stop_after_three)
+    assert first.user_attrs["status"] == "PARTIAL"
+    runtime = TuningRuntime(search.keywords["storage_dir"], "test-1", region="seoul")
+    with runtime.transaction() as db:
+        row = db.execute(
+            "SELECT summary FROM trial_timings WHERE trial_number=1"
+        ).fetchone()
+        data = json.loads(row[0])
+        del data["seconds"]
+        db.execute(
+            "UPDATE trial_timings SET summary=? WHERE trial_number=1",
+            (json.dumps(data),),
+        )
+
+    events = []
+    resumed = search(resume=True, n_trials=5, on_progress=events.append)
+    assert resumed.user_attrs["status"] == "COMPLETE"
+    assert [t.number for t in resumed.trials] == list(range(5))
+    estimates = {e.trial_number: e.eta_high_s for e in events if e.stage == "fit"}
+    assert estimates[3] is None
+    assert estimates[4] is not None
 
 
 def test_cli_resume_retains_timeout_until_explicitly_overridden(

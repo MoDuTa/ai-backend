@@ -442,6 +442,16 @@ def test_reopen_failed_preparation_without_optuna_db(tmp_path):
     asyncio.run(interact())
 
 
+def test_incomplete_trial_timings_do_not_hide_valid_breakdown():
+    panel = Mock()
+    timings = {
+        "trials": {0: {}, 1: {"seconds": {"fit": "bad"}}, 2: {"seconds": {"fit": 1.5}}}
+    }
+    TuningResults.show_progress(panel, None, timings)
+    panel.breakdown.set_text.assert_called_once_with("Trial #2 · 모델 학습 1.500초")
+    panel.timing.set_visibility.assert_called_once_with(True)
+
+
 def test_failed_resume_keeps_partial_report_visible(tmp_path):
     from dataclasses import asdict
 
@@ -568,11 +578,16 @@ def test_reconnected_workspace_follows_retry_and_recovers_last_busy_read(
                 publish(replace(fit, seq=2, stage="error", status="FAILED"))
                 await view.poll()
                 assert view.timer.active
+                # The live notification may arrive before a reader sees the new attempt.
+                second = replace(fit, attempt=2, iteration=8)
+                send(second)
+                await view.poll()
+                assert "시도 1" in view.panel.live.text and view.timer.active
+                assert view.reader.timings["attempts"][-1]["attempt"] == 1
                 retry = replace(key, attempt=2)
                 runtime.register(retry)
                 runtime.ready(retry, uuid)
                 study.set_user_attr("status", "RUNNING")
-                second = replace(fit, attempt=2, iteration=8)
                 publish(second)
                 await user.should_see("반복 8/100", retries=60)
                 assert view.reader.event == second

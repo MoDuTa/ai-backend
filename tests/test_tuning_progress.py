@@ -377,6 +377,75 @@ def test_exclusive_timings_and_throttled_ticks(monkeypatch):
     assert runtime.timings("uuid")["trials"][4]["targets"]["rental_0_30"]["fit"] == 11
 
 
+def test_queued_trials_flush_in_sequence_before_terminal_snapshot(
+    tmp_path, monkeypatch
+):
+    observer = locked_observer(tmp_path, monkeypatch, "seoul")
+    runtime = observer.runtime
+    save = runtime.save
+    sent = []
+    blocked = False
+
+    def persist(event, **kwargs):
+        if blocked:
+            raise OSError("local telemetry unavailable")
+        if kwargs.get("trial") is not None:
+            sent.append((event.trial_number, event.seq))
+        return save(event, **kwargs)
+
+    monkeypatch.setattr(runtime, "save", persist)
+    with observer.observe():
+        observer.ready(
+            "uuid", {"remaining_trials": 2, "trial_counts": {}, "trials": []}
+        )
+        expected = []
+        for index, number in enumerate((3, 7), 1):
+            record_trial(observer, number)
+            blocked = True
+            observer.confirmed(
+                {"remaining_trials": 2 - index, "trial_counts": {"COMPLETE": index}},
+                "COMPLETE",
+            )
+            expected.append((number, observer.event.seq))
+        blocked = False
+        observer.status = "COMPLETE"
+    assert sent == expected
+    assert set(runtime.timings("uuid")["trials"]) == {3, 7}
+    assert runtime.read().status == "COMPLETE"
+    assert runtime.active() is None
+
+
+def test_invalid_timing_fields_do_not_discard_other_eta_samples(tmp_path, monkeypatch):
+    observer = locked_observer(tmp_path, monkeypatch, "seoul")
+    target = observer.targets[0]
+    valid = {
+        "state": "COMPLETE",
+        "rounds": 4,
+        "seconds": {"fit": 2},
+        "targets": {target: {"fit": 2}},
+    }
+    rows = [
+        valid,
+        None,
+        {},
+        {**valid, "rounds": True},
+        {**valid, "rounds": 0},
+        {**valid, "rounds": "4"},
+        {**valid, "seconds": []},
+        {**valid, "seconds": {"record": float("nan")}},
+        {**valid, "targets": {target: {"fit": -1}}},
+        {**valid, "targets": {target: {"fit": 2, "monitor": "bad"}}},
+        {**valid, "targets": {target: {"fit": float("inf")}}},
+        {**valid, "targets": {target: {"matrix": 2}}},
+        valid,
+    ]
+    monkeypatch.setattr(
+        observer.runtime, "timings", lambda _: {"trials": dict(enumerate(rows))}
+    )
+    observer._restore_history("uuid", set(range(len(rows))))
+    assert observer.history == [valid, valid]
+
+
 def test_eta_uses_remaining_targets_and_unseen_bounds():
     from ai_backend.training.tuning_observer import estimate_seconds
     from ai_backend.ui.tuning_results import progress_text

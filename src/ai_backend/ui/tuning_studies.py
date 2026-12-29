@@ -78,8 +78,7 @@ class StudyReader:
             self.timings = {}
             self.busy_reads = 0
         try:
-            event = self.runtime.read()
-            timings = self.runtime.timings(study_uuid) if study_uuid else {}
+            event, timings = self.runtime.read_snapshot(study_uuid)
             if event and study_uuid and event.study_uuid != study_uuid:
                 attempts = timings.get("attempts", [])
                 resume = attempts[-1] if attempts else {}

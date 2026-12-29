@@ -2,7 +2,8 @@
 
 import logging
 import sqlite3
-from collections import Counter
+import sys
+from collections import Counter, deque
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, replace
@@ -12,7 +13,11 @@ from time import monotonic, sleep
 
 from ai_backend.scratch import scratch_root
 from ai_backend.training.training_telemetry import TrainingTelemetry
-from ai_backend.training.tuning_progress import TuningProgress, is_sqlite_busy
+from ai_backend.training.tuning_progress import (
+    TuningProgress,
+    is_sqlite_busy,
+    valid_stage_seconds,
+)
 from ai_backend.training.tuning_storage import load_local_study
 
 logger = logging.getLogger(__name__)
@@ -96,6 +101,7 @@ class TuningObserver:
         )
         self.last_emit = self.last_save = float("-inf")
         self.history = []
+        self._pending_trials = deque()
         self._resume_uuid = None
         self.seconds = Counter()
         self.trial = None
@@ -183,15 +189,26 @@ class TuningObserver:
         saved = False
         if force or now - self.last_save >= 5:
             self.last_save = now
-            # A failed journal write can leave a confirmed Trial only in memory.
-            # Retry its exact snapshot once, without repeating the training callback.
-            critical = trial is not None or self.event.stage in {"done", "error"}
             summary = {"seconds": dict(self.seconds)}
             if self._resume_uuid and self.event.stage == "error":
                 summary["resume_uuid"] = self._resume_uuid
+            if trial is not None:
+                self._pending_trials.append((self.event, summary, trial))
+            critical = trial is not None or self.event.stage in {"done", "error"}
             for _ in range(2 if critical else 1):
                 try:
-                    saved = self.runtime.save(self.event, summary=summary, trial=trial)
+                    # Newer sequence numbers would fence out an unsaved Trial.
+                    # Flush in order, keeping the original event even across stages.
+                    while self._pending_trials:
+                        event, totals, confirmed = self._pending_trials[0]
+                        if not self.runtime.save(
+                            event, summary=totals, trial=confirmed
+                        ):
+                            return False
+                        self._pending_trials.popleft()
+                    saved = trial is not None or self.runtime.save(
+                        self.event, summary=summary
+                    )
                 except (OSError, sqlite3.OperationalError) as exc:
                     logger.warning("튜닝 진행 기록 실패 · %s", exc)
                     continue
@@ -328,9 +345,17 @@ class TuningObserver:
 
     def _remember(self, row):
         if (
-            row["state"] == "COMPLETE"
-            and row["rounds"]
-            and all("fit" in row["targets"].get(target, {}) for target in self.targets)
+            isinstance(row, dict)
+            and row.get("state") == "COMPLETE"
+            and type(row.get("rounds")) is int
+            and 0 < row["rounds"] <= sys.maxsize
+            and valid_stage_seconds(row.get("seconds"))
+            and isinstance(row.get("targets"), dict)
+            and all(
+                valid_stage_seconds(row["targets"].get(target))
+                and "fit" in row["targets"][target]
+                for target in self.targets
+            )
         ):
             self.history.append(row)
 

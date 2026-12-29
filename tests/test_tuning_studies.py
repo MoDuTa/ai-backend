@@ -124,6 +124,51 @@ def test_final_checkpoint_racing_with_running_report(tmp_path, monkeypatch):
     assert reader.event.stage == "done"
 
 
+def test_retry_between_event_and_timings_keeps_one_snapshot(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from dataclasses import asdict, replace
+
+    runtime = TuningRuntime(tmp_path, "demo", region="seoul")
+    key = Execution("seoul", "demo")
+    runtime.register(key)
+    bound = runtime.ready(key, "uuid")
+    first = TuningProgress(
+        **asdict(bound),
+        seq=1,
+        stage="error",
+        status="FAILED",
+        total=1,
+        remaining=1,
+        model_count=2,
+        updated_at_utc="",
+    )
+    assert runtime.save(first, summary={"seconds": {"prepare": 1}})
+    # Let a separate writer commit while this reader holds a snapshot.
+    with closing(sqlite3.connect(runtime.path)) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    reader = tuning_studies.StudyReader(tmp_path, "demo")
+    snapshot = reader.runtime._snapshot
+    second = replace(first, attempt=2, stage="fit", status="RUNNING")
+
+    def switch_attempt(db):
+        result = snapshot(db)
+        monkeypatch.setattr(reader.runtime, "_snapshot", snapshot)
+        retry = replace(key, attempt=2)
+        runtime.register(retry)
+        runtime.ready(retry, "uuid")
+        assert runtime.save(second, summary={"seconds": {"fit": 2}})
+        return result
+
+    monkeypatch.setattr(reader.runtime, "_snapshot", switch_attempt)
+    reader.read_progress("uuid")
+    assert reader.event == first
+    assert [a["attempt"] for a in reader.timings["attempts"]] == [1]
+    reader.read_progress("uuid")
+    assert reader.event == second
+    assert [a["attempt"] for a in reader.timings["attempts"]] == [1, 2]
+
+
 def test_busy_timings_keep_matching_snapshot_with_bounded_retries(
     tmp_path, monkeypatch
 ):
@@ -132,13 +177,12 @@ def test_busy_timings_keep_matching_snapshot_with_bounded_retries(
     reader = tuning_studies.StudyReader(tmp_path, "demo")
     event = Mock(study_uuid="uuid")
     timings = {"trials": {1: {}}}
-    monkeypatch.setattr(reader.runtime, "read", Mock(return_value=event))
-    monkeypatch.setattr(reader.runtime, "timings", Mock(return_value=timings))
+    snapshot = Mock(return_value=(event, timings))
+    monkeypatch.setattr(reader.runtime, "read_snapshot", snapshot)
     reader.read_progress("uuid")
     busy = sqlite3.OperationalError("busy")
     busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
-    reader.runtime.read.return_value = Mock(study_uuid="uuid")
-    reader.runtime.timings.side_effect = busy
+    snapshot.side_effect = busy
     for _ in range(5):
         reader.read_progress("uuid")
         assert reader.retry_progress
@@ -147,8 +191,7 @@ def test_busy_timings_keep_matching_snapshot_with_bounded_retries(
     assert not reader.retry_progress
     reader.read_progress("other")
     assert reader.event is None and not reader.timings
-    reader.runtime.read.return_value = None
-    reader.runtime.timings.side_effect = None
-    reader.runtime.timings.return_value = {}
+    snapshot.side_effect = None
+    snapshot.return_value = (None, {})
     reader.read_progress("other")
     assert reader.event is None and not reader.timings and not reader.retry_progress

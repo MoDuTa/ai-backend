@@ -13,7 +13,7 @@ from ai_backend.training.prediction_horizons import (
     PredictionHorizon,
 )
 from ai_backend.training.run_history import redact_user_home
-from ai_backend.training.tuning_progress import TuningProgress
+from ai_backend.training.tuning_progress import TuningProgress, valid_stage_seconds
 from ai_backend.ui.training_settings_form import ALGORITHM_LABELS
 
 STUDY_STATUS = {
@@ -244,8 +244,11 @@ class TuningResults:
         text = progress_text(event) if event else ""
         attempts = timings.get("attempts", [])
         if (
-            event and event.study_uuid is None and event.stage == "error"
-            and attempts and attempts[-1].get("resume_uuid")
+            event
+            and event.study_uuid is None
+            and event.stage == "error"
+            and attempts
+            and attempts[-1].get("resume_uuid")
         ):
             text = f"최근 재개 시도 · {text}"
         self.live.set_text(text)
@@ -262,19 +265,23 @@ class TuningResults:
             (f"Trial #{number}", trial)
             for number, trial in timings.get("trials", {}).items()
         )
+        rows = [
+            (label, row["seconds"])
+            for label, row in rows
+            if isinstance(row, dict) and valid_stage_seconds(row.get("seconds"))
+        ]
         self.breakdown.set_text(
             "\n".join(
                 label
                 + " · "
                 + " · ".join(
-                    f"{STAGES[key]} {value:.3f}초"
-                    for key, value in row["seconds"].items()
+                    f"{STAGES.get(key, key)} {value:.3f}초"
+                    for key, value in seconds.items()
                 )
-                for label, row in rows
-                if row["seconds"]
+                for label, seconds in rows
             )
         )
-        self.timing.set_visibility(any(row["seconds"] for _, row in rows))
+        self.timing.set_visibility(bool(rows))
 
     def clear(self) -> None:
         """Remove the previous study and disable stale actions during a new lookup."""

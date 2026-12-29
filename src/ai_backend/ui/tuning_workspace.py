@@ -367,7 +367,11 @@ class TuningWorkspace:
             and live.study_id == event.study_id
             and live.execution_id == event.execution_id
         )
-        if same_run and (live.attempt, live.seq) > (event.attempt, event.seq):
+        # Never display a newer attempt with the previous attempt's timings.
+        newer_attempt = (
+            same_run and not reader.busy_reads and live.attempt > event.attempt
+        )
+        if same_run and live.attempt == event.attempt and live.seq > event.seq:
             event = live
         self.panel.show_progress(event, reader.timings)
         # A failed Prefect attempt is visible before the next attempt starts.
@@ -390,7 +394,11 @@ class TuningWorkspace:
         )
         running = bool(event and event.status == "RUNNING" and not reader.busy_reads)
         watching = bool(
-            self.active_name or running or retrying or reader.retry_progress
+            self.active_name
+            or running
+            or retrying
+            or newer_attempt
+            or reader.retry_progress
         )
         if report is None:
             if reader.busy_reads:
