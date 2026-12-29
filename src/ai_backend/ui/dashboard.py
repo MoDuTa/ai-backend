@@ -1269,6 +1269,7 @@ def dashboard(
                     area: TuningWorkspace(
                         tuning_dir,
                         apply_trial,
+                        job=training_job,
                         get_drive=lambda: source_root,
                         on_resume=lambda key=area: resume_current(key),
                         region=area,

@@ -6,6 +6,8 @@ import math
 import sys
 from collections import Counter
 from collections.abc import Callable
+from contextlib import ExitStack
+from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
 from uuid import uuid4
@@ -51,6 +53,8 @@ from ai_backend.training.training_settings import (
     training_schema,
 )
 from ai_backend.training.tuning_context import TuningContext
+from ai_backend.training.tuning_observer import TuningObserver
+from ai_backend.training.tuning_progress import Execution, TuningProgress, TuningRuntime
 from ai_backend.training.tuning_space import TuningSpace, tuning_space_from_config
 from ai_backend.training.tuning_storage import count_budgeted_trials, open_tuning_study
 
@@ -64,14 +68,17 @@ def _evaluate_trial(
     data: PreparedModelCData,
     space: TuningSpace,
     metric: str,
+    observer: TuningObserver,
 ) -> float:
     # Prepare and fingerprint the data outside the objective. Only fit and score per trial.
     try:
         settings = space.sample(trial)
+        observer.candidate(settings["rounds"])
         trial.set_user_attr("training_settings", settings)
         models = fit_model_c(
-            data, algorithm=space.algorithm, settings=settings, report=lambda _: None
+            data, algorithm=space.algorithm, settings=settings, report=observer.iteration
         )
+        observer.stage("validate")
         scores = score_model_c(
             data,
             models,
@@ -79,14 +86,18 @@ def _evaluate_trial(
             threads=settings[training_schema(space.algorithm).thread_key],
             selection_metric=metric,
             include_inventory=False,
+            progress=observer.validation,
         )
         # Reject numerical overflow in a single candidate before it can spoil the final JSON.
         json.dumps(scores, allow_nan=False)
+        observer.stage("record")
         trial.set_user_attr("validation", scores)
         if scores["selection_score"] is None:
             raise ValueError("모든 타깃에 유효한 검증 점수가 필요합니다.")
         return scores["selection_score"]
     except (ValueError, CatBoostError, LightGBMError, XGBoostError) as exc:
+        if observer.phase != "record":
+            observer.stage("record")
         trial.set_user_attr("error", str(exc))
         raise _TrialFailure(str(exc)) from exc
 
@@ -104,6 +115,9 @@ def tune_model_c(
     seed: int = 42,
     timeout_seconds: float | None = None,
     progress: Callable[[str], None] | None = None,
+    on_progress: Callable[[TuningProgress], None] | None = None,
+    execution_id: str | None = None,
+    attempt: int = 1,
     storage_dir: Path | None = None,
     study_name: str | None = None,
     resume: bool = False,
@@ -133,9 +147,12 @@ def tune_model_c(
     if sampler not in {"random", "tpe"}:
         raise ValueError("Sampler는 tpe 또는 random을 선택하세요.")
     notify = progress if progress is not None else lambda _: None
-    dataset_dir, sources, training, validation = TuningContext(region).inputs(
-        dataset_dir, selection
-    )
+    if resume and (study_name is None or storage_dir is None):
+        raise ValueError("재개 시 로컬 저장 경로와 Study ID가 필요합니다.")
+    if study_name is None:
+        study_name = f"study-{uuid4().hex}"
+    runtime = TuningRuntime(storage_dir, study_name, region=region)
+    key = Execution(region, study_name, execution_id or uuid4().hex, attempt)
     horizon = PredictionHorizon(selection.max_minutes)
     bundle_size = horizon.model_count
     notify(
@@ -143,19 +160,36 @@ def tune_model_c(
     )
     schema = training_schema(space.algorithm)
     groups = training_groups(training_features, region)
-    with prepare_model_c_data(
-        dataset_dir,
-        selection.profile,
-        sources,
-        training,
-        validation,
-        region=region,
-        threads=space.fixed_settings[schema.thread_key],
-        progress=lambda month: notify(f"{month} 입력 준비"),
-        expected_datasets=expected_datasets, policy=selection.policy,
-        training_features=groups,
-        horizon=horizon,
-    ) as data:
+    interval = space.ranges.get("rounds")
+    fixed_rounds = space.fixed_settings.get("rounds", schema.numeric["rounds"].default)
+    bounds = (interval.low, interval.high) if interval else (fixed_rounds, fixed_rounds)
+    observer = TuningObserver(
+        runtime, key, n_trials, horizon.targets, bounds, on_progress
+    )
+    with (
+        observer.observe(resume_dir=storage_dir if resume else None),
+        ExitStack() as stack,
+    ):
+        dataset_dir, sources, training, validation = TuningContext(region).inputs(
+            dataset_dir, selection
+        )
+        data = stack.enter_context(
+            prepare_model_c_data(
+                dataset_dir,
+                selection.profile,
+                sources,
+                training,
+                validation,
+                region=region,
+                threads=space.fixed_settings[schema.thread_key],
+                progress=lambda month: notify(f"{month} 입력 준비"),
+                expected_datasets=expected_datasets,
+                policy=selection.policy,
+                training_features=groups,
+                horizon=horizon,
+            )
+        )
+        data = replace(data, on_stage=observer.stage)
         for label, counts in (
             ("학습", data.training_rows),
             ("검증", data.validation_rows),
@@ -217,11 +251,12 @@ def tune_model_c(
             metadata.update(selected_policy=ref["selected_policy"], target_policy_version=ref["target_policy_version"])
 
         def objective(trial: optuna.Trial) -> float:
+            observer.begin(trial.number)
             try:
                 notify(
                     f"Trial {trial.number} 시작 · {space.algorithm} 모델 {bundle_size}개"
                 )
-                return _evaluate_trial(trial, data, space, metric)
+                return _evaluate_trial(trial, data, space, metric, observer)
             except _TrialFailure:
                 raise  # An evaluated but invalid candidate consumes one Trial.
             except BaseException as exc:
@@ -230,21 +265,28 @@ def tune_model_c(
                 raise
 
         def finished(current: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
-            if trial.state == TrialState.COMPLETE:
-                notify(
-                    f"Trial {trial.number} 완료 · {metric.upper()} {trial.value:.6g} · 현재 최저 {current.best_value:.6g}"
-                )
-            else:
-                notify(
-                    f"Trial {trial.number} {trial.state.name} · {trial.user_attrs.get('error', '')}"
-                )
-
-            if on_trial_end is not None:
-                on_trial_end(current, trial)
+            observer.recorded()
+            snapshot = None
+            try:
+                snapshot = study_summary(current)
+                if trial.state == TrialState.COMPLETE:
+                    notify(
+                        f"Trial {trial.number} 완료 · {metric.upper()} {trial.value:.6g} · 현재 최저 {current.best_value:.6g}"
+                    )
+                else:
+                    notify(
+                        f"Trial {trial.number} {trial.state.name} · {trial.user_attrs.get('error', '')}"
+                    )
+                if on_trial_end is not None:
+                    on_trial_end(current, trial)
+            finally:
+                observer.confirmed(snapshot, trial.state.name)
 
         with open_tuning_study(storage_dir, study_name, resume, metadata) as study:
             study.set_user_attr("status", "RUNNING")
             try:
+                initial = study_summary(study)
+                observer.ready(initial["study_uuid"], initial)
                 if on_study_ready is not None:
                     on_study_ready(study)
                 notify(f"Study {study.study_name} · 전체 목표 {n_trials} Trial")
@@ -271,7 +313,11 @@ def tune_model_c(
                 status = "FAILED"
                 raise
             finally:
+                observer.recorded()
+                observer.status = status
                 study.set_user_attr("status", status)
+                if observer.trial is not None:
+                    observer.confirmed(study_summary(study), "INTERRUPTED")
                 if on_study_exit is not None:
                     on_study_exit(study, status)
             return study

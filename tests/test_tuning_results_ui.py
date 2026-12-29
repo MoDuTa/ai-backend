@@ -309,3 +309,351 @@ def test_incompatible_study_clears_previous_scores_and_disables_reuse(minutes):
             applied.assert_not_called()
 
     asyncio.run(interact())
+
+
+def test_reconnected_workspace_follows_live_target_then_persisted_validation(tmp_path):
+    from dataclasses import asdict, replace
+
+    from ai_backend.training.tuning_progress import (
+        Execution,
+        TuningProgress,
+        TuningRuntime,
+    )
+    from ai_backend.training.tuning_storage import open_tuning_study
+    from ai_backend.ui.training_job import TrainingJob
+    from ai_backend.ui.tuning_workspace import TuningWorkspace
+
+    job = TrainingJob()
+    send = job.tuning_sink()
+    runtime = TuningRuntime(tmp_path, "demo", region="seoul")
+    key = Execution("seoul", "demo")
+    runtime.register(key)
+    initial = TuningProgress(
+        **asdict(key),
+        seq=1,
+        stage="prepare",
+        total=4,
+        remaining=4,
+        model_count=2,
+        updated_at_utc="2026-12-29T04:20:00+00:00",
+    )
+    runtime.save(initial)
+    send(initial)
+    views = []
+
+    def page():
+        view = TuningWorkspace(tmp_path, lambda *_: None, job=job)
+        views.append(view)
+        view.show(True)
+
+    async def interact():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("목표 4 Trial")
+            metadata = {
+                "sampler": "random",
+                "seed": 42,
+                "n_trials": 4,
+                "selection_metric": "mae",
+                "algorithm": "lightgbm",
+            }
+            with open_tuning_study(tmp_path, "demo", False, metadata) as study:
+                key_ready = runtime.ready(key, study.user_attrs["study_uuid"])
+                fit = replace(
+                    initial,
+                    study_uuid=key_ready.study_uuid,
+                    seq=2,
+                    stage="fit",
+                    target="return_0_30",
+                    target_index=2,
+                    trial_number=0,
+                    ordinal=1,
+                    iteration=7,
+                    max_iterations=100,
+                )
+                runtime.save(fit)
+                send(replace(fit, seq=3, iteration=9))
+                await views[0].poll()
+                await user.should_see("0~30분 반납 (2/2)")
+                await user.should_see("반복 9/100")
+                runtime.save(
+                    replace(
+                        fit,
+                        seq=4,
+                        stage="validate",
+                        target=None,
+                        target_index=None,
+                        iteration=None,
+                        validation_month="2024-02",
+                    )
+                )
+                await views[0].poll()
+                await user.should_see("검증 월 2024-02")
+                await user.should_not_see("반복 9/100")
+                runtime.finish(key_ready)
+
+    asyncio.run(interact())
+
+
+@pytest.mark.parametrize("state", ["waiting", "finished", "other"])
+def test_reopen_failed_preparation_without_optuna_db(tmp_path, state):
+    from dataclasses import asdict, replace
+
+    from ai_backend.training.tuning_progress import (
+        Execution,
+        TuningProgress,
+        TuningRuntime,
+    )
+    from ai_backend.ui.training_job import TrainingJob
+    from ai_backend.ui.tuning_workspace import TuningWorkspace
+
+    job = TrainingJob()
+    runtime = TuningRuntime(tmp_path, "early", region="daejeon")
+    key = Execution("daejeon", "early")
+    runtime.register(key)
+    assert runtime.save(
+        TuningProgress(
+            **asdict(key),
+            seq=1,
+            stage="error",
+            status="FAILED",
+            total=1,
+            remaining=1,
+            model_count=2,
+            updated_at_utc="",
+        )
+    )
+    views = []
+
+    def page():
+        view = TuningWorkspace(tmp_path, lambda *_: None, region="daejeon", job=job)
+        views.append(view)
+        view.show(True)
+
+    async def interact():
+        async with user_simulation(page) as user:
+            release = asyncio.Event()
+            if state == "waiting":
+                task = job.start_task("model-c-tuning", release.wait)
+            send = job.tuning_sink()
+            failed = runtime.read()
+            send(failed)
+            if state == "other":
+                task = job.start_task("model-c-training", release.wait)
+            try:
+                await user.open("/")
+                view = views[0]
+                if state == "waiting":
+                    await user.should_see("재시도 대기 중", retries=50)
+                    assert view.reader.event == failed and view.timer.active
+                    retry = replace(key, attempt=2)
+                    runtime.register(retry)
+                    running = replace(failed, attempt=2, stage="prepare", status="RUNNING")
+                    assert runtime.save(running)
+                    send(running)
+                    await user.should_see("목표 1 Trial", retries=60)
+                    assert view.reader.event == running and view.timer.active
+                    await user.should_not_see("재시도 대기 중")
+                    return
+                await view.refresh_local()
+                assert view.studies.value == "early"
+                assert view.reader is None and not view.timer.active
+            finally:
+                release.set()
+                if state != "finished":
+                    await task
+            await view.open_selected()
+            await user.should_see("입력 준비 실패")
+            await user.should_not_see("선택한 Study를 찾을 수 없습니다.")
+            assert not view.timer.active
+            assert view.resumable_study is None
+
+    asyncio.run(interact())
+
+
+def test_incomplete_trial_timings_do_not_hide_valid_breakdown():
+    panel = Mock()
+    timings = {
+        "trials": {0: {}, 1: {"seconds": {"fit": "bad"}}, 2: {"seconds": {"fit": 1.5}}}
+    }
+    TuningResults.show_progress(panel, None, timings)
+    panel.breakdown.set_text.assert_called_once_with("Trial #2 · 모델 학습 1.500초")
+    panel.timing.set_visibility.assert_called_once_with(True)
+
+
+def test_failed_resume_keeps_partial_report_visible(tmp_path):
+    from dataclasses import asdict
+
+    from ai_backend.training.tuning_progress import (
+        Execution,
+        TuningProgress,
+        TuningRuntime,
+    )
+    from ai_backend.training.tuning_storage import open_tuning_study
+    from ai_backend.ui.tuning_workspace import TuningWorkspace
+
+    metadata = {
+        "sampler": "random",
+        "seed": 42,
+        "n_trials": 2,
+        "selection_metric": "mae",
+        "algorithm": "lightgbm",
+    }
+    with open_tuning_study(tmp_path, "demo", False, metadata) as study:
+        study.set_user_attr("status", "PARTIAL")
+        uuid = study.user_attrs["study_uuid"]
+    runtime = TuningRuntime(tmp_path, "demo", region="seoul")
+    key = Execution("seoul", "demo")
+    runtime.register(key)
+    event = TuningProgress(
+        **asdict(key),
+        seq=1,
+        stage="error",
+        status="FAILED",
+        total=2,
+        remaining=2,
+        model_count=2,
+        updated_at_utc="",
+    )
+    assert runtime.save(event, summary={"seconds": {"prepare": 1}, "resume_uuid": uuid})
+    views = []
+
+    def page():
+        view = TuningWorkspace(tmp_path, lambda *_: None)
+        views.append(view)
+        view.show(True)
+
+    async def interact():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            view = views[0]
+            await view.refresh_local()
+            await view.open_selected()
+            await user.should_see("최근 재개 시도")
+            await user.should_see("실행 실패")
+            await user.should_see("일부 완료")
+            assert view.resumable_study["study_uuid"] == uuid
+            assert "resume_uuid" not in view.snapshot
+
+    asyncio.run(interact())
+
+
+@pytest.mark.parametrize("live_terminal", [True, False])
+def test_reconnected_workspace_follows_retry_and_recovers_last_busy_read(
+    tmp_path, live_terminal
+):
+    import sqlite3
+    from contextlib import closing
+    from dataclasses import asdict, replace
+
+    from ai_backend.training.tuning_progress import (
+        Execution,
+        TuningProgress,
+        TuningRuntime,
+    )
+    from ai_backend.training.tuning_storage import open_tuning_study
+    from ai_backend.ui.training_job import TrainingJob
+    from ai_backend.ui.tuning_workspace import TuningWorkspace
+
+    job = TrainingJob()
+    send = job.tuning_sink()
+    runtime = TuningRuntime(tmp_path, "demo", region="seoul")
+    key = Execution("seoul", "demo")
+    runtime.register(key)
+    views = []
+
+    def page():
+        view = TuningWorkspace(tmp_path, lambda *_: None, job=job)
+        views.append(view)
+        view.show(True)
+
+    def publish(event):
+        assert runtime.save(event, summary={"seconds": {"fit": event.seq}})
+        send(event)
+
+    async def interact():
+        metadata = {
+            "sampler": "random",
+            "seed": 42,
+            "n_trials": 2,
+            "selection_metric": "mae",
+            "algorithm": "lightgbm",
+        }
+        with open_tuning_study(tmp_path, "demo", False, metadata) as study:
+            uuid = study.user_attrs["study_uuid"]
+            ready = runtime.ready(key, uuid)
+            fit = TuningProgress(
+                **asdict(ready),
+                seq=1,
+                stage="fit",
+                total=2,
+                remaining=2,
+                model_count=2,
+                updated_at_utc="",
+                target="return_0_30",
+                target_index=2,
+                trial_number=0,
+                ordinal=1,
+                iteration=7,
+                max_iterations=100,
+            )
+            study.set_user_attr("status", "RUNNING")
+            publish(fit)
+            async with user_simulation(page) as user:
+                await user.open("/")
+                await user.should_see("반복 7/100", retries=50)
+                view = views[0]
+                study.set_user_attr("status", "FAILED")
+                publish(replace(fit, seq=2, stage="error", status="FAILED"))
+                await view.poll()
+                assert view.timer.active
+                assert view.info.text == "재시도 대기 중"
+                deadline = view._retry_until
+                assert deadline > 0
+                second = replace(fit, attempt=2, iteration=8)
+                if live_terminal:
+                    # A live update can precede the reader's view of the next attempt.
+                    send(second)
+                    await view.poll()
+                    assert "시도 1" in view.panel.live.text and view.timer.active
+                    assert view.reader.timings["attempts"][-1]["attempt"] == 1
+                retry = replace(key, attempt=2)
+                runtime.register(retry)
+                # Registration and the first saved event are separate transactions.
+                await view.poll()
+                assert view.reader.event is None and view.timer.active
+                assert view._retry_until == deadline
+                assert view.panel.status.text == "시도 2 · 입력 준비 중"
+                # The active owner must keep polling even after the grace period.
+                view._retry_until = 0
+                await view.poll()
+                assert view.timer.active
+                runtime.ready(retry, uuid)
+                study.set_user_attr("status", "RUNNING")
+                publish(second)
+                await user.should_see("반복 8/100", retries=60)
+                assert view.reader.event == second
+                assert view.panel.status.text == "탐색 중"
+                view.timer.deactivate()
+                await view.refresh_local()
+                assert view.timer.active
+                study.set_user_attr("status", "PARTIAL")
+                terminal = replace(second, seq=2, stage="done", status="PARTIAL")
+                assert runtime.save(terminal, summary={"seconds": {"fit": 2}})
+                if live_terminal:
+                    send(terminal)
+                with closing(sqlite3.connect(runtime.path)) as writer:
+                    writer.execute("BEGIN EXCLUSIVE")
+                    await view.poll()
+                    assert view.reader.event == second
+                    assert view.panel.live.visible and view.panel.timing.visible
+                    assert view.timer.active
+                    await user.should_see("진행 기록 조회 지연")
+                # The live callback can show the final status before SQLite recovers.
+                await user.should_not_see("진행 기록 조회 지연", retries=120)
+                await user.should_see("실행 종료", retries=60)
+                assert view.reader.event == terminal
+                assert view.reader.timings["attempts"][-1]["seconds"]["fit"] == 2
+                assert not view.timer.active
+
+    asyncio.run(interact())

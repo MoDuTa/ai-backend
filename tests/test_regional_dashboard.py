@@ -409,6 +409,8 @@ def test_daejeon_tuning_refit_and_region_switch(monthly, tmp_path):
                     break
                 await asyncio.sleep(0.1)
             assert apply.enabled
+            await user.should_see(marker="tuning-progress")
+            await user.should_see("회차·Trial별 소요 시간")
             user.find(marker="apply-trial").click()
             await user.should_see(marker="restore-study-data")
             user.find(kind=ui.button, content="학습 시작").click()
