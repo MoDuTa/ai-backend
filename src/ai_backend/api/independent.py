@@ -19,7 +19,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from .independent_input import REGIONS, SLOT, IndependentRequest, StationRef
+from .independent_input import LEAD, REGIONS, SLOT, IndependentRequest, StationRef
 from .independent_runtime import IndependentResponse, IndependentRuntime, infer
 
 __all__ = ["IndependentRuntime", "StationRef", "create_independent_app"]
@@ -77,7 +77,7 @@ def _load(resolve: Resolver, tenant: str):
     return runtime
 
 
-def _status(resolve: Resolver, tenant: str):
+def _status(resolve: Resolver, tenant: str, now: datetime):
     try:
         runtime = _load(resolve, tenant)
     except HTTPException as exc:
@@ -86,6 +86,12 @@ def _status(resolve: Resolver, tenant: str):
         return {"ready": False, "reason": "BUNDLE_UNAVAILABLE"}
     required = ("forecast", "average", "mileage", "offer_network")
     missing = [name for name in required if getattr(runtime, name) is None]
+    at = now.astimezone(KST) + LEAD
+    slot = at.replace(minute=at.minute // 10 * 10, second=0, microsecond=0)
+    for name in ("forecast", "average"):
+        ready = getattr(getattr(runtime, name), "ready_at", None)
+        if ready is not None and not ready(slot):
+            missing.append(name)
     return {
         "ready": not missing,
         "missing": missing,
@@ -139,7 +145,8 @@ def create_independent_app(
 
     @app.get("/readyz", dependencies=private)
     def ready():
-        tenants = {tenant: _status(resolve, tenant) for tenant in REGIONS}
+        now = clock()
+        tenants = {tenant: _status(resolve, tenant, now) for tenant in REGIONS}
         ok = all(row["ready"] for row in tenants.values())
         return JSONResponse(
             {"ready": ok, "tenants": tenants}, status_code=200 if ok else 503
@@ -147,7 +154,7 @@ def create_independent_app(
 
     @app.get("/readyz/{tenantId}", dependencies=private)
     def ready_tenant(tenantId: str):
-        status = _status(resolve, tenantId)
+        status = _status(resolve, tenantId, clock())
         return JSONResponse(status, status_code=200 if status["ready"] else 503)
 
     @app.post(
