@@ -934,7 +934,7 @@ result = engine.step(actions)
 uv run --locked --group rl pytest -q tests/rebalancing/test_gym_env.py
 ```
 
-실제 서울 자료가 있는 PC에서 `MODUTA_DRIVE_ROOT`에 공유 루트를 지정한 뒤 `uv run --locked --group rl python`으로 아래 예제를 실행합니다. 서울 어댑터와 배차에는 프로젝트 기본 의존성도 필요합니다. 예제는 모의 센터 6곳과 과거 평균 예측을 사용합니다. 행동 0으로 환경을 점검하며 학습이나 파일 게시는 수행하지 않습니다.
+실제 서울 자료가 있는 PC에서 `MODUTA_DRIVE_ROOT`에 공유 루트를 지정한 뒤 `uv run --locked --group rl python`으로 아래 예제를 실행합니다. 서울 어댑터와 배차에는 프로젝트 기본 의존성도 필요합니다. 이 개발용 예제는 모의 센터 6곳과 과거 평균 예측, 기본 관측 선행 시간 0분을 사용합니다. 행동 0으로 환경을 점검하며 학습이나 파일 게시는 수행하지 않습니다.
 
 ```python
 import os
@@ -996,7 +996,7 @@ env.close()
 
 아래 E·F 예제는 메모리에서 동작을 확인합니다. `checkpoint`를 생략하면 공유 날짜표 검증과 정책 저장을 수행하지 않습니다.
 
-**본 실험용 정책**은 [체크포인트 생성과 검사](../operations/runbook.md#체크포인트-생성과-검사)에 따라 `CheckpointRun`에 `purpose="main"`을, 학습·재개용 `RebalancingEnv`에 `state_width=77`을 지정하세요. 두 설정을 생략하고 체크포인트를 저장하면 개발용 56열 정책이 만들어집니다. 이 정책은 본 실험 검증과 최종 시험에 사용할 수 없습니다.
+**본 실험용 정책**은 [체크포인트 생성과 검사](../operations/runbook.md#체크포인트-생성과-검사)에 따라 전날 23:58 재고와 거래 수신 시각을 먼저 확인합니다. `CheckpointRun`에 `purpose="main"`을, `RebalancingEnv`에 `state_width=77`을 지정하세요. `Experiment(lead_minutes=2)`를 학습·재개 환경과 `routed_engine`에 함께 전달하고 검증에서도 같은 관측 선행 시간을 사용합니다. 개발용 56열 정책이나 0분 선행으로 학습한 정책은 본 실험 검증과 최종 시험에 사용할 수 없습니다.
 
 선택 그룹 `rl`에 Gymnasium과 PyTorch가 포함됩니다. Windows와 Linux에서는 CPU용 PyTorch를 설치합니다. [학습 함수](../../src/ai_backend/rebalancing/mileage_training.py)는 마일리지 전용 환경을 받아 [모델 E](../../src/ai_backend/rebalancing/mileage_model.py)와 갱신별 기록을 반환합니다. 파일로 남기려면 [정책 저장과 재개](../operations/runbook.md#정책-저장과-재개)의 `checkpoint`를 지정하세요.
 
