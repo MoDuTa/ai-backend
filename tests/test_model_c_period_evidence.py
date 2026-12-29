@@ -17,7 +17,7 @@ from ai_backend.training.build_targets import (
     ESTIMATED_TARGET_BASIS,
     RECORDED_TARGET_BASIS,
 )
-from ai_backend.training.daejeon_policy import metadata
+from ai_backend.training.daejeon_policy import BASES, metadata
 from ai_backend.training.evaluate_model_c import snapshot_model
 from ai_backend.training.model_c_preparation import prepare_model_c_data
 from ai_backend.training.model_catalog import read_model_run
@@ -456,3 +456,53 @@ def test_seoul_attests_only_estimates_retained_after_masking(tmp_path):
     assert "include_estimated_zeros" not in rows[0]
     assert rows[1]["include_estimated_zeros"]
     assert "estimated_zero" not in rows[1]
+
+
+@pytest.mark.parametrize("policy", ["B", "C"])
+@pytest.mark.parametrize("minute, retained", [(0, True), (10, False)])
+def test_daejeon_estimated_slots_follow_120m_split_boundary(
+    tmp_path, policy, minute, retained
+):
+    make_inputs(tmp_path, DAEJEON)
+    sources = {}
+    basis = BASES[policy]
+    for month in ("2025-06", "2025-07"):
+        folder = tmp_path / "features-base" / month
+        target = folder / "targets.parquet"
+        sources[month] = (folder / "features.parquet", target)
+        manifest = folder / "manifest.json"
+        info = json.loads(manifest.read_bytes())
+        info.update(metadata(basis), target_basis=basis, include_estimated_zeros=True)
+        manifest.write_text(json.dumps(info), encoding="utf-8")
+
+        # 월말 22:00 표본은 자정에 끝나고, 22:10 표본은 다음 분할로 넘어간다.
+        data = pq.read_table(target).to_pydict()
+        times = data["prediction_at_kst"]
+        for lo, hi in HORIZON.intervals:
+            slots = [
+                int(hi == 120 and t.hour == 22 and t.minute == minute) for t in times
+            ]
+            data[f"estimated_slots_{lo}_{hi}"] = slots
+            data[f"weight_{lo}_{hi}"] = [
+                info["estimated_weight"] if count else 1.0 for count in slots
+            ]
+        pq.write_table(pa.table(data), target)
+
+    with prepare_model_c_data(
+        tmp_path,
+        "features-base",
+        sources,
+        ("2025-06",),
+        ("2025-07",),
+        threads=1,
+        region=DAEJEON,
+        horizon=HORIZON,
+    ) as prepared:
+        assert not any(
+            name.startswith(("estimated_slots_", "weight_")) for name in prepared.columns
+        )
+        rows = [row for row in prepared.target_boundaries if row["minutes"] == 120]
+    assert {row["partition"] for row in rows} == {"training", "validation"}
+    for row in rows:
+        assert row["target_end"] == row["split_end"]
+        assert row.get("include_estimated_zeros", False) is retained
