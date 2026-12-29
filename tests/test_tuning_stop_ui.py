@@ -260,3 +260,108 @@ def test_stale_poll_cannot_undo_terminal_view(tmp_path, monkeypatch):
             assert not view.timer.active
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("phase", ["prepare", "fit", "changed", "switched"])
+def test_immediate_confirmation_is_bound_to_the_selected_execution(
+    tmp_path, monkeypatch, phase
+):
+    from dataclasses import replace
+
+    from ai_backend.training.tuning_control import StopMode
+
+    runtime = RuntimeStub()
+    if phase != "prepare":
+        runtime.ready(runtime.current, "uuid")
+    key = runtime.current
+    control = TuningControl(runtime, key)
+    views = []
+    monkeypatch.setattr(
+        tuning_workspace, "list_local_studies", lambda *a, **kw: ["demo", "other"]
+    )
+    monkeypatch.setattr(tuning_workspace.StudyReader, "read", lambda _: None)
+
+    def page():
+        view = tuning_workspace.TuningWorkspace(
+            tmp_path, lambda *_: None, runtime_factory=lambda *args, **kw: runtime
+        )
+        views.append(view)
+        view.show(True)
+
+    async def exercise():
+        async with user_simulation(page) as user:
+
+            async def open_current():
+                await user.open("/")
+                await user.should_see("demo", retries=100)
+                user.find(marker="open-study").click()
+                await user.should_see("현재 Trial 완료 후 중지", retries=100)
+                return views[-1].stop_panel
+
+            panel = await open_current()
+            user.find(marker="stop-immediate").click()
+            expected = (
+                "입력 준비를 중단" if phase == "prepare" else "미완성 학습 결과는 폐기"
+            )
+            await user.should_see(expected, retries=100)
+            [dialog] = user.find(marker="stop-dialog").elements
+            assert dialog.value
+            user.find(marker="cancel-stop").click()
+            assert not dialog.value
+            assert read_stop(runtime, key).requested_at is None
+            user.find(marker="stop-trial").click()
+            await user.should_see("중지 예약됨", retries=100)
+            assert not panel.button.enabled and panel.immediate.enabled
+            first = read_stop(runtime, key)
+            user.find(marker="stop-immediate").click()
+            await user.should_see(expected, retries=100)
+            if phase == "switched":
+                with user:
+                    views[-1].studies.set_value("other")
+                await user.should_not_see(expected, retries=100)
+                assert read_stop(runtime, key) == first and panel.immediate is None
+                return
+            if phase == "changed":
+                views[-1].timer.deactivate()
+                runtime.current = replace(key, execution_id="replacement")
+                TuningControl(runtime, runtime.current)
+                user.find(marker="confirm-stop").click()
+                await user.should_see(
+                    "즉시 중지 요청을 확인하지 못했습니다", retries=100
+                )
+                assert read_stop(runtime, key) == first
+                assert read_stop(runtime, runtime.current).requested_at is None
+                return
+            user.find(marker="confirm-stop").click()
+            await user.should_see("즉시 중지 요청됨", retries=100)
+            assert not panel.button.enabled and not panel.immediate.enabled
+            now = read_stop(runtime, key)
+            assert (
+                now.mode == StopMode.IMMEDIATE
+                and now.requested_at == first.requested_at
+            )
+            with user:
+                panel.show(runtime, replace(panel.view, state=first), "RUNNING")
+            assert not panel.immediate.enabled
+            panel = await open_current()
+            await user.should_see("즉시 중지 요청됨", retries=100)
+            assert not panel.button.enabled and not panel.immediate.enabled
+            assert views[-1].resumable_study is None
+            control.close()
+            with user:
+                await views[-1].poll()
+            await user.should_see("학습 자원 정리 중", retries=100)
+            runtime.current = None
+            stage = "done" if phase == "prepare" else "error"
+            runtime.read = lambda: SimpleNamespace(key=key, stage=stage)
+            with user:
+                await views[-1].poll()
+            await user.should_see(
+                "새 Study가 생성되지 않았습니다"
+                if phase == "prepare"
+                else "중지 처리 중 오류",
+                retries=100,
+            )
+            assert views[-1].resumable_study is None and panel.immediate is None
+
+    asyncio.run(exercise())

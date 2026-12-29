@@ -389,7 +389,7 @@ class TuningWorkspace:
                 self.timer.active = self.visible
                 self.info.set_text("")
             elif not self.active_name:
-                self.info.set_text("선택한 Study를 찾을 수 없습니다.")
+                self.info.set_text("" if self.stop_panel.info.text else "선택한 Study를 찾을 수 없습니다.")
                 self.timer.deactivate()
             return
         self.info.set_text("")
@@ -521,7 +521,11 @@ class TuningWorkspace:
             self.open_button.set_enabled(bool(self.studies.options))
             if name in self.studies.options:
                 self.studies.set_value(name)
-        if report is not None:
+        if report is not None and report.get("status") == "STOPPED":
+            self.panel.clear()
+            self.snapshot = None
+            self.stop_panel.clear(stop_message("STOPPED"))
+        elif report is not None:
             self.snapshot = report
             self.panel.update(report)
             if report.get("stop_acknowledged"):
