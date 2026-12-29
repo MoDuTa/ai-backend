@@ -319,7 +319,7 @@ def read_batch(region, key, *, verify=True):
     if (
         batch["batch_id"] != key
         or batch["region"] != region
-        or batch["schema"] not in (1, 2, 3, 4, BATCH_SCHEMA)
+        or batch["schema"] not in (1, 2, 3, 4, 5, BATCH_SCHEMA)
     ):
         raise ValueError("비교표 지역·ID·판본이 다릅니다.")
     if verify:

@@ -275,6 +275,135 @@ def test_overnight_retry_has_one_original_across_both_days(success):
         assert item["return_attempts"] == 4 + int(success)
 
 
+def test_week_end_keeps_pending_first_rental_in_originals():
+    class Offer:
+        def decide(self, observation):
+            return {"b": StationAction(Mileage.RENTAL_100)}
+
+    end = AT + timedelta(days=1)
+    engine = SimulationEngine(
+        _engine(stock=1, trips=False).snapshot,
+        [
+            Trip(
+                "late", end - timedelta(minutes=1), end + timedelta(minutes=5), "a", "b"
+            )
+        ],
+        response=CitizenResponse(intercept=100, awareness=1, seed=1),
+        return_options={"a": [ReturnOption.from_meters("b", 100)]},
+        policy=Offer(),
+    )
+    collector = SampleCollector(engine)
+    report = run_day(engine, mock=False, on_step=collector.on_step, terminal=True)
+    item = collector.finish(report, day=DAY, seed=1, policy="B")
+    rental = item.meta["full"]["rental"]
+    assert rental["original"] == rental["pending"] == 1
+    assert rental["known"] == rental["not_attempted"] == 0
+
+
+@pytest.mark.parametrize(
+    "case", ["rental", "mixed", "return", "return_retry", "shifted"]
+)
+def test_two_days_count_each_direction_once(case):
+    start = AT - timedelta(days=1)
+    minute = timedelta(minutes=1)
+    rental = case in ("rental", "mixed", "shifted")
+    retry = case == "return_retry"
+    initial = NetworkSnapshot(
+        start,
+        tuple(
+            StationState(k, "1", 5, n, True)
+            for k, n in (("a", 1), ("b", 5 if retry else 0), ("c", 1), ("d", 1))
+        ),
+        (CenterState("1"),),
+    )
+    late = Trip(
+        "late",
+        AT - (minute if rental else 5 * minute),
+        AT + minute if rental and case != "shifted" else AT - timedelta(seconds=10),
+        "a",
+        "b",
+    )
+
+    class Offer:
+        def decide(self, observation):
+            return {
+                "c": StationAction(Mileage.RENTAL_100 if rental else Mileage.RETURN_100)
+            }
+
+    def regular(at):
+        return [
+            Trip(
+                f"{at.date()}-{i}",
+                at + (10 * i + 1) * minute,
+                at + (10 * i + 5) * minute,
+                "d",
+                "d",
+            )
+            for i in range(4)
+        ]
+
+    first, second = [], []
+    for policy in POLICIES:
+        config = {
+            "response": CitizenResponse(
+                region="daejeon", intercept=100, awareness=1, seed=1
+            ),
+            "return_options": {
+                "a" if rental else "b": [ReturnOption.from_meters("c", 100)]
+            },
+            "policy": NoMileage()
+            if retry or (case == "mixed" and policy == "B")
+            else Offer(),
+        }
+        before = SimulationEngine(initial, [*regular(start), late], **config)
+        collector = SampleCollector(before)
+        report = run_day(before, mock=False, on_step=collector.on_step, terminal=False)
+        first.append(
+            collector.finish(
+                report, day=start.date().isoformat(), seed=1, policy=policy
+            )
+        )
+        walks, rides = before.walk_opening, tuple(before.in_transit.values())
+        after = SimulationEngine(
+            before.snapshot,
+            regular(AT),
+            carry_in=rides,
+            walk_opening=walks,
+            mileage_opening=before.mileage_state,
+            **config,
+        )
+        collector = SampleCollector(
+            after, originals=collector.next_originals(rides, walks)
+        )
+        report = run_day(after, mock=False, on_step=collector.on_step, terminal=True)
+        second.append(collector.finish(report, day=DAY, seed=1, policy=policy))
+        if retry:
+            assert report["retry"]["attempts"] == 1
+        else:
+            kind = "rental" if rental else "return"
+            assert first[-1].meta["full"][kind]["pending"] == int(
+                case != "mixed" or policy != "B"
+            )
+
+    rows = common_day(first) + common_day(second)
+    totals = aggregate_days(rows, expected=[(start.date().isoformat(), 1), (DAY, 1)])[
+        "metrics"
+    ]
+    for result in totals.values():
+        for name in ("rental", "return"):
+            assert (
+                result["full"][name]["original"] == result["full"][name]["known"] == 9
+            )
+            assert result["full"][name]["not_attempted"] == 0
+        assert result["return_attempts"] == 9
+        assert result["return_failures"] == int(retry)
+        assert (
+            result["requests"] == result["rental_attempts"] == 9 - int(case == "mixed")
+        )
+        assert result["excluded_requests"] == int(case == "mixed")
+        assert result["requests"] / result["full"]["rental"]["original"] >= 0.8
+
+
 @pytest.mark.parametrize("retry", [True, False])
 def test_midnight_return_keeps_original_center_and_only_remaining_travel(retry):
     minute = timedelta(minutes=1)
@@ -727,7 +856,7 @@ def test_review_cannot_override_adverse_service_reversal(region):
     pending = approved()
     assert pending["verdict"] == "보류"
     assert pending["unsettled"][0]["condition"] != "baseline"
-    for schema in (1, 2, 3, 4):
+    for schema in (1, 2, 3, 4, 5):
         with pytest.raises(ValueError, match="조회 전용"):
             review.review_template(dict(batch, schema=schema))
 

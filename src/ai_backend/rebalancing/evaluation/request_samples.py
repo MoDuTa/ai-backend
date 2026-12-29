@@ -138,11 +138,18 @@ class RequestSample:
     def _successful(self, kind):
         return (self.first[kind] == SUCCESS) | (self.retry[kind] == SUCCESS)
 
-    def summary(self, report):
+    def summary(self, report, *, original_masks=None):
         rows = {}
         for name, kind in DIRECTIONS.items():
             first = self.first[kind]
-            n = _count(self.source.group[kind] >= 0)
+            # 이월 중인 이동은 자정 대기 건수와 보행 시간에는 남아도
+            # 연속 비교의 방향별 원요청 분모에는 한 번만 들어간다.
+            originals = (
+                self.source.group[kind] >= 0
+                if original_masks is None
+                else original_masks[kind]
+            )
+            n = _count(originals)
             known = _count(first >= SUCCESS)
             failed = _count(first == FAILED)
             stats = report["first_" + name]
@@ -158,7 +165,7 @@ class RequestSample:
                 "failures": failed,
                 "unknown": _count(first == UNKNOWN),
                 "pending": _count(first == PENDING),
-                "not_attempted": n - _count(first),
+                "not_attempted": _count(originals & (first == UNSEEN)),
                 "coverage": ratio(known, n),
                 "failure_rate": ratio(failed, known),
             }

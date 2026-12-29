@@ -16,15 +16,17 @@ from .p68 import Criteria
 from .request_samples import (
     DIRECTIONS,
     FAILED,
+    PENDING,
     RENT,
     RETURN,
     SUCCESS,
+    UNSEEN,
     RequestIndex,
     RequestSample,
 )
 
 POLICIES = ("B", "C", "E0-A")
-BATCH_SCHEMA = 5
+BATCH_SCHEMA = 6
 # 실행 코드에서 검증할 항목과 별도 민감도·시민 부담 검토가 필요한 항목이다.
 SAFETY_CHECKS = (
     "registration",
@@ -150,6 +152,12 @@ class SampleCollector:
             if w.retry_context and w.retry_context[1]
         ]
         self._sample = RequestSample(source)
+        # 반납 재시도의 최초 시도는 전날에 있다. 오늘의 도착 사건·원 권역은 유지한다.
+        self.prior_return_retries = [
+            source.index[move.trip_id]
+            for move in engine.pending_choices.values()
+            if move.kind is RETURN and move.retry
+        ]
         self._sample.collect_opening(opening, engine.pending_choices.values())
         self.peaks = {
             k: np.zeros(len(source.index), dtype=bool) for k in DIRECTIONS.values()
@@ -184,6 +192,25 @@ class SampleCollector:
         self.approved += sum(p.approved for p in result.payments)
         self._sample.collect(replace(result, payments=()))
 
+    def _original_masks(self, *, terminal: bool):
+        """원요청은 방향별 최초 시도일에 센다. 주간 마감에는 남은 미결도 센다."""
+        sample = self._sample
+        masks = {kind: group >= 0 for kind, group in sample.source.group.items()}
+        masks[RETURN][self.prior_return_retries] = False
+        if not terminal:
+            # 첫 대여 보행이 길어지면 예정 반납까지 다음 날로 밀릴 수 있다.
+            # 이미 오늘 최초 시도에 실패한 재시도는 오늘 분모에 남긴다.
+            for walk in self.engine.walk_opening.rentals:
+                i = sample.source.index[walk.trip.trip_id]
+                if not walk.choice.retry:
+                    masks[RENT][i] = False
+                masks[RETURN][i] = False
+            for key in self.engine.in_transit:
+                i = sample.source.index[key]
+                if sample.first[RETURN][i] in (UNSEEN, PENDING):
+                    masks[RETURN][i] = False
+        return masks
+
     def finish(self, report: dict, *, day: str, seed: int, policy: str) -> DaySample:
         if (
             day != self.start.date().isoformat()
@@ -204,7 +231,8 @@ class SampleCollector:
             {
                 **report,
                 "reward": {"seoul": {"abandonments": city["abandonments"] - carried}},
-            }
+            },
+            original_masks=self._original_masks(terminal=settlement is not None),
         )
         summary["carried_retry_abandonments"] = carried
         summary["carried_retry_successes"] = int((retries == SUCCESS).sum())
