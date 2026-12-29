@@ -195,6 +195,8 @@ def rows(region):
                         },
                         "return": {"known": 0, "failures": 0},
                         "resolved_rentals": 10,
+                        "carried_retry_abandonments": 0,
+                        "carried_retry_successes": 0,
                         "abandoned": 1,
                     },
                     "approved_points": 200 + seed * 100,

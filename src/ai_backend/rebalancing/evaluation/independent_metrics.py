@@ -24,6 +24,7 @@ from .request_samples import (
 )
 
 POLICIES = ("B", "C", "E0-A")
+BATCH_SCHEMA = 3
 # 실행 코드에서 검증할 항목과 별도 민감도·시민 부담 검토가 필요한 항목이다.
 SAFETY_CHECKS = (
     "registration",
@@ -179,7 +180,8 @@ class SampleCollector:
         reward = report["reward"]
         city = reward["seoul"]
         # 이월 재시도 포기는 현재 보상에는 있지만 당일 원요청 공통 분모 밖이다.
-        carried = int((self._sample.retry[RENT][self.prior_retries] == FAILED).sum())
+        retries = self._sample.retry[RENT][self.prior_retries]
+        carried = int((retries == FAILED).sum())
         summary = self._sample.summary(
             {
                 **report,
@@ -187,6 +189,7 @@ class SampleCollector:
             }
         )
         summary["carried_retry_abandonments"] = carried
+        summary["carried_retry_successes"] = int((retries == SUCCESS).sum())
         mileage = report["mileage"]
         if (
             (settlement is None) != (self.engine.settlement is None)

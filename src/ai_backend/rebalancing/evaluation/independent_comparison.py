@@ -26,6 +26,7 @@ from .day import run_day
 from .economics import CostDay, compare_costs, costs_csv
 from .holdout import check_unused, record_usage
 from .independent_metrics import (
+    BATCH_SCHEMA,
     SampleCollector,
     aggregate_days,
     common_day,
@@ -38,7 +39,6 @@ from .preflight import Preflight
 from .recording import Recorder, checksum, encode, publish, read_manifest, root
 
 POLICIES = ("B", "C", "E0-A")
-BATCH_SCHEMA = 2
 STARTS = {
     SEOUL: (date(2025, 1, 13), date(2025, 9, 4)),
     "daejeon": (date(2026, 1, 12), date(2026, 8, 8)),
@@ -316,7 +316,7 @@ def read_batch(region, key, *, verify=True):
     if (
         batch["batch_id"] != key
         or batch["region"] != region
-        or batch["schema"] not in (1, BATCH_SCHEMA)
+        or batch["schema"] not in (1, 2, BATCH_SCHEMA)
     ):
         raise ValueError("비교표 지역·ID·판본이 다릅니다.")
     if verify:

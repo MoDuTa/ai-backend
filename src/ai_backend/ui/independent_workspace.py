@@ -8,7 +8,10 @@ from threading import Event
 from nicegui import run, ui
 
 from ai_backend.rebalancing.evaluation.economics import costs_csv
-from ai_backend.rebalancing.evaluation.independent_metrics import settlement_status
+from ai_backend.rebalancing.evaluation.independent_metrics import (
+    BATCH_SCHEMA,
+    settlement_status,
+)
 from ai_backend.rebalancing.evaluation.independent_overlap import (
     SERVICE_RATES,
     service_reversals,
@@ -90,7 +93,7 @@ def _report(batch, open_saved):
     with ui.row().classes("items-center gap-2"):
         ui.label("비교 ID").classes("subtle")
         ui.label(uid).classes("font-mono select-all")
-    legacy = batch["schema"] == 1
+    legacy = batch["schema"] != BATCH_SCHEMA
     if legacy:
         ui.label(
             "이전 비교표 · 조회 전용입니다. 수치 판정과 비용은 다시 비교하세요."

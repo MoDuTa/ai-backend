@@ -208,6 +208,8 @@ def _full_counts(row):
     # 포기율은 대여 결과가 확정된 요청만 분모로 삼고, 거리·승인액은 하루 합계를 쓴다.
     try:
         full = row["full"]
+        successes = full["carried_retry_successes"]
+        abandoned = full["carried_retry_abandonments"]
         counts = {
             "rental_attempts": full["rental"]["known"],
             "rental_failures": full["rental"]["failures"],
@@ -220,12 +222,17 @@ def _full_counts(row):
         }
     except (KeyError, TypeError) as exc:
         raise ValueError("민감도 진단에 정책별 전체 표본과 비용이 필요합니다.") from exc
-    if any(type(v) is not int or v < 0 for v in counts.values()) or (
+    if any(
+        type(v) is not int or v < 0 for v in (*counts.values(), successes, abandoned)
+    ) or (
         counts["rental_failures"] > counts["rental_attempts"]
         or counts["return_failures"] > counts["return_attempts"]
         or counts["abandonments"] > counts["requests"]
     ):
         raise ValueError("실패·포기 건수, 분모, 승인 P와 거리 m를 확인하세요.")
+    # 전날의 최초 시도는 그대로 두고 결말이 확정된 날에만 포기율에 반영한다.
+    counts["requests"] += successes + abandoned
+    counts["abandonments"] += abandoned
     return counts
 
 

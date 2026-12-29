@@ -25,6 +25,7 @@ from ai_backend.rebalancing.engine import (
 from ai_backend.rebalancing.engine.budget import KST
 from ai_backend.rebalancing.evaluation.day import run_day
 from ai_backend.rebalancing.evaluation.independent_metrics import (
+    BATCH_SCHEMA,
     POLICIES,
     SAFETY_CHECKS,
     SampleCollector,
@@ -107,8 +108,13 @@ def test_missing_inventory_is_not_zero_or_failure():
     assert rows[1]["excluded_requests"] > 0
 
 
-@pytest.mark.parametrize("retry", [True, False])
-def test_midnight_walk_is_observed_once_and_retry_not_a_new_request(retry):
+@pytest.mark.parametrize("retry,compete", [(True, True), (True, False), (False, True)])
+def test_midnight_walk_is_observed_once_and_retry_not_a_new_request(retry, compete):
+    from ai_backend.rebalancing.evaluation.independent_overlap import (
+        _full_counts,
+        _metrics,
+    )
+
     minute = timedelta(minutes=1)
     initial = NetworkSnapshot(
         AT - 10 * minute,
@@ -129,7 +135,7 @@ def test_midnight_walk_is_observed_once_and_retry_not_a_new_request(retry):
     assert len(before.walk_opening.rentals) == 1
     engine = SimulationEngine(
         before.snapshot,
-        [Trip("compete", AT, AT + minute, "c", "b")],
+        [Trip("compete", AT, AT + minute, "c", "b")] if compete else [],
         walk_opening=before.walk_opening,
         mileage_opening=before.mileage_state,
         **config,
@@ -138,9 +144,15 @@ def test_midnight_walk_is_observed_once_and_retry_not_a_new_request(retry):
     report = run_day(engine, mock=False, on_step=collector.on_step, terminal=False)
     item = collector.finish(report, day=DAY, seed=1, policy="B")
     full = item.meta["full"]
-    assert full["carried_retry_abandonments"] == int(retry)
-    assert full["rental"]["known"] == 1 + int(not retry)
+    assert full["carried_retry_abandonments"] == int(retry and compete)
+    assert full["carried_retry_successes"] == int(retry and not compete)
+    assert full["rental"]["known"] == int(compete) + int(not retry)
     assert full["abandoned"] == int(not retry)
+    counts = _full_counts(item.meta)
+    assert counts["rental_attempts"] == full["rental"]["known"]
+    assert counts["requests"] == 1 + int(compete)
+    assert counts["abandonments"] == int(compete)
+    assert _metrics({(DAY, 1): counts})["abandonment_rate"] == (0.5 if compete else 0)
     assert full["extra_seconds"] == 15
     assert full["extra_meters"] == 20
     assert full["seconds_per_request"] == 15 / full["requests"]
@@ -500,7 +512,7 @@ def _review_input(region):
     reg = {**info, "sha256": "a" * 64}
     batch = {
         **info,
-        "schema": 2,
+        "schema": BATCH_SCHEMA,
         "batch_id": "c" * 32,
         "phase": "validation",
         "preflight_sha256": reg["sha256"],
@@ -546,8 +558,9 @@ def test_review_cannot_override_adverse_service_reversal(region):
     pending = approved()
     assert pending["verdict"] == "보류"
     assert pending["unsettled"][0]["condition"] != "baseline"
-    with pytest.raises(ValueError, match="조회 전용"):
-        review.review_template(dict(batch, schema=1))
+    for schema in (1, 2):
+        with pytest.raises(ValueError, match="조회 전용"):
+            review.review_template(dict(batch, schema=schema))
 
 
 @pytest.mark.parametrize("region", ["seoul", "daejeon"])
