@@ -156,7 +156,7 @@ def load_relations(db, drive, manifest, day, region, columns, index):
     return result, versions, datetime.combine(available, time(), KST)
 
 
-def recent_values(rows, recorded):
+def recent_values(rows, recorded, *, history_by_station=None):
     # 완전한 창의 합계와 거래 발생 칸만 합산하는 T4의 의미가 서로 다르다.
     counts = np.asarray(
         [r.recent_counts if r else (None,) * 6 for r in rows], dtype=float
@@ -170,7 +170,12 @@ def recent_values(rows, recorded):
         history = np.full((len(rows), 6, 2), np.nan)
         for i, row in enumerate(rows):
             if row is not None:
-                values = row.usage_history or (row.recent_10m,)
+                # 운영 요청의 누적 결측은 그대로 두고 T4에만 별도 구간 이력을 쓴다.
+                values = (
+                    history_by_station[row.station_no]
+                    if history_by_station is not None
+                    else row.usage_history or (row.recent_10m,)
+                )
                 for j, usage in enumerate(reversed(values)):
                     history[i, j] = usage.rentals, usage.returns
         active = (history > 0).any(axis=2)
@@ -186,10 +191,12 @@ def recent_values(rows, recorded):
     return result
 
 
-def simulated_values(snapshot, numbers, relations, columns):
+def simulated_values(snapshot, numbers, relations, columns, *, history_by_station=None):
     rows = [snapshot.by_station.get(key) for key in numbers]
     values = recent_values(
-        rows, any(c.startswith(("recorded_", "nd_")) for c in columns)
+        rows,
+        any(c.startswith(("recorded_", "nd_")) for c in columns),
+        history_by_station=history_by_station,
     )
     for (method, side), edges in relations.items():
         for nd in ("", "nd_"):
