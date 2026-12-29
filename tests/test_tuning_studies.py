@@ -122,3 +122,33 @@ def test_final_checkpoint_racing_with_running_report(tmp_path, monkeypatch):
     monkeypatch.setattr(tuning_studies, "study_summary", read_snapshot)
     assert reader.read() == done
     assert reader.event.stage == "done"
+
+
+def test_busy_timings_keep_matching_snapshot_with_bounded_retries(
+    tmp_path, monkeypatch
+):
+    import sqlite3
+
+    reader = tuning_studies.StudyReader(tmp_path, "demo")
+    event = Mock(study_uuid="uuid")
+    timings = {"trials": {1: {}}}
+    monkeypatch.setattr(reader.runtime, "read", Mock(return_value=event))
+    monkeypatch.setattr(reader.runtime, "timings", Mock(return_value=timings))
+    reader.read_progress("uuid")
+    busy = sqlite3.OperationalError("busy")
+    busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    reader.runtime.read.return_value = Mock(study_uuid="uuid")
+    reader.runtime.timings.side_effect = busy
+    for _ in range(5):
+        reader.read_progress("uuid")
+        assert reader.retry_progress
+        assert reader.event is event and reader.timings == timings
+    reader.read_progress("uuid")
+    assert not reader.retry_progress
+    reader.read_progress("other")
+    assert reader.event is None and not reader.timings
+    reader.runtime.read.return_value = None
+    reader.runtime.timings.side_effect = None
+    reader.runtime.timings.return_value = {}
+    reader.read_progress("other")
+    assert reader.event is None and not reader.timings and not reader.retry_progress

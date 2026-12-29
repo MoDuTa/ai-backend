@@ -310,6 +310,7 @@ def test_incompatible_study_clears_previous_scores_and_disables_reuse(minutes):
 
     asyncio.run(interact())
 
+
 def test_reconnected_workspace_follows_live_target_then_persisted_validation(tmp_path):
     from dataclasses import asdict, replace
 
@@ -390,5 +391,154 @@ def test_reconnected_workspace_follows_live_target_then_persisted_validation(tmp
                 await user.should_see("검증 월 2024-02")
                 await user.should_not_see("반복 9/100")
                 runtime.finish(key_ready)
+
+    asyncio.run(interact())
+
+
+def test_reopen_failed_preparation_without_optuna_db(tmp_path):
+    from dataclasses import asdict
+
+    from ai_backend.training.tuning_progress import (
+        Execution,
+        TuningProgress,
+        TuningRuntime,
+    )
+    from ai_backend.ui.tuning_workspace import TuningWorkspace
+
+    runtime = TuningRuntime(tmp_path, "early", region="daejeon")
+    key = Execution("daejeon", "early")
+    runtime.register(key)
+    assert runtime.save(
+        TuningProgress(
+            **asdict(key),
+            seq=1,
+            stage="error",
+            status="FAILED",
+            total=1,
+            remaining=1,
+            model_count=2,
+            updated_at_utc="",
+        )
+    )
+    views = []
+
+    def page():
+        view = TuningWorkspace(tmp_path, lambda *_: None, region="daejeon")
+        views.append(view)
+        view.show(True)
+
+    async def interact():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            view = views[0]
+            await view.refresh_local()
+            assert view.studies.value == "early"
+            await view.open_selected()
+            await user.should_see("입력 준비 실패")
+            await user.should_not_see("선택한 Study를 찾을 수 없습니다.")
+            assert not view.timer.active
+            assert view.resumable_study is None
+
+    asyncio.run(interact())
+
+
+@pytest.mark.parametrize("live_terminal", [True, False])
+def test_reconnected_workspace_follows_retry_and_recovers_last_busy_read(
+    tmp_path, live_terminal
+):
+    import sqlite3
+    from contextlib import closing
+    from dataclasses import asdict, replace
+
+    from ai_backend.training.tuning_progress import (
+        Execution,
+        TuningProgress,
+        TuningRuntime,
+    )
+    from ai_backend.training.tuning_storage import open_tuning_study
+    from ai_backend.ui.training_job import TrainingJob
+    from ai_backend.ui.tuning_workspace import TuningWorkspace
+
+    job = TrainingJob()
+    send = job.tuning_sink()
+    runtime = TuningRuntime(tmp_path, "demo", region="seoul")
+    key = Execution("seoul", "demo")
+    runtime.register(key)
+    views = []
+
+    def page():
+        view = TuningWorkspace(tmp_path, lambda *_: None, job=job)
+        views.append(view)
+        view.show(True)
+
+    def publish(event):
+        assert runtime.save(event, summary={"seconds": {"fit": event.seq}})
+        send(event)
+
+    async def interact():
+        metadata = {
+            "sampler": "random",
+            "seed": 42,
+            "n_trials": 2,
+            "selection_metric": "mae",
+            "algorithm": "lightgbm",
+        }
+        with open_tuning_study(tmp_path, "demo", False, metadata) as study:
+            uuid = study.user_attrs["study_uuid"]
+            ready = runtime.ready(key, uuid)
+            fit = TuningProgress(
+                **asdict(ready),
+                seq=1,
+                stage="fit",
+                total=2,
+                remaining=2,
+                model_count=2,
+                updated_at_utc="",
+                target="return_0_30",
+                target_index=2,
+                trial_number=0,
+                ordinal=1,
+                iteration=7,
+                max_iterations=100,
+            )
+            study.set_user_attr("status", "RUNNING")
+            publish(fit)
+            async with user_simulation(page) as user:
+                await user.open("/")
+                await user.should_see("반복 7/100", retries=50)
+                view = views[0]
+                study.set_user_attr("status", "FAILED")
+                publish(replace(fit, seq=2, stage="error", status="FAILED"))
+                await view.poll()
+                assert view.timer.active
+                retry = replace(key, attempt=2)
+                runtime.register(retry)
+                runtime.ready(retry, uuid)
+                study.set_user_attr("status", "RUNNING")
+                second = replace(fit, attempt=2, iteration=8)
+                publish(second)
+                await user.should_see("반복 8/100", retries=60)
+                assert view.reader.event == second
+                view.timer.deactivate()
+                await view.refresh_local()
+                assert view.timer.active
+                study.set_user_attr("status", "PARTIAL")
+                terminal = replace(second, seq=2, stage="done", status="PARTIAL")
+                assert runtime.save(terminal, summary={"seconds": {"fit": 2}})
+                if live_terminal:
+                    send(terminal)
+                with closing(sqlite3.connect(runtime.path)) as writer:
+                    writer.execute("BEGIN EXCLUSIVE")
+                    await view.poll()
+                    assert view.reader.event == second
+                    assert view.panel.live.visible and view.panel.timing.visible
+                    assert view.timer.active
+                    await user.should_see("진행 기록 조회 지연")
+                # The live callback can show the final status before SQLite recovers.
+                await user.should_not_see("진행 기록 조회 지연", retries=120)
+                await user.should_see("실행 종료", retries=60)
+                assert view.reader.event == terminal
+                assert view.reader.timings["attempts"][-1]["seconds"]["fit"] == 2
+                assert not view.timer.active
 
     asyncio.run(interact())
