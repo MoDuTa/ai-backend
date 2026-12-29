@@ -390,6 +390,7 @@ def test_two_days_count_each_direction_once(case):
         "metrics"
     ]
     for result in totals.values():
+        assert result["movement_requests"] == 9
         for name in ("rental", "return"):
             assert (
                 result["full"][name]["original"] == result["full"][name]["known"] == 9
@@ -546,6 +547,26 @@ def test_zero_points_does_not_close_unreturned_ride():
         False,
     )
     assert settlement_status(row) == "운행 미결"
+    assert row["full"]["movement_requests"] == 1
+
+
+def test_week_opening_carry_counts_once_for_movement():
+    initial = _engine(stock=1, trips=False).snapshot
+    minute = timedelta(minutes=1)
+    ride = Trip("opening", AT - minute, AT + minute, "a", "b")
+    engine = SimulationEngine(
+        initial,
+        [],
+        carry_in=[ride],
+        response=CitizenResponse(seed=1),
+        policy=NoMileage(),
+    )
+    collector = SampleCollector(engine)
+    report = run_day(engine, mock=False, on_step=collector.on_step, terminal=False)
+    full = collector.finish(report, day=DAY, seed=1, policy="B").meta["full"]
+    assert full["movement_requests"] == 1
+    assert full["rental"]["original"] == 0
+    assert full["return"]["original"] == 1
 
 
 def test_refuse_bad_joins_and_missing_day():
@@ -566,13 +587,17 @@ def test_refuse_bad_joins_and_missing_day():
         aggregate_days(rows, expected=[(DAY, 1)])
 
 
-def _period(region):
+def _expected_dates(region):
     days = load_registered_split(region).dates(DateRole.VALIDATION)
-    expected = [
+    return [
         (d.isoformat(), 1)
         for d in days
         if d.month in (1, 9 if region == "seoul" else 8)
     ]
+
+
+def _period(region):
+    expected = _expected_dates(region)
     originals = common_day([_day(p, region=region) for p in POLICIES])
     rows = []
     for i, (day, _) in enumerate(expected):
@@ -722,7 +747,7 @@ def test_preview_checks_both_protections_even_before_safety_review(field):
     assert _judge(rows, expected)["verdict"] == "미통과"
 
 
-def _review_input(region):
+def _review_input(region, base=None):
     from dataclasses import asdict
 
     from ai_backend.rebalancing.evaluation.independent_overlap import (
@@ -730,7 +755,8 @@ def _review_input(region):
         compare_sensitivity,
     )
 
-    base, _ = _period(region)
+    if base is None:
+        base, _ = _period(region)
     rows = []
     for case, (supply, delay, stock) in _CASES[region].items():
         for row in base:
@@ -764,6 +790,111 @@ def _review_input(region):
         "sensitivity": compare_sensitivity(region, rows),
     }
     return batch, reg
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_midnight_detour_keeps_one_trip_denominator_and_movement_limit(region):
+    from ai_backend.rebalancing.evaluation import independent_review as review
+
+    class Offer(NoMileage):
+        def decide(self, observation):
+            return super().decide(observation) | {
+                "c": StationAction(Mileage.RETURN_100)
+            }
+
+    # 두 검증 주간에 각 6회, E0-A만 반납이 23:59:50에서 다음 날 00:00:14로 밀린다.
+    expected = _expected_dates(region)
+    rows = []
+    carry = {}
+    for i, (day, seed) in enumerate(expected):
+        at = datetime.fromisoformat(day).replace(tzinfo=KST)
+        end = at + timedelta(days=1)
+        terminal = i % 7 == 6
+        trips = [
+            Trip(
+                f"{day}-{n}",
+                at + timedelta(hours=n),
+                at + timedelta(hours=n, minutes=5),
+                "a",
+                "a",
+            )
+            for n in range(7)
+        ]
+        if not terminal:
+            trips.append(
+                Trip(
+                    day,
+                    end - timedelta(minutes=5),
+                    end - timedelta(seconds=10),
+                    "a",
+                    "b",
+                )
+            )
+        samples = []
+        for policy in POLICIES:
+            initial = NetworkSnapshot(
+                at,
+                tuple(StationState(k, "1", 20, 10, True) for k in "abc"),
+                (CenterState("1"),),
+            )
+            options, originals = carry.get(policy, ({}, None))
+            engine = SimulationEngine(
+                initial,
+                trips,
+                **options,
+                policy=Offer() if policy == "E0-A" else NoMileage(),
+                return_options={"b": [ReturnOption.from_meters("c", 100)]},
+                response=CitizenResponse(
+                    region=region, intercept=100, awareness=1, seed=seed
+                ),
+            )
+            collector = SampleCollector(engine, originals=originals)
+            report = run_day(
+                engine, mock=False, on_step=collector.on_step, terminal=terminal
+            )
+            samples.append(collector.finish(report, day=day, seed=seed, policy=policy))
+            if not terminal:
+                rides, walks = tuple(engine.in_transit.values()), engine.walk_opening
+                carry[policy] = (
+                    {
+                        "carry_in": rides,
+                        "walk_opening": walks,
+                        "mileage_opening": engine.mileage_state,
+                    },
+                    collector.next_originals(rides, walks),
+                )
+        if terminal:
+            carry.clear()
+        rows.extend(common_day(samples))
+
+    # 다른 채택 조건을 만족하도록 비용만 고정한다. 이동시간과 분모는 실제 모의 결과다.
+    for row in rows:
+        row.update(
+            operations_measured=True,
+            distance_m=10000,
+            approved_points={"B": 0, "C": 1000, "E0-A": 900}[row["policy"]],
+        )
+    model_rows = [r["full"] for r in rows if r["policy"] == "E0-A"]
+    assert sum(r["requests"] for r in model_rows) == 122
+    assert sum(r["extra_seconds"] for r in model_rows) == 1188
+    batch, reg = _review_input(region, rows)
+    for limit, verdict in ((10, "보류"), (10.8, "통과")):
+        result = aggregate_days(
+            rows,
+            expected=expected,
+            safety=SAFE,
+            criteria=replace(CRITERIA, max_extra_seconds=limit),
+        )
+        assert result["metrics"]["E0-A"]["seconds_per_request"] == pytest.approx(10.8)
+        assert all(m["movement_requests"] == 110 for m in result["metrics"].values())
+        assert result["judgment"]["verdict"] == verdict
+        batch["criteria"]["max_extra_seconds"] = limit
+        reg["criteria"]["max_extra_seconds"] = limit
+        evidence = review.review_template(batch)
+        evidence["reviewer"] = "synthetic"
+        for item in evidence["checks"].values():
+            item.update(passed=True, evidence="fixture")
+        assert review._review(batch, evidence, reg)["judgment"]["verdict"] == verdict
 
 
 @pytest.mark.parametrize(
@@ -856,7 +987,7 @@ def test_review_cannot_override_adverse_service_reversal(region):
     pending = approved()
     assert pending["verdict"] == "보류"
     assert pending["unsettled"][0]["condition"] != "baseline"
-    for schema in (1, 2, 3, 4, 5):
+    for schema in (1, 2, 3, 4, 5, 6):
         with pytest.raises(ValueError, match="조회 전용"):
             review.review_template(dict(batch, schema=schema))
 
