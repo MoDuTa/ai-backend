@@ -9,6 +9,7 @@ from typing import Literal
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.types import Lifespan
 
 from .prediction_input import PredictRequest, WireModel
 from .prediction_output import PredictResponse, checked_response
@@ -90,8 +91,13 @@ def unsupported(request: PredictRequest) -> dict:
     }
 
 
-def create_app(predict: Callable[[PredictRequest], dict] = unsupported) -> FastAPI:
-    app = FastAPI(title="모두타 AI 추론 API", version="1.0")
+def create_app(
+    predict: Callable[[PredictRequest], dict] = unsupported,
+    *,
+    lifespan: Lifespan[FastAPI] | None = None,
+) -> FastAPI:
+    """계약 검증과 운영 서버가 같은 요청·응답 검사를 사용한다."""
+    app = FastAPI(title="모두타 AI 추론 API", version="1.0", lifespan=lifespan)
 
     @app.exception_handler(400)
     async def unreadable_body(_, exc):

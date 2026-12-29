@@ -14,12 +14,31 @@ Prediction이 같은 지자체의 대여소와 센터 현황을 묶어 10분마�
 |---|---|
 | 개발·학습 | NiceGUI와 PC Worker가 월별 데이터에서 모델을 학습합니다. 실험 기록을 운영 모델로 자동 승격하지 않습니다. |
 | 코드 기준 | `develop`의 FastAPI 요청 검증, 지정일 서울 모델 및 고정 피처로 로컬 검증하는 경로입니다. |
-| 운영 기준 | [Prediction과의 v1 계약](api.md#요청과-응답-계약)을 유지합니다. 아래는 구현 목표이며 현재 실행 가능한 경로는 [지정일 검증](#지정일-추론과-두-계획-유형)입니다. |
+| 운영 기준 | [Prediction과의 v1 계약](api.md#요청과-응답-계약)을 유지합니다. 운영 서버의 기동과 지역 선택을 분리했습니다. 실제 모델은 [지정일 검증](#지정일-추론과-두-계획-유형)에서 연결할 수 있습니다. |
 | 운영 목표 | EKS의 `ai` 네임스페이스와 내부 Service `ai-inference.ai:8000`을 사용합니다. 호출자 인증, 소속 지역 검증, 대전 실추론과 실시간 피처 생성은 배포 검증 대상으로 남깁니다. |
+
+### 서버 실행 경로
+
+| 목적 | 진입점 | 정상 형식의 요청을 받으면 |
+|---|---|---|
+| v1 계약 확인 | `ai_backend.api.main:app` | 모델이 없어도 200과 전 지점 미지원 결과를 반환합니다. |
+| 서울 지정일 검증 | `python -m ai_backend.api.seoul` | [날짜와 로컬 자료](#서울-full_plan-로컬-검증)를 지정하여 예측을 대조합니다. |
+| 운영 서버 기동 확인 | [`python -m ai_backend.inference.server`](../../src/ai_backend/inference/server.py) | 해당 지역 추론기가 없으면 503입니다. 다른 지역이나 검증용 모델로 대체하지 않습니다. |
+
+저장소 루트의 PowerShell에서 실행합니다. `--isolated`는 기존 학습 가상환경을 그대로 유지합니다.
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path src).Path
+uv run --isolated --locked --only-group inference python -m ai_backend.inference.server --host 127.0.0.1 --port 8000
+```
+
+기본 주소는 `127.0.0.1:8000`입니다. [로컬 API 문서](http://127.0.0.1:8000/docs)에서 [예시](examples.json)의 `full.request`를 서울 `001`에 보내면 현재는 503과 `SERVICE_UNAVAILABLE`이 예상됩니다. 인증과 실제 모델 공급자는 아직 연결하지 않았으므로 로컬에서만 확인합니다. 기존 Docker 이미지는 서울 검증 경로를 유지합니다.
+
+[`create_server(open_predictors=...)`](../../src/ai_backend/inference/server.py)는 앱 시작 시 비동기 컨텍스트 관리자를 한 번 열어 `seoul`·`daejeon`별 추론 함수를 받고 종료 시 반납합니다. 각 함수는 검증된 v1 요청을 받아 응답 사전을 반환합니다. [회귀 검사](../../tests/test_inference_server.py)는 두 지역 라우팅, 입력·출력 검증, 자원 해제와 학습 모듈 의존성을 확인합니다.
 
 ### 운영 추론 경로
 
-같은 저장소에서 학습 플랫폼과 추론 이미지를 따로 빌드·배포합니다. 운영 이미지는 CPU에서 두 지역을 처리합니다. NiceGUI, Prefect, MLflow, Drive 동기화 폴더와 학습 실행기는 요청 경로에서 제외합니다.
+배포 목표는 같은 저장소에서 학습 플랫폼과 추론 이미지를 따로 빌드하고 CPU에서 두 지역을 처리하는 것입니다. NiceGUI, Prefect, MLflow, Drive 동기화 폴더와 학습 실행기는 요청 경로에서 제외합니다.
 
 ```text
 Prediction → api/ (인증·v1 요청 검사) → inference/ (지역·회차별 입력 구성)
