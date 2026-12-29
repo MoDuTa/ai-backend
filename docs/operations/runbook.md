@@ -403,33 +403,71 @@ Python으로 체크포인트를 만들거나 재개할 때도 대시보드처럼
 
 화면과 아래 Python 예제는 같은 로컬 폴더를 사용합니다. 화면에서는 하루 144단계, CPU 스레드 2개와 선택한 예측기를 사용합니다. 서울은 모의 센터 6곳, 대전은 1곳으로 시작합니다. 재개할 때는 생성 당시의 코드와 설정을 유지하세요.
 
-프로젝트 루트에서 [Gymnasium 환경](../models/reinforcement.md#gymnasium-환경)의 `days`, `layout`, `build`를 준비합니다. 다음 예시는 서울 과거 평균 예측기로 본 실험용 E를 288단계까지 학습하고 새 환경에서 총 1,440단계까지 이어갑니다. 검증 시 대조하는 입력·과거 평균 예측기·센터 매핑 판본은 [지역 등록부](../../src/ai_backend/rebalancing/regions.py)에서 읽습니다. F는 새 실행 ID와 `ActionSpace.JOINT`, `train_joint`를 사용합니다.
+##### 개발용 예제 · 서울 E 저장과 복원
+
+이 예제는 서울 과거 평균 예측기로 마일리지 정책 E를 288단계까지 학습한 뒤 새 환경에서 총 1,440단계까지 재개하고, 복원한 정책의 행동이 같은지 확인합니다. **이 체크포인트는 서울 일괄 비교와 본 실험 검증·최종 시험에 사용할 수 없습니다.**
+
+[Gymnasium 예제](../models/reinforcement.md#gymnasium-환경)의 `days`, `data`, `predictors`, `layout`을 준비합니다. 아래 코드는 개발용 56열 관측과 선행 시간 0분을 사용합니다. 입력·과거 평균 예측기·센터 매핑 판본은 [지역 등록부](../../src/ai_backend/rebalancing/regions.py)에서 읽습니다. 처음 실행할 때는 사용하지 않은 `run_id`를 지정하고 재개할 때는 같은 ID를 유지하세요.
 
 ```python
 import os
 from pathlib import Path
 
+import numpy as np
 import torch
+from ai_backend.rebalancing.date_split_sharing import verify_registered_split
+from ai_backend.rebalancing.engine import CitizenResponse
+from ai_backend.rebalancing.evaluation.fleet import routed_engine
+from ai_backend.rebalancing.evaluation.preflight import Preflight
+from ai_backend.rebalancing.experiment_settings import Experiment
+from ai_backend.rebalancing.gym_env import RebalancingEnv
+from ai_backend.rebalancing.joint_policy import ActionSpace
 from ai_backend.rebalancing.mileage_training import train_mileage
 from ai_backend.rebalancing.policy_checkpoints import CheckpointRun, load_policy
 from ai_backend.rebalancing.regions import SEOUL, get_region
 
 torch.set_num_threads(2)
 region = get_region(SEOUL)
+experiment = Experiment(lead_minutes=0)
+drive = Path(os.environ["MODUTA_DRIVE_ROOT"])
+split = verify_registered_split(drive, region.id)
+split.require_training_days(days)
 run = CheckpointRun(
-    run_id="seoul-e-001",
+    run_id="seoul-e-dev-001",
     region=region.id,
     input_version=region.input_version,
     predictor_version=region.inputs().average_version,
     mapping_version=region.mapping_version,
-    drive=Path(os.environ["MODUTA_DRIVE_ROOT"]),
-    purpose="main",
+    drive=drive,
+    date_split=split,
+    purpose="development",
 )
-with RebalancingEnv(days, layout, build, space=ActionSpace.MILEAGE, state_width=77) as env:
+
+with Preflight(
+    region, days, "training", run.purpose, run.run_id, lead_minutes=experiment.lead_minutes
+) as audit:
+    for day in days:
+        audit.begin(day)
+        audit.inspect(data[day], selected=predictors[day])
+
+def build(day, seed):
+    engine, _ = routed_engine(
+        data[day], predictors[day], experiment=experiment,
+        response=CitizenResponse(seed=seed), mileage_seed=seed,
+    )
+    return engine
+
+def make_env():
+    return RebalancingEnv(
+        days, layout, build, space=ActionSpace.MILEAGE,
+        state_width=56, experiment=experiment,
+    )
+
+with make_env() as env:
     train_mileage(env, steps=288, seed=42, checkpoint=run)
 
-# 프로세스를 다시 시작했다면 위와 같은 입력, 환경 설정과 run을 준비하고 여기부터 실행합니다.
-with RebalancingEnv(days, layout, build, space=ActionSpace.MILEAGE, state_width=77) as env:
+# 재시작 시 위의 입력 준비와 사전 검사를 반복하고, 최초 288단계 학습은 건너뜁니다.
+with make_env() as env:
     model, reports = train_mileage(env, steps=1440, seed=42, checkpoint=run, resume=True)
     restored = load_policy(run.run_id, env=env, region=run.region, purpose=run.purpose)
     env.reset(seed=42)
@@ -442,6 +480,16 @@ with RebalancingEnv(days, layout, build, space=ActionSpace.MILEAGE, state_width=
 - 추론은 `load_policy(run.run_id, step=288, env=env, purpose=run.purpose)`처럼 학습 용도를 맞추고 단계를 지정합니다. `step`을 생략하면 최신 단계를 읽습니다. 환경을 함께 넘길 때는 학습 슬롯과 관측 열, 행동 형식이 같아야 합니다. 검증용 날짜까지 필요한 공휴일을 미리 설정하세요. 재개 파일은 추론에 쓰지 않습니다.
 - **시뮬레이션 검증일에 대여소가 추가된 경우**에도 전체 스냅샷과 평가 대상은 유지합니다. E·F는 학습 목록에 없는 대여소에 마일리지를 제안하지 않고 트럭 배차는 FieldOps 규칙에 맡깁니다. 학습 중 목록 밖의 지점과 추론 중 미등록 센터는 여전히 거부합니다. 서울 API에 입력하는 검증 매핑은 모델의 학습 범위 안에서 준비합니다.
 - 확인 명령은 `uv run --locked --group rl pytest -q tests/rebalancing/test_policy_checkpoints.py`입니다.
+
+##### 서울 본 실험 요건과 현재 제한
+
+**현재 기본 로더로는 서울 본 실험의 하루 검증을 완료할 수 없습니다.** [하루 검증](../../src/ai_backend/rebalancing/evaluation/validation.py)은 학습 때 메모리에 준비한 자료를 재사용하지 않고 검증일 입력을 다시 읽습니다. [과거 자료 로더](../../src/ai_backend/rebalancing/adapters/opening.py)는 거래 수신 시각을 추정하며 전날 23:58 재고를 제공하지 않습니다. 이 때문에 2분 선행을 설정해도 `main` [사전 검사](../../src/ai_backend/rebalancing/evaluation/preflight.py)에서 `InsufficientInput`으로 중단됩니다.
+
+| 구분 | 본 실험에 필요한 조건 |
+|---|---|
+| 서울 일괄 비교 | [`run_batch`](../../src/ai_backend/rebalancing/experiments.py)는 E 학습에 실제로 사용한 지도학습 모델 C와 비교에 선택한 모델 C의 일치를 확인합니다. 학습 입력과 `predictor_version`이 같은 모델을 가리켜야 합니다. 과거 평균으로 학습한 정책의 판본 문자열만 바꿔서는 안 됩니다. |
+| 정책 설정 | 본 실험용 새 실행은 `CheckpointRun`의 `purpose="main"`과 `RebalancingEnv`의 `state_width=77`을 요구합니다. 학습·재개 환경과 배차 엔진, 검증의 관측 선행 시간은 모두 2분이어야 합니다. 개발용 체크포인트는 본 실험용으로 전환할 수 없습니다. |
+| 첫 관측 | 학습일과 검증일 모두 [첫 관측 자료](../../src/ai_backend/rebalancing/engine/cutoff.py)가 필요합니다. 첫 00:00 판단에 쓰는 재고의 관측·수신 시각은 모두 전날 23:58이어야 합니다. 전날 22:58부터 자정 전까지 거래별 발생·수신 시각을 확보하고 두 시각이 모두 23:58 이전인 거래만 첫 판단에 포함합니다. |
 
 ## 실시간 대여 이력의 누락 점검
 
