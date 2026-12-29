@@ -188,6 +188,32 @@ _COUNTS = (
 _POLICIES = ("B", "C", "E0-A")
 
 
+def _full_counts(row):
+    # 최상위 서비스 건수는 비교 정책 수에 따라 달라지는 공통 표본이다.
+    # 포기율은 대여 결과가 확정된 요청만 분모로 삼고, 거리·승인액은 하루 합계를 쓴다.
+    try:
+        full = row["full"]
+        counts = {
+            "rental_attempts": full["rental"]["known"],
+            "rental_failures": full["rental"]["failures"],
+            "return_attempts": full["return"]["known"],
+            "return_failures": full["return"]["failures"],
+            "requests": full["resolved_rentals"],
+            "abandonments": full["abandoned"],
+            "approved_points": row["approved_points"],
+            "distance_m": row["distance_m"],
+        }
+    except (KeyError, TypeError) as exc:
+        raise ValueError("민감도 진단에 정책별 전체 표본과 비용이 필요합니다.") from exc
+    if any(type(v) is not int or v < 0 for v in counts.values()) or (
+        counts["rental_failures"] > counts["rental_attempts"]
+        or counts["return_failures"] > counts["return_attempts"]
+        or counts["abandonments"] > counts["requests"]
+    ):
+        raise ValueError("실패·포기 건수, 분모, 승인 P와 거리 m를 확인하세요.")
+    return counts
+
+
 def _metrics(rows):
     # 동일 날짜의 여러 시드를 먼저 평균한다. 날짜별 비율 평균과 중복 일수 합산을 피한다.
     grouped = defaultdict(list)
@@ -230,17 +256,11 @@ def compare_sensitivity(region, rows):
         day = date.fromisoformat(row["day"])
         if day.isoformat() != row["day"]:
             raise ValueError("진단일은 YYYY-MM-DD로 지정하세요.")
-        if any(type(row[k]) is not int or row[k] < 0 for k in _COUNTS) or (
-            row["rental_failures"] > row["rental_attempts"]
-            or row["return_failures"] > row["return_attempts"]
-            or row["abandonments"] > row["requests"]
-        ):
-            raise ValueError("실패·포기 건수, 분모, 승인 P와 거리 m를 확인하세요.")
         samples = grouped[name][row["policy"]]
         key = day, row["seed"]
         if key in samples:
             raise ValueError("같은 조건·정책·날짜·시드가 중복되었습니다.")
-        samples[key] = row
+        samples[key] = _full_counts(row)
 
     common = None
     conditions, missing = {}, []

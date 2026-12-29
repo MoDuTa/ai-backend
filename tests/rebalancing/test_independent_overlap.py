@@ -188,12 +188,15 @@ def rows(region):
                     "supply_percent": supply,
                     "delay_percent": delay,
                     "stock": stock,
-                    "rental_attempts": 10,
-                    "rental_failures": (4 if i == 1 else 0) if policy == "E0-A" else 2,
-                    "return_attempts": 0,
-                    "return_failures": 0,
-                    "requests": 10,
-                    "abandonments": 1,
+                    "full": {
+                        "rental": {
+                            "known": 10,
+                            "failures": (4 if i == 1 else 0) if policy == "E0-A" else 2,
+                        },
+                        "return": {"known": 0, "failures": 0},
+                        "resolved_rentals": 10,
+                        "abandoned": 1,
+                    },
                     "approved_points": 200 + seed * 100,
                     "distance_m": 1000,
                 }
@@ -213,6 +216,23 @@ def test_sensitivity_separates_conditions_and_averages_seeds_before_dates(region
     assert alt["metrics"]["C"]["distance_km_per_day"] == 1
 
 
+def test_sensitivity_ignores_changes_to_common_request_intersection():
+    data = list(rows("seoul"))
+    for row in data:
+        # 기본 조건에는 B가 포함돼 두 정책이 받았던 반납 요청 하나가 빠진다.
+        baseline = row["supply_percent"] == 80 and row["delay_percent"] == 0
+        row.update(
+            return_attempts=1 if baseline else 2, return_failures=0 if baseline else 1
+        )
+        row["full"]["return"] = {"known": 2, "failures": int(row["policy"] == "E0-A")}
+        row["full"].update(requests=20, resolved_rentals=8, abandoned=2)
+    cases = compare_sensitivity("seoul", data)["conditions"]
+    metrics = cases["baseline"]["metrics"]["E0-A"]
+    assert metrics["return_failure_rate"] == 0.5
+    assert metrics["abandonment_rate"] == 0.25
+    assert cases["supply_60"]["change_vs_baseline"]["return_failure_rate"] == 0
+
+
 def test_partial_mismatched_and_mixed_factors():
     data = list(rows("seoul"))
     assert not compare_sensitivity("seoul", data[:9])["complete"]
@@ -222,5 +242,8 @@ def test_partial_mismatched_and_mixed_factors():
         compare_sensitivity("seoul", [*data, data[0]])
     with pytest.raises(ValueError, match="조건"):
         compare_sensitivity("seoul", [dict(data[-1], supply_percent=60)])
+    with pytest.raises(ValueError, match="전체 표본"):
+        compare_sensitivity("seoul", [dict(data[-1], full={})])
+    data[-1]["full"]["return"]["failures"] = 1
     with pytest.raises(ValueError, match="분모"):
-        compare_sensitivity("seoul", [dict(data[-1], return_failures=1)])
+        compare_sensitivity("seoul", data)
