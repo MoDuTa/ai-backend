@@ -76,7 +76,8 @@ class RegionalModels:
         self._served: OrderedDict[datetime, str] = OrderedDict()
         self._versions: dict[tuple[str, str], Release | str] = {}
 
-    def select(self, base_time: datetime) -> Bundle:
+    def select(self, base_time: datetime, *, pin: bool = True) -> Bundle:
+        """점검은 기존 회차의 판본만 존중하고 첫 요청의 선택을 선점하지 않는다."""
         with self._lock:
             pinned = self._served.get(base_time)
             for bundle in reversed(self._bundles):
@@ -86,9 +87,10 @@ class RegionalModels:
                 if release.valid_from <= base_time:
                     if base_time >= release.valid_until:
                         break  # 교체된 구판을 만료 뒤에 자동으로 되살리지 않는다.
-                    self._served[base_time] = release.version
-                    if len(self._served) > 144:
-                        self._served.popitem(last=False)
+                    if pin:
+                        self._served[base_time] = release.version
+                        if len(self._served) > 144:
+                            self._served.popitem(last=False)
                     return bundle
         raise ServiceUnavailable
 

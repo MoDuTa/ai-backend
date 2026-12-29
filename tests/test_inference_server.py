@@ -101,7 +101,7 @@ def test_default_forecast(monkeypatch, tenant, region, number, kind):
     scorer.predict.return_value = outputs
     bundle = releases.Bundle(
         region,
-        SimpleNamespace(center_map=None),
+        SimpleNamespace(center_map=None, version="release1"),
         Component(ref, manifest, {}, scorer),
         Component(ref, {"spec": {"policy": {"center_ids": ["C01"]}}}, {}),
     )
@@ -254,6 +254,7 @@ def test_s3_lifespan_serves_healthy_region_only(monkeypatch):
         b"stationId,stationNo,centerId,changedAt\n101,101,C01,2027-01-09T02:00:00+09:00"
     )
     now = datetime.fromisoformat(sample["request"]["baseTime"])
+    monkeypatch.setattr("ai_backend.inference.health.current_round", lambda: now)
     refresh = StationStore.refresh
     monkeypatch.setattr(
         StationStore,
@@ -312,6 +313,14 @@ def test_s3_lifespan_serves_healthy_region_only(monkeypatch):
             sleep(0.01)
         assert result.status_code == 200
         assert result.json()["forecastVersion"] == "c1"
+        readiness = server.get("/ready")
+        assert readiness.status_code == 200
+        assert readiness.json() == {
+            "status": "partial",
+            "baseTime": now.isoformat(),
+            "regions": {"seoul": "ready", "daejeon": "model_unavailable"},
+        }
+        assert "test-bucket" not in readiness.text
         assert (
             server.post(
                 URL.format("002"),
@@ -322,6 +331,28 @@ def test_s3_lifespan_serves_healthy_region_only(monkeypatch):
         )
     assert client.get_object.call_count == 3
     assert client.close.call_count == 2
+
+
+def test_checks_are_independent_of_prediction_and_authentication():
+    from datetime import datetime
+
+    from ai_backend.inference.health import current_round
+
+    assert (
+        current_round(datetime.fromisoformat("2027-01-08T14:58:00Z")).isoformat()
+        == "2027-01-09T00:00:00+09:00"
+    )
+    assert (
+        current_round(datetime.fromisoformat("2027-01-09T03:57:59+09:00")).minute == 50
+    )
+    with TestClient(create_server()) as client:
+        assert client.get("/health").json() == {"status": "ok"}
+        unavailable = client.get("/ready")
+        assert unavailable.status_code == 503
+        assert unavailable.json()["status"] == "unavailable"
+        assert set(unavailable.json()["regions"].values()) == {"not_configured"}
+    with TestClient(create_app()) as contract:
+        assert contract.get("/ready").status_code == 404
 
 
 def test_one_lifespan_routes_both_plan_types_by_tenant():
@@ -350,6 +381,8 @@ def test_one_lifespan_routes_both_plan_types_by_tenant():
     app = create_server(open_predictors=load)
     assert events == []
     with TestClient(app) as client:
+        assert client.get("/ready").json()["status"] == "ready"
+        assert events == ["start"]
         for key, tenant, region in (
             ("full", "001", "seoul"),
             ("full", "002", "daejeon"),
@@ -366,6 +399,120 @@ def test_one_lifespan_routes_both_plan_types_by_tenant():
         ("seoul", "001"),
         "stop",
     ]
+
+
+def summaries(caplog):
+    return [
+        json.loads(row.getMessage())
+        for row in caplog.records
+        if row.name == "ai_backend.inference.telemetry"
+    ]
+
+
+def test_concurrent_requests_log_only_validated_provision_rates(caplog):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    caplog.set_level("INFO", logger="ai_backend.inference.telemetry")
+    barrier = Barrier(2)
+
+    def predict(request):
+        barrier.wait(timeout=5)
+        return {
+            **SAMPLES["full"]["response"],
+            "tenantId": request.tenant_id,
+            "requestId": request.request_id,
+        }
+
+    def invoke(tenant):
+        body = {
+            **SAMPLES["full"]["request"],
+            "tenantId": tenant,
+            "requestId": f"req-{tenant}",
+        }
+        return client.post(
+            URL.format(tenant),
+            json=body,
+            headers={**headers(tenant), "X-Request-ID": f"trace-{tenant}"},
+        )
+
+    app = create_server(
+        open_predictors=lambda: nullcontext(
+            dict.fromkeys(["seoul", "daejeon"], predict)
+        )
+    )
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as pool:
+        assert [r.status_code for r in pool.map(invoke, TOKENS)] == [200, 200]
+    records = summaries(caplog)
+    assert len(records) == 2
+    for row in records:
+        tenant = {"seoul": "001", "daejeon": "002"}[row["region"]]
+        assert (
+            row["requestId"] == f"req-{tenant}" and row["traceId"] == f"trace-{tenant}"
+        )
+        assert row["httpStatus"] == 200 and row["durationMs"] >= 0
+        assert row["predictionRate"] == row["policyRate"] == 1
+        assert row["stationCount"] == row["predictionCount"] == row["policyCount"] == 1
+        assert row["policySeq"] == 42 and row["planType"] == "FULL_PLAN"
+        assert row["forecastVersion"] == SAMPLES["full"]["response"]["forecastVersion"]
+        assert "stage" not in row
+
+
+def test_failed_requests_log_safe_codes_not_inputs_or_unvalidated_results(caplog):
+    caplog.set_level("INFO", logger="ai_backend.inference.telemetry")
+    body = SAMPLES["full"]["request"]
+    path = URL.format("001")
+
+    def invalid(_):
+        return {
+            **SAMPLES["full"]["response"],
+            "stations": [],
+            "policyVersion": "private-output",
+        }
+
+    app = create_server(open_predictors=lambda: nullcontext({"seoul": invalid}))
+    with TestClient(app) as client:
+        assert client.get(path).status_code == 405
+        assert client.get("/ready").status_code == 200
+        client.post(
+            path,
+            headers={
+                **headers(),
+                "X-Internal-Token": "wrong-secret",
+                "X-Request-ID": "untrusted",
+            },
+        )
+        client.post(URL.format("002"), headers=headers())
+        client.post(
+            path,
+            content=b"!",
+            headers={**headers(), "Content-Type": "application/json"},
+        )
+        client.post(path, json={**body, "extra": "private-input"}, headers=headers())
+        client.post(path, json=body, headers=headers())
+        client.post(
+            URL.format("002"), json={**body, "tenantId": "002"}, headers=headers("002")
+        )
+    records = summaries(caplog)
+    assert [r["httpStatus"] for r in records] == [401, 403, 400, 422, 500, 503]
+    assert (
+        records[-2]["stage"] == "response"
+        and records[-2]["errorCode"] == "INFERENCE_ERROR"
+    )
+    assert (
+        records[-1]["stage"] == "predictor"
+        and records[-1]["errorCode"] == "SERVICE_UNAVAILABLE"
+    )
+    assert all("predictionRate" not in row for row in records)
+    for value in (
+        *TOKENS.values(),
+        "wrong-secret",
+        "untrusted",
+        "private-input",
+        "private-output",
+        "normalInventory",
+    ):
+        assert value not in caplog.text
 
 
 def test_deployed_openapi_and_documented_examples():

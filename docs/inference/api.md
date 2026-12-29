@@ -4,6 +4,28 @@
 
 운영 연동은 **v1**을 유지합니다. [백엔드 Prediction 기능 명세](https://github.com/MoDuTa/backend/blob/2abea69d9f24ae0d4e189f7e0577ab8c5461dfea/docs/prediction/Prediction_기능명세서.md)의 D-PRD-19·25·32와 F-PRD-05·08, [API 명세](https://github.com/MoDuTa/backend/blob/2abea69d9f24ae0d4e189f7e0577ab8c5461dfea/docs/prediction/Prediction_API명세서.md), [이슈 #105 합의](https://github.com/MoDuTa/backend/issues/105#issuecomment-8134654799)를 기준으로 합니다. [기능 및 책임](../requirements/ai-service.md) · [호출과 배포 구조](architecture.md)
 
+## 운영 상태 점검
+
+운영 서버에서만 제공하는 내부 경로입니다. Prediction 인증 헤더는 필요하지 않으며 외부에 공개하지 않습니다. 점검은 모델 추론이나 S3 요청을 실행하지 않습니다.
+
+| 경로 | HTTP | 판단 기준 |
+|---|---|---|
+| `GET /health` | 200 | 프로세스가 응답하면 `{"status":"ok"}`를 반환합니다. 모델 장애로 프로세스를 재시작하지 않습니다. |
+| `GET /ready` | 200 | 서울·대전 모두 준비되면 `ready`, 한 지역만 준비되면 `partial`입니다. |
+| `GET /ready` | 503 | 두 지역 모두 준비되지 않으면 `unavailable`입니다. |
+
+예를 들어 08:28에 조회하면 08:30 적용 회차를 점검합니다.
+
+```json
+{
+  "status": "partial",
+  "baseTime": "2027-01-09T08:30:00+09:00",
+  "regions": {"seoul": "ready", "daejeon": "stations_unavailable"}
+}
+```
+
+`regions`는 각 지역의 추론기 미등록(`not_configured`), 유효한 모델 없음(`model_unavailable`), 대여소 기준판 없음(`stations_unavailable`), 준비 완료(`ready`)를 구분합니다. 부분 준비 상태에서도 미준비 지역의 예측 요청은 503입니다. 실제 회차의 피처·예산·운행 현황은 [운영 로그](architecture.md#상태-점검과-운영-로그)에서 확인합니다.
+
 ## 요청과 응답 계약
 
 **Prediction → AI 추론 서버 · 운영 계약과 구현 차이**

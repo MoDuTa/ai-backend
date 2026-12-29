@@ -97,6 +97,7 @@ def create_app(
     *,
     lifespan: Lifespan[FastAPI] | None = None,
     prediction_router: APIRouter | None = None,
+    on_validated: Callable[[PredictResponse], None] | None = None,
 ) -> FastAPI:
     """계약 검증과 운영 서버가 같은 요청·응답 검사를 사용한다."""
     app = FastAPI(title="모두타 AI 추론 API", version="1.0", lifespan=lifespan)
@@ -138,7 +139,10 @@ def create_app(
             )
         try:
             payload = predict(request.model_copy(deep=True))
-            return checked_response(request, payload)
+            response = checked_response(request, payload)
+            if on_validated is not None:
+                on_validated(response)
+            return response
         except ServiceUnavailable:
             return _error(
                 503, request.request_id, "추론 서비스를 일시적으로 사용할 수 없습니다."

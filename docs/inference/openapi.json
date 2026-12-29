@@ -891,6 +891,59 @@
           }
         }
       }
+    },
+    "/health": {
+      "get": {
+        "summary": "Health",
+        "description": "프로세스가 HTTP 요청을 처리할 수 있는지 확인한다.",
+        "operationId": "checkHealth",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string",
+                    "const": "ok"
+                  },
+                  "type": "object",
+                  "title": "Response Checkhealth"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ready": {
+      "get": {
+        "summary": "Ready",
+        "description": "메모리에서만 모델과 대여소 기준판을 확인한다. 한 지역이라도 준비되면 요청을 받는다.",
+        "operationId": "checkReadiness",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Readiness"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Readiness"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1619,6 +1672,48 @@
           "nextEta"
         ],
         "title": "PendingWork"
+      },
+      "Readiness": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ready",
+              "partial",
+              "unavailable"
+            ],
+            "title": "Status"
+          },
+          "baseTime": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Basetime"
+          },
+          "regions": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/RegionStatus"
+            },
+            "type": "object",
+            "title": "Regions"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "status",
+          "baseTime",
+          "regions"
+        ],
+        "title": "Readiness"
+      },
+      "RegionStatus": {
+        "type": "string",
+        "enum": [
+          "ready",
+          "not_configured",
+          "model_unavailable",
+          "stations_unavailable"
+        ]
       },
       "StationInput": {
         "properties": {

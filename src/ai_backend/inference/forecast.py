@@ -1,6 +1,7 @@
 """운영 모델 C의 세 구간 수요를 Prediction v1의 누적 수요와 재고 전망에 연결한다."""
 
 import logging
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -20,6 +21,7 @@ from .artifacts import HORIZON, Component
 from .features import FeatureInputs, ForecastBatch, build_features
 from .mileage import MileageResult
 from .releases import Bundle
+from .telemetry import record
 from .truck import TruckResult
 
 LOG = logging.getLogger(__name__)
@@ -55,6 +57,7 @@ def predict_intervals(
                 raise ValueError(f"모델 C 출력의 크기 오류 · {target}")
             valid &= np.isfinite(values)
             columns.append(values.tolist())
+        record(nonFiniteCount=int((~valid).sum()))
         if not valid.any():
             raise ValueError("정상적인 대여·반납 예측을 제공할 지점이 없습니다.")
         if not valid.all():
@@ -121,7 +124,15 @@ def forecast_response(
     policy: RoundPolicy | None = None,
 ) -> dict:
     """번호 변환 후 수요 예측이 가능한 지점에만 이번 회차 정책을 결합한다."""
+    record(stage="features")
     batch = build_features(request, bundle, sources)
+    # 열 이름이나 공급자가 보낸 문자열은 기록하지 않고 제외 유형만 집계한다.
+    record(
+        stage="forecast",
+        featureExcluded=Counter(
+            reason.partition(":")[0] for reason in batch.excluded.values()
+        ),
+    )
     models = TenantModels(
         region=bundle.region,
         predictor=RoundPredictor(bundle.forecast, batch),

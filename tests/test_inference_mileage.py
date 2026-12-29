@@ -300,7 +300,7 @@ def _install_models(monkeypatch, bundle, predict=None):
 def test_server_runs_policy_but_waits_for_truck_target(monkeypatch, caplog):
     req, bundle, inputs = sample()
     _install_models(monkeypatch, bundle)
-    caplog.set_level("INFO", logger="ai_backend.inference.server")
+    caplog.set_level("INFO", logger="ai_backend.inference.telemetry")
     body = json.loads(req.model_dump_json(by_alias=True).replace('"101"', '"svc"'))
     with TestClient(create_server(mileage_provider=lambda *_: inputs)) as client:
         response = client.post(
@@ -314,10 +314,21 @@ def test_server_runs_policy_but_waits_for_truck_target(monkeypatch, caplog):
             },
         )
     assert response.status_code == 200, response.text
-    assert "E0-A region=seoul version=e01 status=available stations=1" in caplog.text
+    (row,) = _summaries(caplog)
+    assert row["region"] == "seoul" and row["mileageVersion"] == "e01"
+    assert row["mileageStatus"] == "available" and row["mileageCount"] == 1
+    assert row["truckStatus"] == "missing_average" and row["policyRate"] == 0
     (station,) = response.json()["stations"]
     assert station["stationId"] == "svc" and station["predictionAvailable"]
     assert not station["rlAvailable"] and station["mileage"] is None
+
+
+def _summaries(caplog):
+    return [
+        json.loads(row.getMessage())
+        for row in caplog.records
+        if row.name == "ai_backend.inference.telemetry"
+    ]
 
 
 def _averages(request, bundle):
@@ -404,6 +415,25 @@ def _post(client, body, status=200):
     return response.json()
 
 
+def test_coverage_includes_unmapped_stations_and_distinguishes_empty_input(
+    monkeypatch, caplog
+):
+    caplog.set_level("INFO", logger="ai_backend.inference.telemetry")
+    _, body, inputs = _mixed_request(monkeypatch, "seoul", "full")
+    body["stations"].append({**body["stations"][0], "stationId": "unmapped-id"})
+    with TestClient(
+        create_server(mileage_provider=lambda *_: inputs, truck_provider=_averages)
+    ) as client:
+        _post(client, body)
+        _post(client, {**body, "stations": []})
+    partial, empty = _summaries(caplog)
+    assert partial["stationCount"] == 3 and partial["unmappedCount"] == 1
+    assert partial["predictionRate"] == 2 / 3 and partial["policyRate"] == 1 / 3
+    assert "unmapped-id" not in caplog.text
+    assert empty["stationCount"] == 0
+    assert empty["predictionRate"] is None and empty["policyRate"] is None
+
+
 @pytest.mark.parametrize("region", ["seoul", "daejeon"])
 @pytest.mark.parametrize("kind", ["full", "targets"])
 def test_combined_response_matches_service_ids_and_horizons(monkeypatch, region, kind):
@@ -478,8 +508,9 @@ def test_combined_response_matches_service_ids_and_horizons(monkeypatch, region,
 @pytest.mark.parametrize("region", ["seoul", "daejeon"])
 @pytest.mark.parametrize("kind", ["full", "targets"])
 def test_broken_forecast_only_removes_affected_station_and_policy(
-    monkeypatch, region, kind
+    monkeypatch, region, kind, caplog
 ):
+    caplog.set_level("INFO", logger="ai_backend.inference.telemetry")
     # 예측 배치의 공개 번호 순서와 서비스 요청의 지점 순서는 서로 반대다.
     values = [1.0, float("nan")]
 
@@ -511,6 +542,13 @@ def test_broken_forecast_only_removes_affected_station_and_policy(
         values = [float("inf"), float("nan")]
         failure = _post(client, body, status=503)
         assert failure["retryable"] and failure["requestId"] == body["requestId"]
+    first, second, failed = _summaries(caplog)
+    assert first["region"] == region and first["nonFiniteCount"] == 1
+    assert first["predictionRate"] == first["policyRate"] == 0.5
+    assert first["mileageStatus"] == first["truckStatus"] == "available"
+    assert second["predictionRate"] == 0.5 and second["policyRate"] == 0
+    assert failed["stage"] == "forecast" and failed["nonFiniteCount"] == 2
+    assert failed["httpStatus"] == 503 and "predictionRate" not in failed
 
 
 @pytest.mark.parametrize("failure", ["lost", "503", "500", "invalid"])

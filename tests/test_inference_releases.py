@@ -72,6 +72,42 @@ def test_boundary_reuse_and_explicit_rollback(loader):
         store.select(START - STEP)
 
 
+def test_readiness_does_not_pin_a_release_or_ignore_expiry(loader, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from fastapi.testclient import TestClient
+
+    from ai_backend.inference.server import create_server
+
+    store = RegionalModels("001")
+    at = START + STEP
+
+    @asynccontextmanager
+    async def open_models(bucket):
+        yield {"seoul": store}
+
+    monkeypatch.setenv("MODUTA_MODEL_BUCKET", "test")
+    for tenant in ("001", "002"):
+        monkeypatch.setenv(f"MODUTA_AI_TOKEN_SHA256_{tenant}", tenant[-1] * 64)
+    monkeypatch.setattr(releases, "open_models", open_models)
+    monkeypatch.setattr("ai_backend.inference.health.current_round", lambda: at)
+    assert store.refresh(lambda *_: schedule(release(0)))
+    with TestClient(create_server()) as client:
+        missing = client.get("/ready")
+        assert missing.status_code == 503
+        assert missing.json()["regions"]["seoul"] == "stations_unavailable"
+        monkeypatch.setattr(store.stations, "select", lambda _: object())
+        assert client.get("/ready").status_code == 200
+        # 실제 첫 요청 전 같은 회차에 새 판본이 도착하면 그 판본이 선택된다.
+        assert store.refresh(lambda *_: schedule(release(0), release(1)))
+        assert store.select(at).release.version == "v1"
+        at = START + 6 * STEP
+        expired = client.get("/ready")
+        assert expired.status_code == 503
+        assert expired.json()["regions"]["seoul"] == "model_unavailable"
+        assert client.get("/health").status_code == 200
+
+
 def test_failure_recovery_and_retry_pin(loader, caplog):
     store = RegionalModels("001")
     assert store.refresh(lambda *_: schedule(release(0)))

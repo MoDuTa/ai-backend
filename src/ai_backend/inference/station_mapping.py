@@ -8,6 +8,7 @@ from ai_backend.api.prediction_input import PredictRequest, TargetsRequest
 from .auth import TENANT_REGIONS
 from .releases import Bundle
 from .stations import StationTable
+from .telemetry import record
 
 
 def infer_mapped(
@@ -80,10 +81,13 @@ def infer_mapped(
                 }
             )
         )
+    record(unmappedCount=len(missing))
     if not stations:
         raise ServiceUnavailable
     mapped = request.model_copy(update={"stations": stations, "centers": centers})
+    record(stage="inference")
     payload = infer(mapped, replace(bundle, stations=table))
+    record(stage="restore_ids")
     # 모델의 이상 응답은 누락된 매핑으로 간주하지 않는다. 최종 검증은 원 요청으로 한다.
     results = [
         {

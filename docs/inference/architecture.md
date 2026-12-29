@@ -125,6 +125,24 @@ uv run --isolated --locked --only-group inference-s3 --only-group rl python -m a
 3. 전환 실패 시 해당 회차에 유효한 직전 정상 묶음만 유지합니다. 사용할 묶음이 없는 지역은 503으로 처리하고 정상 지역은 계속 제공합니다. 프로세스 생존과 지역별 모델 준비 상태를 따로 점검합니다.
 4. 호출 기록에는 요청 ID·지역·회차·판본·처리시간·제공률·보류 사유를 남깁니다. 인증값과 요청 전체를 기록하지 않습니다. Prediction이 결과 저장과 중복 발행 방지를 담당하므로 AI 전용 이력 DB를 두지 않습니다.
 
+### 상태 점검과 운영 로그
+
+[생존 및 준비 점검](api.md#운영-상태-점검)은 운영 프로세스마다 독립적입니다. 준비 점검은 한국 시각에 2분을 더한 뒤 직전 10분 경계로 내립니다. 예측 요청과 동일한 모델 유효기간과 CSV 적용일을 사용하며 이미 선택한 회차의 판본을 존중합니다. 점검으로 새 회차를 고정하거나 이전 회차 기록을 밀어내지 않습니다. 완성된 추론기를 직접 주입하는 테스트에서는 수명 주기 안의 등록 여부로 판단합니다.
+
+운영 CLI는 예측 요청 시도마다 `event=prediction`인 JSON 한 줄을 남깁니다. 재시도는 별도 시도로 기록하고, 동일 요청을 집계할 때는 지역·회차·순번·요청 ID로 묶습니다. 상태 점검은 이 통계에서 제외합니다.
+
+| 기록 | 의미 |
+|---|---|
+| `region`, `httpStatus`, `durationMs` | 경로의 지원 지역과 HTTP 상태, 인증 시작부터 응답을 ASGI로 보낼 때까지의 경과 시간입니다. 클라이언트 재시도 대기 시간은 제외합니다. |
+| `traceId`, `requestId`, `baseTime`, `policySeq`, `planType` | 인증·권한 확인 뒤 추적 번호를, 입력 검증 뒤 요청 ID와 회차를 기록합니다. 두 ID는 각각 앞 128자까지입니다. |
+| `releaseVersion`, `forecastVersion`, `policyVersion` | 선택한 배포 조합과 검증된 응답에서 실제 제공한 모델 판본입니다. |
+| `stationCount`, `predictionCount`, `policyCount` | 원 요청 대여소 수와 예측·정책 제공 지점 수입니다. `predictionRate`와 `policyRate`의 분모는 매핑 실패를 포함한 요청 전체입니다. 0곳이면 비율은 `null`이고 오류 응답에서는 제공률을 계산하지 않습니다. |
+| `unmappedCount`, `featureExcluded`, `nonFiniteCount` | 번호·센터 매핑 실패 수, 피처 제외 사유별 수, 유한하지 않은 수요 예측 지점 수입니다. |
+| `mileageStatus`, `mileageCount`, `truckStatus`, `truckExcluded` | 두 정책의 계산 상태, 마일리지 제안 수와 차량 목표 제외 사유별 수입니다. 두 정책의 중간 결과와 실제 제공 건수는 다를 수 있습니다. |
+| `errorCode`, `stage` | 실패한 HTTP 시도에서 오류 코드와 마지막 처리 단계를 남깁니다. 단계에 도달하지 않은 항목은 생략합니다. |
+
+인증 토큰, 요청·응답 본문, 대여소별 원시 자료, 예외 메시지는 요약에 넣지 않습니다. [서버 검사](../../tests/test_inference_server.py)와 [정책 검사](../../tests/test_inference_mileage.py)에서 동시 요청 격리와 부분 제공률을 확인합니다.
+
 ### 실시간 지도학습 피처
 
 06번 ID 변환 뒤 추론 함수에서 [`build_features(request, bundle, sources)`](../../src/ai_backend/inference/features.py)를 호출합니다. 결과는 배포 명세의 `feature_columns` 순서대로 만든 Arrow `RecordBatch`와 행별 공개 번호, 제외 사유, 외부 자료 판본입니다. 08번 회귀 결과는 반환된 `station_numbers`와 결합합니다. 입력 요청의 배열 순서에 의존하지 않습니다.

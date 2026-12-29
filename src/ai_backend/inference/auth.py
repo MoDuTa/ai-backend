@@ -13,6 +13,8 @@ from fastapi.routing import APIRoute
 from ai_backend.api.main import Error
 from ai_backend.api.prediction_input import WireModel
 
+from .telemetry import monitor, record
+
 TENANT_REGIONS = {"001": "seoul", "002": "daejeon"}
 SERVICE = "X-Internal-Service"
 TOKEN = "X-Internal-Token"
@@ -68,6 +70,12 @@ def prediction_router() -> APIRouter:
     hashes = _load_hashes()
 
     class PredictionRoute(APIRoute):
+        async def handle(self, scope, receive, send):
+            if scope["method"] != "POST":
+                return await super().handle(scope, receive, send)
+            region = TENANT_REGIONS.get(scope["path_params"]["tenantId"])
+            await monitor(super().handle, scope, receive, send, region)
+
         def __init__(self, *args, **kwargs):
             kwargs["openapi_extra"] = {
                 "parameters": [
@@ -101,7 +109,8 @@ def prediction_router() -> APIRouter:
                     return _denied(401)
                 if tenant != request.path_params["tenantId"]:
                     return _denied(403)
-                if not _single(request, TRACE):
+                trace = _single(request, TRACE)
+                if not trace:
                     error = Error(
                         requestId=None,
                         code="INVALID_REQUEST",
@@ -112,6 +121,7 @@ def prediction_router() -> APIRouter:
                     return JSONResponse(
                         error.model_dump(by_alias=True), status_code=422
                     )
+                record(traceId=trace[:128])
                 return await handle(request)
 
             return authenticated
