@@ -61,6 +61,26 @@ Prediction ← api/ (v1 응답 검사)      ← 세 결과를 대여소 ID로 �
 - **수요 예측**은 학습 때 확정한 열 순서·범주 변환을 재사용합니다. 정적 관계와 날씨 등 시점별 외부 자료에 마감 시점의 최근 실적을 결합합니다. 120분 모델 C의 대여·반납 6개 출력을 구간별로 계산하고 v1 응답에는 요청별 누적값을 담습니다. 배포 전 피처마다 공급처·관측 가능 시각·결측 처리를 검증합니다.
 - **정책 계산**의 첫 후보는 두 지역 모두 26열·5행동 E0-A와 규칙 기반 트럭 목표입니다. E0-A에 예측값·트럭 정보를 넣지 않습니다. 독립형 구현의 규칙 경로는 적용 월 이전 과거 평균과 재고 기준·차량 현황을 사용합니다. 운영에서는 모델 C의 시민용 예측값과 규칙용 재고 기준의 출처를 각각 기록합니다. 실제 경로와 작업 확정은 FieldOps가 맡습니다. 독립 계산의 일부만 성공하면 [v1 제공 조건](api.md#독립형-정책과-v1의-호환-조건)을 적용합니다.
 
+### 학습 PC에서 배포 후보 생성
+
+지역과 모델 종류별로 [패키지 생성기](../../src/ai_backend/inference/package.py)를 한 번씩 실행합니다. 아래 경로와 판본은 예시입니다. 팀이 검증한 입력만 사용하고 원본의 공유 제한은 유지합니다.
+
+```powershell
+uv run --locked python -m ai_backend.inference.package --region seoul --kind forecast --source data/selected/forecast --version c-001 --output-dir data/deployment
+uv run --locked --group rl python -m ai_backend.inference.package --region seoul --kind mileage --source data/selected/mileage --version e0a-001 --output-dir data/deployment
+```
+
+| 종류 | 입력 조건 | 출력 위치와 보존 정보 |
+|---|---|---|
+| `forecast` | 모델 C 실행 폴더 또는 그 안의 `artifacts/`. 120분 6개 파일과 타깃별 학습 체크섬이 필요합니다. | `models/seoul/forecast/c-001/`에 모델 6개, 실행 ID, 구간, 피처 순서와 범주 변환을 저장합니다. `model-c-120m-v1`은 실시간 입력용으로 월별 피처 파일을 포함하지 않습니다. |
+| `mileage` | 공유 가능한 E0-A 본 실험의 `manifest.json`과 `policy.pt`. [26열·5행동 판본](../../src/ai_backend/inference/package_e0a.py), 2분 선행 관측, 정규화 통계와 가중치를 검사합니다. | `models/seoul/policy/mileage/e0a-001/`에 정책 가중치와 대여소·센터 순서, 입력 변환, 행동 판본, 정규화 정보와 학습 근거 해시를 보존합니다. 학습 재개 파일은 제외합니다. |
+
+대전은 두 명령 모두 `--region daejeon`과 대전 원본을 지정합니다. 판본은 영숫자로 시작하며 영숫자·붙임표·밑줄로 최대 40자입니다. 이미 있는 판본은 덮어쓰지 않습니다. 두 입력 모두 `local_only`가 명시적으로 `false`여야 합니다. 학습 재개용 로컬 전용 체크포인트는 그대로 배포할 수 없습니다. 현재 브랜치에는 해당 체크포인트를 공유 가능한 E0-A 산출물로 승인·변환하는 절차가 없습니다.
+
+생성기는 복사본을 원본 체크섬과 대조합니다. 모델 C는 LightGBM·XGBoost·CatBoost·Random Forest의 기존 평가 경로로 각 파일을 다시 열어 합성 입력 한 행을 예측합니다. [생성 회귀 검사](../../tests/test_inference_package.py)는 지역 혼입, 손상, 입력 순서 오류와 로컬 전용 자료의 차단을 확인합니다. 이 검사는 운영 피처 공급이나 모델 성능을 보증하지 않습니다.
+
+완료된 폴더의 `manifest.json`에는 지역·판본, 원본 명세 해시와 파일명별 `sha256`이 들어갑니다. `COMPLETE`와 명령 출력에는 **배포 명세 파일 자체의 SHA-256**이 기록됩니다. 승인할 때 이 값을 따로 보관해 수신 측에서 대조합니다. 이 단계에서는 로컬에 후보만 만들며 S3 게시, 운영 승인과 서버 모델 전환은 수행하지 않습니다.
+
 ### 모델 공급과 장애 격리
 
 승인된 모델만 S3에 게시하고 추론 프로세스는 읽기만 합니다. 경로 후보는 지역별 `models/{region}/forecast/{version}/`과 `models/{region}/policy/mileage/{version}/`입니다. `region`은 `seoul` 또는 `daejeon`입니다. 기존 인프라 제안과 경로가 달라 버킷·접두어·접근 권한은 인프라팀과 확정해야 합니다. [대여소 CSV](api.md#대여소-기준판과-번호-변환)는 Prediction이 공급합니다.
