@@ -19,8 +19,10 @@ from ai_backend.training.study_sharing import (
 )
 from ai_backend.training.train_model_c import Selection
 from ai_backend.training.tuning_context import TuningContext
+from ai_backend.training.tuning_control import Runtime
 from ai_backend.training.tuning_space import TuningSpace, tuning_space_from_config
 from ai_backend.ui.tuning_results import TuningResults
+from ai_backend.ui.tuning_stop import CONTROL_ERRORS, StopPanel, stop_message, stop_view
 from ai_backend.ui.tuning_studies import StudyReader, list_local_studies
 
 
@@ -34,7 +36,10 @@ class TuningWorkspace:
         on_resume: Callable[[], Awaitable[None]] | None = None,
         can_resume: Callable[[], bool] = lambda: True,
         region: str = SEOUL,
+        runtime_factory: Callable[..., Runtime] | None = None,
     ):
+        self.runtime_factory = runtime_factory
+        self.control_busy = False
         self.context = TuningContext(region)
         self.get_drive = get_drive
         self.can_resume = can_resume
@@ -73,7 +78,8 @@ class TuningWorkspace:
                         .mark("resume-study")
                     )
                     self.resume_button.set_visibility(on_resume is not None)
-                    self.studies.on_value_change(lambda: self._drive_controls())
+                    self.studies.on_value_change(self._selection_changed)
+                self.stop_panel = StopPanel()
                 self.share_button = (
                     ui.button(
                         "완료 Study를 Drive에 공유",
@@ -102,10 +108,21 @@ class TuningWorkspace:
         self.container.set_visibility(False)
         self._drive_controls()
 
+    def _selection_changed(self):
+        if (
+            not self.active_name
+            and self.reader
+            and self.studies.value != self.reader.study_name
+        ):
+            self.stop_panel.clear()
+        self._drive_controls()
+
     def show(self, visible: bool) -> None:
         if self.visible == visible:
             return
         self.visible = visible
+        if not visible:
+            self.stop_panel.clear()
         self.container.set_visibility(visible)
         if visible:
             # Run after the mode-change event. Listing studies does not open their databases.
@@ -118,6 +135,7 @@ class TuningWorkspace:
         if (
             report
             and not self.active_name
+            and not self.control_busy
             and not self.shared_open
             and self.studies.value == report["study_id"]
             and report["status"] != "COMPLETE"
@@ -143,6 +161,7 @@ class TuningWorkspace:
                 connected
                 and not self.sharing
                 and not self.active_name
+                and not self.control_busy
                 and not self.shared_open
                 and self.snapshot
                 and not local_data.local_profile(self.snapshot.get("profile", ""))
@@ -203,7 +222,8 @@ class TuningWorkspace:
     async def refresh_local(self) -> None:
         try:
             names = await run.io_bound(
-                list_local_studies, self.storage, region=self.context.region
+                list_local_studies, self.storage, region=self.context.region,
+                runtime_factory=self.runtime_factory,
             )
         except (OSError, ValueError) as exc:
             self.info.set_text(redact_user_home(str(exc)))
@@ -223,6 +243,8 @@ class TuningWorkspace:
             return
         self.request += 1
         self.shared_open = False
+        self.stop_panel.clear()
+        self.control_busy = False
         self.reader = StudyReader(
             self.storage, self.studies.value, region=self.context.region
         )
@@ -249,6 +271,8 @@ class TuningWorkspace:
         self.request += 1
         ticket = self.request
         self.reader = self.snapshot = None
+        self.stop_panel.clear()
+        self.control_busy = False
         self.shared_open = True
         self.timer.deactivate()
         self.panel.clear()
@@ -291,6 +315,7 @@ class TuningWorkspace:
             not report
             or report.get("status") != "COMPLETE"
             or self.active_name
+            or self.control_busy
             or self.shared_open
             or drive is None
             or self.sharing
@@ -323,20 +348,43 @@ class TuningWorkspace:
             return
         try:
             report = await run.io_bound(reader.read)
-        except (OSError, ValueError) as exc:
+            if self.runtime_factory and self.reader is reader:
+                runtime = self.runtime_factory(
+                    self.storage, reader.study_name, region=self.context.region
+                )
+                view = await run.io_bound(
+                    stop_view, runtime, self.context.region, reader.study_name,
+                    (report or {}).get("study_uuid"),
+                )
+                if self.reader is not reader:
+                    return
+                self.control_busy = bool(view and view.active)
+                selected = self.active_name or self.studies.value
+                if self.visible and selected == reader.study_name:
+                    self.stop_panel.show(runtime, view, (report or {}).get("status"))
+                self._drive_controls()
+        except CONTROL_ERRORS as exc:
             if self.reader is reader:
+                if self.runtime_factory:
+                    self.control_busy = True
+                    self.stop_panel.clear("실행 상태를 확인하지 못했습니다. 다시 조회합니다.")
+                    self.timer.active = self.visible
+                    self._drive_controls()
                 self.info.set_text(redact_user_home(str(exc)))
             return
         # A user can switch studies or the worker can finish while the DB is being read.
         if self.reader is not reader:
             return
         if report is None:
-            if not self.active_name:
+            if self.control_busy:
+                self.timer.active = self.visible
+                self.info.set_text("")
+            elif not self.active_name:
                 self.info.set_text("선택한 Study를 찾을 수 없습니다.")
                 self.timer.deactivate()
             return
         self.info.set_text("")
-        watching = bool(self.active_name) or report.get("status") in {
+        watching = self.control_busy or bool(self.active_name) or report.get("status") in {
             "PREPARING",
             "RUNNING",
         }
@@ -386,6 +434,8 @@ class TuningWorkspace:
         name = saved["study_id"] if saved else f"study-{uuid4().hex}"
         self.request += 1
         self.shared_open = False
+        self.stop_panel.clear()
+        self.control_busy = False
         self.active_name = name
         self._drive_controls()
         self.reader = StudyReader(self.storage, name, region=self.context.region)
@@ -453,6 +503,8 @@ class TuningWorkspace:
             self.timer.deactivate()
             await self.refresh_local()
             self.active_name = None
+            self.control_busy = False
+            self.stop_panel.clear()
             self.refresh_button.enable()
             self.studies.enable()
             self.open_button.set_enabled(bool(self.studies.options))
@@ -461,4 +513,6 @@ class TuningWorkspace:
         if report is not None:
             self.snapshot = report
             self.panel.update(report)
+            if report.get("stop_acknowledged"):
+                self.stop_panel.clear(stop_message(report["status"]))
         self._drive_controls()

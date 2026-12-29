@@ -8,14 +8,27 @@ from typing import Protocol
 
 
 class ExecutionKey(Protocol):
-    region: str
-    study_id: str
-    execution_id: str
-    attempt: int
-    study_uuid: str | None
+    @property
+    def region(self) -> str: ...
+    @property
+    def study_id(self) -> str: ...
+    @property
+    def execution_id(self) -> str: ...
+    @property
+    def attempt(self) -> int: ...
+    @property
+    def study_uuid(self) -> str | None: ...
+
+
+class ProgressSnapshot(Protocol):
+    @property
+    def key(self) -> ExecutionKey: ...
+    @property
+    def stage(self) -> str: ...
 
 
 class Runtime(Protocol):
+    def read(self) -> ProgressSnapshot | None: ...
     def transaction(
         self, *, write: bool = True
     ) -> AbstractContextManager[sqlite3.Connection]: ...

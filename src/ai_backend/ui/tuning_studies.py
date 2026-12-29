@@ -1,5 +1,7 @@
 """Read persistent local Study progress from the dashboard's background I/O worker."""
 
+import sqlite3
+from collections.abc import Callable
 from pathlib import Path
 from stat import S_ISREG
 from threading import Lock
@@ -10,25 +12,44 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from ai_backend.features.regions import SEOUL, regional_output
 from ai_backend.training.tune_model_c import study_summary
+from ai_backend.training.tuning_control import Runtime, read_stop
 from ai_backend.training.tuning_storage import load_local_study, local_study_database
 
 
-def list_local_studies(storage_dir: Path, *, region: str = SEOUL) -> list[str]:
-    """List published DBs newest first without opening a connection for each study."""
+def list_local_studies(
+    storage_dir: Path,
+    *,
+    region: str = SEOUL,
+    runtime_factory: Callable[..., Runtime] | None = None,
+) -> list[str]:
+    """Read runtime ownership only for a folder without a published Study yet."""
     items = []
+    preparing = []
     try:
         for folder in regional_output(storage_dir, region).iterdir():
             try:
-                stat = local_study_database(storage_dir, folder.name, region=region).stat()
+                database = local_study_database(storage_dir, folder.name, region=region)
+                if runtime_factory and not database.exists():
+                    runtime = runtime_factory(storage_dir, folder.name, region=region)
+                    key = runtime.active()
+                    if (
+                        key
+                        and (key.region, key.study_id) == (region, folder.name)
+                        and (state := read_stop(runtime, key))
+                        and not state.closed
+                    ):
+                        preparing.append(folder.name)
+                    continue
+                stat = database.stat()
             except (FileNotFoundError, NotADirectoryError, PermissionError, ValueError):
                 continue
             if S_ISREG(stat.st_mode):
                 items.append((stat.st_mtime_ns, folder.name))
     except FileNotFoundError:
         return []
-    except OSError as exc:
+    except (OSError, sqlite3.Error) as exc:
         raise ValueError("로컬 Study 저장 폴더를 읽을 수 없습니다.") from exc
-    return [name for _, name in sorted(items, reverse=True)]
+    return preparing + [name for _, name in sorted(items, reverse=True)]
 
 
 class StudyReader:
