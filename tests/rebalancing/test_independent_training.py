@@ -264,6 +264,47 @@ def test_truck_training_from_calendar(tmp_path, monkeypatch, region):
     model, record = load_recorded_policy("truck", region=region)
     assert model.width == 57 and len(record["updates"][-1]["actions"]) == 3
     check_truck_pair(tmp_path, region, req, ref, final)
+    check_matrix(tmp_path, monkeypatch, region, ref, final)
+
+
+def check_matrix(tmp_path, monkeypatch, region, ref, truck):
+    from ai_backend.rebalancing.evaluation import independent_comparison as compare
+    from ai_backend.rebalancing.evaluation.recording import read_manifest
+    from ai_backend.rebalancing.resource_scenario import ResourceScenario
+
+    days = compare.validation_days(region)
+    monkeypatch.setattr(compare, "validation_days", lambda area: days[:2])
+    target = ResourceScenario(region, 80 if region == "seoul" else 100, 0.5)
+    key = compare.compare_independent(
+        tmp_path,
+        region,
+        ref.run_id,
+        ref.steps,
+        ref.checksum,
+        purpose="development",
+        resources=target,
+        truck={
+            "run_id": truck.run_id,
+            "steps": truck.steps,
+            "checksum": truck.checksum,
+        },
+    )
+    batch = compare.read_batch(region, key)
+    assert key in compare.list_batches(region)
+    assert len(batch["rows"]) == 12 * (3 if region == "seoul" else 2)
+    assert len(batch["costs"]) == len(batch["matrix"]) * len(compare.PAIRS) * (
+        4 if region == "seoul" else 1
+    )
+    for row in batch["rows"]:
+        record = read_manifest(row["replay_id"], region)
+        if row["policy"] == "T0":
+            assert row["approved_points"] == 0 and record["policy"]["mileage"] == {
+                "policy": "B"
+            }
+        if row["policy"] == "T+E0-A":
+            assert record["policy"]["mileage"] == ref.metadata()
+            assert record["policy"]["checksum"] == truck.checksum
+        assert row["active_peak"] >= 0
 
     from ai_backend.rebalancing.version import check_checkpoint
 
