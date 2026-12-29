@@ -40,6 +40,79 @@ def search(tmp_path):
     )
 
 
+@pytest.mark.parametrize("locks", [1, 3])
+def test_busy_eta_history_does_not_stop_resumed_trials(
+    search, monkeypatch, caplog, locks
+):
+    from contextlib import closing
+
+    from ai_backend.training.tuning_progress import TuningRuntime
+
+    first = search(on_trial_end=lambda current, _: current.stop())
+    uuid = first.user_attrs["study_uuid"]
+    timings = TuningRuntime.timings
+    reads = []
+
+    def locked(runtime, study_uuid):
+        reads.append(study_uuid)
+        if len(reads) <= locks:
+            with closing(sqlite3.connect(runtime.path)) as writer:
+                writer.execute("BEGIN EXCLUSIVE")
+                return timings(runtime, study_uuid)
+        return timings(runtime, study_uuid)
+
+    monkeypatch.setattr(TuningRuntime, "timings", locked)
+    study = search(resume=True)
+    assert study.user_attrs["status"] == "COMPLETE"
+    assert [trial.state.name for trial in study.trials] == ["COMPLETE", "COMPLETE"]
+    assert reads == [uuid] * min(locks + 1, 3)
+    assert ("기존 계측 이력 없이" in caplog.text) == (locks == 3)
+
+
+def test_summary_failure_preserves_frozen_trial(search, monkeypatch):
+    from ai_backend.training.tuning_progress import TuningRuntime
+
+    original = tuning.study_summary
+
+    def fail_after_trial(study):
+        if study.get_trials(deepcopy=False):
+            raise RuntimeError("summary unavailable")
+        return original(study)
+
+    monkeypatch.setattr(tuning, "study_summary", fail_after_trial)
+    with pytest.raises(RuntimeError, match="summary unavailable"):
+        search()
+    storage = search.keywords["storage_dir"]
+    study = load_local_study(storage, "test-1")
+    runtime = TuningRuntime(storage, "test-1", region="seoul")
+    timings = runtime.timings(study.user_attrs["study_uuid"])
+    assert study.user_attrs["status"] == "FAILED"
+    assert timings["trials"][0]["state"] == study.trials[0].state.name == "COMPLETE"
+    assert runtime.active() is None
+
+
+def test_failed_resume_shows_only_for_original_study(search, tmp_path):
+    from ai_backend.ui.tuning_studies import StudyReader
+
+    first = search(on_trial_end=lambda current, _: current.stop())
+    before = tuning.study_summary(first)
+    assert before["status"] == "PARTIAL"
+    storage = search.keywords["storage_dir"]
+    with pytest.raises((FileNotFoundError, ValueError)):
+        tuning.tune_model_c(
+            tmp_path / "absent", *search.args[1:], resume=True, **search.keywords
+        )
+    reader = StudyReader(storage, "test-1")
+    assert reader.read() == before
+    assert reader.event.status == "FAILED" and reader.event.study_uuid is None
+    reader.read_progress("other-uuid")
+    assert reader.event is None
+    assert reader.timings == {"attempts": [], "trials": {}}
+    assert search(resume=True).user_attrs["status"] == "COMPLETE"
+    assert reader.read()["status"] == "COMPLETE"
+    assert reader.event.status == "COMPLETE"
+
+
 def test_notification_failure_preserves_frozen_trial(search):
     from ai_backend.training.tuning_progress import TuningRuntime
 

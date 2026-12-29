@@ -79,14 +79,19 @@ class StudyReader:
             self.busy_reads = 0
         try:
             event = self.runtime.read()
-            if (
-                event
-                and study_uuid
-                and event.study_uuid != study_uuid
-                and (event.study_uuid is not None or event.status != "RUNNING")
-            ):
-                event = None
             timings = self.runtime.timings(study_uuid) if study_uuid else {}
+            if event and study_uuid and event.study_uuid != study_uuid:
+                attempts = timings.get("attempts", [])
+                resume = attempts[-1] if attempts else {}
+                linked = (
+                    resume.get("resume_uuid") == study_uuid
+                    and resume["execution_id"] == event.execution_id
+                    and resume["attempt"] == event.attempt
+                )
+                if event.study_uuid is not None or (
+                    event.status != "RUNNING" and not linked
+                ):
+                    event = None
         except (sqlite3.Error, ValueError, TypeError, KeyError, OSError) as exc:
             if isinstance(exc, sqlite3.Error) and is_sqlite_busy(exc):
                 # Keep the last matching pair, even if only the timings read failed.

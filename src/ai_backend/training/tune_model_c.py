@@ -166,7 +166,10 @@ def tune_model_c(
     observer = TuningObserver(
         runtime, key, n_trials, horizon.targets, bounds, on_progress
     )
-    with observer.observe(), ExitStack() as stack:
+    with (
+        observer.observe(resume_dir=storage_dir if resume else None),
+        ExitStack() as stack,
+    ):
         dataset_dir, sources, training, validation = TuningContext(region).inputs(
             dataset_dir, selection
         )
@@ -263,8 +266,9 @@ def tune_model_c(
 
         def finished(current: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
             observer.recorded()
-            snapshot = study_summary(current)
+            snapshot = None
             try:
+                snapshot = study_summary(current)
                 if trial.state == TrialState.COMPLETE:
                     notify(
                         f"Trial {trial.number} 완료 · {metric.upper()} {trial.value:.6g} · 현재 최저 {current.best_value:.6g}"

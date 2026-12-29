@@ -407,6 +407,22 @@ class TuningRuntime:
                 result["attempts"].append(
                     {"execution_id": row[0], "attempt": row[1], **json.loads(summary)}
                 )
+            # Only a verified, explicit resume may link an unbound failure to a Study.
+            if (
+                latest["study_uuid"] is None
+                and latest["summary"]
+                and (latest["region"], latest["study_id"]) == params[:2]
+                and study_uuid
+            ):
+                summary = json.loads(latest["summary"])
+                if summary.get("resume_uuid") == study_uuid:
+                    result["attempts"].append(
+                        {
+                            "execution_id": latest["execution_id"],
+                            "attempt": latest["attempt"],
+                            **summary,
+                        }
+                    )
             for row in db.execute(
                 """SELECT trial_number,t.summary FROM trial_timings t JOIN attempts a USING(execution_id,attempt)
                    WHERE region=? AND study_id=? AND study_uuid=? ORDER BY a.id,trial_number""",

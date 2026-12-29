@@ -442,6 +442,63 @@ def test_reopen_failed_preparation_without_optuna_db(tmp_path):
     asyncio.run(interact())
 
 
+def test_failed_resume_keeps_partial_report_visible(tmp_path):
+    from dataclasses import asdict
+
+    from ai_backend.training.tuning_progress import (
+        Execution,
+        TuningProgress,
+        TuningRuntime,
+    )
+    from ai_backend.training.tuning_storage import open_tuning_study
+    from ai_backend.ui.tuning_workspace import TuningWorkspace
+
+    metadata = {
+        "sampler": "random",
+        "seed": 42,
+        "n_trials": 2,
+        "selection_metric": "mae",
+        "algorithm": "lightgbm",
+    }
+    with open_tuning_study(tmp_path, "demo", False, metadata) as study:
+        study.set_user_attr("status", "PARTIAL")
+        uuid = study.user_attrs["study_uuid"]
+    runtime = TuningRuntime(tmp_path, "demo", region="seoul")
+    key = Execution("seoul", "demo")
+    runtime.register(key)
+    event = TuningProgress(
+        **asdict(key),
+        seq=1,
+        stage="error",
+        status="FAILED",
+        total=2,
+        remaining=2,
+        model_count=2,
+        updated_at_utc="",
+    )
+    assert runtime.save(event, summary={"seconds": {"prepare": 1}, "resume_uuid": uuid})
+    views = []
+
+    def page():
+        view = TuningWorkspace(tmp_path, lambda *_: None)
+        views.append(view)
+        view.show(True)
+
+    async def interact():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            view = views[0]
+            await view.refresh_local()
+            await view.open_selected()
+            await user.should_see("최근 재개 시도")
+            await user.should_see("실행 실패")
+            await user.should_see("일부 완료")
+            assert view.resumable_study["study_uuid"] == uuid
+            assert "resume_uuid" not in view.snapshot
+
+    asyncio.run(interact())
+
+
 @pytest.mark.parametrize("live_terminal", [True, False])
 def test_reconnected_workspace_follows_retry_and_recovers_last_busy_read(
     tmp_path, live_terminal

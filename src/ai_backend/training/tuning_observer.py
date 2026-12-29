@@ -8,11 +8,12 @@ from contextvars import ContextVar
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from threading import RLock
-from time import monotonic
+from time import monotonic, sleep
 
 from ai_backend.scratch import scratch_root
 from ai_backend.training.training_telemetry import TrainingTelemetry
-from ai_backend.training.tuning_progress import TuningProgress
+from ai_backend.training.tuning_progress import TuningProgress, is_sqlite_busy
+from ai_backend.training.tuning_storage import load_local_study
 
 logger = logging.getLogger(__name__)
 
@@ -95,13 +96,14 @@ class TuningObserver:
         )
         self.last_emit = self.last_save = float("-inf")
         self.history = []
+        self._resume_uuid = None
         self.seconds = Counter()
         self.trial = None
         self.status = "FAILED"
         self.resources = TrainingTelemetry(scratch_root(), on_sample=self.tick)
 
     @contextmanager
-    def observe(self):
+    def observe(self, *, resume_dir=None):
         self.runtime.register(self.key)
         self.started = self.since = self.clock()
         self.phase = "prepare"
@@ -116,6 +118,16 @@ class TuningObserver:
                 finally:
                     _observer.reset(token)
         except BaseException as error:
+            # A failed resume can precede ready(). Keep the intended Study separate
+            # from the execution key, and never mask the original preparation error.
+            if resume_dir is not None and self.key.study_uuid is None:
+                try:
+                    study = load_local_study(
+                        resume_dir, self.key.study_id, region=self.key.region
+                    )
+                    self._resume_uuid = study.user_attrs.get("study_uuid")
+                except Exception:
+                    logger.warning("재개 대상 Study 확인 실패", exc_info=True)
             self.status = (
                 "INTERRUPTED" if isinstance(error, KeyboardInterrupt) else "FAILED"
             )
@@ -174,11 +186,12 @@ class TuningObserver:
             # A failed journal write can leave a confirmed Trial only in memory.
             # Retry its exact snapshot once, without repeating the training callback.
             critical = trial is not None or self.event.stage in {"done", "error"}
+            summary = {"seconds": dict(self.seconds)}
+            if self._resume_uuid and self.event.stage == "error":
+                summary["resume_uuid"] = self._resume_uuid
             for _ in range(2 if critical else 1):
                 try:
-                    saved = self.runtime.save(
-                        self.event, summary={"seconds": dict(self.seconds)}, trial=trial
-                    )
+                    saved = self.runtime.save(self.event, summary=summary, trial=trial)
                 except (OSError, sqlite3.OperationalError) as exc:
                     logger.warning("튜닝 진행 기록 실패 · %s", exc)
                     continue
@@ -205,10 +218,30 @@ class TuningObserver:
             complete = {
                 t["number"] for t in report["trials"] if t["state"] == "COMPLETE"
             }
-            for number, row in self.runtime.timings(study_uuid)["trials"].items():
-                if number in complete:
-                    self._remember(row)
+            if complete:
+                self._restore_history(study_uuid, complete)
             self._emit(force=True)
+
+    def _restore_history(self, study_uuid, complete):
+        # ETA is optional. Only the ownership check in runtime.ready is mandatory.
+        for attempt in range(3):
+            try:
+                trials = self.runtime.timings(study_uuid)["trials"]
+                for number, row in trials.items():
+                    if number in complete:
+                        self._remember(row)
+                return
+            except (sqlite3.Error, OSError, KeyError, TypeError, ValueError) as exc:
+                if (
+                    isinstance(exc, sqlite3.Error)
+                    and is_sqlite_busy(exc)
+                    and attempt < 2
+                ):
+                    sleep(0.05 * (attempt + 1))
+                    continue
+                self.history.clear()
+                logger.warning("기존 계측 이력 없이 튜닝을 계속합니다 · %s", exc)
+                return
 
     def _counts(self, report):
         remaining = report["remaining_trials"]
@@ -303,9 +336,10 @@ class TuningObserver:
 
     def confirmed(self, report, state):
         with self.lock:
-            self._counts(report)
-            # From here the FrozenTrial is final, even if telemetry fails.
+            # The FrozenTrial is final even when its Study summary is unavailable.
             trial, self.trial = self.trial, None
             trial["state"] = state
+            if report is not None:
+                self._counts(report)
             self._remember(trial)
             self._emit(force=True, trial=trial)

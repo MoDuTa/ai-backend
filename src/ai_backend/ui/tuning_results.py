@@ -241,7 +241,14 @@ class TuningResults:
         self.clear()
 
     def show_progress(self, event: TuningProgress | None, timings: dict) -> None:
-        self.live.set_text(progress_text(event) if event else "")
+        text = progress_text(event) if event else ""
+        attempts = timings.get("attempts", [])
+        if (
+            event and event.study_uuid is None and event.stage == "error"
+            and attempts and attempts[-1].get("resume_uuid")
+        ):
+            text = f"최근 재개 시도 · {text}"
+        self.live.set_text(text)
         self.live.set_visibility(event is not None)
         if timings == self._timings:
             return
