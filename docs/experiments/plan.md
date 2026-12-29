@@ -573,7 +573,7 @@ Prediction이 자료를 조립하고 지역별 AI API를 호출한 뒤 응답을
 
 [기간 검사](../../src/ai_backend/rebalancing/evaluation/periods.py)는 KST 기준이다. 모델 C의 학습·검증·튜닝·재학습(`refit_months`)·피처 선정(`feature_selection_months`) 마지막 월보다 나중에 정책 학습을 시작한다. 22시의 120분 거래는 다음 자정을 포함하지 않는다. 자정 재고 정답과 22시 10분의 120분 거래는 다음 분할을 침범한다.
 
-모델과 월별 피처의 `manifest.json`에서 아래 근거를 읽는다. 시각에는 UTC 오프셋을 쓴다. 서울·대전의 새 120분 모델 C는 학습과 검증이 끝날 때 실제 완료 시각 `period_evidence.artifact_available_at`과 시간 경계 필터를 통과한 마지막 거래 정답을 월·구간별로 저장한다. Optuna Study와 추천 설정에는 당시 사용한 학습·검증 경계가 이어진다. 기존 기록에 없던 값은 소급해 채우지 않는다.
+모델과 월별 피처의 `manifest.json`에서 아래 근거를 읽는다. 시각에는 UTC 오프셋을 쓴다. 서울·대전의 새 120분 모델 C는 시간 경계 필터를 통과한 마지막 거래 정답을 월·구간별로 저장한다. `period_evidence.artifact_available_at`은 저장과 MLflow 기록을 거쳐 모델이 로컬 최종 폴더에 게시된 직후에 기록한다. 이 시각은 Drive 동기화 완료를 보장하지 않는다. 게시 시각을 기록하기 전에 중단되면 가용 시각은 미확인으로 남는다. Optuna Study와 추천 설정에는 당시 사용한 학습·검증 경계가 이어진다. 기존 기록에 없던 값은 소급해 채우지 않는다.
 
 - **모델**의 `period_evidence.available_at`은 회고 실험에서 해당 모델을 사용할 수 있었다는 별도 근거가 확인된 시각이다. 자동 기록한 실제 완료 시각이 관측 마감 이전이면 이를 가용성 근거로 쓴다. 과거 평가일보다 늦게 완료한 모델의 경우 실제 완료 기록만으로는 회고 본 실험을 통과하지 않는다.
 - **정답 경계**의 `period_evidence.targets`에는 `partition`, `prediction_at`, `target_end`, `minutes`, `kind`(`transactions` 또는 `inventory`), `split_end`(배타적 마감)를 기록한다. 본 학습, 검증, Optuna 학습과 검증의 마지막 사용 월은 각각 120분 거래 근거를 확인한다.

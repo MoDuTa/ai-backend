@@ -427,6 +427,28 @@ def score_model_c(
     return report
 
 
+def _record_publication(destination: Path, manifest: dict, published_at: datetime) -> None:
+    """게시 직후에도 완전한 명세만 읽히게 하고, 기록 실패 시 가용 시각은 비워 둔다."""
+    path = destination / "manifest.json"
+    evidence = manifest["period_evidence"]
+    final = {
+        **manifest,
+        "period_evidence": {
+            **evidence,
+            "artifact_available_at": published_at.isoformat(),
+        },
+    }
+    content = json.dumps(final, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+    with TemporaryDirectory(dir=destination.parent, prefix=".publication-") as temp:
+        staged = Path(temp) / path.name
+        staged.write_bytes(content)
+        if staged.read_bytes() != content:
+            raise ValueError("게시 시각을 기록한 모델 명세가 손상됐습니다.")
+        if json.loads(path.read_bytes()) != json.loads(json.dumps(manifest)):
+            raise ValueError("게시한 모델 명세가 변경됐습니다.")
+        staged.replace(path)
+
+
 @local_job()
 def train_model_c(
     dataset_dir: Path,
@@ -848,11 +870,8 @@ def train_model_c(
         manifest = artifacts.verified_manifest()
         manifest["resumed_targets"] = restored_targets
         if period_evidence is not None:
-            # 실제 완료 시각을 과거 재현용 available_at으로 소급하지 않는다.
-            manifest["period_evidence"] = {
-                **period_evidence,
-                "artifact_available_at": datetime.now(created_at.tzinfo).isoformat(),
-            }
+            # 게시 전에는 정답 경계만 기록한다. 가용 시각이 없으면 본 실험 근거가 부족하다.
+            manifest["period_evidence"] = period_evidence
         saved = artifacts.bundle
         if (
             source_study is not None
@@ -900,6 +919,19 @@ def train_model_c(
             else:
                 (saved / "run.json").unlink(missing_ok=True)
         artifacts.publish(destination)
+        if period_evidence is not None:
+            _record_publication(destination, manifest, datetime.now(created_at.tzinfo))
+            if tracking is not None:
+                # finish에서 복사한 게시 전 명세를 로컬·Drive와 같은 최종본으로 교체한다.
+                tracking.stage = "tracking"
+                with record_history():
+                    tracking.client.log_artifact(
+                        tracking.id, str(destination / "manifest.json")
+                    )
+                if tracking is None:
+                    (destination / "run.json").unlink(missing_ok=True)
+                else:
+                    tracking.stage = "save"
         if resume:
             artifacts.cleanup_previous()
             if checkpoint:

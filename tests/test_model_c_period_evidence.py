@@ -3,6 +3,7 @@
 import json
 from contextlib import nullcontext
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -26,6 +27,7 @@ from ai_backend.training.period_evidence import (
     optuna_period_evidence,
 )
 from ai_backend.training.prediction_horizons import PredictionHorizon
+from ai_backend.training.run_history import TrackedRun, tracking_client
 from ai_backend.training.study_sharing import publish_study, read_shared_study
 from ai_backend.training.train_model_c import Selection, train_model_c
 from ai_backend.training.tune_model_c import study_summary, tune_model_c
@@ -111,6 +113,61 @@ def test_ordinary_settings_copy_keeps_exclusion_without_requiring_study(
     assert "120분 Optuna 학습 정답 경계" in check_model_period(
         record, date(2099, 1, 1), "본 실험"
     )
+
+
+def test_model_available_only_after_tracking_and_publication(tmp_path, monkeypatch):
+    clock = datetime(2025, 8, 1, 23, 57, 58, tzinfo=KST)
+    first_day = date(2025, 8, 2)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.astimezone(tz)
+
+    finish = TrackedRun.finish
+    publish = model_training.ModelArtifacts.publish
+
+    def slow_finish(self, folder, *args):
+        nonlocal clock
+        finish(self, folder, *args)
+        clock += timedelta(seconds=5)
+
+    def delayed_publish(self, destination):
+        nonlocal clock
+        clock += timedelta(seconds=2)
+        publish(self, destination)
+        pending = json.loads((destination / "manifest.json").read_bytes())
+        assert "artifact_available_at" not in pending["period_evidence"]
+        assert "모델 사용 가능 시각" in check_model_period(
+            pending, first_day, "본 실험", lead_minutes=2
+        )
+
+    monkeypatch.setattr(model_training, "datetime", Clock)
+    monkeypatch.setattr(model_training, "_fit_in_worker", fit_copy_in_process)
+    monkeypatch.setattr(TrackedRun, "finish", slow_finish)
+    monkeypatch.setattr(model_training.ModelArtifacts, "publish", delayed_publish)
+    make_inputs(tmp_path / "sets", SEOUL)
+    tracking = tmp_path / "tracking"
+    path = train_model_c(
+        tmp_path / "sets",
+        tmp_path / "models",
+        Selection("features-base", ("2025-06",), "2025-07", "2025-07", 120),
+        rounds=1,
+        tracking_dir=tracking,
+        require_tracking=True,
+    )
+    manifest = json.loads((path / "manifest.json").read_bytes())
+    evidence = manifest["period_evidence"]
+    assert evidence["artifact_available_at"] == "2025-08-01T23:58:05+09:00"
+    assert "available_at" not in evidence
+    assert check_model_period(manifest, first_day, "본 실험", lead_minutes=2) == [
+        "모델 사용 가능 시각"
+    ]
+    assert not check_model_period(manifest, first_day, "본 실험", lead_minutes=0)
+    logged = tracking_client(tracking).download_artifacts(
+        manifest["mlflow_run_id"], "manifest.json"
+    )
+    assert Path(logged).read_bytes() == (path / "manifest.json").read_bytes()
 
 
 @pytest.mark.parametrize("region", [SEOUL, DAEJEON])
