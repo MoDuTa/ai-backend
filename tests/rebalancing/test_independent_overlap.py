@@ -155,6 +155,34 @@ def test_approved_points_attached_to_original_direction_not_approval_time():
     assert row["return_delivery"]["approved_points"] == 100
 
 
+def test_daily_table_and_csv_distinguish_unknown_work_from_zero_overlap():
+    import csv
+    from io import StringIO
+
+    from ai_backend.ui.independent_workspace import HEADINGS, daily_csv, daily_rows
+
+    initial = NetworkSnapshot(
+        AT, (replace(A, center_id=None), replace(B, center_id=None))
+    )
+    engine = SimulationEngine(
+        initial, [Trip("ride", AT, AT + 11 * MIN, "a", "b")], policy=Both()
+    )
+    diag = OverlapDiagnostic(engine)
+    run_day(engine, mock=False, terminal=False, on_step=diag.on_step)
+    overlap = diag.summary()
+    item = dict.fromkeys(HEADINGS.keys() - overlap.keys(), 0)
+    item.update(overlap=overlap, terminal=False)
+    batch = {"rows": [item]}
+    [display] = daily_rows(batch)
+    assert display["overlap_slots"] == 0 and overlap["overlap_rate"] is None
+    assert display["unknown_slots"] == 288
+    assert display["unknown_approved_points"] == display["approved_points"] == 300
+    [export] = csv.DictReader(StringIO(daily_csv(batch)))
+    assert export["겹침 회차"] == "0"
+    assert export["작업 상태 미확인 회차"] == "288"
+    assert export["작업 상태 미확인 승인액(P)"] == "300"
+
+
 def test_nonterminal_and_independent_settlement_not_doubled_or_misclassified():
     initial = NetworkSnapshot(
         AT, (replace(A, center_id=None), replace(B, center_id=None))

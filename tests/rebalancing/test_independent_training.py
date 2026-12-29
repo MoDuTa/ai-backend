@@ -357,7 +357,12 @@ def check_table(batch, region):
                 for c in table.columns
             )
             assert any(
-                {"10분 내 QR 처리 회차", "10분 내 작업 완료(건)"}
+                {
+                    "10분 내 QR 처리 회차",
+                    "10분 내 작업 완료(건)",
+                    "작업 상태 미확인 회차",
+                    "작업 상태 미확인 승인액(P)",
+                }
                 <= {c["label"] for c in table.columns}
                 for table in user.find(kind=ui.table).elements
             )
@@ -385,5 +390,10 @@ def check_table(batch, region):
         assert int(csv_row["실주행(m)"]) == r["distance_m"]
         assert int(csv_row["10분 내 QR 처리 회차"]) == r["overlap"]["matched_qr_slots"]
         assert int(csv_row["10분 내 작업 완료(건)"]) == r["overlap"]["completed_visits"]
+        assert int(csv_row["작업 상태 미확인 회차"]) == r["overlap"]["unknown_slots"]
+        assert (
+            int(csv_row["작업 상태 미확인 승인액(P)"])
+            == r["overlap"]["unknown_approved_points"]
+        )
         assert csv_row["정산 상태"] == ("정산 완료" if r["terminal"] else "이월")
         assert csv_row["마감 미결(건)"] == ("0" if r["terminal"] else "")
