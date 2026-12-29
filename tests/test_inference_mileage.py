@@ -14,7 +14,9 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import TypeAdapter
 
+from ai_backend.api.full_plan import RoundPolicy, TenantModels, truck_targets
 from ai_backend.api.prediction_input import PredictRequest
+from ai_backend.api.prediction_output import checked_response
 from ai_backend.inference import releases
 from ai_backend.inference.artifacts import HORIZON, Component, Reference
 from ai_backend.inference.mileage import MileageInputs, _observations, predict_mileage
@@ -22,8 +24,15 @@ from ai_backend.inference.package_e0a import policy_schema
 from ai_backend.inference.releases import Bundle, Release
 from ai_backend.inference.server import create_server
 from ai_backend.inference.stations import parse_table
+from ai_backend.inference.truck import TruckInputs
+from ai_backend.rebalancing.contracts import Demand, StationForecast
 from ai_backend.rebalancing.engine.citizens import OfferNetwork, ReturnOption
 from ai_backend.rebalancing.engine.network import ReturnLimit
+from ai_backend.rebalancing.fieldops.goals import Direction, TruckGoal
+from ai_backend.rebalancing.predictors import (
+    FixedDemandPredictor,
+    HistoricalAveragePredictor,
+)
 
 SAMPLES = json.loads(
     (Path(__file__).parent / "fixtures/prediction_api_v1.json").read_bytes()
@@ -226,17 +235,18 @@ def test_center_mean_only_uses_active_stations_and_masked_inputs():
     }
 
 
-def test_server_runs_policy_but_waits_for_truck_target(monkeypatch, caplog):
-    req, bundle, inputs = sample()
+def _install_models(monkeypatch, bundle):
     bundle.mileage.models.update(actor())
     bundle.mileage.models["actor.2.bias"][4] = 1
     scorer = Mock()
-    scorer.predict.return_value = {k: [1.0] for k in HORIZON.targets}
+    scorer.predict.side_effect = lambda batch: {
+        k: [1.0] * len(batch) for k in HORIZON.targets
+    }
     forecast = replace(
         bundle.forecast,
         scorer=scorer,
         manifest={
-            "region": "seoul",
+            "region": bundle.region,
             "feature_columns": ["slot_10min"],
             "algorithm": "lightgbm",
             "category_values": {},
@@ -247,7 +257,7 @@ def test_server_runs_policy_but_waits_for_truck_target(monkeypatch, caplog):
     @asynccontextmanager
     async def open_models(bucket):
         yield {
-            "seoul": SimpleNamespace(
+            bundle.region: SimpleNamespace(
                 select=lambda at: replace(bundle, forecast=forecast),
                 stations=SimpleNamespace(select=lambda at: bundle.stations),
             )
@@ -259,6 +269,11 @@ def test_server_runs_policy_but_waits_for_truck_target(monkeypatch, caplog):
         monkeypatch.setenv(
             f"MODUTA_AI_TOKEN_SHA256_{tenant}", sha256(tenant.encode()).hexdigest()
         )
+
+
+def test_server_runs_policy_but_waits_for_truck_target(monkeypatch, caplog):
+    req, bundle, inputs = sample()
+    _install_models(monkeypatch, bundle)
     caplog.set_level("INFO", logger="ai_backend.inference.server")
     body = json.loads(req.model_dump_json(by_alias=True).replace('"101"', '"svc"'))
     with TestClient(create_server(mileage_provider=lambda *_: inputs)) as client:
@@ -277,6 +292,245 @@ def test_server_runs_policy_but_waits_for_truck_target(monkeypatch, caplog):
     (station,) = response.json()["stations"]
     assert station["stationId"] == "svc" and station["predictionAvailable"]
     assert not station["rlAvailable"] and station["mileage"] is None
+
+
+def _averages(request, bundle):
+    at = request.base_time
+    slot = 6 * at.hour + at.minute // 10
+    average = HistoricalAveragePredictor(
+        at.date(),
+        [
+            (
+                s.station_id,
+                at.isoweekday(),
+                slot + i,
+                Demand(3 if i == 0 else 0, 6 if i == 3 else 0),
+            )
+            for s in request.stations
+            for i in range(12)
+        ],
+    )
+    return TruckInputs(
+        request.tenant_id,
+        at,
+        bundle.stations.digest,
+        "avg1",
+        at.date().replace(day=1) - timedelta(days=1),
+        at - timedelta(minutes=2),
+        average,
+    )
+
+
+def _mixed_request(monkeypatch, region, kind):
+    req, bundle, inputs = sample(region, kind)
+    tenant, key = req.tenant_id, req.stations[0].station_id
+    other = "102" if region == "seoul" else "ST0004"
+    # 두 번째 대여소는 예측·배차 가능하지만 E0-A 학습 슬롯에는 없다.
+    table = parse_table(
+        tenant,
+        req.base_time.date(),
+        (
+            "stationId,stationNo,centerId,changedAt\n"
+            f"svc,{key},field,2027-01-09T01:00:00+09:00\n"
+            f"svc2,{other},field,2027-01-09T01:00:00+09:00\n"
+        ).encode(),
+    )
+    bundle = replace(
+        bundle,
+        stations=table,
+        release=bundle.release.model_copy(
+            update={
+                "center_map": {"field": "C01"},
+                "valid_until": req.base_time + timedelta(hours=4),
+            }
+        ),
+    )
+    inputs = replace(inputs, station_sha256=table.digest)
+    _install_models(monkeypatch, bundle)
+    body = json.loads(
+        req.model_dump_json(by_alias=True)
+        .replace(f'"{key}"', '"svc"')
+        .replace('"C01"', '"field"')
+    )
+    body["stations"][0]["normalInventory"] = 2
+    center = body["centers"][0]
+    for group in [body, center] + (
+        [center["currentPlan"]] if kind == "targets" else []
+    ):
+        group["stations"].insert(0, {**group["stations"][0], "stationId": "svc2"})
+
+    return req, body, inputs
+
+
+def _post(client, body, status=200):
+    tenant = body["tenantId"]
+    response = client.post(
+        f"/api/v1/tenants/{tenant}/predict",
+        json=body,
+        headers={
+            "X-Tenant-ID": tenant,
+            "X-Internal-Service": "prediction",
+            "X-Internal-Token": tenant,
+            "X-Request-ID": "test",
+        },
+    )
+    assert response.status_code == status, response.text
+    return response.json()
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("kind", ["full", "targets"])
+def test_combined_response_matches_service_ids_and_horizons(monkeypatch, region, kind):
+    req, body, inputs = _mixed_request(monkeypatch, region, kind)
+    center = body["centers"][0]
+
+    with TestClient(
+        create_server(mileage_provider=lambda *_: inputs, truck_provider=_averages)
+    ) as client:
+        result = _post(client, body)
+        assert result == _post(client, body)
+        assert result["forecastVersion"] == "e01" and result["policyVersion"] == "r01"
+        assert (
+            result["policyUntil"] == (req.base_time + timedelta(minutes=10)).isoformat()
+        )
+        assert len(result["policyId"]) <= 40
+        unsupported, supported = result["stations"]
+        assert unsupported["predictionAvailable"] and not unsupported["rlAvailable"]
+        assert unsupported["mileage"] is None
+        assert supported["stationId"] == "svc" and supported["rlAvailable"]
+        assert supported["mileage"]["returnMileage"] == 200
+        assert set(supported["predictions"]) == (
+            {"30", "60", "120"} if kind == "full" else {"30", "60"}
+        )
+        (plan,) = result["centers"]
+        assert plan["centerId"] == "field"
+        task = {
+            "stationId": "svc",
+            "truckAction": "DELIVERY",
+            "truckTargetInventory": 10,
+        }
+        if kind == "full":
+            band = {"minInventory": 5, "targetInventory": 10, "maxInventory": 15}
+            assert plan["stations"] == [
+                {**task, **band, "recommendedQty": 8},
+                {"stationId": "svc2", **band},
+            ]
+            assert plan["validUntil"] == "2027-01-09T10:00:00+09:00"
+        else:
+            assert plan["planId"] == center["currentPlan"]["planId"]
+            assert plan["stations"] == [task]
+            assert "validUntil" not in plan
+        body["stations"].reverse()
+        center["stations"].reverse()
+        reordered = _post(client, body)
+        assert reordered["policyId"] == result["policyId"]
+        assert reordered["centers"] == result["centers"]
+
+        inputs = replace(inputs, remaining=0)
+        center["activeTruckCount"] = 0
+        zero = _post(client, body)
+        assert zero["policyId"] != result["policyId"]
+        assert zero["stations"][0]["rlAvailable"]
+        assert zero["stations"][0]["mileage"]["returnMileage"] == 0
+        none = zero["centers"][0]["stations"][0]
+        assert none["truckAction"] == "NONE" and none["truckTargetInventory"] is None
+        inputs = None
+        missing = _post(client, body)
+        assert missing["policyVersion"] is None
+        assert all(
+            not s["rlAvailable"] and s["predictionAvailable"]
+            for s in missing["stations"]
+        )
+        if kind == "full":
+            assert all(
+                "truckAction" not in s for s in missing["centers"][0]["stations"]
+            )
+        else:
+            assert missing["centers"] == []
+
+
+def test_recovery_and_last_round_keep_the_same_plan_until_expiry(monkeypatch):
+    req, body, inputs = _mixed_request(monkeypatch, "daejeon", "full")
+    center = body["centers"][0]
+
+    def set_round(at):
+        nonlocal inputs
+        cutoff = at - timedelta(minutes=2)
+        inputs = replace(inputs, base_time=at, snapshot_at=cutoff, received_at=cutoff)
+        body.update(
+            baseTime=at.isoformat(),
+            requestId=at.strftime("%H%M"),
+            policySeq=at.hour * 6 + at.minute // 10,
+        )
+        for row in [center, *body["stations"]]:
+            row["snapshotAt"] = cutoff.isoformat()
+
+    with TestClient(
+        create_server(mileage_provider=lambda *_: inputs, truck_provider=_averages)
+    ) as client:
+        set_round(req.base_time.replace(minute=30))
+        recovery = _post(client, body)
+        plan = recovery["centers"][0]
+        assert plan["validUntil"] == "2027-01-09T10:00:00+09:00"
+        body["planType"] = "TRUCK_TARGETS"
+        center["currentPlan"] = {
+            **{k: plan[k] for k in ("planId", "validFrom", "validUntil")},
+            "stations": [
+                {
+                    k: s[k]
+                    for k in (
+                        "stationId",
+                        "minInventory",
+                        "targetInventory",
+                        "maxInventory",
+                    )
+                }
+                for s in plan["stations"]
+            ],
+        }
+        set_round(req.base_time.replace(hour=9, minute=50))
+        last = _post(client, body)
+        assert last["policyId"] != recovery["policyId"]
+        assert last["centers"][0]["planId"] == plan["planId"]
+        assert last["policyUntil"] == plan["validUntil"]
+        set_round(req.base_time.replace(hour=10))
+        _post(client, body, status=422)
+        body["planType"] = "FULL_PLAN"
+        del center["currentPlan"]
+        new = _post(client, body)["centers"][0]
+        assert new["planId"] != plan["planId"]
+        assert new["validUntil"] == "2027-01-09T12:00:00+09:00"
+
+
+def test_no_policy_without_forecast_or_current_goal():
+    req, bundle, inputs = sample(kind="targets")
+    bundle.mileage.models.update(actor())
+    offer = predict_mileage(req, bundle, lambda *_: inputs).offers["101"].display
+    at = req.base_time
+    goal = TruckGoal(at, at.replace(minute=0), Direction.DELIVERY, 10)
+    demand = Demand(1, 1)
+
+    def response(task, forecasts):
+        models = TenantModels("seoul", FixedDemandPredictor(by_station=forecasts), "c1")
+        policy = RoundPolicy("r1", {"101": (offer, task)})
+        return checked_response(req, truck_targets(req, models, policy=policy))
+
+    results = {"101": StationForecast(demand, demand, None)}
+    assert response(goal, results).stations[0].rl_available
+    for invalid in (
+        replace(goal, at=at - timedelta(minutes=10)),
+        replace(goal, at=at + timedelta(minutes=10)),
+        replace(goal, period=at.replace(hour=6, minute=0)),
+    ):
+        withheld = response(invalid, results)
+        assert withheld.policy_version is None and not withheld.centers
+        assert (
+            withheld.stations[0].prediction_available
+            and not withheld.stations[0].rl_available
+        )
+    missing = response(goal, {})
+    assert missing.forecast_version is missing.policy_version is None
+    assert not missing.centers and missing.stations[0].mileage is None
 
 
 def test_missing_or_invalid_context_never_fabricates_zero():

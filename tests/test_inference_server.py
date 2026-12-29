@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 from contextlib import asynccontextmanager, nullcontext
+from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 
@@ -407,6 +408,34 @@ def test_missing_region_and_invalid_request_do_not_reach_another_predictor():
             == 200
         )
     assert calls == ["001"]
+
+
+@pytest.mark.parametrize("kind", ["full", "targets"])
+@pytest.mark.parametrize(
+    "field", ["policyId", "policyVersion", "forecastVersion", "planId"]
+)
+def test_production_storage_limits(kind, field):
+    body = deepcopy(SAMPLES[kind]["request"])
+    payload = deepcopy(SAMPLES[kind]["response"])
+    app = create_server(
+        open_predictors=lambda: nullcontext({"seoul": lambda _: payload})
+    )
+    with TestClient(app) as client:
+        for length in (40, 41):
+            value = "p" * length
+            if field == "planId":
+                payload["centers"][0][field] = value
+                if kind == "targets":
+                    body["centers"][0]["currentPlan"][field] = value
+            else:
+                payload[field] = value
+            response = client.post(URL.format("001"), json=body, headers=headers())
+            if length == 40:
+                assert response.status_code == 200, response.text
+            elif field == "planId" and kind == "targets":
+                assert response.status_code == 422
+            else:
+                assert response.status_code == 500
 
 
 def test_response_from_wrong_tenant_is_rejected():

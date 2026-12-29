@@ -49,7 +49,7 @@ def create_server(
 
     @asynccontextmanager
     async def regional_predictors(app: FastAPI):
-        from .forecast import forecast_response
+        from .forecast import combine_policy, forecast_response
         from .mileage import predict_mileage
         from .releases import open_models
         from .station_mapping import infer_mapped
@@ -62,14 +62,14 @@ def create_server(
                 else None
             )
             truck = predict_truck_targets(request, bundle, truck_provider)
+            mileage = predict_mileage(request, bundle, mileage_provider)
             response = forecast_response(
                 request,
                 bundle,
                 sources,
                 rule_ranges=truck.ranges if truck_provider is not None else None,
+                policy=combine_policy(request, bundle, mileage, truck),
             )
-            mileage = predict_mileage(request, bundle, mileage_provider)
-            # v1 정책 게시 전까지 두 결과를 독립적으로 검증한다.
             logging.getLogger(__name__).info(
                 "규칙 배차 region=%s average=%s status=%s centers=%d stations=%d excluded=%d",
                 bundle.region,
@@ -128,7 +128,12 @@ def create_server(
         region = TENANT_REGIONS.get(request.tenant_id)
         if region is None or region not in predictors:
             raise ServiceUnavailable
-        return predictors[region](request)
+        result = predictors[region](request)
+        # 지정일 검증 CLI의 긴 실험 판본은 유지하고 운영 응답에만 저장 한도를 적용한다.
+        for name in ("forecastVersion", "policyVersion"):
+            if result[name] is not None and len(result[name]) > 40:
+                raise ValueError("운영 모델 판본은 40자 이하여야 합니다.")
+        return result
 
     return create_app(predict, lifespan=lifespan, prediction_router=prediction_router())
 

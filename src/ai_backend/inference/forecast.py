@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ai_backend.api.full_plan import TenantModels, full_plan, truck_targets
+from ai_backend.api.full_plan import RoundPolicy, TenantModels, full_plan, truck_targets
 from ai_backend.api.main import ServiceUnavailable
 from ai_backend.api.prediction_input import FullRequest, PredictRequest
 from ai_backend.rebalancing.contracts import (
@@ -18,7 +18,9 @@ from ai_backend.rebalancing.contracts import (
 
 from .artifacts import HORIZON, Component
 from .features import FeatureInputs, ForecastBatch, build_features
+from .mileage import MileageResult
 from .releases import Bundle
+from .truck import TruckResult
 
 LOG = logging.getLogger(__name__)
 
@@ -79,14 +81,35 @@ class RoundPredictor:
         return predict_intervals(self.component, self.batch)
 
 
+def combine_policy(
+    request: PredictRequest, bundle: Bundle, mileage: MileageResult, truck: TruckResult
+) -> RoundPolicy | None:
+    """v1은 두 정책이 모두 준비된 지점만 지원한다. 0P와 NONE은 유효하다."""
+    if (
+        mileage.status not in {"available", "exhausted"}
+        or mileage.version != bundle.mileage.ref.version
+        or truck.status != "available"
+    ):
+        return None
+    proposals = {}
+    for station in request.stations:
+        key = station.station_id
+        offer = mileage.offers.get(key)
+        target = truck.by_center.get(station.center_id, {}).get(key)
+        if offer is not None and target is not None and key in truck.ranges:
+            proposals[key] = (offer.display, target.goal)
+    return RoundPolicy(bundle.release.version, proposals) if proposals else None
+
+
 def forecast_response(
     request: PredictRequest,
     bundle: Bundle,
     sources: FeatureInputs | None = None,
     *,
     rule_ranges: Mapping[str, InventoryRange] | None = None,
+    policy: RoundPolicy | None = None,
 ) -> dict:
-    """번호 변환 이후 호출한다. 정책이 연결되기 전에는 예측과 유효한 재고 기준만 제공한다."""
+    """번호 변환 후 수요 예측이 가능한 지점에만 이번 회차 정책을 결합한다."""
     batch = build_features(request, bundle, sources)
     models = TenantModels(
         region=bundle.region,
@@ -95,5 +118,5 @@ def forecast_response(
     )
     # 지정일 검증과 같은 누적 수요·재고·응답 규칙을 쓴다. 정책 F는 등록하지 않는다.
     if isinstance(request, FullRequest):
-        return full_plan(request, models, rule_ranges=rule_ranges)
-    return truck_targets(request, models)
+        return full_plan(request, models, rule_ranges=rule_ranges, policy=policy)
+    return truck_targets(request, models, policy=policy)

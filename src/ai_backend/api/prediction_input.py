@@ -32,6 +32,7 @@ class WireModel(BaseModel):
 
 
 Identifier = Annotated[str, Field(min_length=1, pattern=r"^\S(?:.*\S)?$")]
+StoredId = Annotated[Identifier, Field(max_length=40)]
 Count = Annotated[int, Field(ge=0)]
 Counts = Annotated[list[Count | None], Field(min_length=3, max_length=3)]
 
@@ -118,7 +119,7 @@ class Band(WireModel):
 
 
 class CurrentPlan(WireModel):
-    plan_id: Identifier
+    plan_id: StoredId
     valid_from: Kst
     valid_until: Kst
     stations: list[Band] = Field(min_length=1)

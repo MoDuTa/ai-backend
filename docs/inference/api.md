@@ -19,7 +19,7 @@
 | 대기 | 시도당 30초. 네트워크 오류·시간 초과·500·503만 동일 요청으로 1회 재시도 |
 | 구현 기준 | [운영 진입점](../../src/ai_backend/inference/server.py)의 OpenAPI에 헤더 4개와 401·403을 포함한다. 예시 6쌍은 JSON 본문이며 40자 저장 제한은 별도 확인 대상이다. |
 
-**구현 범위**　[서버 실행 경로](architecture.md#서버-실행-경로)에 따라 모델 미등록 시 계약 확인용 앱은 200과 전 지점 미지원 결과를, 운영 진입점은 인증·권한 확인 후 503을 반환한다. 두 지역의 패키지 복원, ID 변환, [피처 구성](architecture.md#실시간-지도학습-피처), [수요 예측](architecture.md#서울대전-수요-예측), [E0-A 내부 제안](architecture.md#e0-a-마일리지-추론)과 [규칙 트럭 목표](architecture.md#규칙-기반-트럭-목표)를 합성 자료로 검증했다. 정책 응답 통합 전에는 마일리지와 트럭 목표를 함께 보류하고 `rlAvailable=false`로 반환한다. 외부 자료 자동 공급 및 실제 S3·Prediction 통합 검증은 남아 있다. 아래 정상 결과는 계약 시험용 예시다.
+**구현 범위**　[서버 실행 경로](architecture.md#서버-실행-경로)에 따라 모델 미등록 시 계약 확인용 앱은 200과 전 지점 미지원 결과를, 운영 진입점은 인증·권한 확인 후 503을 반환한다. 두 지역의 패키지 복원, ID 변환, [피처 구성](architecture.md#실시간-지도학습-피처), [수요 예측](architecture.md#서울대전-수요-예측), [E0-A 제안](architecture.md#e0-a-마일리지-추론)과 [규칙 트럭 목표](architecture.md#규칙-기반-트럭-목표)의 [통합 응답](architecture.md#통합-응답과-유효기간)을 합성 자료로 검증했다. 현재 마일리지에는 예산 잔액을 반영한 표시액을 사용한다. 외부 자료 자동 공급, 표시액 합의 및 실제 S3·Prediction 통합 검증은 남아 있다. 아래 정상 결과는 계약 시험용 예시다.
 
 ### 1. 운영 요청과 입력 기준
 
@@ -165,13 +165,13 @@ stationId,stationNo,centerId,changedAt
 
 ### 3. 응답 적용
 
-운영 저장 한도는 `policyId`, `planId`, `forecastVersion`, `policyVersion` 각각 **40자 이하**다. 미지원 응답의 정책 번호도 포함한다. 재시도 시 같은 회차·입력·모델 판본의 ID를 유지하고 중간 갱신은 기존 계획 번호를 보존한다. 수요 예측에서 새로 생성하는 정책·계획 ID는 접두어 뒤에 해시 앞 32자를 붙인다. 전체 응답 유형의 40·41자 경계 검증은 배포 전에 확인한다.
+운영 저장 한도는 `policyId`, `planId`, `forecastVersion`, `policyVersion` 각각 **40자 이하**다. 미지원 응답의 정책 번호도 포함한다. 재시도 시 같은 회차·입력·모델 판본의 ID를 유지하고 중간 갱신은 기존 계획 번호를 보존한다. 새 정책·계획 ID는 접두어 뒤에 해시 앞 32자를 붙인다. [운영 서버 검사](../../tests/test_inference_server.py)에서 두 응답 유형의 40·41자 경계를 검증한다. 한도를 넘는 기존 계획 ID는 자르지 않고 요청을 422로 거절한다.
 
 | 경로 | 형식과 해석 |
 |---|---|
 | 최상위 `requestId`, `tenantId`, `policySeq`, `baseTime`, `planType` | 요청과 모두 일치해야 한다. |
 | `policyId`, `policyUntil` | 정책 결과 ID, `baseTime + 10분` 만료 시각. ID를 UUID로 한정하지 않는다. |
-| `forecastVersion`, `policyVersion` | 각각 예측과 마일리지·트럭 정책 조합의 버전 문자열. 해당 결과를 제공한 지점이 전혀 없으면 null |
+| `forecastVersion`, `policyVersion` | 운영 서버는 각각 모델 C 판본과 마일리지·트럭 정책 조합의 승인 배포판(`release.version`)을 사용한다. 해당 결과를 제공한 지점이 전혀 없으면 null |
 | `stations[]` | 요청 지점마다 한 행. `stationId`, `centerId` 유지. 누락·중복·추가 불가 |
 | `centers[]` | 결과가 있는 센터만 포함한다. 빈 배열 가능 |
 | `stations[].predictionAvailable`, `rlAvailable` | 예측 제공, 마일리지·트럭 목표 동시 제공 여부. 각각 아래 객체가 null이 아닌지와 일치해야 한다. |

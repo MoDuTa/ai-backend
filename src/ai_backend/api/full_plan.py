@@ -20,11 +20,20 @@ from ai_backend.rebalancing.engine import EventKind
 from ai_backend.rebalancing.engine.citizens import OfferNetwork
 from ai_backend.rebalancing.engine.inventory import InventoryPlanner
 from ai_backend.rebalancing.engine.mileage import policy_points
-from ai_backend.rebalancing.fieldops.goals import policy_goals
+from ai_backend.rebalancing.fieldops.goals import TruckGoal, policy_goals
 from ai_backend.rebalancing.observations import inactive_reason
 
 from .main import unsupported
 from .prediction_input import FullRequest, PredictRequest, TargetsRequest, next_boundary
+from .prediction_output import Mileage
+
+
+@dataclass(frozen=True)
+class RoundPolicy:
+    """이번 회차에만 사용하는 지점별 마일리지와 규칙 배차 목표."""
+
+    version: str
+    proposals: Mapping[str, tuple[Mileage, TruckGoal]]
 
 
 @dataclass(frozen=True)
@@ -170,7 +179,9 @@ def _identifier(prefix, *values):
     return prefix + "-" + sha256(data.encode()).hexdigest()[:32]
 
 
-def _infer(request: PredictRequest, models: TenantModels):
+def _infer(request: PredictRequest, models: TenantModels, policy: RoundPolicy | None):
+    if policy is not None and models.joint is not None:
+        raise ValueError("한 회차에 공동 정책과 독립 정책을 함께 적용할 수 없습니다.")
     snapshot = request.snapshot()
     full = isinstance(request, FullRequest)
     internal_120m = getattr(models.predictor, "internal_120m", False)
@@ -194,19 +205,28 @@ def _infer(request: PredictRequest, models: TenantModels):
         internal_120m=internal_120m,
     )
     decision = _joint_decision(obs, models.joint)
+    goals = policy_goals(decision)
+    version = models.joint.version if decision.actions else None
     stations = []
     for s in snapshot.stations:
         key = s.station_no
         action = decision.actions.get(key)
         available = key in obs.projections
+        mileage = _mileage(action) if action else None
+        if policy is not None and available and key in policy.proposals:
+            offer, goal = policy.proposals[key]
+            if goal.at == snapshot.at and goal.valid_for(snapshot.at, s.capacity):
+                mileage = offer.model_dump(by_alias=True)
+                goals[key] = goal
+                version = policy.version
         stations.append(
             {
                 "stationId": key,
                 "centerId": s.center_id,
                 "predictionAvailable": available,
-                "rlAvailable": action is not None,
+                "rlAvailable": mileage is not None,
                 "predictions": _predictions(obs, key, full=full) if available else None,
-                "mileage": _mileage(action) if action else None,
+                "mileage": mileage,
             }
         )
     header = request.model_dump(
@@ -215,9 +235,9 @@ def _infer(request: PredictRequest, models: TenantModels):
     header.update(
         policyUntil=(snapshot.at + timedelta(minutes=10)).isoformat(),
         forecastVersion=models.forecast_version if forecasts else None,
-        policyVersion=models.joint.version if decision.actions else None,
+        policyVersion=version,
     )
-    return header, stations, obs, policy_goals(decision)
+    return header, stations, obs, goals
 
 
 def full_plan(
@@ -225,12 +245,13 @@ def full_plan(
     models: TenantModels,
     *,
     rule_ranges: Mapping[str, InventoryRange] | None = None,
+    policy: RoundPolicy | None = None,
 ) -> dict:
     if rule_ranges is not None and models.joint is not None:
         raise ValueError(
             "공동 정책의 재고 기준을 규칙 배차 기준으로 교체할 수 없습니다."
         )
-    header, stations, obs, goals = _infer(request, models)
+    header, stations, obs, goals = _infer(request, models, policy)
     # 운영 규칙의 기준을 지정한 경우, 빈 결과도 유지해 모델 C 기준과 섞지 않는다.
     ranges = obs.ranges if rule_ranges is None else rule_ranges
     groups = defaultdict(list)
@@ -276,9 +297,11 @@ def full_plan(
     }
 
 
-def truck_targets(request: TargetsRequest, models: TenantModels) -> dict:
+def truck_targets(
+    request: TargetsRequest, models: TenantModels, *, policy: RoundPolicy | None = None
+) -> dict:
     """기준은 연장하지 않고 정책 지원 지점 전체의 최신 목표를 반환한다."""
-    header, stations, obs, goals = _infer(request, models)
+    header, stations, obs, goals = _infer(request, models, policy)
     plans = {c.center_id: c.current_plan for c in request.centers}
     groups = defaultdict(list)
     for s in obs.snapshot.stations:
