@@ -12,11 +12,12 @@ import ortools
 
 from ai_backend.preprocessing.output_lock import output_lock
 
-from ..date_split import DateRole, load_registered_split
+from ..date_split import load_registered_split
 from ..fieldops.routing_settings import RoutingSettings, routing_settings
 from ..regions import get_region
 from ..version import code_hash
 from .holdout import check_unused
+from .periods import check_routing_days
 from .routing_day import RoutingTrial, run_trial
 from .routing_metrics import replay, summarize
 from .validation import Settings
@@ -51,15 +52,12 @@ class Comparison:
             raise ValueError("C·D·E·F 중 10분 배차 시나리오를 선택하세요.")
         if self.start.preset_config[0] != self.start.predictor:
             raise ValueError("비교할 시나리오의 기본 예측기를 선택하세요.")
-        split = load_registered_split(self.start.region)
-        if self.start.purpose == "main" or self.start.preset in ("E", "F"):
-            split.require_days(self.days, DateRole.VALIDATION)
-        elif not set(self.days) <= set(
-            split.dates(DateRole.TRAIN) + split.dates(DateRole.VALIDATION)
-        ):
-            raise ValueError(
-                "등록된 개발·검증일만 사용하세요. 시험일·제외일은 사용할 수 없습니다."
-            )
+        check_routing_days(
+            load_registered_split(self.start.region),
+            self.days,
+            self.start.purpose,
+            self.start.preset_config[1],
+        )
 
     @property
     def days(self):

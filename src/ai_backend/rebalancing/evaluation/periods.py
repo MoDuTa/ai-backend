@@ -79,20 +79,40 @@ def _exclude_registered_tests(split: DateSplit, days: Collection[date]) -> None:
         )
 
 
+def check_routing_days(
+    split: DateSplit, days: Collection[date], purpose: str, policy: str
+) -> None:
+    """배차 비교 계획과 개별 실행에서 같은 등록일만 허용한다."""
+    if purpose != DEVELOPMENT or policy != "rule":
+        _check_role(split, days, DateRole.VALIDATION)
+        return
+    invalid = set(days).difference(
+        split.dates(DateRole.TRAIN), split.dates(DateRole.VALIDATION)
+    )
+    if invalid:
+        raise PeriodConflict(
+            "등록된 개발·검증일만 사용하세요. 시험일·제외일은 사용할 수 없습니다.",
+            days=sorted(invalid),
+        )
+
+
 def check_baseline_validation(
-    drive: Path, region: str, day: date, purpose: str
+    drive: Path, region: str, day: date, purpose: str, *, routing_rule: bool = False
 ) -> dict | None:
     """규칙·미지급 정책에는 체크포인트가 없으므로 지역 기본 날짜표를 쓴다."""
     from ..date_split_sharing import ROOT, verify_registered_split
 
     registered = load_registered_split(region)
+    if routing_rule:
+        check_routing_days(registered, (day,), purpose, "rule")
     folder = drive / ROOT / region / registered.version
     if purpose == DEVELOPMENT and not folder.exists():
         # 날짜표를 게시하기 전의 자유 개발도 독립 시험일을 소모할 수 없다.
         _exclude_registered_tests(registered, (day,))
         return None
     split = verify_registered_split(drive, region, registered.version)
-    _check_role(split, (day,), DateRole.VALIDATION)
+    if not routing_rule:
+        _check_role(split, (day,), DateRole.VALIDATION)
     return split.identity()
 
 

@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import timedelta
+from datetime import date, datetime, time, timedelta
 
 import pytest
 from test_vehicle_routing import AT, setup
@@ -82,8 +82,7 @@ def test_fieldops_shared_contract():
 
     data = json.loads(
         (
-            Path(__file__).resolve().parents[2]
-            / "docs/simulation/fieldops-cases.json"
+            Path(__file__).resolve().parents[2] / "docs/simulation/fieldops-cases.json"
         ).read_bytes()
     )
     at = datetime.fromisoformat(data["at"])
@@ -159,15 +158,7 @@ def test_prior_emergency_thresholds_replay_only(region, version):
         )
 
 
-@pytest.mark.parametrize(
-    ("region", "day", "percent"),
-    [("seoul", "2025-07-11", 400), ("daejeon", "2026-07-13", 400)],
-)
-def test_real_solver_roundtrip_on_synthetic_city(
-    tmp_path, monkeypatch, region, day, percent
-):
-    from datetime import datetime
-
+def _synthetic_area(monkeypatch, region):
     from ai_backend.rebalancing import regions
     from ai_backend.rebalancing.adapters.base import CityDay
     from ai_backend.rebalancing.contracts import (
@@ -176,43 +167,61 @@ def test_real_solver_roundtrip_on_synthetic_city(
         StationForecast,
         StationState,
     )
+    from ai_backend.rebalancing.predictors import FixedDemandPredictor
+
+    area = regions.get_region(region)
+    locations = {str(i): (37.5, 127 + i * 0.001) for i in range(area.centers + 1)}
+    stations = tuple(
+        StationState(k, None, 20, 80 if k == "0" else 0, True) for k in locations
+    )
+
+    def load_day(drive, day, cache):
+        start = datetime.combine(day, time(), tzinfo=AT.tzinfo)
+        return CityDay(
+            day.strftime("%Y-%m"),
+            NetworkSnapshot(start, stations),
+            locations,
+            (),
+            (),
+            frozenset(),
+            {},
+            {},
+            0,
+            (),
+            region=region,
+        )
+
+    forecast = FixedDemandPredictor(StationForecast(*[Demand(0, 0)] * 3))
+    forecast.profiles_sha256 = "example"
+    inputs = regions.RegionalInputs(load_day, lambda *_: forecast, "example")
+    monkeypatch.setitem(regions._REGIONS, region, replace(area, inputs=lambda: inputs))
+    return area
+
+
+@pytest.mark.parametrize(
+    ("region", "day", "percent"),
+    [("seoul", "2025-10-11", 400), ("daejeon", "2026-08-15", 400)],
+)
+def test_real_solver_roundtrip_on_synthetic_city(
+    tmp_path, monkeypatch, region, day, percent
+):
+    from ai_backend.rebalancing.date_split import load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
     from ai_backend.rebalancing.evaluation.routing_comparison import (
         Comparison,
         compare,
         read_result,
     )
     from ai_backend.rebalancing.evaluation.validation import Settings
-    from ai_backend.rebalancing.predictors import FixedDemandPredictor
 
     monkeypatch.chdir(tmp_path)
-    start = datetime.fromisoformat(day + "T00:00:00+09:00")
-    area = regions.get_region(region)
-    locations = {str(i): (37.5, 127 + i * 0.001) for i in range(area.centers + 1)}
-    stations = tuple(
-        StationState(k, None, 20, 80 if k == "0" else 0, True) for k in locations
-    )
-    data = CityDay(
-        day[:7],
-        NetworkSnapshot(start, stations),
-        locations,
-        (),
-        (),
-        frozenset(),
-        {},
-        {},
-        0,
-        (),
-        region=region,
-    )
-    forecast = FixedDemandPredictor(StationForecast(*[Demand(0, 0)] * 3))
-    forecast.profiles_sha256 = "example"
-    inputs = regions.RegionalInputs(lambda *_: data, lambda *_: forecast, "example")
-    monkeypatch.setitem(regions._REGIONS, region, replace(area, inputs=lambda: inputs))
-    cfg = Settings("C", start.date(), "average", 10, region=region)
-    plan = Comparison(
-        cfg, start.date(), {k: routing_settings(k) for k in ("R02", "R03")}
-    )
+    area = _synthetic_area(monkeypatch, region)
+    split = load_registered_split(region)
+    publish_date_split(tmp_path, split)
+    cfg = Settings("C", date.fromisoformat(day), "average", 10, region=region)
+    plan = Comparison(cfg, cfg.day, {k: routing_settings(k) for k in ("R02", "R03")})
     report = compare(tmp_path, plan, progress=lambda _: None)
+    assert report["sources"][day]["policy"]["date_split"] == split.identity()
     assert report["sources"][day]["config"]["emergency_percent"] == percent
     assert len(report["rows"]) == 2
     assert all(r["routing"]["attempts"] for r in report["rows"])
@@ -221,6 +230,45 @@ def test_real_solver_roundtrip_on_synthetic_city(
         path = area.directory("routing") / report["id"] / (day + ".jsonl.gz")
         path.write_bytes(b"invalid")
         compare(tmp_path, plan, resume=report["id"])
+
+
+def test_resume_mixed_validation_and_training_days(tmp_path, monkeypatch):
+    from threading import Event
+
+    from ai_backend.rebalancing.date_split import load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+    from ai_backend.rebalancing.evaluation.periods import PeriodConflict
+    from ai_backend.rebalancing.evaluation.routing_comparison import Comparison, compare
+    from ai_backend.rebalancing.evaluation.validation import Settings
+
+    monkeypatch.chdir(tmp_path)
+    _synthetic_area(monkeypatch, "seoul")
+    publish_date_split(tmp_path, load_registered_split("seoul"))
+    start = Settings("C", date(2025, 10, 10), "average", 10)
+    plan = Comparison(
+        start,
+        date(2025, 10, 11),
+        {k: routing_settings(k) for k in ("R02", "R03")},
+        samples=0,
+    )
+    for cfg in (
+        replace(start, purpose="main"),
+        replace(start, preset="E", predictor="model-c"),
+    ):
+        with pytest.raises(PeriodConflict):
+            replace(plan, start=cfg)
+    stop = Event()
+
+    def interrupt(message):
+        if message.startswith("3/4"):
+            stop.set()
+
+    partial = compare(tmp_path, plan, stop=stop, progress=interrupt)
+    assert len(partial["rows"]) == 2
+    result = compare(tmp_path, plan, resume=partial["id"])
+    assert [(r["day"], r["strategy"]) for r in result["rows"]] == [
+        (day.isoformat(), key) for day in plan.days for key in plan.strategies
+    ]
 
 
 def test_cut_unreachable_tail_even_without_duty_limit():

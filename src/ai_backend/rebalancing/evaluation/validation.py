@@ -78,11 +78,15 @@ class Settings:
         )
 
 
-def _policy(drive, settings, checkpoint):
+def _policy(drive, settings, checkpoint, *, routing=False):
     kind = settings.preset_config[1]
     if kind in ("none", "rule"):
         date_split = check_baseline_validation(
-            drive, settings.region, settings.day, settings.purpose
+            drive,
+            settings.region,
+            settings.day,
+            settings.purpose,
+            routing_rule=routing and kind == "rule",
         )
         return (NoMileage() if kind == "none" else ForecastMileage()), {
             "kind": kind,
@@ -160,7 +164,9 @@ def validate_day(
         audit.begin(day)
         check_unused([day], area.id)
         progress("정책과 수요 예측 자료 확인")
-        policy, version = _policy(drive, settings, checkpoint)
+        policy, version = _policy(
+            drive, settings, checkpoint, routing=routing_trial is not None
+        )
         trained = version.get("predictor_version", "")
         if (
             trained
