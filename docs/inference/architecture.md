@@ -23,16 +23,25 @@ Prediction이 같은 지자체의 대여소와 센터 현황을 묶어 10분마�
 |---|---|---|
 | v1 계약 확인 | `ai_backend.api.main:app` | 모델이 없어도 200과 전 지점 미지원 결과를 반환합니다. |
 | 서울 지정일 검증 | `python -m ai_backend.api.seoul` | [날짜와 로컬 자료](#서울-full_plan-로컬-검증)를 지정하여 예측을 대조합니다. |
-| 운영 서버 기동 확인 | [`python -m ai_backend.inference.server`](../../src/ai_backend/inference/server.py) | 해당 지역 추론기가 없으면 503입니다. 다른 지역이나 검증용 모델로 대체하지 않습니다. |
+| 운영 서버 기동 확인 | [`python -m ai_backend.inference.server`](../../src/ai_backend/inference/server.py) | 호출자를 인증한 뒤 해당 지역 추론기가 없으면 503입니다. 다른 지역이나 검증용 모델로 대체하지 않습니다. |
 
-저장소 루트의 PowerShell에서 실행합니다. `--isolated`는 기존 학습 가상환경을 그대로 유지합니다.
+[백엔드의 AI 전용 토큰 규격](https://github.com/MoDuTa/backend/blob/2abea69d9f24ae0d4e189f7e0577ab8c5461dfea/docs/백엔드_디렉터리_설계.md)에 따라 각 지역의 Prediction은 해당 지역 전용 토큰을 보관합니다. AI 서버에는 아래 **해시만 프로세스 환경변수로 주입**합니다. 서버가 `.env` 파일을 자동으로 읽지 않습니다.
+
+| 자격 | 환경변수 |
+|---|---|
+| 서울 `prediction.region-001` | `MODUTA_AI_TOKEN_SHA256_001` |
+| 대전 `prediction.region-002` | `MODUTA_AI_TOKEN_SHA256_002` |
+
+두 값 모두 공백이나 줄바꿈 없는 소문자 64자리 SHA-256 16진수여야 합니다. 누락·형식 오류·동일 해시는 모델을 열기 전에 기동을 중단합니다. 앱 생성 시 읽으므로 교체 후에는 프로세스를 재시작합니다. 설정 이름은 AI 서버 기준이며 배포 환경의 주입 설정을 인프라팀과 대조합니다.
+
+저장소 루트의 PowerShell에서 두 변수를 설정한 후 실행합니다. `--isolated`는 기존 학습 가상환경을 그대로 유지합니다.
 
 ```powershell
 $env:PYTHONPATH = (Resolve-Path src).Path
 uv run --isolated --locked --only-group inference python -m ai_backend.inference.server --host 127.0.0.1 --port 8000
 ```
 
-기본 주소는 `127.0.0.1:8000`입니다. [로컬 API 문서](http://127.0.0.1:8000/docs)에서 [예시](examples.json)의 `full.request`를 서울 `001`에 보내면 현재는 503과 `SERVICE_UNAVAILABLE`이 예상됩니다. 인증과 실제 모델 공급자는 아직 연결하지 않았으므로 로컬에서만 확인합니다. 기존 Docker 이미지는 서울 검증 경로를 유지합니다.
+기본 주소는 `127.0.0.1:8000`입니다. [로컬 API 문서](http://127.0.0.1:8000/docs)에서 [예시](examples.json)의 `full.request`를 서울 `001`에 보냅니다. [인증 헤더](api.md#내부-호출-인증) 없이 호출하면 401, 유효한 서울 자격으로 대전 URL을 호출하면 403, 서울 URL에 정상 호출하면 현재 모델 미연결로 503입니다. 로컬 검증에는 시험용 토큰만 사용합니다. 기존 Docker 이미지는 서울 검증 경로를 유지합니다.
 
 [`create_server(open_predictors=...)`](../../src/ai_backend/inference/server.py)는 앱 시작 시 비동기 컨텍스트 관리자를 한 번 열어 `seoul`·`daejeon`별 추론 함수를 받고 종료 시 반납합니다. 각 함수는 검증된 v1 요청을 받아 응답 사전을 반환합니다. [회귀 검사](../../tests/test_inference_server.py)는 두 지역 라우팅, 입력·출력 검증, 자원 해제와 학습 모듈 의존성을 확인합니다.
 

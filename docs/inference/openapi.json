@@ -18,6 +18,47 @@
               "type": "string",
               "title": "Tenantid"
             }
+          },
+          {
+            "in": "header",
+            "name": "X-Internal-Service",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "prediction"
+              ]
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Internal-Token",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "password"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Tenant-ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "001",
+                "002"
+              ]
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Request-ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
           }
         ],
         "requestBody": {
@@ -781,6 +822,26 @@
               }
             }
           },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccessError"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccessError"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
           "400": {
             "content": {
               "application/json": {
@@ -834,6 +895,43 @@
   },
   "components": {
     "schemas": {
+      "AccessError": {
+        "properties": {
+          "requestId": {
+            "type": "null",
+            "title": "Requestid"
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "UNAUTHORIZED",
+              "FORBIDDEN"
+            ],
+            "title": "Code"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "field": {
+            "type": "null",
+            "title": "Field"
+          },
+          "retryable": {
+            "type": "boolean",
+            "const": false,
+            "title": "Retryable",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "AccessError"
+      },
       "Band": {
         "properties": {
           "stationId": {

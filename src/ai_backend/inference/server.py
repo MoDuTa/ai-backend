@@ -9,7 +9,8 @@ from fastapi import FastAPI
 from ai_backend.api.main import ServiceUnavailable, create_app
 from ai_backend.api.prediction_input import PredictRequest
 
-TENANT_REGIONS = {"001": "seoul", "002": "daejeon"}
+from .auth import TENANT_REGIONS, prediction_router
+
 type Predictor = Callable[[PredictRequest], dict]
 type OpenPredictors = Callable[[], AbstractAsyncContextManager[Mapping[str, Predictor]]]
 
@@ -18,7 +19,7 @@ def create_server(*, open_predictors: OpenPredictors | None = None) -> FastAPI:
     """프로세스 기동 시 지역별 추론기를 열고 종료할 때 자원을 반납한다.
 
     공급자는 지역명으로 추론기를 제공한다. 모델이 없는 지역은 비워 둔다.
-    기본 진입점은 운영 모델 공급자를 연결하기 전까지 정상 요청에도 503을 반환한다.
+    앱을 만들 때 두 지역의 인증 설정을 검사한다. 모델이 없는 지역은 인증 후 503이다.
     """
     predictors: dict[str, Predictor] = {}
 
@@ -43,7 +44,7 @@ def create_server(*, open_predictors: OpenPredictors | None = None) -> FastAPI:
             raise ServiceUnavailable
         return predictors[region](request)
 
-    return create_app(predict, lifespan=lifespan)
+    return create_app(predict, lifespan=lifespan, prediction_router=prediction_router())
 
 
 def main() -> None:

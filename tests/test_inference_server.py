@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 from contextlib import asynccontextmanager, nullcontext
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -16,16 +17,42 @@ SAMPLES = json.loads(
     (Path(__file__).parent / "fixtures/prediction_api_v1.json").read_bytes()
 )
 URL = "/api/v1/tenants/{}/predict"
+TOKENS = {"001": "test-only-seoul", "002": "test-only-daejeon"}
+
+
+def headers(tenant="001"):
+    return {
+        "X-Internal-Service": "prediction",
+        "X-Internal-Token": TOKENS[tenant],
+        "X-Tenant-ID": tenant,
+        "X-Request-ID": "trace-1",
+    }
+
+
+@pytest.fixture(autouse=True)
+def configured(monkeypatch):
+    for tenant, token in TOKENS.items():
+        monkeypatch.setenv(
+            f"MODUTA_AI_TOKEN_SHA256_{tenant}", sha256(token.encode()).hexdigest()
+        )
 
 
 def test_unconfigured_server_never_reports_a_successful_prediction():
     body = SAMPLES["full"]["request"]
     with TestClient(create_app()) as contract, TestClient(create_server()) as server:
         assert contract.post(URL.format("001"), json=body).status_code == 200
-        assert (
-            server.get("/openapi.json").json() == contract.get("/openapi.json").json()
-        )
-        result = server.post(URL.format("001"), json=body)
+        path = URL.format("{tenantId}")
+        local = contract.get("/openapi.json").json()["paths"][path]["post"]
+        deployed = server.get("/openapi.json").json()["paths"][path]["post"]
+        assert deployed["requestBody"] == local["requestBody"]
+        assert deployed["responses"]["200"] == local["responses"]["200"]
+        assert set(deployed["responses"]) - set(local["responses"]) == {"401", "403"}
+        assert {
+            h["name"]
+            for h in deployed["parameters"]
+            if h["in"] == "header" and h["required"]
+        } == set(headers())
+        result = server.post(URL.format("001"), json=body, headers=headers())
         assert result.status_code == 503
         assert result.json()["requestId"] == body["requestId"]
         assert result.json()["retryable"] is True
@@ -63,7 +90,7 @@ def test_one_lifespan_routes_both_plan_types_by_tenant():
             ("targets", "001", "seoul"),
         ):
             body = {**SAMPLES[key]["request"], "tenantId": tenant}
-            result = client.post(URL.format(tenant), json=body)
+            result = client.post(URL.format(tenant), json=body, headers=headers(tenant))
             assert result.status_code == 200, result.text
             assert result.json()["forecastVersion"] == region
     assert events == [
@@ -73,6 +100,21 @@ def test_one_lifespan_routes_both_plan_types_by_tenant():
         ("seoul", "001"),
         "stop",
     ]
+
+
+def test_deployed_openapi_and_documented_examples():
+    folder = Path(__file__).resolve().parents[1] / "docs" / "inference"
+    spec = json.loads((folder / "openapi.json").read_bytes())
+    post = spec["paths"][URL.format("{tenantId}")]["post"]
+    requests = post["requestBody"]["content"]["application/json"].pop("examples")
+    responses = post["responses"]["200"]["content"]["application/json"].pop("examples")
+    post["responses"]["422"]["content"]["application/json"].pop("example")
+    assert spec == create_server().openapi()
+    assert SAMPLES == json.loads((folder / "examples.json").read_bytes())
+    assert set(requests) == set(responses) == set(SAMPLES)
+    for key, pair in SAMPLES.items():
+        assert requests[key]["value"] == pair["request"]
+        assert responses[key]["value"] == pair["response"]
 
 
 def test_missing_region_and_invalid_request_do_not_reach_another_predictor():
@@ -85,11 +127,20 @@ def test_missing_region_and_invalid_request_do_not_reach_another_predictor():
     app = create_server(open_predictors=lambda: nullcontext({"seoul": predict}))
     body = SAMPLES["full"]["request"]
     with TestClient(app) as client:
-        for tenant in ("002", "999"):
-            result = client.post(URL.format(tenant), json={**body, "tenantId": tenant})
-            assert result.status_code == 503
-        assert client.post(URL.format("002"), json=body).status_code == 422
-        assert client.post(URL.format("001"), json=body).status_code == 200
+        result = client.post(
+            URL.format("002"), json={**body, "tenantId": "002"}, headers=headers("002")
+        )
+        assert result.status_code == 503
+        assert (
+            client.post(
+                URL.format("002"), json=body, headers=headers("002")
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(URL.format("001"), json=body, headers=headers()).status_code
+            == 200
+        )
     assert calls == ["001"]
 
 
@@ -101,7 +152,7 @@ def test_response_from_wrong_tenant_is_rejected():
     )
     with TestClient(app) as client:
         body = {**SAMPLES["full"]["request"], "tenantId": "002"}
-        result = client.post(URL.format("002"), json=body)
+        result = client.post(URL.format("002"), json=body, headers=headers("002"))
         assert result.status_code == 500
         assert result.json()["code"] == "INFERENCE_ERROR"
 
@@ -120,6 +171,106 @@ def test_invalid_runtime_fails_startup_and_releases_resources(invalid):
     with pytest.raises(ValueError), TestClient(create_server(open_predictors=load)):
         pytest.fail("잘못된 공급자로 기동했습니다.")
     assert closed == [True]
+
+
+@pytest.mark.parametrize("value", [None, "", "a" * 63, "z" * 64, "duplicate"])
+def test_invalid_or_shared_credentials_block_startup(monkeypatch, value):
+    name = "MODUTA_AI_TOKEN_SHA256_002"
+    if value is None:
+        monkeypatch.delenv(name)
+    else:
+        if value == "duplicate":
+            value = sha256(TOKENS["001"].encode()).hexdigest()
+        monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError) as exc:
+        create_server()
+    if value:
+        assert value not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "header, value, status",
+    [
+        ("X-Internal-Token", None, 401),
+        ("X-Internal-Token", "", 401),
+        ("X-Internal-Token", "incorrect", 401),
+        ("X-Internal-Token", TOKENS["002"], 401),
+        ("X-Internal-Token", sha256(TOKENS["001"].encode()).hexdigest(), 401),
+        ("X-Internal-Service", None, 401),
+        ("X-Internal-Service", "field-ops", 401),
+        ("X-Tenant-ID", None, 401),
+        ("X-Tenant-ID", "999", 401),
+        ("X-Tenant-ID", "002", 401),
+        ("X-Request-ID", None, 422),
+        ("X-Request-ID", " ", 422),
+    ],
+)
+def test_invalid_headers_never_reach_predictor(header, value, status, caplog):
+    calls = []
+    app = create_server(open_predictors=lambda: nullcontext({"seoul": calls.append}))
+    sent = headers()
+    if value is None:
+        del sent[header]
+    else:
+        sent[header] = value
+    with TestClient(app) as client:
+        result = client.post(
+            URL.format("001"), json=SAMPLES["full"]["request"], headers=sent
+        )
+    assert result.status_code == status
+    assert result.json()["retryable"] is False
+    assert not calls
+    assert all(token not in result.text + caplog.text for token in TOKENS.values())
+
+
+@pytest.mark.parametrize("key", list(headers()))
+def test_ambiguous_headers_are_rejected_before_body_parsing(key):
+    sent = [
+        *headers().items(),
+        (key.lower(), headers()[key]),
+        ("Content-Type", "application/json"),
+    ]
+    with TestClient(create_server()) as client:
+        result = client.post(URL.format("001"), content=b"{", headers=sent)
+    assert result.status_code == (422 if key == "X-Request-ID" else 401)
+
+
+@pytest.mark.parametrize("tenant, other", [("001", "002"), ("002", "001")])
+def test_authenticated_caller_cannot_cross_tenant_boundary(tenant, other):
+    sent = {**headers(tenant), "Content-Type": "application/json"}
+    with TestClient(create_server()) as client:
+        unauthenticated = client.post(
+            URL.format(tenant),
+            headers={"Content-Type": "application/json"},
+            content=b"{",
+        )
+        assert unauthenticated.status_code == 401
+        assert unauthenticated.json()["code"] == "UNAUTHORIZED"
+        for path in (other, "999"):
+            result = client.post(URL.format(path), headers=sent, content=b"{")
+            assert result.status_code == 403
+            assert result.json()["code"] == "FORBIDDEN"
+            assert result.json()["retryable"] is False
+        # 같은 본문 오류도 인증과 지역 검사를 통과한 후에만 드러난다.
+        assert (
+            client.post(URL.format(tenant), headers=sent, content=b"{").status_code
+            == 400
+        )
+
+
+@pytest.mark.parametrize("name", SAMPLES)
+def test_authorized_examples_and_retries(name):
+    pair = SAMPLES[name]
+    app = create_server(
+        open_predictors=lambda: nullcontext({"seoul": lambda _: pair["response"]})
+    )
+    with TestClient(app) as client:
+        for _ in range(2):
+            result = client.post(
+                URL.format("001"), json=pair["request"], headers=headers()
+            )
+            assert result.status_code == 200
+            assert result.json() == pair["response"]
 
 
 def test_server_starts_without_importing_training_or_dashboard():

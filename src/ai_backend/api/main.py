@@ -6,7 +6,7 @@ from datetime import timedelta
 from hashlib import sha256
 from typing import Literal
 
-from fastapi import FastAPI
+from fastapi import APIRouter, FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.types import Lifespan
@@ -95,6 +95,7 @@ def create_app(
     predict: Callable[[PredictRequest], dict] = unsupported,
     *,
     lifespan: Lifespan[FastAPI] | None = None,
+    prediction_router: APIRouter | None = None,
 ) -> FastAPI:
     """계약 검증과 운영 서버가 같은 요청·응답 검사를 사용한다."""
     app = FastAPI(title="모두타 AI 추론 API", version="1.0", lifespan=lifespan)
@@ -118,7 +119,9 @@ def create_app(
             message = error["msg"].removeprefix("Value error, ")
         return _error(422, key if isinstance(key, str) else None, message, field)
 
-    @app.post(
+    router = prediction_router if prediction_router is not None else app.router
+
+    @router.post(
         "/api/v1/tenants/{tenantId}/predict",
         operation_id="predictTenant",
         response_model=PredictResponse,
@@ -143,6 +146,8 @@ def create_app(
             logger.exception("지자체 추론 또는 응답 검증 실패")
             return _error(500, request.request_id, "추론 결과를 제공할 수 없습니다.")
 
+    if prediction_router is not None:
+        app.include_router(prediction_router)
     return app
 
 
