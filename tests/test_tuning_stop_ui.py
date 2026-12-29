@@ -121,3 +121,142 @@ def test_shared_view_and_stale_click_cannot_request_stop(tmp_path, monkeypatch):
             assert read_stop(runtime, runtime.current).requested_at is None
 
     asyncio.run(exercise())
+
+
+def test_reopen_during_final_sync_blocks_resume_and_recommendation(
+    tmp_path, monkeypatch
+):
+    from test_tuning_results_ui import scored_trial
+
+    runtime = RuntimeStub()
+    runtime.ready(runtime.current, "uuid")
+    views = []
+    monkeypatch.setattr(
+        tuning_workspace, "list_local_studies", lambda *a, **kw: ["demo"]
+    )
+    report = {
+        "study_id": "demo",
+        "study_uuid": "uuid",
+        "status": "PARTIAL",
+        "algorithm": "catboost",
+        "selection_metric": "rmse",
+        "trial_counts": {"COMPLETE": 1},
+        "n_trials": 2,
+        "remaining_trials": 1,
+        "trials": [scored_trial(0)],
+        "ranking": [{"trial": 0, "score": 1.0}],
+    }
+    monkeypatch.setattr(tuning_workspace.StudyReader, "read", lambda _: report.copy())
+
+    def page():
+        view = tuning_workspace.TuningWorkspace(
+            tmp_path, lambda *_: None, runtime_factory=lambda *args, **kwargs: runtime
+        )
+        views.append(view)
+        view.show(True)
+
+    async def exercise():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("demo", retries=100)
+            user.find(marker="open-study").click()
+            await user.should_see("실행 제어 상태 확인 중", retries=100)
+            view = views[-1]
+            assert view.stop_panel.button is None and view.timer.active
+            assert view.resumable_study is None
+            [apply] = user.find(marker="apply-trial").elements
+            assert not apply.enabled
+            control = TuningControl(runtime, runtime.current)
+            await user.should_see("현재 Trial 완료 후 중지", retries=100)
+            user.find(marker="stop-trial").click()
+            await user.should_see("중지 예약됨", retries=100)
+            control.close()
+            runtime.current = None
+            runtime.read = lambda: SimpleNamespace(key=control.key, stage="done")
+            await user.should_see("안전하게 중지되었습니다", retries=100)
+            assert view.resumable_study == report and apply.enabled
+
+            def unavailable():
+                raise OSError("unavailable")
+
+            with user, monkeypatch.context() as patch:
+                patch.setattr(runtime, "active", unavailable)
+                await view.poll()
+                assert view.resumable_study is None and not apply.enabled
+            with user:
+                await view.poll()
+                assert view.resumable_study == report and apply.enabled
+
+    asyncio.run(exercise())
+
+
+def test_stale_poll_cannot_undo_terminal_view(tmp_path, monkeypatch):
+    from threading import Event
+
+    runtime = RuntimeStub()
+    runtime.ready(runtime.current, "uuid")
+    control = TuningControl(runtime, runtime.current)
+    views = []
+    entered, release = Event(), Event()
+    report = {
+        "study_id": "demo",
+        "study_uuid": "uuid",
+        "status": "RUNNING",
+        "algorithm": "lightgbm",
+        "selection_metric": "mae",
+        "trial_counts": {},
+        "n_trials": 2,
+        "remaining_trials": 2,
+        "trials": [],
+        "ranking": [],
+    }
+    monkeypatch.setattr(tuning_workspace.StudyReader, "read", lambda _: report.copy())
+    monkeypatch.setattr(
+        tuning_workspace, "list_local_studies", lambda *a, **kw: ["demo"]
+    )
+
+    def delayed(*args):
+        result = stop_view(*args)
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+        return result
+
+    def page():
+        view = tuning_workspace.TuningWorkspace(
+            tmp_path, lambda *_: None, runtime_factory=lambda *args, **kw: runtime
+        )
+        views.append(view)
+        view.show(True)
+
+    async def exercise():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("demo", retries=100)
+            user.find(marker="open-study").click()
+            await user.should_see("현재 Trial 완료 후 중지", retries=100)
+            view = views[-1]
+            view.timer.deactivate()
+            monkeypatch.setattr(tuning_workspace, "stop_view", delayed)
+            with user:
+                slow = asyncio.create_task(view.poll())
+                try:
+                    assert await asyncio.to_thread(entered.wait, 5)
+                    from ai_backend.training.tuning_control import request_stop
+
+                    request_stop(runtime, runtime.current)
+                    control.close()
+                    runtime.current = None
+                    runtime.read = lambda: SimpleNamespace(
+                        key=control.key, stage="done"
+                    )
+                    report.update(status="PARTIAL")
+                    await view.poll()
+                finally:
+                    release.set()
+                    await slow
+            assert view.snapshot["status"] == "PARTIAL"
+            assert view.stop_panel.button is None and not view.control_busy
+            assert not view.timer.active
+
+    asyncio.run(exercise())

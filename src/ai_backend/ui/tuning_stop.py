@@ -19,7 +19,7 @@ CONTROL_ERRORS = (OSError, sqlite3.Error, ValueError)
 @dataclass(frozen=True)
 class StopView:
     key: ExecutionKey
-    state: StopState
+    state: StopState | None
     active: bool
 
 
@@ -38,7 +38,7 @@ def stop_view(
     if uuid and key.study_uuid and uuid != key.study_uuid:
         return None
     state = read_stop(runtime, key)
-    if state is None or (not active and not (state.closed and state.stop_acknowledged)):
+    if not active and not (state and state.closed and state.stop_acknowledged):
         return None
     return StopView(key, state, active)
 
@@ -68,6 +68,9 @@ class StopPanel:
     def show(self, runtime: Runtime, view: StopView | None, status: str):
         if not view or not view.active:
             self.clear(stop_message(status) if view else "")
+            return
+        if view.state is None:
+            self.clear("실행 제어 상태 확인 중")
             return
         if self.view and self.view.key == view.key:
             # An older poll can finish after the request's commit.

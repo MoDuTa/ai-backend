@@ -1,5 +1,6 @@
 """Follow local Optuna runs and open or publish completed versions on the team Drive."""
 
+import sqlite3
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from uuid import uuid4
@@ -46,6 +47,7 @@ class TuningWorkspace:
         self.shared_open = False
         self.sharing = False
         self.request = 0
+        self.poll_sequence = 0
         self.storage = storage
         self.reader: StudyReader | None = None
         self.active_name: str | None = None
@@ -346,9 +348,17 @@ class TuningWorkspace:
         reader = self.reader
         if reader is None:
             return
+        self.poll_sequence += 1
+        sequence = self.poll_sequence
+
+        def stale():
+            return self.reader is not reader or sequence != self.poll_sequence
+
         try:
             report = await run.io_bound(reader.read)
-            if self.runtime_factory and self.reader is reader:
+            if stale():
+                return
+            if self.runtime_factory:
                 runtime = self.runtime_factory(
                     self.storage, reader.study_name, region=self.context.region
                 )
@@ -356,7 +366,7 @@ class TuningWorkspace:
                     stop_view, runtime, self.context.region, reader.study_name,
                     (report or {}).get("study_uuid"),
                 )
-                if self.reader is not reader:
+                if stale():
                     return
                 self.control_busy = bool(view and view.active)
                 selected = self.active_name or self.studies.value
@@ -364,16 +374,15 @@ class TuningWorkspace:
                     self.stop_panel.show(runtime, view, (report or {}).get("status"))
                 self._drive_controls()
         except CONTROL_ERRORS as exc:
-            if self.reader is reader:
+            if not stale():
                 if self.runtime_factory:
                     self.control_busy = True
+                    if self.snapshot and not self.panel.active:
+                        self.panel.update(self.snapshot, active=True)
                     self.stop_panel.clear("실행 상태를 확인하지 못했습니다. 다시 조회합니다.")
                     self.timer.active = self.visible
                     self._drive_controls()
                 self.info.set_text(redact_user_home(str(exc)))
-            return
-        # A user can switch studies or the worker can finish while the DB is being read.
-        if self.reader is not reader:
             return
         if report is None:
             if self.control_busy:
@@ -388,8 +397,9 @@ class TuningWorkspace:
             "PREPARING",
             "RUNNING",
         }
-        if self.snapshot != report:
-            self.panel.update(report, active=bool(self.active_name))
+        # Optuna may already be terminal while MLflow is still syncing.
+        if self.snapshot != report or self.panel.active != watching:
+            self.panel.update(report, active=bool(self.active_name or self.control_busy))
             self.snapshot = report
             self._drive_controls()
         self.timer.active = watching and self.visible
@@ -484,6 +494,7 @@ class TuningWorkspace:
             RuntimeError,
             ValueError,
             duckdb.Error,
+            sqlite3.Error,
             OptunaError,
             PrefectException,
         ) as exc:
