@@ -29,7 +29,8 @@ def _sample(folder):
 class TrainingTelemetry:
     """원본이나 임시 폴더를 순회하지 않고 단계마다 최댓값만 보관한다."""
 
-    def __init__(self, folder):
+    def __init__(self, folder, *, on_sample=None):
+        self.on_sample = on_sample
         self.folder = folder
         self.stop = Event()
         self.lock = Lock()
@@ -68,6 +69,16 @@ class TrainingTelemetry:
             with self.lock:
                 if not self.stop.is_set():
                     self._observe()
+            # 진행 저장 중에는 자원 표본 잠금을 점유하지 않는다.
+            if self.on_sample and not self.stop.is_set():
+                self.on_sample()
+
+    def peaks(self):
+        with self.lock:
+            rss = (r["peak_rss_bytes"] for r in self.rows)
+            free = (r["min_free_bytes"] for r in self.rows)
+            return (max((v for v in rss if v is not None), default=None),
+                    min((v for v in free if v is not None), default=None))
 
     def stage(self, name):
         with self.lock:

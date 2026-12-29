@@ -13,6 +13,7 @@ from ai_backend.training.tuning_control import (
     read_stop,
     request_stop,
 )
+from ai_backend.training.tuning_progress import TuningProgress
 
 CONTROL_ERRORS = (OSError, sqlite3.Error, ValueError)
 
@@ -24,14 +25,30 @@ class StopView:
     active: bool
     failed: bool = False
 
+    def stop_label(self, *, waiting: bool) -> str:
+        if not self.state or not (self.active or waiting):
+            return ""
+        if self.state.stop_acknowledged:
+            return "중지 승인 · 재시도 대기 중" if waiting else "중지 승인 · 종료 처리 중"
+        if self.state.requested_at is not None:
+            return "즉시 중지 요청됨" if self.state.mode == StopMode.IMMEDIATE else "중지 예약됨"
+        return ""
+
 
 def stop_view(
-    runtime: Runtime, region: str, name: str, uuid: str | None
+    runtime: Runtime,
+    region: str,
+    name: str,
+    uuid: str | None,
+    event: TuningProgress | None = None,
 ) -> StopView | None:
-    key = runtime.active()
-    active = key is not None
-    failed = False
-    if not active:
+    # Use the reader's event when available. A click still validates the live owner.
+    if event and event.status == "INTERRUPTED":
+        return None
+    key = event.key if event else runtime.active()
+    active = event.stage not in {"done", "error"} if event else key is not None
+    failed = bool(event and event.stage == "error")
+    if not event and not active:
         event = runtime.read()
         if event is None or event.stage not in {"done", "error"}:
             return None

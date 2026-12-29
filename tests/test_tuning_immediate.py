@@ -371,7 +371,7 @@ def test_interrupt_sixth_and_resume_without_losing_budget(search, monkeypatch):
     runtime = RuntimeStub()
     seen = []
 
-    def evaluate(trial, data, space, metric):
+    def evaluate(trial, data, space, metric, observer):
         seen.append(trial.number)
         trial.set_user_attr("training_settings", space.sample(trial))
         if trial.number == 5:
@@ -440,44 +440,25 @@ def test_prefect_does_not_retry_user_stop_and_syncs_only_once(
     tmp_path, monkeypatch, sync_failure
 ):
     args = inputs(tmp_path)
-    runtime = RuntimeStub(tmp_path / "runtime.sqlite3")
+    runtime = tuning.TuningRuntime(tmp_path / "studies", "demo", region="seoul")
     attempts, started = [], []
     sync = tuning_pipeline.TuningTracking.sync
     evaluate = tuning._evaluate_trial
 
-    def inject(*args, **kwargs):
-        runtime.current = Key(
-            execution_id=str(tuning_pipeline.flow_run.id),
-            attempt=tuning_pipeline.task_run.run_count,
-        )
-        attempts.append(runtime.current)
-        original = kwargs.pop("on_study_ready")
-
-        def ready(study):
-            runtime.ready(runtime.current, study.user_attrs["study_uuid"])
-            original(study)
-
-        return tuning.tune_model_c(
-            *args,
-            **kwargs,
-            control=TuningControl(runtime, runtime.current),
-            on_study_ready=ready,
-        )
-
     def stop_trial(trial, data, *args):
         started.append(trial.number)
         if trial.number == 0:
-            interrupt(runtime)
+            request_stop(runtime, runtime.active(), mode=StopMode.IMMEDIATE)
             data.check_stop(force=True)
         return evaluate(trial, data, *args)
 
     def synchronize(self, study, **kwargs):
+        attempts.append(runtime.active())
         parent = sync(self, study, **kwargs)
         if sync_failure and len(attempts) == 1:
             raise OSError(errno.EIO, "sync failed")
         return parent
 
-    monkeypatch.setattr(tuning_pipeline, "tune_model_c", inject)
     monkeypatch.setattr(tuning_pipeline.TuningTracking, "sync", synchronize)
     monkeypatch.setattr(tuning, "_evaluate_trial", stop_trial)
     options = {
@@ -491,12 +472,22 @@ def test_prefect_does_not_retry_user_stop_and_syncs_only_once(
         stopped = tuning_pipeline.run_tuning_flow(*args, **options)
         assert started == [0] and len(attempts) == 1 + int(sync_failure)
         assert stopped["stop_acknowledged"] and stopped["status"] == "PARTIAL"
+        assert [key.attempt for key in attempts] == list(range(1, len(attempts) + 1))
+        assert len({key.execution_id for key in attempts}) == 1
+        assert runtime.active() is None
+        event, timings = runtime.read_snapshot(stopped["study_uuid"])
+        assert event.status == "PARTIAL" and event.succeeded == 0
+        assert timings["trials"][0]["state"] == "INTERRUPTED"
+        state = read_stop(runtime, event.key)
+        assert state.closed and state.stop_acknowledged and state.acknowledged_attempt == 1
         assert not stopped["ranking"] and stopped["remaining_trials"] == 1
         client = tracking_client(options["tracking_dir"])
         parent = client.get_run(stopped["mlflow_run_id"])
         assert parent.info.status == "KILLED"
         resumed = tuning_pipeline.run_tuning_flow(*args, **options, resume=True)
     assert started == [0, 1] and resumed["mlflow_run_id"] == parent.info.run_id
+    assert attempts[-1].execution_id != attempts[0].execution_id
+    assert not read_stop(runtime, attempts[-1]).stop_acknowledged
     runs = client.search_runs([parent.info.experiment_id])
     assert len(runs) == 3
     [child] = [run for run in runs if run.info.status == "KILLED"]
@@ -543,6 +534,7 @@ def test_search_cancelled_preparation_never_invents_a_study(
             "n_trials": 2,
             "control": control,
         },
+        execution_id=control.key.execution_id,
     )
     assert report.pop("stop_acknowledged") and control.state.closed
     if resume:
@@ -663,3 +655,45 @@ def test_daejeon_immediate_with_same_local_study_name(monthly, tmp_path):
     resumed, _ = controlled(tuning.tune_model_c, runtime, resume=True, **options)
     assert resumed["status"] == "COMPLETE" and resumed["region"] == "daejeon"
     assert resumed["ranking"][0]["trial"] == 1
+
+
+@pytest.mark.parametrize("phase", ["prepare", "ready", "final"])
+def test_local_runtime_accepts_stop_until_final_tracking_sync(search, tmp_path, phase):
+    runtime = tuning.TuningRuntime(tmp_path, "demo", region="seoul")
+    events, requests, acknowledgements = [], [], []
+
+    def stop(point):
+        if phase != point or requests:
+            return
+        key = runtime.active()
+        assert key is not None and (key.study_uuid is None) == (phase == "prepare")
+        mode = StopMode.IMMEDIATE if phase == "prepare" else StopMode.AFTER_TRIAL
+        request_stop(runtime, key, mode=mode)
+        requests.append(key)
+
+    def progress(message):
+        if "입력 준비" in message:
+            stop("prepare")
+
+    study = search(
+        n_trials=1,
+        progress=progress,
+        on_progress=events.append,
+        on_study_ready=lambda _: stop("ready"),
+        on_study_exit=lambda *_: stop("final"),
+        on_stop_acknowledged=lambda: acknowledgements.append(True),
+    )
+    assert acknowledgements == [True] and len(requests) == 1
+    assert runtime.active() is None and events[-1] == runtime.read()
+    terminal = events[-1]
+    assert terminal.key == requests[0] and terminal.stage == "done"
+    state = read_stop(runtime, terminal.key)
+    assert state.closed and state.stop_acknowledged
+    with pytest.raises(ValueError):
+        request_stop(runtime, terminal.key)
+    if phase == "prepare":
+        assert study is None and terminal.status == "STOPPED"
+        assert not (tmp_path / "demo" / "study.sqlite3").exists()
+    else:
+        assert terminal.status == ("PARTIAL" if phase == "ready" else "COMPLETE")
+        assert len(study.trials) == int(phase == "final")

@@ -9,6 +9,7 @@ import traceback
 from collections import Counter
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
 from uuid import uuid4
@@ -54,6 +55,8 @@ from ai_backend.training.training_settings import (
 )
 from ai_backend.training.tuning_context import TuningContext
 from ai_backend.training.tuning_control import TuningControl, TuningStopRequested
+from ai_backend.training.tuning_observer import TuningObserver
+from ai_backend.training.tuning_progress import Execution, TuningProgress, TuningRuntime
 from ai_backend.training.tuning_space import TuningSpace, tuning_space_from_config
 from ai_backend.training.tuning_storage import (
     consumed_trials,
@@ -72,18 +75,21 @@ def _evaluate_trial(
     data: PreparedModelCData,
     space: TuningSpace,
     metric: str,
+    observer: TuningObserver,
 ) -> float:
     # Prepare and fingerprint the data outside the objective. Only fit and score per trial.
     try:
         if data.check_stop:
             data.check_stop(force=True)
         settings = space.sample(trial)
+        observer.candidate(settings["rounds"])
         trial.set_user_attr("training_settings", settings)
         models = fit_model_c(
-            data, algorithm=space.algorithm, settings=settings, report=lambda _: None
+            data, algorithm=space.algorithm, settings=settings, report=observer.iteration
         )
         if data.check_stop:
             data.check_stop(force=True)
+        observer.stage("validate")
         scores = score_model_c(
             data,
             models,
@@ -91,9 +97,11 @@ def _evaluate_trial(
             threads=settings[training_schema(space.algorithm).thread_key],
             selection_metric=metric,
             include_inventory=False,
+            progress=observer.validation,
         )
         # Reject numerical overflow in a single candidate before it can spoil the final JSON.
         json.dumps(scores, allow_nan=False)
+        observer.stage("record")
         if scores["selection_score"] is None:
             trial.set_user_attr("validation", scores)
             raise ValueError("모든 타깃에 유효한 검증 점수가 필요합니다.")
@@ -103,6 +111,8 @@ def _evaluate_trial(
         trial.set_user_attr("validation", scores)
         return scores["selection_score"]
     except (ValueError, CatBoostError, LightGBMError, XGBoostError) as exc:
+        if observer.phase != "record":
+            observer.stage("record")
         trial.set_user_attr("error", str(exc))
         raise _TrialFailure(str(exc)) from exc
 
@@ -123,7 +133,7 @@ def _finalize_control(action: Callable[[], None]):
 
 
 @contextmanager
-def _preparation_stop(control, on_stop_acknowledged):
+def _preparation_stop(control, on_stop_acknowledged, observer):
     """A cancelled preparation has no new Study. Cleanup must have succeeded."""
     try:
         yield
@@ -131,6 +141,7 @@ def _preparation_stop(control, on_stop_acknowledged):
         if not (control and not control.key.study_uuid and control.state.closed
                 and control.state.stop_acknowledged):
             raise
+        observer.status = "STOPPED"
         if on_stop_acknowledged:
             on_stop_acknowledged()
 
@@ -148,6 +159,9 @@ def tune_model_c(
     seed: int = 42,
     timeout_seconds: float | None = None,
     progress: Callable[[str], None] | None = None,
+    on_progress: Callable[[TuningProgress], None] | None = None,
+    execution_id: str | None = None,
+    attempt: int = 1,
     storage_dir: Path | None = None,
     study_name: str | None = None,
     resume: bool = False,
@@ -168,7 +182,8 @@ def tune_model_c(
             study_name = control.key.study_id
         if (region, study_name) != (control.key.region, control.key.study_id):
             raise ValueError("중지 제어 실행 키와 튜닝 요청이 다릅니다.")
-    with _preparation_stop(control, on_stop_acknowledged), ExitStack() as stack:
+    with ExitStack() as stack:
+        # An injected controller owns its preflight lifecycle, even on invalid inputs.
         if control is not None:
             stack.enter_context(_finalize_control(control.close))
         if local_data.local_profile(selection.profile):
@@ -187,6 +202,31 @@ def tune_model_c(
         if sampler not in {"random", "tpe"}:
             raise ValueError("Sampler는 tpe 또는 random을 선택하세요.")
         notify = progress if progress is not None else lambda _: None
+        if resume and (study_name is None or storage_dir is None):
+            raise ValueError("재개 시 로컬 저장 경로와 Study ID가 필요합니다.")
+        if study_name is None:
+            study_name = f"study-{uuid4().hex}"
+        runtime = TuningRuntime(storage_dir, study_name, region=region)
+        key = Execution(region, study_name, execution_id or uuid4().hex, attempt)
+        horizon = PredictionHorizon(selection.max_minutes)
+        bundle_size = horizon.model_count
+        notify(
+            f"탐색 계획 · {n_trials} Trial × 모델 {bundle_size}개 = 최대 {n_trials * bundle_size}회 학습 · 최종 설정 재학습 시 별도 {bundle_size}회"
+        )
+        schema = training_schema(space.algorithm)
+        groups = training_groups(training_features, region)
+        interval = space.ranges.get("rounds")
+        fixed_rounds = space.fixed_settings.get("rounds", schema.numeric["rounds"].default)
+        bounds = (interval.low, interval.high) if interval else (fixed_rounds, fixed_rounds)
+        observer = TuningObserver(
+            runtime, key, n_trials, horizon.targets, bounds, on_progress
+        )
+        stack.enter_context(observer.observe(resume_dir=storage_dir if resume else None))
+        if control is None and storage_dir is not None and stop_requested is None:
+            control = TuningControl(runtime, key)
+        if control is not None:
+            stack.enter_context(_preparation_stop(control, on_stop_acknowledged, observer))
+            stack.enter_context(_finalize_control(control.close))
         # A retry after a tracking error must reopen the Study to repair its runs.
         retry_sync = resume and control and control.state.stop_acknowledged
         check_stop = control.check_stop if control and not retry_sync else None
@@ -195,13 +235,6 @@ def tune_model_c(
         dataset_dir, sources, training, validation = TuningContext(region).inputs(
             dataset_dir, selection
         )
-        horizon = PredictionHorizon(selection.max_minutes)
-        bundle_size = horizon.model_count
-        notify(
-            f"탐색 계획 · {n_trials} Trial × 모델 {bundle_size}개 = 최대 {n_trials * bundle_size}회 학습 · 최종 설정 재학습 시 별도 {bundle_size}회"
-        )
-        schema = training_schema(space.algorithm)
-        groups = training_groups(training_features, region)
         data = stack.enter_context(
             prepare_model_c_data(
                 dataset_dir,
@@ -221,6 +254,7 @@ def tune_model_c(
         )
         if check_stop:
             check_stop(force=True)
+        data = replace(data, on_stage=observer.stage)
         for label, counts in (
             ("학습", data.training_rows),
             ("검증", data.validation_rows),
@@ -282,13 +316,14 @@ def tune_model_c(
             metadata.update(selected_policy=ref["selected_policy"], target_policy_version=ref["target_policy_version"])
 
         def objective(trial: optuna.Trial) -> float:
+            observer.begin(trial.number)
             try:
                 if check_stop:
                     check_stop(force=True)
                 notify(
                     f"Trial {trial.number} 시작 · {space.algorithm} 모델 {bundle_size}개"
                 )
-                return _evaluate_trial(trial, data, space, metric)
+                return _evaluate_trial(trial, data, space, metric, observer)
             except TuningStopRequested as stop:
                 # Optuna may retain the traceback for logging. Release the unwound
                 # learner frames (and their Windows memory maps) before handing it off.
@@ -313,7 +348,15 @@ def tune_model_c(
                     current.stop()
 
             # Optuna has already committed this FrozenTrial, even if reporting fails.
-            with _finalize_control(confirmed):
+            observer.recorded()
+            snapshot = None
+
+            def record_timing():
+                state = "INTERRUPTED" if trial.user_attrs.get("interrupted") else trial.state.name
+                observer.confirmed(snapshot, state)
+
+            with _finalize_control(confirmed), _finalize_control(record_timing):
+                snapshot = study_summary(current)
                 if trial.user_attrs.get("interrupted"):
                     notify(f"Trial {trial.number} 중단 · 탐색 예산 미소비")
                 elif trial.state == TrialState.COMPLETE:
@@ -332,6 +375,8 @@ def tune_model_c(
         with open_tuning_study(storage_dir, study_name, resume, metadata) as study:
             study.set_user_attr("status", "RUNNING")
             try:
+                initial = study_summary(study)
+                observer.ready(initial["study_uuid"], initial)
                 def bind():
                     # The runtime may have crossed ready before tracking failed.
                     if control is not None:
@@ -372,7 +417,11 @@ def tune_model_c(
                 status = "FAILED"
                 raise
             finally:
+                observer.recorded()
+                observer.status = status
                 study.set_user_attr("status", status)
+                if observer.trial is not None:
+                    observer.confirmed(study_summary(study), "INTERRUPTED")
                 if on_study_exit is not None:
                     on_study_exit(study, status)
             # Include requests made during the final tracking sync. Seal intake

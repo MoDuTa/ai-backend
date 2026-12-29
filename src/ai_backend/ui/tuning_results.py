@@ -13,6 +13,7 @@ from ai_backend.training.prediction_horizons import (
     PredictionHorizon,
 )
 from ai_backend.training.run_history import redact_user_home
+from ai_backend.training.tuning_progress import TuningProgress, valid_stage_seconds
 from ai_backend.ui.training_settings_form import ALGORITHM_LABELS
 
 STUDY_STATUS = {
@@ -20,6 +21,7 @@ STUDY_STATUS = {
     "RUNNING": "탐색 중",
     "COMPLETE": "탐색 완료",
     "PARTIAL": "일부 완료",
+    "STOPPED": "중지 완료",
     "INTERRUPTED": "실행 중단",
     "FAILED": "실행 실패",
 }
@@ -49,6 +51,63 @@ def columns(fields: dict[str, str]) -> list[dict]:
     ]
 
 
+STAGES = {
+    "prepare": "입력 준비",
+    "matrix": "행렬 준비",
+    "fit": "모델 학습",
+    "monitor": "중간 검증",
+    "validate": "전체 검증",
+    "record": "결과 기록",
+    "done": "실행 종료",
+    "error": "오류 종료",
+    "mlflow": "MLflow",
+}
+
+
+def duration_text(seconds):
+    hours, rest = divmod(round(seconds), 3600)
+    minutes, seconds = divmod(rest, 60)
+    return f"{hours:02}:{minutes:02}:{seconds:02}"
+
+
+def progress_text(event: TuningProgress) -> str:
+    parts = [
+        event.study_id,
+        f"시도 {event.attempt}",
+        STAGES.get(event.stage, event.stage),
+    ]
+    if event.stage == "prepare" and event.study_uuid is None:
+        parts.append(f"목표 {event.total} Trial")
+    if event.trial_number is not None:
+        parts.append(f"Trial #{event.trial_number} ({event.ordinal}/{event.total}번째)")
+    if event.target:
+        label = PredictionHorizon(120).model_labels.get(event.target, event.target)
+        parts.append(f"{label} ({event.target_index}/{event.model_count})")
+    if event.max_iterations and event.target:
+        parts.append(f"반복 {event.iteration or '—'}/{event.max_iterations}")
+    if event.validation_month:
+        parts.append(f"검증 월 {event.validation_month}")
+    parts.extend(
+        [
+            f"전체 경과 {duration_text(event.elapsed_s)}",
+            f"단계 경과 {duration_text(event.stage_elapsed_s)}",
+        ]
+    )
+    if event.status == "RUNNING":
+        eta = (
+            "산정 중"
+            if event.eta_low_s is None
+            else (
+                f"{duration_text(event.eta_low_s)} ~ {duration_text(event.eta_high_s)}"
+            )
+        )
+        parts.append(f"예상 잔여 {eta}")
+    else:
+        parts.append(STUDY_STATUS.get(event.status, event.status))
+    parts.append(f"마지막 갱신 {event.updated_at_utc[:19].replace('T', ' ')} UTC")
+    return " · ".join(parts)
+
+
 class TuningResults:
     def __init__(self, on_apply: Callable[[dict, dict], None]):
         self.on_apply = on_apply
@@ -56,6 +115,14 @@ class TuningResults:
         self.recommendations: dict[int, dict] = {}
         self.manual_trial: int | None = None
         self.active = False
+        self._timings = None
+        self.live = (
+            ui.label().classes("font-medium break-words").mark("tuning-progress")
+        )
+        with ui.expansion("회차·Trial별 소요 시간", icon="timer").classes(
+            "w-full"
+        ) as self.timing:
+            self.breakdown = ui.label().classes("whitespace-pre-line text-sm")
         with ui.element("section").classes("dashboard-card") as self.panel:
             with ui.row().classes("w-full items-center justify-between"):
                 ui.html("<h2>Optuna 탐색 결과</h2>")
@@ -174,8 +241,57 @@ class TuningResults:
                     )
         self.clear()
 
+    def show_progress(
+        self, event: TuningProgress | None, timings: dict, *, retrying: bool = False
+    ) -> None:
+        if retrying and event and event.status == "FAILED":
+            text = f"{event.study_id} · 시도 {event.attempt} 실패"
+        else:
+            text = progress_text(event) if event else ""
+        attempts = timings.get("attempts", [])
+        if (
+            event
+            and event.study_uuid is None
+            and event.stage == "error"
+            and attempts
+            and attempts[-1].get("resume_uuid")
+        ):
+            text = f"최근 재개 시도 · {text}"
+        self.live.set_text(text)
+        self.live.set_visibility(event is not None)
+        if timings == self._timings:
+            return
+        self._timings = timings
+        rows = []
+        for attempt in timings.get("attempts", []):
+            rows.append(
+                (f"{attempt['execution_id'][:8]} · 시도 {attempt['attempt']}", attempt)
+            )
+        rows.extend(
+            (f"Trial #{number}", trial)
+            for number, trial in timings.get("trials", {}).items()
+        )
+        rows = [
+            (label, row["seconds"])
+            for label, row in rows
+            if isinstance(row, dict) and valid_stage_seconds(row.get("seconds"))
+        ]
+        self.breakdown.set_text(
+            "\n".join(
+                label
+                + " · "
+                + " · ".join(
+                    f"{STAGES.get(key, key)} {value:.3f}초"
+                    for key, value in seconds.items()
+                )
+                for label, seconds in rows
+            )
+        )
+        self.timing.set_visibility(bool(rows))
+
     def clear(self) -> None:
         """Remove the previous study and disable stale actions during a new lookup."""
+        self.show_progress(None, {})
         self.report = {}
         self.recommendations = {}
         self.manual_trial = None
@@ -223,6 +339,13 @@ class TuningResults:
         )
         self.status.set_text("입력 준비 중")
 
+    def show_status(self, *, active: bool, override: str | None = None) -> None:
+        status = self.report["status"]
+        label = STUDY_STATUS.get(status, status)
+        if not active and status == "RUNNING":
+            label = "실행 중으로 기록됨"
+        self.status.set_text(override or label)
+
     def update(self, summary: dict, *, active: bool = False) -> None:
         """Refresh using one Optuna snapshot; the ranking and each detail share that snapshot."""
         if self.report.get("study_id") != summary["study_id"]:
@@ -230,12 +353,7 @@ class TuningResults:
         self.report = summary
         self.active = active or summary["status"] in {"PREPARING", "RUNNING"}
         self.panel.set_visibility(True)
-        label = STUDY_STATUS.get(summary["status"], summary["status"])
-        self.status.set_text(
-            "실행 중으로 기록됨"
-            if not active and summary["status"] == "RUNNING"
-            else label
-        )
+        self.show_status(active=active)
         self.feedback.set_text("")
         self.feedback.set_visibility(False)
         metric = summary["selection_metric"].upper()
@@ -272,9 +390,9 @@ class TuningResults:
         processed = total - summary["remaining_trials"]
         counts = summary["trial_counts"]
         details = " · ".join(
-            f"{label} {counts[state]}개"
+            f"{label} {counts.get(state, 0)}개"
             for state, label in TRIAL_STATUS.items()
-            if counts.get(state)
+            if counts.get(state) or state in {"COMPLETE", "FAIL"}
         )
         self.progress_text.set_text(
             f"{processed} / {total} Trial 처리 · 남은 {summary['remaining_trials']}개"

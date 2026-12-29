@@ -3,6 +3,7 @@
 import sqlite3
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from time import monotonic
 from uuid import uuid4
 
 import duckdb
@@ -22,6 +23,7 @@ from ai_backend.training.train_model_c import Selection
 from ai_backend.training.tuning_context import TuningContext
 from ai_backend.training.tuning_control import Runtime
 from ai_backend.training.tuning_space import TuningSpace, tuning_space_from_config
+from ai_backend.ui.training_job import TrainingJob
 from ai_backend.ui.tuning_results import TuningResults
 from ai_backend.ui.tuning_stop import CONTROL_ERRORS, StopPanel, stop_message, stop_view
 from ai_backend.ui.tuning_studies import StudyReader, list_local_studies
@@ -38,10 +40,12 @@ class TuningWorkspace:
         can_resume: Callable[[], bool] = lambda: True,
         region: str = SEOUL,
         runtime_factory: Callable[..., Runtime] | None = None,
+        job: TrainingJob | None = None,
     ):
         self.runtime_factory = runtime_factory
         self.control_busy = False
         self.context = TuningContext(region)
+        self.job = job
         self.get_drive = get_drive
         self.can_resume = can_resume
         self.shared_open = False
@@ -53,6 +57,7 @@ class TuningWorkspace:
         self.active_name: str | None = None
         self.snapshot: dict | None = None
         self.visible = False
+        self._retry_until = 0.0
 
         self.container = ui.column().classes("w-full items-stretch gap-4")
         with self.container:
@@ -230,12 +235,36 @@ class TuningWorkspace:
         except (OSError, ValueError) as exc:
             self.info.set_text(redact_user_home(str(exc)))
             return
-        chosen = self.active_name or self.studies.value
+        live = self.job.tuning if self.job else None
+        follow = (
+            live
+            and live.region == self.context.region
+            and (
+                live.status == "RUNNING"
+                or (live.status == "FAILED" and self.job.occupied)
+            )
+            and live.study_id in names
+            and not self.shared_open
+            and not self.reader
+            and not self.snapshot
+            and not self.active_name
+        )
+        chosen = live.study_id if follow else self.active_name or self.studies.value
         self.studies.set_options(
             names, value=chosen if chosen in names else next(iter(names), None)
         )
         self.open_button.set_enabled(bool(names) and not self.active_name)
-        if not self.shared_open:
+        if follow:
+            await self.open_selected()
+        elif (
+            self.reader
+            and not self.active_name
+            and not self.shared_open
+            and self.studies.value == self.reader.study_name
+        ):
+            # Refresh the selected local run even after a previous poll stopped.
+            await self.poll()
+        elif not self.shared_open:
             self.info.set_text(
                 "" if names or self.active_name else "저장된 로컬 Study가 없습니다."
             )
@@ -247,6 +276,7 @@ class TuningWorkspace:
         self.shared_open = False
         self.stop_panel.clear()
         self.control_busy = False
+        self._retry_until = 0.0
         self.reader = StudyReader(
             self.storage, self.studies.value, region=self.context.region
         )
@@ -354,54 +384,163 @@ class TuningWorkspace:
         def stale():
             return self.reader is not reader or sequence != self.poll_sequence
 
+        previous = reader.event
         try:
             report = await run.io_bound(reader.read)
             if stale():
                 return
+            runtime = reader.runtime
+            view = None
             if self.runtime_factory:
                 runtime = self.runtime_factory(
-                    self.storage, reader.study_name, region=self.context.region
+                    self.storage, reader.study_name, region=reader.region
                 )
+            if not reader.busy_reads and (
+                self.runtime_factory
+                or reader.event
+                or reader.timings.get("preparing_attempt")
+            ):
                 view = await run.io_bound(
-                    stop_view, runtime, self.context.region, reader.study_name,
+                    stop_view,
+                    runtime,
+                    reader.region,
+                    reader.study_name,
                     (report or {}).get("study_uuid"),
+                    None if self.runtime_factory else reader.event,
                 )
                 if stale():
                     return
-                self.control_busy = bool(view and view.active)
-                selected = self.active_name or self.studies.value
-                if self.visible and selected == reader.study_name:
-                    self.stop_panel.show(runtime, view, (report or {}).get("status"))
-                self._drive_controls()
+                registered = reader.timings.get("preparing_attempt")
+                if registered and view and view.key.attempt != registered:
+                    # Ownership changed after read_snapshot. Wait for the matching event.
+                    view = None
         except CONTROL_ERRORS as exc:
             if not stale():
-                if self.runtime_factory:
-                    self.control_busy = True
-                    if self.snapshot and not self.panel.active:
-                        self.panel.update(self.snapshot, active=True)
-                    self.stop_panel.clear("실행 상태를 확인하지 못했습니다. 다시 조회합니다.")
-                    self.timer.active = self.visible
-                    self._drive_controls()
+                self.control_busy = True
+                if self.snapshot and not self.panel.active:
+                    self.panel.update(self.snapshot, active=True)
+                self.stop_panel.clear(
+                    "실행 상태를 확인하지 못했습니다. 다시 조회합니다."
+                )
+                self.timer.active = self.visible
+                self._drive_controls()
                 self.info.set_text(redact_user_home(str(exc)))
             return
-        if report is None:
-            if self.control_busy:
-                self.timer.active = self.visible
-                self.info.set_text("")
-            elif not self.active_name:
-                self.info.set_text("" if self.stop_panel.info.text else "선택한 Study를 찾을 수 없습니다.")
-                self.timer.deactivate()
-            return
-        self.info.set_text("")
-        watching = self.control_busy or bool(self.active_name) or report.get("status") in {
-            "PREPARING",
-            "RUNNING",
-        }
-        # Optuna may already be terminal while MLflow is still syncing.
-        if self.snapshot != report or self.panel.active != watching:
-            self.panel.update(report, active=bool(self.active_name or self.control_busy))
-            self.snapshot = report
-            self._drive_controls()
+
+        event = reader.event
+        live = self.job.tuning if self.job else None
+        same_study = (
+            live
+            and live.region == reader.region
+            and live.study_id == reader.study_name
+            and (
+                not live.study_uuid
+                or not report
+                or live.study_uuid == report.get("study_uuid")
+            )
+        )
+        same_run = same_study and event and live.execution_id == event.execution_id
+        # Never display a newer attempt with the previous attempt's timings.
+        newer_attempt = (
+            same_run and not reader.busy_reads and live.attempt > event.attempt
+        )
+        if same_run and live.attempt == event.attempt and live.seq > event.seq:
+            event = live
+        # A failed Prefect attempt is visible before the next attempt starts.
+        if event and (
+            event.status != "FAILED"
+            or (previous and previous.execution_id != event.execution_id)
+        ):
+            self._retry_until = 0.0
+        elif (
+            event
+            and not self._retry_until
+            and previous
+            and previous.status == "RUNNING"
+            and previous.execution_id == event.execution_id
+            and previous.attempt == event.attempt
+        ):
+            # Cover the four-second Prefect delay plus two polling ticks.
+            self._retry_until = monotonic() + 6
+        retrying = bool(
+            (event is None or event.status == "FAILED")
+            and not reader.busy_reads
+            and (
+                monotonic() < self._retry_until
+                or (
+                    same_study
+                    and self.job.occupied
+                    and (same_run or (event is None and live.status == "FAILED"))
+                )
+            )
+        )
+        preparing = reader.timings.get("preparing_attempt")
+        if (
+            not newer_attempt
+            and event
+            and event.status == "RUNNING"
+            and event.stage == "prepare"
+        ):
+            preparing = event.attempt
+        waiting = bool((retrying or newer_attempt) and not preparing)
+        running = bool(preparing or (event and event.status == "RUNNING"))
+        self.panel.show_progress(
+            event, reader.timings, retrying=waiting or bool(reader.busy_reads)
+        )
+        selected = self.active_name or self.studies.value
+        if reader.busy_reads or newer_attempt:
+            self.stop_panel.clear()
+        elif self.visible and selected == reader.study_name:
+            if waiting and view and view.failed:
+                self.stop_panel.clear("중지 승인 · 재시도 대기 중")
+            else:
+                self.stop_panel.show(runtime, view, (report or {}).get("status"))
+
+        self.control_busy = bool(
+            reader.busy_reads or waiting or running or (view and view.active)
+        )
+        watching = bool(
+            self.active_name
+            or reader.retry_progress
+            or (self.control_busy and not reader.busy_reads)
+        )
+        notice = "재시도 대기 중" if waiting else ""
+        if reader.busy_reads:
+            notice = "진행 기록 조회 지연"
+
+        # Retry expiry and stop requests need not change the saved Optuna report.
+        label = notice
+        if not reader.busy_reads:
+            if preparing:
+                label = f"시도 {preparing} · 입력 준비 중"
+            elif running and not waiting:
+                label = "탐색 중"
+            if view and self.stop_panel.view and self.stop_panel.view.key == view.key:
+                # A click may already have advanced this request while the read was pending.
+                view = self.stop_panel.view
+            if view:
+                label = view.stop_label(waiting=waiting) or label
+
+        active = bool(self.active_name or self.control_busy)
+        if report is not None:
+            pending = report["status"] in {"PREPARING", "RUNNING"}
+            watching = watching or (pending and event is None and not reader.busy_reads)
+            if self.snapshot != report or self.panel.active != (active or pending):
+                self.panel.update(report, active=active)
+                self.snapshot = report
+            self.panel.show_status(active=active, override=label)
+        else:
+            # A newly started search has a card before the Optuna DB is published.
+            if label and self.panel.report.get("study_id") == reader.study_name:
+                self.panel.show_status(active=active, override=label)
+            notice = label
+            if not notice and not self.stop_panel.info.text:
+                if event:
+                    notice = "입력 준비 실패" if event.status == "FAILED" else "입력 준비 중단"
+                elif not self.active_name:
+                    notice = "선택한 Study를 찾을 수 없습니다."
+        self.info.set_text(notice)
+        self._drive_controls()
         self.timer.active = watching and self.visible
 
     async def resume(
@@ -447,8 +586,10 @@ class TuningWorkspace:
         self.stop_panel.clear()
         self.control_busy = False
         self.active_name = name
+        self._retry_until = 0.0
         self._drive_controls()
-        self.reader = StudyReader(self.storage, name, region=self.context.region)
+        reader = self.reader = StudyReader(self.storage, name, region=self.context.region)
+        self.panel.show_progress(None, {})
         self.snapshot = None
         self.open_button.disable()
         self.studies.disable()
@@ -479,6 +620,7 @@ class TuningWorkspace:
                 region=self.context.region,
                 storage_dir=self.storage,
                 study_name=name,
+                on_progress=self.job.tuning_sink() if self.job else None,
                 n_trials=trials,
                 selection_metric=metric,
                 tracking_dir=tracking_dir,
@@ -513,6 +655,9 @@ class TuningWorkspace:
             self.reader = None
             self.timer.deactivate()
             await self.refresh_local()
+            if report is not None:
+                # Keep actions disabled until all asynchronous work has finished.
+                await run.io_bound(reader.read_progress, report.get("study_uuid"))
             self.active_name = None
             self.control_busy = False
             self.stop_panel.clear()
@@ -530,4 +675,8 @@ class TuningWorkspace:
             self.panel.update(report)
             if report.get("stop_acknowledged"):
                 self.stop_panel.clear(stop_message(report["status"]))
+            self.panel.show_progress(reader.event, reader.timings)
+            if reader.retry_progress:
+                self.reader = reader
+                self.timer.active = self.visible
         self._drive_controls()

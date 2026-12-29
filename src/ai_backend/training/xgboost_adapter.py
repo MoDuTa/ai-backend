@@ -98,6 +98,8 @@ def fit_xgboost_regressor(
 ) -> xgb.Booster:
     if target not in data.horizon.targets:
         raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
+    if data.on_stage:
+        data.on_stage("matrix", target)
     typed = {
         column: pd.Index(values, dtype="str" if column in data.encoding else "int64")
         for column, values in categories.items()
@@ -117,6 +119,8 @@ def fit_xgboost_regressor(
     if data.check_stop:
         data.check_stop(force=True)
 
+    if data.on_stage:
+        data.on_stage("fit", target)
     class ProgressCallback(xgb.callback.TrainingCallback):
         def after_iteration(self, model, epoch, evals_log):
             on_iteration(epoch + 1)

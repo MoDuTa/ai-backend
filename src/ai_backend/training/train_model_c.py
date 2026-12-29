@@ -148,6 +148,10 @@ class Progress:
     fitted: int = 0
     fraction: float = 0
     max_minutes: int = 60
+    target: str | None = None
+    target_index: int | None = None
+    iteration: int | None = None
+    max_iterations: int | None = None
 
 
 def fit_model_c(
@@ -304,17 +308,21 @@ def _fit_targets(
             Progress("fit", f"{title} 학습 데이터 준비 중", index, index / model_count)
         )
 
-        def fit_progress(iteration, title=title, index=index):
+        def fit_progress(iteration, title=title, index=index, target=target):
             # The CatBoost adapter drains its worker before propagating a stop.
             if data.check_stop and algorithm != "catboost":
                 data.check_stop(force=algorithm == "random_forest")
-            if iteration == 1 or iteration % 10 == 0 or iteration == rounds:
+            if data.on_stage or iteration == 1 or iteration % 10 == 0 or iteration == rounds:
                 emit(
                     Progress(
                         "fit",
                         f"{title} · {iteration}/{rounds} 반복",
                         index,
                         (index + iteration / rounds) / model_count,
+                        target=target,
+                        target_index=index + 1,
+                        iteration=iteration,
+                        max_iterations=rounds,
                     )
                 )
 

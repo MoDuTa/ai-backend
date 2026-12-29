@@ -141,7 +141,7 @@ def test_six_durable_trials_then_fourteen_new_trials(search, monkeypatch):
     runtime = RuntimeStub()
     seen = []
 
-    def evaluate(trial, data, space, metric):
+    def evaluate(trial, data, space, metric, observer):
         seen.append(trial.number)
         trial.set_user_attr("training_settings", space.sample(trial))
         if trial.number == 5:
@@ -413,6 +413,7 @@ def test_search_returns_only_valid_stops_and_preserves_mlflow_tags(
                 "n_trials": 1,
                 "control": control,
             },
+            execution_id=control.key.execution_id,
         )
 
     if phase == "pruned":
