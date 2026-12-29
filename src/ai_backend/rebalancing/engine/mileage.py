@@ -10,6 +10,7 @@ from math import isfinite
 
 from ..contracts import CityBudget, StationAction
 from ..contracts.state import _count, _identifier
+from .budget import BudgetPlan
 from .events import EventKind, EventResult, Outcome, _check_time
 
 DEFAULT_MONTHLY_BUDGET = 900_000  # 실험용 고정 월액. 이전 30,000P × 30일
@@ -67,6 +68,74 @@ def experiment_limits(budget: int) -> MileageLimits:
     if budget is None:
         raise ValueError("지역 월 예산을 지정하세요.")
     return MileageLimits(city_monthly=budget)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PlannedLimits(MileageLimits):
+    """사전 등록한 모의 월 배정표. 다른 지역의 지급 내역은 원장에 넘기지 않는다."""
+
+    region: str
+    month: str
+    # (대상 월, 지역 배정액 또는 미배정, 전국 계획 해시). 입력 순서와 무관하게 정렬한다.
+    schedule: tuple[tuple[str, int | None, str], ...]
+
+    def __post_init__(self):
+        MileageLimits.__post_init__(self)
+        _identifier(self.region)
+        amounts = {}
+        for month, amount, digest in self.schedule:
+            if month in amounts:
+                raise ValueError("같은 달의 월 예산표가 중복됩니다.")
+            _identifier(digest)
+            if amount is not None:
+                _count(amount)
+            amounts[month] = amount
+        if (
+            not amounts
+            or self.city_monthly != amounts.get(self.month)
+            or (self.allocation_pending != (self.city_monthly is None))
+        ):
+            raise ValueError("현재 월의 지자체 배정액이 월 예산표와 다릅니다.")
+
+    def for_month(self, month: str) -> "PlannedLimits":
+        amount = next((v for m, v, _ in self.schedule if m == month), None)
+        # 신규 월 계획이 없으면 전월 금액 재사용과 무제한 적립을 모두 차단한다.
+        return replace(
+            self, month=month, city_monthly=amount, allocation_pending=amount is None
+        )
+
+
+def planned_limits(
+    region: str, at: datetime, plans: Iterable[BudgetPlan]
+) -> PlannedLimits:
+    """독립일과 연속 검증 모두 동일한 예산표를 사용하고 승인액은 각 원장에만 누적한다."""
+    _check_time(at)
+    month = at.strftime("%Y-%m")
+    rows = tuple(
+        sorted(
+            ((p.month, p.amount(region), p.digest) for p in plans),
+            key=lambda row: row[0],
+        )
+    )
+    amount = next((v for m, v, _ in rows if m == month), None)
+    if amount is None:
+        raise ValueError(f"{region} {month}의 월 예산 배정이 없습니다.")
+    return PlannedLimits(region=region, month=month, city_monthly=amount, schedule=rows)
+
+
+def _limits_data(limits: MileageLimits) -> dict:
+    data = asdict(limits)
+    if isinstance(limits, PlannedLimits):
+        data["schedule"] = [list(row) for row in limits.schedule]
+    return data
+
+
+def _restore_limits(data: dict) -> MileageLimits:
+    if "schedule" not in data:
+        return MileageLimits(**data)
+    return PlannedLimits(
+        **{**data, "schedule": tuple(tuple(row) for row in data["schedule"])}
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,7 +227,7 @@ class MileageState:
             "finished": sorted(self.finished),
             "history": dict(self.history),
             "region": self.region,
-            "limits": asdict(self.limits) if self.limits else None,
+            "limits": _limits_data(self.limits) if self.limits else None,
         }
 
     @classmethod
@@ -197,7 +266,7 @@ class MileageState:
             frozenset(data["finished"]),
             data["history"],
             data["region"],
-            MileageLimits(**data["limits"]) if data["limits"] else None,
+            _restore_limits(data["limits"]) if data["limits"] else None,
         )
 
 
@@ -226,6 +295,10 @@ class MileageLedger:
         self.at = at
         self.region = region
         self.limits = limits
+        if isinstance(limits, PlannedLimits) and (
+            limits.region != region or limits.month != at.strftime("%Y-%m")
+        ):
+            raise ValueError("월 예산표가 원장의 지역 또는 기준 월과 다릅니다.")
         self._synthetic = (seed, pool_size) if rider_ids is None else None
         self._riders = {}
         for trip_id in trip_ids:
@@ -278,7 +351,7 @@ class MileageLedger:
         self._missing_departures = 0
         self._normal_returns = 0
         self.assumptions = {
-            "limits": asdict(limits),
+            "limits": _limits_data(limits),
             "region": region,
             "riders": "synthetic_hash" if rider_ids is None else "provided",
             "pool_size": pool_size if rider_ids is None else None,
@@ -389,6 +462,8 @@ class MileageLedger:
                     self._history[self.at.strftime("%Y-%m")] = self._monthly
                 self._monthly = Counter()
                 self._city = self._potential = 0
+                if isinstance(self.limits, PlannedLimits):
+                    self.limits = self.limits.for_month(at.strftime("%Y-%m"))
         self.at = at
 
     @property
@@ -553,6 +628,8 @@ class MileageLedger:
         return self._review(key)
 
     def allocate(self, at: datetime, points: int):
+        if isinstance(self.limits, PlannedLimits):
+            raise TypeError("고정 예산표의 월 배정액은 수동으로 바꿀 수 없습니다.")
         _count(points)
         self.advance(at)
         if not self.limits.allocation_pending or points < self._city:
@@ -560,6 +637,15 @@ class MileageLedger:
         self.limits = replace(
             self.limits, city_monthly=points, allocation_pending=False
         )
+
+    def cancel_pending(self, key: str, at: datetime) -> bool:
+        """미결 운행 취소는 한 번만 종결한다. 이미 승인한 액수는 취소로 소급 변경하지 않는다."""
+        if key not in self._pending:
+            return False
+        self.advance(at)
+        del self._pending[key]
+        self._finished.add(key)
+        return True
 
     def _review(self, key):
         claim = self._pending[key]

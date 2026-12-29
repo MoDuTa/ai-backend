@@ -18,6 +18,7 @@ from ..fieldops.routing_settings import (
     units,
 )
 from ..fieldops.shifts import EMERGENCY_PERCENT, REGIONAL_SHIFTS
+from ..fieldops.supply import FleetPlan
 from ..fieldops.vehicles import VehicleFleet
 from ..policies import ForecastMileage, NoMileage, RiskRule
 from .day import STEPS, ratio, run_day
@@ -31,9 +32,45 @@ def routed_engine(
     experiment=DEFAULT_EXPERIMENT,
     routing_preset: str = DEFAULT_ROUTING_PRESET,
     routing_override=None,
+    fleet_plan: FleetPlan | None = None,
     **components,
 ):
     """하루 평가와 학습 환경의 초기 차량·차고지 조건을 동일하게 구성한다."""
+    if fleet_plan is not None:
+        data = fleet_plan.prepare(data)
+        depots = dict(fleet_plan.depots)
+        trucks = [
+            Truck(f"{key}-truck-{i:02d}", key, depots[key])
+            for key, count in fleet_plan.owned.items()
+            for i in range(1, count + 1)
+        ]
+    else:
+        data, depots, trucks = _uniform_fleet(data, experiment.trucks_per_center)
+    settings = replace(
+        routing_override or routing_settings(routing_preset),
+        speed_kmh=experiment.speed_kmh,
+        service_seconds=experiment.service_seconds,
+        emergency_percent=EMERGENCY_PERCENT[data.region],
+    )
+    fleet = VehicleFleet(
+        trucks,
+        depots,
+        data.locations,
+        settings,
+        schedule=REGIONAL_SHIFTS[data.region],
+        fleet_plan=fleet_plan,
+    )
+    engine = data.engine(
+        predictor=predictor,
+        vehicles=fleet,
+        lead_minutes=experiment.lead_minutes,
+        **components,
+    )
+    return engine, fleet
+
+
+def _uniform_fleet(data, count):
+    """기존 A~G 및 경로 비교의 균일 차량 구성과 차량 ID를 보존한다."""
     points = defaultdict(list)
     for station in data.initial.stations:
         if station.center_id:
@@ -42,7 +79,6 @@ def routed_engine(
         key: (mean(p[0] for p in rows), mean(p[1] for p in rows))
         for key, rows in points.items()
     }
-    count = experiment.trucks_per_center
     if count != 1:
         centers = tuple(
             replace(c, active_trucks=count, free_slots=count * CAPACITY)
@@ -54,22 +90,7 @@ def routed_engine(
         for key, point in depots.items()
         for i in range(1, count + 1)
     ]
-    settings = replace(
-        routing_override or routing_settings(routing_preset),
-        speed_kmh=experiment.speed_kmh,
-        service_seconds=experiment.service_seconds,
-        emergency_percent=EMERGENCY_PERCENT[data.region],
-    )
-    fleet = VehicleFleet(
-        trucks, depots, data.locations, settings, schedule=REGIONAL_SHIFTS[data.region]
-    )
-    engine = data.engine(
-        predictor=predictor,
-        vehicles=fleet,
-        lead_minutes=experiment.lead_minutes,
-        **components,
-    )
-    return engine, fleet
+    return data, depots, trucks
 
 
 def routed_day(
@@ -109,7 +130,13 @@ def routed_day(
         **result,
         "scenario": "ortools",
         "setup_seconds": setup,
-        "synthetic_depot": "mean_station_coordinates",
+        "synthetic_depot": (
+            "mean_station_coordinates"
+            if fleet.fleet_plan is None
+            else fleet.fleet_plan.source
+            if fleet.fleet_plan.simulated
+            else None
+        ),
         "ortools_version": ortools.__version__,
         "routing_preset": routing_preset,
         "settings": asdict(fleet.settings),

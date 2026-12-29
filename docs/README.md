@@ -4,6 +4,12 @@
 
 **처음 실행할 때**는 가이드에서 대시보드를 열고 해당 지역의 한 달을 준비합니다. **모델을 비교할 때**는 실험 계획에서 표본과 기간을 먼저 정합니다. **서비스 연동을 바꿀 때**는 기능 명세, API 계약, 실제 응답 예시를 함께 확인합니다.
 
+## 서울·대전 독립형 정책을 검토할 때
+
+1. [설계 결정표와 관측 26열](models/reinforcement.md#설계-결정표)에서 마일리지 E0-A와 선택 확장인 트럭 T의 입력 경계를 확인합니다.
+2. [시뮬레이션 조건](simulation/rebalancing.md#독립형-환경)과 [검증일](experiments/training-strategy.md#독립형-검증일)을 맞춘 뒤 [구현 순서](experiments/plan.md#커밋-순서)와 [비교·채택 기준](experiments/plan.md#독립형-정책-비교)을 확인합니다.
+3. [운영 연동 변경안](inference/api.md#독립형-정책-연동-제안)과 [배포 조건](inference/architecture.md#독립형-배포-제안)은 협의 전입니다. 현행 v1과 기존 E/F 재현 절차는 유지합니다.
+
 ## 무엇을 어디에 기록할까
 
 | 분야 | 기준 문서 | 변경하는 시점 |
@@ -21,12 +27,18 @@
 
 | 지역 | 지도학습 | 재배치 정책 | 담당 |
 |---|---|---|---|
-| 서울 | [Q01~04와 수요·재고 검사](experiments/reports/seoul-supervised.md) | [서울 D·F와 기존 검증](experiments/reports/seoul-rl.md) | 파트장 |
-| 대전 | [거래 표본과 예비 비교](experiments/reports/daejeon-supervised.md) | [대전 C·F와 초기 재고 민감도](experiments/reports/daejeon-rl.md) | 파트원 |
+| 서울 | [Q01~04와 수요·재고 검사](experiments/reports/seoul-supervised.md) | [서울 정책 평가와 기존 검증](experiments/reports/seoul-rl.md) | 파트장 |
+| 대전 | [거래 표본과 예비 비교](experiments/reports/daejeon-supervised.md) | [대전 정책 평가와 초기 재고 민감도](experiments/reports/daejeon-rl.md) | 파트원 |
 
 ## 문서 판본과 효력
 
 - 공통 기능은 AI팀이 함께 검토합니다. 같은 내용을 여러 파일에서 고치는 대신 기준 문서 한 곳을 바꾸고 링크로 연결합니다. 실험 전체 기록은 실행 ID로 조회합니다.
 - 지도학습과 플랫폼은 [통합 전 develop](https://github.com/MoDuTa/ai-backend/tree/95a8ebaa1826fcb0ed7ca6f63505b0f404858310)을 기준으로 정리했습니다. 과거 보고서·폐기된 후보의 전체 원문은 이 Git 판본에서 확인할 수 있습니다.
-- 강화학습과 API는 **2026-12-24 설계 및 연동 검토본**을 반영했습니다. [지역별 제약](models/reinforcement.md#구현-범위와-미결-사항)과 실제 배포 버전을 확인합니다. 비교 목표와 측정 완료를 구분합니다.
+- 강화학습은 2026-12-29 독립형 설계를 우선합니다. 2026-12-24 v1 연동 검토본과 기존 E/F의 [지역별 제약](models/reinforcement.md#구현-범위와-미결-사항)은 재현용으로 남깁니다. 운영 승인과 측정 결과를 별도로 확인합니다.
 - 공개 수집 안내와 약관은 [website](../website/)에서 관리합니다. 원본·모델·인증 파일은 이 폴더에 저장하지 않습니다.
+
+## E0-A 구현과 인수 확인
+
+[학습 입력과 화면](platform/guide.md#독립-마일리지-실행) → [관측 및 행동](models/reinforcement.md#독립-마일리지-실행-경계) → [학습 검증 및 인수](experiments/plan.md#독립형-구현-검증과-인수)
+
+구현 범위는 마일리지 E0-A와 규칙 배차다. 트럭 학습 모델 T는 후속 범위다. 지역별 보고서에서 합성 입력 검증과 실제 운영 성과를 구분한다.

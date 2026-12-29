@@ -9,6 +9,7 @@ import gymnasium as gym
 import numpy as np
 
 from .city_value import CITY_COLUMNS, CITY_MASKS, CITY_TRANSFORMS, CITY_VALID_IF
+from .contracts.independent import MileageView
 from .engine import SimulationEngine
 from .engine.core import STEP
 from .experiment_settings import DEFAULT_EXPERIMENT, Experiment
@@ -16,9 +17,11 @@ from .fieldops.workload import TruckWork
 from .joint_policy import ActionSpace
 from .observations import (
     CENTER_COLUMNS,
+    E0A_WIDTH,
     STATION_COLUMNS,
     CityObservation,
     SlotLayout,
+    encode_mileage,
     encode_observation,
     state_schema,
 )
@@ -30,6 +33,26 @@ DATE_SAMPLING = "shuffled-without-replacement-v1"
 def policy_spec(layout: SlotLayout, space: ActionSpace, state_width: int = 56) -> dict:
     """저장 시점과 추론 시점에 같은 입출력 계약을 사용한다."""
     columns, transforms, validity = state_schema(state_width)
+    if state_width == E0A_WIDTH:
+        if space != ActionSpace.MILEAGE:
+            raise ValueError("E0-A 관측은 마일리지 행동만 지원합니다.")
+        return {
+            "version": 5,
+            "policy": "E0-A",
+            "actions_per_station": space.width,
+            "columns": list(columns),
+            "transforms": list(transforms),
+            "valid_if": list(validity),
+            "station_ids": list(layout.station_ids),
+            "center_ids": list(layout.center_ids),
+            "critic": {"pool": "active_station_mean", "masks": ["any_active"]},
+            "neighbors": {
+                "meters": 300,
+                "count": 3,
+                "missing_usage": -1,
+                "usage": "log1p",
+            },
+        }
     return {
         "version": 3 if state_width == 56 else 4,
         "critic": {
@@ -87,7 +110,7 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         self._engine: SimulationEngine | None = None
         self.last_monthly_remaining: int | None = None
         n = len(layout.station_ids)
-        state_schema(state_width)
+        policy_spec(layout, self.space, state_width)
         self.state_width = state_width
         # 재고 전망은 음수이거나 수용량을 초과할 수 있다. 관측기는 비유한 값을 거부한다.
         limit = np.finfo(np.float32).max
@@ -135,6 +158,11 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         return self.space.masks(self.current)
 
     def _observe(self, engine: SimulationEngine) -> CityObservation:
+        if self.state_width == E0A_WIDTH:
+            if engine.lead_minutes != 2:
+                raise ValueError("E0-A는 적용 2분 전 마감이 필요합니다.")
+            view = MileageView.from_input(engine.observe(), engine.policy_budget)
+            return encode_mileage(view, self.layout, holidays=self.holidays)
         return encode_observation(
             engine.observe(),
             layout=self.layout,

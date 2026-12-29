@@ -1,8 +1,8 @@
 """10분 단위 서울 전역 정책 결정과 사건 실행. 외부 서비스나 파일 경로를 참조하지 않는다."""
 
 from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from itertools import chain
@@ -23,6 +23,7 @@ from ..contracts import (
     StationAction,
     TruckTask,
 )
+from ..contracts.independent import SeparateDecision, SplitPolicy
 from ..contracts.state import PendingWork, check_lead
 from .balance import BikeBalance, ConservationError, Fleet, _RedirectedReturn
 from .citizens import (
@@ -98,6 +99,7 @@ class StepPlan:
     by_center: Mapping[str, tuple[TruckTask, ...]]
     new_assignments: tuple[TruckTask, ...] = ()
     dispatch_checks: tuple["DispatchCheck", ...] = ()
+    independent: SeparateDecision | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +149,7 @@ class SimulationEngine:
         shorten_ranges: bool = True,
         operating_ranges: RangeProvider | None = None,
         policy: MileagePolicy | None = None,
+        independent_policy: SplitPolicy | None = None,
         dispatcher: DispatchPolicy | None = None,
         vehicles: VehicleOperations | None = None,
         carry_in: Iterable[Trip] = (),
@@ -311,10 +314,17 @@ class SimulationEngine:
             operating_ranges,
             shorten_ranges=shorten_ranges,
         )
+        if policy is not None and independent_policy is not None:
+            raise ValueError("공동 정책과 독립 정책을 동시에 실행할 수 없습니다.")
         self._policy = policy
+        self._independent_policy = independent_policy
+        # 자정의 최초 원장은 마감 이후 값일 수 있어 선행 관측에서 보류한다.
+        self._cutoff_budget: CityBudget | None = None
         if dispatcher is not None and vehicles is not None:
             raise ValueError("모의 배차와 차량 배차는 동시에 사용할 수 없습니다.")
         self._dispatcher = dispatcher
+        # 실행 시간은 관측·행동·체크포인트 입력과 분리한다.
+        self.measure: Callable = nullcontext
         self._vehicles = vehicles
         self._observation: PolicyInput | None = None
         self._plan: StepPlan | None = None
@@ -367,7 +377,7 @@ class SimulationEngine:
     def observation_cutoff(self) -> datetime:
         return self.snapshot.at - timedelta(minutes=self.lead_minutes)
 
-    def input_signature(self) -> dict:
+    def input_signature(self, *, include_opening_evidence: bool = False) -> dict:
         """학습 재개 전 초기 상태와 실제 운행·배차 입력을 대조한다. 원본 행은 남기지 않는다."""
         from hashlib import sha256
 
@@ -384,6 +394,12 @@ class SimulationEngine:
             "lead_minutes": self.lead_minutes,
             "settlement_minutes": self._settlement_minutes,
             "excess_percent": self.excess_percent,
+            # 기존 E/F 체크포인트의 입력 식별값은 유지한다.
+            **(
+                {"opening_evidence": self._opening.evidence()}
+                if include_opening_evidence
+                else {}
+            ),
             "opening_sha256": digest(
                 (
                     self._opening.observed_at,
@@ -436,6 +452,21 @@ class SimulationEngine:
     def budget(self) -> CityBudget | None:
         """예측을 실행하거나 개인 원장을 복사하지 않고 현재 도시 잔액을 확인한다."""
         return self._ledger.budget
+
+    @property
+    def policy_budget(self) -> CityBudget | None:
+        """적용 시점의 실제 승인 가능액과 분리한 정책 마감 직전 잔액."""
+        return self._cutoff_budget if self._window else self.budget
+
+    def _capture_cutoff(self, interval: Interval, stop: datetime) -> None:
+        assert self._window is not None
+        self._window.capture(interval, stop)
+        self._cutoff_budget = (
+            self.budget
+            if stop.month == (stop - LEAD).month
+            and not self._ledger.limits.allocation_pending
+            else None
+        )
 
     @property
     def walk_opening(self) -> WalkOpening:
@@ -543,6 +574,14 @@ class SimulationEngine:
             return self._plan
 
         observation = self.observe()
+        independent = None
+        if self._independent_policy is not None:
+            if actions is not None:
+                raise ValueError("독립 정책에 외부 행동을 중복 지정할 수 없습니다.")
+            independent = self._independent_policy.evaluate(
+                observation, self.policy_budget
+            )
+            actions = independent.actions()
         if actions is None:
             actions = (
                 self._policy.decide(observation) if self._policy is not None else {}
@@ -553,10 +592,12 @@ class SimulationEngine:
         ):
             raise ValueError("중간 점검은 규칙 배차에만 적용합니다.")
         # 행동 검증 오류는 수정 후 재시도할 수 있다. 차량 상태 변경은 여기서 시작한다.
-        with self._mutating():
-            return self._dispatch(decision)
+        with self._mutating(), self.measure("dispatch"):
+            return self._dispatch(decision, independent)
 
-    def _dispatch(self, decision: PolicyDecision) -> StepPlan:
+    def _dispatch(
+        self, decision: PolicyDecision, independent: SeparateDecision | None
+    ) -> StepPlan:
         plans = {}
         if self._vehicles is not None:
             if self._window:
@@ -583,6 +624,7 @@ class SimulationEngine:
             MappingProxyType(plans),
             assigned,
             self._vehicles.dispatch_checks if self._vehicles else (),
+            independent,
         )
         return self._plan
 
@@ -609,9 +651,10 @@ class SimulationEngine:
         handling = Counter()
         plans = [plan]
         events = self._interval_events(plans, interval, stop, distance, handling)
-        results, choices, opportunities, payments, completed, ongoing = (
-            self._apply_events(interval, events, plan.decision.actions)
-        )
+        with self.measure("citizen_and_vehicle_events"):
+            results, choices, opportunities, payments, completed, ongoing = (
+                self._apply_events(interval, events, plan.decision.actions)
+            )
 
         # 아직 시도하지 못한 우회는 미결로 남긴다. 실제 도착 때에만 결과를 판정한다.
         midnight_pending = ()
@@ -720,7 +763,7 @@ class SimulationEngine:
         self._ensure_usable()
         if self._midnight_ledger is None or self._observation is not None:
             raise ValueError("마지막 자정 도달 직후에만 종료 정산을 할 수 있습니다.")
-        with self._mutating():
+        with self._mutating(), self.measure("settlement"):
             midnight = self._closing_state(self._midnight_ledger)
             start = self.snapshot.at
             stop = start + timedelta(minutes=self._settlement_minutes)
@@ -768,7 +811,7 @@ class SimulationEngine:
         if vehicles is None:
             if self._window:
                 yield from self._queue.before(cutoff)
-                self._window.capture(interval, stop)
+                self._capture_cutoff(interval, stop)
             yield from self._queue.before(stop)
             return
         start = self.snapshot.at
@@ -785,7 +828,7 @@ class SimulationEngine:
             distance.update(vehicles.step_distance_m)
             handling.update(vehicles.step_handling_seconds)
             if end == cutoff:
-                self._window.capture(interval, stop)
+                self._capture_cutoff(interval, stop)
             elif end != stop:
                 observation = PolicyInput(
                     interval.dispatch_state(),

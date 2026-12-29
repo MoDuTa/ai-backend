@@ -270,7 +270,10 @@ class TrackedRun:
         with suppress(*HISTORY_ERRORS):
             self.client.set_terminated(self.id, status="FAILED")
 
-    def finish(self, folder: Path, report: dict, training_rows: dict[str, int]) -> None:
+    def finish(
+        self, folder: Path, report: dict, training_rows: dict[str, int],
+        *, defer_completion: bool = False,
+    ) -> None:
         finished = time.time_ns() // 1_000_000
         duration = (finished - self.client.get_run(self.id).info.start_time) / 1000
         points = [Metric("duration_seconds", duration, finished, 0)]
@@ -358,8 +361,22 @@ class TrackedRun:
                 self.id, metrics=points[start : start + 1000], synchronous=True
             )
         self.client.log_artifacts(self.id, str(folder))
+        if defer_completion:
+            # 게시가 끝나야 확정할 수 있는 명세가 있다. 아직 공유용 완료 기록을 만들지 않는다.
+            return
         self.client.set_terminated(self.id, status="FINISHED", end_time=finished)
         write_run_export(self.client, self.id, folder / "run.json")
+
+    def finish_publication(self, folder: Path) -> None:
+        """최종 명세를 반영한 뒤 완료된 실행 기록만 원자적으로 노출한다."""
+        self.client.log_artifact(self.id, str(folder / "manifest.json"))
+        with TemporaryDirectory(
+            dir=folder.parent, prefix=".export-", ignore_cleanup_errors=True
+        ) as temp:
+            staged = Path(temp) / "run.json"
+            self.client.set_terminated(self.id, status="FINISHED")
+            write_run_export(self.client, self.id, staged)
+            staged.replace(folder / "run.json")
 
 
 @contextmanager

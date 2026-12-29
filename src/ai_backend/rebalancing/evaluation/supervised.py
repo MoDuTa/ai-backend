@@ -253,7 +253,12 @@ class ModelCSource:
             "tuning_months": selected.tuning_validation_months,
             **{
                 k: selected.manifest[k]
-                for k in ("refit_months", "feature_selection_months", "period_evidence")
+                for k in (
+                    "refit_months",
+                    "feature_selection_months",
+                    "period_evidence",
+                    "copied_validation_months",
+                )
                 if k in selected.manifest
             },
         }

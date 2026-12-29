@@ -222,6 +222,19 @@ uv run --isolated --locked --only-group inference-s3 --only-group rl python -m a
 | 실시간 입력과 정책 | 모델별 입력 벡터를 학습 변환 결과와 대조합니다. 예산 미수신·소진, 현황 미수신·차량 0대, 일부 지점 실패를 나눠 검사합니다. |
 | 배포 부하 | 두 지역 전체 계획이 겹칠 때 피처·추론·응답 시간, 최대 메모리와 타임아웃을 기록합니다. 30초 이내 정상 응답 및 지연·재시도 시 중복 반영이 없는지 확인합니다. |
 
+## 독립형 배포 제안
+
+아래는 독립형 v2를 위한 배포 제안입니다. 위의 v1 서버는 CSV의 `stationNo`를 사용합니다. 두 버전의 모델 묶음과 대여소 식별자 계약을 대조한 뒤 배포 경로를 확정합니다. 두 서버가 같은 `active.json`을 서로 다른 형식으로 덮어쓰지 않도록 주의합니다.
+
+NiceGUI·학습 Worker는 로컬에 두고 FastAPI CPU 추론 이미지만 ECR에 발행하는 안이다. [기본 앱](../../src/ai_backend/api/main.py)의 형식 응답이나 [서울 지정일 앱](../../src/ai_backend/api/seoul.py)의 F 실행은 두 지역 독립형의 준비 완료를 증명하지 않는다.
+
+1. S3 후보 경로는 `models/{region}/forecast/{version}/`, `models/{region}/policy/mileage/{version}/`, `models/{region}/policy/truck/{version}/`다. `models/{region}/active.json`에서 호환되는 묶음을 가리킨다. 기본 차량 전략은 규칙이며 T 파일은 선택 사항이다. 경로와 읽기 권한은 인프라와 확정한다.
+2. 대여소 기준판은 `stations/{tenantId}/{YYYY-MM-DD}.csv`에 최초 및 변경 시 전체본을 올리는 안이다. `stationId,sourceStationId,centerId,changedAt`과 좌표·운영·거치대 출처를 합의한다. 당일 변경도 객체 판본을 보존한다. ID는 문자열로 유지하고 타 지역의 같은 번호와 섞지 않는다. 예측 입력·정규화는 지역·생성 시각·해시로 연결한다.
+3. 로딩과 교체는 [버전 관리](../operations/model-versions.md#독립형-정책-버전-제안)를 따른다. 지역별로 기존 정상 묶음을 유지한 채 후보를 검사한다. 서버는 운영 원장을 변경하지 않는다. 호출 인증과 S3 읽기 권한을 분리한다.
+4. 1월 6일 목표는 기본 기동·내부 통신이다. 코드 동결 전 두 지역의 실모델 로딩과 부분 장애를 검증한다. AWS 통합 시험에서 동시 요청 시 최대 메모리와 응답시간, 시간 초과·재시도, 잘못된 지역과 이전 판본 복구를 확인한다. 세부 일정은 [인계 목표일](../experiments/plan.md#인계-목표일)에 둔다.
+
+이하 기존 v1의 지정일 실행은 회귀 검증용으로 유지한다.
+
 ## 지정일 추론과 두 계획 유형
 
 ### 지자체 통합 API 계약

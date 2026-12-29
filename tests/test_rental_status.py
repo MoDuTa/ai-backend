@@ -506,8 +506,20 @@ def test_estimated_zero_guard_by_interval(tmp_path, minutes):
 
         totals = stage()
         assert list(totals.values()) == [5] * (horizon.model_count - 2) + [3, 3]
-        kept = {r["station_no"]: r for r in pq.read_table(staged).to_pylist()}
-        assert not any(c.startswith("last_estimate_") for c in pq.read_schema(staged).names)
+        table = pq.read_table(staged)
+        kept = {r["station_no"]: r for r in table.to_pylist()}
+        markers = {c for c in table.column_names if c.startswith("last_estimate_")}
+        if minutes == 120:
+            # 기간 근거용 표식도 정답과 함께 마스킹하고 경계 직전의 추정만 남긴다.
+            assert markers == {f"last_estimate_{a}_{b}" for a, b in horizon.intervals}
+            assert {
+                (station, name): row[name]
+                for station, row in kept.items()
+                for name in markers
+                if row[name] is not None
+            } == {("2", marker): boundary - STEP}
+        else:
+            assert not markers
         if minutes == 30:
             assert set(kept) == {"2", "3", "5"}
         else:

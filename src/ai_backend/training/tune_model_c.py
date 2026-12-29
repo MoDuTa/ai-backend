@@ -198,6 +198,11 @@ def tune_model_c(
             "final_refit_fits": bundle_size,
             "training_rows": data.training_rows,
             "validation_rows": data.validation_rows,
+            **(
+                {"target_boundaries": data.target_boundaries}
+                if horizon.max_minutes == 120
+                else {}
+            ),
             "algorithm_version": version(
                 "scikit-learn"
                 if space.algorithm == "random_forest"
