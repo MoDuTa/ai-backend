@@ -74,9 +74,13 @@ from ai_backend.training.model_c_preparation import (
 from ai_backend.training.model_diagnostics import TrainingDiagnostics
 from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
 from ai_backend.training.period_evidence import (
+    KST,
     add_optuna_boundaries,
     check_optuna_months,
     optuna_period_evidence,
+)
+from ai_backend.training.period_evidence import (
+    SCHEMA_VERSION as PERIOD_SCHEMA_VERSION,
 )
 from ai_backend.training.prediction_horizons import (
     DEFAULT_HORIZON,
@@ -88,13 +92,20 @@ from ai_backend.training.random_forest_adapter import (
     random_forest_scoring,
 )
 from ai_backend.training.run_history import (
+    FAILURE_STAGE_TAG,
+    FAILURE_SUMMARY_TAG,
     HISTORY_ERRORS,
     RUN_DESCRIPTION_LIMIT,
+    RUN_KIND_TAG,
+    RUN_TAG,
     Operator,
+    TrackedRun,
     dataset_reference,
     local_tracking_dir,
     publish_run,
+    read_run_export,
     tracked_run,
+    tracking_client,
     validate_run_description,
 )
 from ai_backend.training.study_sharing import save_model_study
@@ -447,6 +458,79 @@ def _record_publication(destination: Path, manifest: dict, published_at: datetim
         if json.loads(path.read_bytes()) != json.loads(json.dumps(manifest)):
             raise ValueError("게시한 모델 명세가 변경됐습니다.")
         staged.replace(path)
+
+
+def ensure_model_publication(
+    folder: Path, manifest: dict, tracking_dir: Path, *, recover: bool
+) -> None:
+    """워크플로우에서 검증한 모델의 게시 기록만 복구한다. 구판에 기간 근거를 만들지 않는다."""
+    if "period_evidence" not in manifest:
+        return
+    evidence = manifest["period_evidence"]
+    run_id = manifest.get("mlflow_run_id")
+    if (
+        not isinstance(evidence, dict)
+        or evidence.get("schema_version") != PERIOD_SCHEMA_VERSION
+        or not run_id
+    ):
+        raise ValueError("게시 기록의 기간 근거 또는 MLflow 실행 ID를 확인하세요.")
+    client = tracking_client(tracking_dir)
+    run = client.get_run(run_id)
+    tags = run.data.tags
+    if (
+        run.info.lifecycle_stage != "active"
+        or tags.get(RUN_TAG) != folder.name
+        or tags.get(RUN_KIND_TAG) != "training"
+    ):
+        raise ValueError("게시할 모델과 MLflow 학습 실행이 일치하지 않습니다.")
+
+    export = folder / "run.json"
+    stamp = evidence.get("artifact_available_at")
+    if stamp is not None:
+        try:
+            published = datetime.fromisoformat(stamp)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("모델 게시 시각의 형식이 잘못됐습니다.") from exc
+        if published.tzinfo is None:
+            raise ValueError("모델 게시 시각에 시간대가 없습니다.")
+    # 이전 버전은 실제 업로드가 끝나기 전에도 FINISHED 사본을 만들었다.
+    archived_path = Path(client.download_artifacts(run_id, "manifest.json"))
+    archived = json.loads(archived_path.read_bytes())
+    if export.is_file():
+        info = read_run_export(folder)["info"]
+        if info["run_id"] != run_id or info["status"] != "FINISHED":
+            raise ValueError("게시할 모델과 내보낸 MLflow 실행 기록이 다릅니다.")
+        if stamp and run.info.status == "FINISHED" and archived == manifest:
+            return
+    if not recover:
+        raise ValueError("모델 게시 기록이 미완료입니다. 학습 워크플로우를 재개하세요.")
+
+    # 구판은 명세 교체와 재업로드 실패를 각각 save와 tracking으로 기록했다.
+    if run.info.status not in {"RUNNING", "FINISHED"} and not (
+        run.info.status == "FAILED"
+        and tags.get(FAILURE_STAGE_TAG) in {"publication", "save", "tracking"}
+    ):
+        raise ValueError("게시 단계에서 중단된 MLflow 실행만 복구할 수 있습니다.")
+    # 게시 전에 저장한 원본과 가용 시각 외의 값이 다르면 덮어쓰지 않는다.
+    before = {**manifest, "period_evidence": evidence.copy()}
+    before["period_evidence"].pop("artifact_available_at", None)
+    if archived != before and archived != manifest:
+        raise ValueError("MLflow와 로컬 모델의 게시 명세가 일치하지 않습니다.")
+
+    tracking = TrackedRun(client, run_id, stage="publication")
+    try:
+        # 구판의 선행 완료 사본은 복구 중이나 재실패 시 공유되지 않도록 제거한다.
+        export.unlink(missing_ok=True)
+        if not stamp:
+            # 실제 게시 시각을 모르면 복구 시각보다 일찍 사용할 수 있었다고 가정하지 않는다.
+            _record_publication(folder, manifest, datetime.now(KST))
+        for key in (FAILURE_STAGE_TAG, FAILURE_SUMMARY_TAG):
+            if key in tags:
+                client.delete_tag(run_id, key)
+        tracking.finish_publication(folder)
+    except Exception as exc:
+        tracking.fail(exc)
+        raise
 
 
 @local_job()
