@@ -15,6 +15,7 @@ def fit_lightgbm_regressor(
     on_iteration: Callable[[int], None],
 ) -> lgb.Booster:
     with data.weighted_matrix(target) as (matrix, labels, weights):
+        # Dataset 생성은 지연될 수 있으므로 구성 비용까지 fit으로 측정한다.
         return lgb.train(
             engine_params,
             lgb.Dataset(

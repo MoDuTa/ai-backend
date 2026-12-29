@@ -51,6 +51,8 @@ def fit_catboost_regressor(
 ) -> CatBoostRegressor:
     if target not in data.horizon.targets:
         raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
+    if data.on_stage:
+        data.on_stage("matrix", target)
     fields = _feature_fields(data.columns, data.categorical, CATBOOST_CATEGORY_ENCODING)
 
     # DuckDB exports only observed labels for this target. CatBoost reads a
@@ -104,6 +106,8 @@ def fit_catboost_regressor(
                     "disk_free_bytes": check_space(folder),
                 }
             )
+        if data.on_stage:
+            data.on_stage("fit", target)
         _run_worker(folder, target, on_iteration, on_memory)
         if on_memory:
             on_memory({"stage": "worker_exited"})

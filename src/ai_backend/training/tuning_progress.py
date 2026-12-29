@@ -253,3 +253,28 @@ class TuningRuntime:
             if event.stage not in {"done", "error"} and not self._active(row):
                 return replace(event, status="INTERRUPTED")
             return event
+
+    def timings(self, study_uuid: str) -> dict:
+        """Local attempt and trial summaries for this persistent Study only."""
+        result = {"attempts": [], "trials": {}}
+        if self.path is not None and not self.path.is_file():
+            return result
+        with self.transaction(write=False) as db:
+            if not self._latest(db):
+                return result
+            params = (self.region, self.study_id, study_uuid)
+            for row in db.execute(
+                """SELECT execution_id,attempt,summary FROM attempts
+                   WHERE region=? AND study_id=? AND study_uuid=? AND summary IS NOT NULL ORDER BY id""",
+                params,
+            ):
+                result["attempts"].append(
+                    {"execution_id": row[0], "attempt": row[1], **json.loads(row[2])}
+                )
+            for row in db.execute(
+                """SELECT trial_number,t.summary FROM trial_timings t JOIN attempts a USING(execution_id,attempt)
+                   WHERE region=? AND study_id=? AND study_uuid=? ORDER BY a.id,trial_number""",
+                params,
+            ):
+                result["trials"][row[0]] = json.loads(row[1])
+        return result

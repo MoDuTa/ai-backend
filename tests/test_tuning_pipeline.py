@@ -27,7 +27,9 @@ def test_prefect_retry_and_manual_resume_share_one_study_and_mlflow_parent(
     storage = tmp_path / "studies"
     tracking = tmp_path / "mlflow"
     operator = Operator("tester", "테스트")
+    events = []
     options = {
+        "on_progress": events.append,
         "storage_dir": storage,
         "study_name": "retry-study",
         "tracking_dir": tracking,
@@ -60,6 +62,12 @@ def test_prefect_retry_and_manual_resume_share_one_study_and_mlflow_parent(
         resumed = tuning_pipeline.run_tuning_flow(
             datasets, selection, space, n_trials=3, resume=True, **options
         )
+    attempts = [e for e in events if e.seq == 1]
+    assert [e.attempt for e in attempts[:2]] == [1, 2]
+    assert attempts[0].execution_id == attempts[1].execution_id
+    assert attempts[-1].attempt == 1
+    assert attempts[-1].execution_id != attempts[0].execution_id
+    assert events[-1].study_uuid == resumed["study_uuid"]
     assert seen == [0, 1, 2]
     assert resumed["trials"][:2] == first["trials"]
     assert resumed["prefect_flow_run_id"] != first["prefect_flow_run_id"]
