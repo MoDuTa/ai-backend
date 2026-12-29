@@ -27,6 +27,9 @@ from .main import unsupported
 from .prediction_input import FullRequest, PredictRequest, TargetsRequest, next_boundary
 from .prediction_output import Mileage
 
+# Prediction은 이 ID를 다음 회차에 원문 그대로 돌려준다.
+RULE_PLAN_PREFIX = "rule"
+
 
 @dataclass(frozen=True)
 class RoundPolicy:
@@ -287,7 +290,11 @@ def full_plan(
         "centers": [
             {
                 "centerId": key,
-                "planId": _identifier("plan", policy_id, key),
+                "planId": _identifier(
+                    RULE_PLAN_PREFIX if rule_ranges is not None else "plan",
+                    policy_id,
+                    key,
+                ),
                 "validFrom": at.isoformat(),
                 "validUntil": next_boundary(at).isoformat(),
                 "stations": rows,

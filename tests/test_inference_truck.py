@@ -27,6 +27,8 @@ def sample(kind="full", region="seoul", stock=2):
     body = json.loads(json.dumps(SAMPLES[kind]["request"]).replace('"101"', f'"{key}"'))
     body["tenantId"] = tenant
     body["stations"][0]["normalInventory"] = stock
+    if kind == "targets":
+        body["centers"][0]["currentPlan"]["planId"] = "rule-" + "a" * 32
     req = TypeAdapter(PredictRequest).validate_python(body)
     table = parse_table(
         tenant,
@@ -120,6 +122,24 @@ def test_targets_use_current_plan_before_pending(
         abs(expected - stock) if expected is not None else 0
     )
     assert task.additional_qty == additional
+
+
+@pytest.mark.parametrize("plan_id", ["plan-" + "b" * 32, "rule-incomplete"])
+def test_unverified_plan_only_withholds_its_own_center(plan_id):
+    req, bundle = sample("targets", stock=2)
+    other = req.centers[0].model_copy(deep=True)
+    other.center_id = "C02"
+    other.current_plan.plan_id = plan_id
+    other.current_plan.stations[0].station_id = "102"
+    other.stations[0].station_id = "102"
+    req.centers.append(other)
+    req.stations.append(
+        req.stations[0].model_copy(update={"station_id": "102", "center_id": "C02"})
+    )
+    result = predict_truck_targets(req, bundle)
+    assert set(result.ranges) == {"101"}
+    assert set(result.by_center) == {"C01"}
+    assert result.excluded == {"102": "unverified_plan"}
 
 
 def test_partial_existing_visit_cannot_create_an_invalid_target():

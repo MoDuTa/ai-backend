@@ -462,6 +462,8 @@ def _mixed_request(monkeypatch, region, kind, predict=None):
     )
     body["stations"][0]["normalInventory"] = 2
     center = body["centers"][0]
+    if kind == "targets":
+        center["currentPlan"]["planId"] = "rule-" + "a" * 32
     for group in [body, center] + (
         [center["currentPlan"]] if kind == "targets" else []
     ):
@@ -712,6 +714,63 @@ def test_authenticated_probe_retries_without_duplicate_policy(
     assert probe.published == {request.request_id}
 
 
+def _current_plan(plan):
+    fields = ("stationId", "minInventory", "targetInventory", "maxInventory")
+    return {
+        **{k: plan[k] for k in ("planId", "validFrom", "validUntil")},
+        "stations": [{k: s[k] for k in fields} for s in plan["stations"]],
+    }
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("has_average", [False, True])
+def test_only_rule_plan_can_enable_targets_after_full_plan(
+    monkeypatch, region, has_average, caplog
+):
+    req, body, inputs = _mixed_request(monkeypatch, region, "full")
+    caplog.set_level("INFO", logger="ai_backend.inference.telemetry")
+
+    def server(provider):
+        return create_server(
+            feature_provider=_calendar,
+            mileage_provider=lambda *_: inputs,
+            truck_provider=provider,
+        )
+
+    with TestClient(server(_averages if has_average else None)) as client:
+        full = _post(client, body)
+    assert full["stations"][1]["rlAvailable"] is has_average
+    plan = full["centers"][0]
+    assert len(plan["planId"]) <= 40
+    center = body["centers"][0]
+    center["currentPlan"] = _current_plan(plan)
+    at = req.base_time + timedelta(minutes=10)
+    cutoff = at - timedelta(minutes=2)
+    inputs = replace(inputs, base_time=at, snapshot_at=cutoff, received_at=cutoff)
+    body.update(
+        planType="TRUCK_TARGETS",
+        requestId="0810",
+        baseTime=at.isoformat(),
+        policySeq=body["policySeq"] + 1,
+    )
+    for row in [center, *body["stations"]]:
+        row["snapshotAt"] = cutoff.isoformat()
+
+    # 다른 Pod에서 갱신해도 최초 기준의 출처를 유지하며 당일 평균을 다시 읽지 않는다.
+    for provider in (None, _averages):
+        with TestClient(server(provider)) as client:
+            updated = _post(client, body)
+        assert _summaries(caplog)[-1]["mileageStatus"] == "available"
+        station = updated["stations"][1]
+        assert station["predictionAvailable"] and station["rlAvailable"] is has_average
+        if has_average:
+            assert updated["centers"][0]["planId"] == plan["planId"]
+            assert updated["centers"][0]["stations"][0]["truckAction"] == "DELIVERY"
+            assert station["mileage"]["returnMileage"] == 200
+        else:
+            assert updated["centers"] == [] and station["mileage"] is None
+
+
 def test_recovery_and_last_round_keep_the_same_plan_until_expiry(monkeypatch):
     req, body, inputs = _mixed_request(monkeypatch, "daejeon", "full")
     center = body["centers"][0]
@@ -740,21 +799,7 @@ def test_recovery_and_last_round_keep_the_same_plan_until_expiry(monkeypatch):
         plan = recovery["centers"][0]
         assert plan["validUntil"] == "2027-01-09T10:00:00+09:00"
         body["planType"] = "TRUCK_TARGETS"
-        center["currentPlan"] = {
-            **{k: plan[k] for k in ("planId", "validFrom", "validUntil")},
-            "stations": [
-                {
-                    k: s[k]
-                    for k in (
-                        "stationId",
-                        "minInventory",
-                        "targetInventory",
-                        "maxInventory",
-                    )
-                }
-                for s in plan["stations"]
-            ],
-        }
+        center["currentPlan"] = _current_plan(plan)
         set_round(req.base_time.replace(hour=9, minute=50))
         last = _post(client, body)
         assert last["policyId"] != recovery["policyId"]
