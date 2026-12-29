@@ -56,6 +56,25 @@ class FeatureInputs:
     # 마감 시각 직전 6칸, 과거부터 최신 순. T4·N-D를 쓸 때만 필요하다.
     history: Mapping[str, tuple[Usage, ...]] = field(default_factory=dict)
 
+    def matches(self, region: str, at: datetime, digest: str) -> bool:
+        return bool(
+            self.region == region
+            and self.base_time == at
+            and self.station_sha256 == digest
+            and self.version
+            and self.available_at.utcoffset() is not None
+            and self.available_at <= at - timedelta(minutes=2)
+        )
+
+    def holiday_names(self, day: date) -> tuple[str, ...] | None:
+        """빈 튜플만 비공휴일 확정이다. 날짜 누락이나 잘못된 값은 미수신이다."""
+        names = self.holidays.get(day)
+        if not isinstance(names, tuple) or not all(
+            isinstance(name, str) and name.strip() for name in names
+        ):
+            return None
+        return names
+
 
 @dataclass(frozen=True)
 class ForecastBatch:
@@ -230,14 +249,7 @@ def build_features(
         or manifest["region"] != region
     ):
         raise MissingFeatures("요청과 대여소·모델 지역이 일치하지 않습니다.")
-    if sources and (
-        sources.region != region
-        or sources.base_time != at
-        or sources.station_sha256 != table.digest
-        or not sources.version
-        or sources.available_at.utcoffset() is None
-        or sources.available_at > cutoff
-    ):
+    if sources is not None and not sources.matches(region, at, table.digest):
         raise MissingFeatures(
             "외부 입력의 지역·회차·대여소 기준판·수신 시각을 확인하세요."
         )
@@ -256,9 +268,10 @@ def build_features(
             return _batch(columns, [], manifest, excluded, version)
         raise MissingFeatures("마감 시점까지 사용할 수 있는 대여소 실적이 없습니다.")
     if selected & HOLIDAY:
-        if sources is None or at.date() not in sources.holidays:
+        holidays = sources.holiday_names(at.date()) if sources else None
+        if holidays is None:
             raise MissingFeatures("공휴일 자료가 없습니다.")
-        names = sorted(set(sources.holidays[at.date()]))
+        names = sorted(set(holidays))
         common.update(
             is_holiday=bool(names),
             holiday_name=", ".join(names) or None,

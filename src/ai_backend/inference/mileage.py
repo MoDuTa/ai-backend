@@ -17,6 +17,7 @@ from ai_backend.rebalancing.joint_policy import MILEAGE
 
 from .artifacts import Component
 from .auth import TENANT_REGIONS
+from .features import FeatureInputs
 from .releases import Bundle
 
 LOG = logging.getLogger(__name__)
@@ -100,7 +101,9 @@ def _nearby(key: str, stations: dict[str, StationInput], network: OfferNetwork):
     )
 
 
-def _observations(request: PredictRequest, inputs: MileageInputs, spec: dict):
+def _observations(
+    request: PredictRequest, inputs: MileageInputs, spec: dict, *, is_holiday: bool
+):
     at = request.base_time
     cutoff = at - timedelta(minutes=2)
     policy = spec["policy"]
@@ -122,7 +125,7 @@ def _observations(request: PredictRequest, inputs: MileageInputs, spec: dict):
         cos(angle),
         at.weekday(),
         at.weekday() >= 5,
-        at.date().isoformat() in spec["holidays"],
+        is_holiday,
     )
     left = 1 - ((at.day - 1) * 1440 + minutes) / (
         monthrange(at.year, at.month)[1] * 1440
@@ -190,7 +193,11 @@ def _actions(
 
 
 def predict_mileage(
-    request: PredictRequest, bundle: Bundle, provider: MileageProvider | None
+    request: PredictRequest,
+    bundle: Bundle,
+    provider: MileageProvider | None,
+    *,
+    sources: FeatureInputs | None = None,
 ) -> MileageResult:
     """정책 장애가 유효한 수요 예측을 막지 않도록 보류와 명시적 0P를 구분한다."""
     component = bundle.mileage
@@ -222,7 +229,18 @@ def predict_mileage(
             or not 0 <= inputs.remaining <= inputs.limit
         ):
             return MileageResult(version, "invalid_budget")
-        keys, rows, centers = _observations(request, inputs, spec)
+        # 학습 명세의 공휴일 목록은 학습 기간에만 유효하다.
+        names = (
+            sources.holiday_names(at.date())
+            if sources is not None
+            and sources.matches(bundle.region, at, bundle.stations.digest)
+            else None
+        )
+        if names is None:
+            return MileageResult(version, "missing_calendar", inputs.version)
+        keys, rows, centers = _observations(
+            request, inputs, spec, is_holiday=bool(names)
+        )
         if not keys:
             return MileageResult(version, "no_active_stations", inputs.version)
         actions = _actions(component, rows, centers)

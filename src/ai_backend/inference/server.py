@@ -70,7 +70,9 @@ def create_server(
                 # 직접 재시도하지 않는다. Prediction이 동일한 회차를 한 번 다시 보낸다.
                 raise ServiceUnavailable from exc
             truck = predict_truck_targets(request, bundle, truck_provider)
-            mileage = predict_mileage(request, bundle, mileage_provider)
+            mileage = predict_mileage(
+                request, bundle, mileage_provider, sources=sources
+            )
             record(
                 truckStatus=truck.status,
                 truckCenterCount=len(truck.by_center),

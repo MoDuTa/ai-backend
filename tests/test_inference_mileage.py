@@ -22,6 +22,7 @@ from ai_backend.api.prediction_output import checked_response
 from ai_backend.api.probe import PredictionProbe
 from ai_backend.inference import releases
 from ai_backend.inference.artifacts import HORIZON, Component, Reference
+from ai_backend.inference.features import FeatureInputs
 from ai_backend.inference.mileage import MileageInputs, _observations, predict_mileage
 from ai_backend.inference.package_e0a import policy_schema
 from ai_backend.inference.releases import Bundle, Release
@@ -65,7 +66,7 @@ def sample(region="seoul", kind="full"):
     )
     spec = {
         "region": region,
-        "holidays": [str(at.date())],
+        "holidays": ["2026-01-01"],
         "policy": policy_schema([key], ["C01"]),
     }
     policy = Component(ref, {"spec": spec}, {})
@@ -83,6 +84,18 @@ def sample(region="seoul", kind="full"):
         200,
     )
     return req, bundle, inputs
+
+
+def _calendar(request, bundle):
+    at = request.base_time
+    return FeatureInputs(
+        bundle.region,
+        at,
+        at - timedelta(minutes=2),
+        bundle.stations.digest,
+        "calendar1",
+        holidays={at.date(): ("모의 공휴일",)},
+    )
 
 
 def actor():
@@ -110,7 +123,10 @@ def test_five_actions_and_budget(region, kind):
 
         def run(remaining):
             return predict_mileage(
-                req, bundle, lambda *_: replace(inputs, remaining=remaining)
+                req,
+                bundle,
+                lambda *_: replace(inputs, remaining=remaining),
+                sources=_calendar(req, bundle),
             )
 
         result = run(200)
@@ -134,6 +150,37 @@ def test_five_actions_and_budget(region, kind):
     assert run(199).offers[key].display.return_mileage == 0
     weights["actor.2.bias"][0] = float("nan")
     assert run(200).status == "error"
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_mileage_uses_operating_calendar_across_years(region):
+    req, bundle, inputs = sample(region)
+    weights = bundle.mileage.models
+    weights.update(actor())
+    # 공휴일 열만 100P 대여 행동에 연결한다.
+    weights["encoder.0.weight"][0, 17] = 1
+    weights["actor.0.weight"][0, 0] = 1
+    weights["actor.2.weight"][1, 0] = 1
+    sources = _calendar(req, bundle)
+    day = req.base_time.date()
+    key = req.stations[0].station_id
+
+    def run(calendar):
+        return predict_mileage(req, bundle, lambda *_: inputs, sources=calendar)
+
+    assert run(sources).offers[key].display.rental_mileage == 100
+    assert (
+        run(replace(sources, holidays={day: ()})).offers[key].display.rental_mileage
+        == 0
+    )
+    for calendar in (
+        None,
+        replace(sources, holidays={day.replace(year=2026): ("과거",)}),
+        replace(sources, holidays={day: ("",)}),
+        replace(sources, available_at=req.base_time),
+    ):
+        result = run(calendar)
+        assert result.status == "missing_calendar" and not result.offers
 
 
 def test_observation_cutoff_neighbors_and_missing_windows():
@@ -163,7 +210,7 @@ def test_observation_cutoff_neighbors_and_missing_windows():
     spec = bundle.mileage.manifest["spec"]
     spec["policy"] = policy_schema(["108", "104", "103", "101", "109"], ["C01"])
     req = req.model_copy(update={"stations": stations[::-1]})
-    keys, rows, centers = _observations(req, inputs, spec)
+    keys, rows, centers = _observations(req, inputs, spec, is_holiday=True)
     assert keys == ["101"] and centers == [0]
     np.testing.assert_allclose(
         rows[0],
@@ -198,7 +245,10 @@ def test_observation_cutoff_neighbors_and_missing_windows():
     )
     stations[1] = peer("102", returns=[1, None, 8])
     req = req.model_copy(update={"stations": stations})
-    assert _observations(req, inputs, spec)[1][0, 22:24].tolist() == [-1, -1]
+    assert _observations(req, inputs, spec, is_holiday=True)[1][0, 22:24].tolist() == [
+        -1,
+        -1,
+    ]
 
 
 def test_center_mean_only_uses_active_stations_and_masked_inputs():
@@ -226,7 +276,10 @@ def test_center_mean_only_uses_active_stations_and_masked_inputs():
 
     def run(items):
         return predict_mileage(
-            req.model_copy(update={"stations": items}), bundle, lambda *_: inputs
+            req.model_copy(update={"stations": items}),
+            bundle,
+            lambda *_: inputs,
+            sources=_calendar(req, bundle),
         )
 
     result = run(stations)
@@ -256,7 +309,9 @@ def test_invalid_action_score_is_withheld_not_zero(monkeypatch):
         return output
 
     monkeypatch.setattr(functional, "linear", corrupt_one_row)
-    result = predict_mileage(req, bundle, lambda *_: inputs)
+    result = predict_mileage(
+        req, bundle, lambda *_: inputs, sources=_calendar(req, bundle)
+    )
     assert set(result.offers) == {"102"}
     assert result.offers["102"].display.rental_mileage == 0
 
@@ -297,12 +352,28 @@ def _install_models(monkeypatch, bundle, predict=None):
         )
 
 
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_missing_calendar_still_serves_forecasts(monkeypatch, region, caplog):
+    _, body, inputs = _mixed_request(monkeypatch, region, "full")
+    caplog.set_level("INFO", logger="ai_backend.inference.telemetry")
+    with TestClient(
+        create_server(mileage_provider=lambda *_: inputs, truck_provider=_averages)
+    ) as client:
+        response = _post(client, body)
+    assert _summaries(caplog)[0]["mileageStatus"] == "missing_calendar"
+    for station in response["stations"]:
+        assert station["predictionAvailable"] and not station["rlAvailable"]
+        assert station["mileage"] is None
+
+
 def test_server_runs_policy_but_waits_for_truck_target(monkeypatch, caplog):
     req, bundle, inputs = sample()
     _install_models(monkeypatch, bundle)
     caplog.set_level("INFO", logger="ai_backend.inference.telemetry")
     body = json.loads(req.model_dump_json(by_alias=True).replace('"101"', '"svc"'))
-    with TestClient(create_server(mileage_provider=lambda *_: inputs)) as client:
+    with TestClient(
+        create_server(feature_provider=_calendar, mileage_provider=lambda *_: inputs)
+    ) as client:
         response = client.post(
             "/api/v1/tenants/001/predict",
             json=body,
@@ -422,7 +493,11 @@ def test_coverage_includes_unmapped_stations_and_distinguishes_empty_input(
     _, body, inputs = _mixed_request(monkeypatch, "seoul", "full")
     body["stations"].append({**body["stations"][0], "stationId": "unmapped-id"})
     with TestClient(
-        create_server(mileage_provider=lambda *_: inputs, truck_provider=_averages)
+        create_server(
+            feature_provider=_calendar,
+            mileage_provider=lambda *_: inputs,
+            truck_provider=_averages,
+        )
     ) as client:
         _post(client, body)
         _post(client, {**body, "stations": []})
@@ -441,7 +516,11 @@ def test_combined_response_matches_service_ids_and_horizons(monkeypatch, region,
     center = body["centers"][0]
 
     with TestClient(
-        create_server(mileage_provider=lambda *_: inputs, truck_provider=_averages)
+        create_server(
+            feature_provider=_calendar,
+            mileage_provider=lambda *_: inputs,
+            truck_provider=_averages,
+        )
     ) as client:
         result = _post(client, body)
         assert result == _post(client, body)
@@ -522,7 +601,11 @@ def test_broken_forecast_only_removes_affected_station_and_policy(
 
     _, body, inputs = _mixed_request(monkeypatch, region, kind, predict)
     with TestClient(
-        create_server(mileage_provider=lambda *_: inputs, truck_provider=_averages)
+        create_server(
+            feature_provider=_calendar,
+            mileage_provider=lambda *_: inputs,
+            truck_provider=_averages,
+        )
     ) as client:
         partial = _post(client, body)
         failed, ready = partial["stations"]
@@ -561,12 +644,13 @@ def test_authenticated_probe_retries_without_duplicate_policy(
     calls = []
     responses = []
 
-    def provide(*_):
+    def provide(request, bundle):
         if len(calls) == 1:
             if failure == "503":
                 raise OSError("private input details")
             if failure == "500":
                 raise RuntimeError("private input details")
+        return _calendar(request, bundle)
 
     app = create_server(
         feature_provider=provide,
@@ -645,7 +729,11 @@ def test_recovery_and_last_round_keep_the_same_plan_until_expiry(monkeypatch):
             row["snapshotAt"] = cutoff.isoformat()
 
     with TestClient(
-        create_server(mileage_provider=lambda *_: inputs, truck_provider=_averages)
+        create_server(
+            feature_provider=_calendar,
+            mileage_provider=lambda *_: inputs,
+            truck_provider=_averages,
+        )
     ) as client:
         set_round(req.base_time.replace(minute=30))
         recovery = _post(client, body)
@@ -684,7 +772,11 @@ def test_recovery_and_last_round_keep_the_same_plan_until_expiry(monkeypatch):
 def test_no_policy_without_forecast_or_current_goal():
     req, bundle, inputs = sample(kind="targets")
     bundle.mileage.models.update(actor())
-    offer = predict_mileage(req, bundle, lambda *_: inputs).offers["101"].display
+    offer = (
+        predict_mileage(req, bundle, lambda *_: inputs, sources=_calendar(req, bundle))
+        .offers["101"]
+        .display
+    )
     at = req.base_time
     goal = TruckGoal(at, at.replace(minute=0), Direction.DELIVERY, 10)
     demand = Demand(1, 1)
@@ -741,6 +833,8 @@ def test_missing_or_invalid_context_never_fabricates_zero():
         assert result.status == "invalid_budget" and not result.offers
     inactive = req.model_copy(update={"stations": []})
     assert (
-        predict_mileage(inactive, bundle, lambda *_: inputs).status
+        predict_mileage(
+            inactive, bundle, lambda *_: inputs, sources=_calendar(req, bundle)
+        ).status
         == "no_active_stations"
     )
