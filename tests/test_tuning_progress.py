@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, nullcontext
@@ -222,6 +223,38 @@ def test_exclusive_lock_during_prepare_recovers_before_next_run(tmp_path):
     assert reader.active() == resumed
     assert reader.read() is None
     assert not list((runtime.path.parent / "runtime-pending").glob("*.json"))
+
+
+def test_corrupt_checkpoint_does_not_block_replay_or_next_attempt(tmp_path, caplog):
+    runtime = TuningRuntime(tmp_path, "demo", region="seoul")
+    key = Execution("seoul", "demo")
+    runtime.register(key)
+    bound = runtime.ready(key, "uuid")
+    trial = {"seconds": {"fit": 1}}
+    good = replace(snapshot(bound, 3), trial_number=0)
+    runtime._defer(good, None, trial)
+    pending = runtime.path.parent / "runtime-pending"
+    broken = pending / "progress-000-a.json"
+    broken.write_text("{", encoding="utf8")
+    missing = pending / "progress-000-b.json"
+    missing.write_text("[{}, null, null]", encoding="utf8")
+    (pending / "progress-000-c.json").write_text(
+        json.dumps([{**asdict(good), "seq": "bad"}, None, trial]), encoding="utf8"
+    )
+    runtime._defer(replace(good, seq=4), [], None)
+
+    # A dashboard read must never move or delete files.
+    event, timings = runtime.read_snapshot("uuid")
+    assert event == good and timings["trials"] == {0: trial}
+    assert len(runtime._files()) == 5
+    with pytest.raises(RuntimeError), runtime.transaction():
+        raise RuntimeError("rollback")
+    assert len(runtime._files()) == 5
+    runtime.register(replace(key, attempt=2))
+    assert runtime.timings("uuid")["trials"] == {0: trial}
+    assert not runtime._files()
+    assert len(list(pending.glob("*.invalid"))) == 4
+    assert "Trial" in caplog.text and "격리" in caplog.text
 
 
 def test_locked_commit_replays_once_and_ignores_late_attempt(tmp_path):

@@ -124,6 +124,9 @@ class TrainingJob:
         # between checking the current task and reserving its replacement.
         if self.occupied:
             return None
+        # A different dashboard task must not revive a previous failed tuning run.
+        with self._lock:
+            self._tuning_token = self._tuning = None
         task = background_tasks.create(work(), name=name, context=context)
         self._task = task
         task.add_done_callback(self._clear_task)

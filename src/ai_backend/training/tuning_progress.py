@@ -133,6 +133,7 @@ class TuningRuntime:
             try:
                 db.row_factory = sqlite3.Row
                 pending = []
+                invalid = set()
                 with db:
                     db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                     if write:
@@ -141,7 +142,7 @@ class TuningRuntime:
                         pending = self._files()
                         if pending:
                             for event, summary, trial in self._checkpoints(
-                                self._latest(db), pending
+                                self._latest(db), pending, invalid
                             ):
                                 self._write(db, event, summary, trial)
                     yield db
@@ -149,7 +150,15 @@ class TuningRuntime:
                 # because the already committed sequence numbers are ignored.
                 for path in pending:
                     try:
-                        path.unlink(missing_ok=True)
+                        if path in invalid:
+                            target = path.with_suffix(f".{uuid4().hex}.invalid")
+                            path.rename(target)
+                            logger.warning(
+                                "손상된 튜닝 임시 기록 격리 · %s · 해당 Trial 시간은 복구되지 않을 수 있습니다.",
+                                target.name,
+                            )
+                        else:
+                            path.unlink(missing_ok=True)
                     except OSError:
                         logger.warning("튜닝 진행 임시 기록 정리 지연 · %s", path)
             finally:
@@ -179,31 +188,53 @@ class TuningRuntime:
         path = Path(tmp.name)
         path.rename(path.with_name(f"progress-{event.seq:020d}-{path.name}.json"))
 
-    def _checkpoints(self, row, paths):
-        if not row or not row["active"]:
-            return
-        key = Execution(
-            row["region"],
-            row["study_id"],
-            row["execution_id"],
-            row["attempt"],
-            row["study_uuid"],
-        )
-        seq = row["seq"]
+    def _checkpoints(self, row, paths, invalid=None):
+        key = None
+        if row and row["active"]:
+            key = Execution(
+                row["region"],
+                row["study_id"],
+                row["execution_id"],
+                row["attempt"],
+                row["study_uuid"],
+            )
+            seq = row["seq"]
         for path in paths:
+            # Writers also check stale files before removing them after commit.
+            if key is None and invalid is None:
+                break
+            source = artifact_path(self._pending, path.name)
             try:
-                data, summary, trial = json.loads(
-                    artifact_path(self._pending, path.name).read_text(encoding="utf8")
-                )
+                data, summary, trial = json.loads(source.read_text(encoding="utf8"))
                 event = TuningProgress(**data)
+                if (
+                    type(event.seq) is not int
+                    or not 0 < event.seq <= sys.maxsize
+                    or not isinstance(event.stage, str)
+                    or (summary is not None and not isinstance(summary, dict))
+                ):
+                    raise ValueError("잘못된 튜닝 임시 기록")
+                if trial is not None and (
+                    not isinstance(trial, dict)
+                    or type(event.trial_number) is not int
+                    or not 0 <= event.trial_number <= sys.maxsize
+                ):
+                    raise ValueError("잘못된 Trial 임시 기록")
             except FileNotFoundError:
                 continue
-            if event.key != key or event.seq <= seq:
+            except (ValueError, TypeError) as exc:
+                # Readers skip bad files. Only a committed writer may move them.
+                if invalid is not None:
+                    invalid.add(path)
+                else:
+                    logger.warning("손상된 튜닝 임시 기록 제외 · %s · %s", path.name, exc)
+                continue
+            if key is None or event.key != key or event.seq <= seq:
                 continue
             yield event, summary, trial
             seq = event.seq
             if event.stage in {"done", "error"}:
-                break
+                key = None
 
     def _snapshot(self, db):
         """Overlay uncommitted checkpoints without taking a writer lock in the UI."""

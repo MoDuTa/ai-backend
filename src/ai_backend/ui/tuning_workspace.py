@@ -217,7 +217,10 @@ class TuningWorkspace:
         follow = (
             live
             and live.region == self.context.region
-            and live.status == "RUNNING"
+            and (
+                live.status == "RUNNING"
+                or (live.status == "FAILED" and self.job.occupied)
+            )
             and live.study_id in names
             and not self.shared_open
             and not self.reader
@@ -361,13 +364,10 @@ class TuningWorkspace:
             return
         event = reader.event
         live = self.job.tuning if self.job else None
-        same_run = (
-            live
-            and event
-            and live.region == event.region
-            and live.study_id == event.study_id
-            and live.execution_id == event.execution_id
+        same_study = (
+            live and live.region == reader.region and live.study_id == reader.study_name
         )
+        same_run = same_study and event and live.execution_id == event.execution_id
         # Never display a newer attempt with the previous attempt's timings.
         newer_attempt = (
             same_run and not reader.busy_reads and live.attempt > event.attempt
@@ -391,7 +391,14 @@ class TuningWorkspace:
         retrying = bool(
             (event is None or event.status == "FAILED")
             and not reader.busy_reads
-            and (monotonic() < self._retry_until or (same_run and self.job.occupied))
+            and (
+                monotonic() < self._retry_until
+                or (
+                    same_study
+                    and self.job.occupied
+                    and (same_run or (event is None and live.status == "FAILED"))
+                )
+            )
         )
         preparing = reader.timings.get("preparing_attempt")
         running = bool(
@@ -409,17 +416,18 @@ class TuningWorkspace:
                 self.info.set_text("진행 기록 조회 지연")
             elif running:
                 self.info.set_text("입력 준비 중")
+            elif retrying:
+                self.info.set_text("재시도 대기 중")
             elif event:
                 self.info.set_text(
                     "입력 준비 실패" if event.status == "FAILED" else "입력 준비 중단"
                 )
-            elif retrying:
-                self.info.set_text("재시도 대기 중")
             elif not self.active_name:
                 self.info.set_text("선택한 Study를 찾을 수 없습니다.")
             self.timer.active = watching and self.visible
             return
-        self.info.set_text("진행 기록 조회 지연" if reader.busy_reads else "")
+        message = "재시도 대기 중" if retrying and not preparing else ""
+        self.info.set_text("진행 기록 조회 지연" if reader.busy_reads else message)
         active = bool(self.active_name or running)
         pending = report.get("status") in {"PREPARING", "RUNNING"}
         watching = watching or (pending and (event is None or reader.busy_reads > 0))

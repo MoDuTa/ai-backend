@@ -395,16 +395,19 @@ def test_reconnected_workspace_follows_live_target_then_persisted_validation(tmp
     asyncio.run(interact())
 
 
-def test_reopen_failed_preparation_without_optuna_db(tmp_path):
-    from dataclasses import asdict
+@pytest.mark.parametrize("state", ["waiting", "finished", "other"])
+def test_reopen_failed_preparation_without_optuna_db(tmp_path, state):
+    from dataclasses import asdict, replace
 
     from ai_backend.training.tuning_progress import (
         Execution,
         TuningProgress,
         TuningRuntime,
     )
+    from ai_backend.ui.training_job import TrainingJob
     from ai_backend.ui.tuning_workspace import TuningWorkspace
 
+    job = TrainingJob()
     runtime = TuningRuntime(tmp_path, "early", region="daejeon")
     key = Execution("daejeon", "early")
     runtime.register(key)
@@ -423,16 +426,42 @@ def test_reopen_failed_preparation_without_optuna_db(tmp_path):
     views = []
 
     def page():
-        view = TuningWorkspace(tmp_path, lambda *_: None, region="daejeon")
+        view = TuningWorkspace(tmp_path, lambda *_: None, region="daejeon", job=job)
         views.append(view)
         view.show(True)
 
     async def interact():
         async with user_simulation(page) as user:
-            await user.open("/")
-            view = views[0]
-            await view.refresh_local()
-            assert view.studies.value == "early"
+            release = asyncio.Event()
+            if state == "waiting":
+                task = job.start_task("model-c-tuning", release.wait)
+            send = job.tuning_sink()
+            failed = runtime.read()
+            send(failed)
+            if state == "other":
+                task = job.start_task("model-c-training", release.wait)
+            try:
+                await user.open("/")
+                view = views[0]
+                if state == "waiting":
+                    await user.should_see("재시도 대기 중", retries=50)
+                    assert view.reader.event == failed and view.timer.active
+                    retry = replace(key, attempt=2)
+                    runtime.register(retry)
+                    running = replace(failed, attempt=2, stage="prepare", status="RUNNING")
+                    assert runtime.save(running)
+                    send(running)
+                    await user.should_see("목표 1 Trial", retries=60)
+                    assert view.reader.event == running and view.timer.active
+                    await user.should_not_see("재시도 대기 중")
+                    return
+                await view.refresh_local()
+                assert view.studies.value == "early"
+                assert view.reader is None and not view.timer.active
+            finally:
+                release.set()
+                if state != "finished":
+                    await task
             await view.open_selected()
             await user.should_see("입력 준비 실패")
             await user.should_not_see("선택한 Study를 찾을 수 없습니다.")
@@ -578,6 +607,7 @@ def test_reconnected_workspace_follows_retry_and_recovers_last_busy_read(
                 publish(replace(fit, seq=2, stage="error", status="FAILED"))
                 await view.poll()
                 assert view.timer.active
+                assert view.info.text == "재시도 대기 중"
                 deadline = view._retry_until
                 assert deadline > 0
                 second = replace(fit, attempt=2, iteration=8)
