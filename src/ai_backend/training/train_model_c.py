@@ -53,6 +53,7 @@ from ai_backend.training.evaluation_context import (
 from ai_backend.training.experiment_metadata import experiment_metadata
 from ai_backend.training.feature_selection import training_groups
 from ai_backend.training.lightgbm_adapter import fit_lightgbm_regressor
+from ai_backend.training.lightgbm_early_stopping import EarlyStoppingSpec, RoundSummary
 from ai_backend.training.lightgbm_settings import DEFAULT_ROUNDS
 from ai_backend.training.model_artifacts import ModelArtifacts, fit_identity, read_model
 from ai_backend.training.model_c_data import (
@@ -117,6 +118,7 @@ from ai_backend.training.training_settings import (
     validate_run_title,
 )
 from ai_backend.training.training_telemetry import TrainingTelemetry
+from ai_backend.training.tuning_monitor import TuningMonitor
 from ai_backend.training.tuning_origin import origin_tags, tuning_validation_periods
 from ai_backend.training.worker_process import run_worker
 from ai_backend.training.xgboost_adapter import (
@@ -164,6 +166,9 @@ def fit_model_c(
     report: Callable[[Progress], None],
     checkpoints: CatBoostCheckpoints | None = None,
     on_model: Callable[[str, ModelCRegressor], None] | None = None,
+    monitor: TuningMonitor | None = None,
+    early_stopping: EarlyStoppingSpec | None = None,
+    on_rounds: Callable[[RoundSummary], None] | None = None,
 ) -> dict[str, ModelCRegressor]:
     """각 모델을 학습 또는 복원한 직후 전달한다. 탐색용 학습은 저장을 생략한다."""
     models = {}
@@ -182,6 +187,9 @@ def fit_model_c(
         report=report,
         checkpoints=checkpoints,
         sink=collect,
+        monitor=monitor,
+        early_stopping=early_stopping,
+        on_rounds=on_rounds,
     )
     return models
 
@@ -238,11 +246,25 @@ def _fit_targets(
     checkpoints: CatBoostCheckpoints | None = None,
     rounds: int | None = None,
     threads: int | None = None,
+    monitor: TuningMonitor | None = None,
+    early_stopping: EarlyStoppingSpec | None = None,
+    on_rounds: Callable[[RoundSummary], None] | None = None,
 ) -> list[str]:
     """완료 모델과 CatBoost 체크포인트에서 실제 복원한 타깃을 학습 순서대로 반환한다."""
     restored_targets = []
     artifacts = sink if isinstance(sink, ModelArtifacts) else None
     on_model = sink.save if isinstance(sink, ModelArtifacts) else sink
+    record_rounds = early_stopping is not None or on_rounds is not None
+    if record_rounds and (algorithm != "lightgbm" or artifacts is not None):
+        raise ValueError("조기 종료와 반복 기록은 LightGBM 탐색 학습에서만 지원합니다.")
+    if early_stopping is not None:
+        if monitor is None:
+            raise ValueError("조기 종료에는 검증 표본이 필요합니다.")
+        if monitor.columns != data.columns or monitor.categorical != tuple(data.categorical):
+            raise ValueError("검증 표본과 학습 피처가 다릅니다.")
+        for target in data.horizon.targets:
+            monitor.for_target(target)
+    summary = RoundSummary({}, {}) if record_rounds else None
     if artifacts is not None and (
         artifacts.targets != data.horizon.targets
         or artifacts.manifest["algorithm"] != algorithm
@@ -308,11 +330,21 @@ def _fit_targets(
             Progress("fit", f"{title} 학습 데이터 준비 중", index, index / model_count)
         )
 
+        executed = 0
+
         def fit_progress(iteration, title=title, index=index, target=target):
+            nonlocal executed
+            executed = iteration
             # The CatBoost adapter drains its worker before propagating a stop.
             if data.check_stop and algorithm != "catboost":
                 data.check_stop(force=algorithm == "random_forest")
-            if data.on_stage or iteration == 1 or iteration % 10 == 0 or iteration == rounds:
+            if (
+                data.on_stage
+                or early_stopping is not None
+                or iteration == 1
+                or iteration % 10 == 0
+                or iteration == rounds
+            ):
                 emit(
                     Progress(
                         "fit",
@@ -340,6 +372,15 @@ def _fit_targets(
                 if algorithm == "xgboost"
                 else {}
             )
+            if early_stopping is not None:
+                def remember_best(iteration, target=target):
+                    summary.best_rounds_by_target[target] = iteration
+
+                kwargs.update(
+                    monitor=monitor,
+                    early_stopping=early_stopping,
+                    on_best_round=remember_best,
+                )
             model = fit_target(
                 data, target, rounds, engine_params, fit_progress, **kwargs
             )
@@ -358,8 +399,29 @@ def _fit_targets(
                 checkpoints.save(target, model)
         if data.check_stop:
             data.check_stop(force=True)
+        if summary is not None:
+            summary.executed_rounds_by_target[target] = executed
+            if early_stopping is None:
+                summary.best_rounds_by_target[target] = executed
+            if executed < rounds:
+                # 반복 이벤트를 중복 발행하지 않고 타깃 완료만 표시한다.
+                emit(
+                    Progress(
+                        "fit",
+                        f"{title} · {executed}/{rounds} 반복 완료",
+                        index + 1,
+                        (index + 1) / model_count,
+                        target=target,
+                        target_index=index + 1,
+                        max_iterations=rounds,
+                    )
+                )
         on_model(target, model)
         del model
+    if summary is not None:
+        summary.validate(data.horizon.targets, rounds)
+        if on_rounds is not None:
+            on_rounds(summary)
     return restored_targets
 
 

@@ -320,6 +320,10 @@ class TuningObserver:
                 self._emit(
                     target_finished=progress.iteration == self.event.max_iterations
                 )
+        elif progress.target_index and progress.fitted == progress.target_index:
+            # 조기 종료 직전의 실제 반복을 유지한 채 마지막 알림의 속도 제한만 푼다.
+            with self.lock:
+                self._emit(target_finished=True)
 
     def validation(self, month):
         with self.lock:
