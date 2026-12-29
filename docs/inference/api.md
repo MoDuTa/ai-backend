@@ -2,49 +2,69 @@
 
 [문서 목차](../README.md)
 
-백엔드와 맞출 v1 계약 검토본입니다. 6개 예시는 develop `95a8ebaa`의 요청·응답 검증기와 대조했습니다. 운영 추론과 인증은 별도 검증 대상입니다. [기능 및 책임](../requirements/ai-service.md) · [호출과 배포 구조](architecture.md)
+운영 연동은 **v1**을 유지합니다. [백엔드 Prediction 기능 명세](https://github.com/MoDuTa/backend/blob/2abea69d9f24ae0d4e189f7e0577ab8c5461dfea/docs/prediction/Prediction_기능명세서.md)의 D-PRD-19·25·32와 F-PRD-05·08, [API 명세](https://github.com/MoDuTa/backend/blob/2abea69d9f24ae0d4e189f7e0577ab8c5461dfea/docs/prediction/Prediction_API명세서.md), [이슈 #105 합의](https://github.com/MoDuTa/backend/issues/105#issuecomment-8134654799)를 기준으로 합니다. [기능 및 책임](../requirements/ai-service.md) · [호출과 배포 구조](architecture.md)
 
 ## 요청과 응답 계약
 
-**Prediction → AI 추론 서버 · v1.0 연동 검토본 · 2026-12-24**
+**Prediction → AI 추론 서버 · 운영 계약과 구현 차이**
 [기능 명세서](../requirements/ai-service.md#예측과-재배치의-책임-범위) · [OpenAPI JSON](openapi.json) · [요청·응답 6쌍](examples.json)
 
 | 항목 | 계약 |
 |---|---|
 | 호출 | `POST /api/v1/tenants/{tenantId}/predict` |
-| 내부 서비스 | `ai-inference.ai:8000` 배포 예정. 외부 공개 없음 |
+| 내부 서비스 | `http://ai-inference.ai.svc.cluster.local:8000`을 배포 설정으로 주입한다. 외부 공개 없음 |
 | 지역 | 서울 `001`, 대전 `002`. 선행 0을 보존하는 문자열 |
 | 요청·응답 | `Content-Type: application/json`, UTF-8, camelCase. 별도 `data` 래퍼 없음 |
 | 호출 단위 | 지자체별 한 회차 전체. 대여소·센터 ID로 결합 |
 | 대기 | 시도당 30초. 네트워크 오류·시간 초과·500·503만 동일 요청으로 1회 재시도 |
-| 버전 기준 | `feat/rl-environment-simulator` · `99c6252e`의 FastAPI 요청·응답 검증기 |
+| 구현 기준 | AI `aec53b48`의 FastAPI 검증기. OpenAPI와 6쌍의 예시는 현행 형식이며 인증·40자 제한 등 후속 구현을 보증하지 않는다. |
 
 **구현 범위**　`ai_backend.api.main:app`은 계약 확인용이다. 모델 미등록 상태에서 정상 요청을 보내면 200과 전 지점 미지원 결과가 온다. 서울은 별도 실행 경로 `ai_backend.api.seoul`에서 지정한 날짜·테넌트·모델을 사용한다. 대전 공동 정책 F는 현재 `TenantModels`에서 제한한다. 운영용 두 지역 모델 로딩, ID 변환, 인증은 추가 구현과 통합 검증이 필요하다. 아래 정상 결과는 계약 시험용 예시다.
 
-### 1. 백엔드팀 확인 요청에 대한 답변
+### 1. 운영 요청과 입력 기준
 
-| 항목 | v1 연동 권장안 | 구현·협의 상태 |
+| 항목 | v1 운영 기준 | 구현·협의 상태 |
 |---|---|---|
-| 대여소 원본 번호 | 서울은 대여소명 앞의 대여소 번호 `101`, 대전은 타슈 원본 번호 `ST0003` 형식. 서울 원천 API의 별도 `stationId`와 구분한다. | 원본 번호는 기준정보 CSV의 `sourceStationId`다. 운영 요청에는 서비스 `stationId`를 유지하는 안이다. |
-| 변경 시각 | 담당 센터 변경 때도 `changedAt`이 갱신되고 변경 기준판을 보관하면 하나로 충분하다. | 과거 소속을 복원해야 하는데 기준판이 없다면 센터 변경 이력을 별도로 협의한다. |
+| 대여소 원본 번호 | 서울은 대여소명 앞의 대여소 번호 `101`, 대전은 타슈 원본 번호 `ST0003` 형식. 서울 원천 API의 별도 `stationId`와 구분한다. | 기준정보 CSV의 `stationNo`에 공개 자료 번호를 기록한다. API-ITG-11의 `sourceStationId`(예: `ST-4`)는 별도의 원천 고정 번호다. |
+| 변경 시각 | 대여소 변경 적용 시각은 `changedAt` 하나만 둔다. | 센터 배정 시각은 별도로 받지 않는다. 센터나 번호만 바뀌어도 기준판을 갱신한다. |
 | 담당 센터 없음 | 해당 대여소를 요청에서 제외하고 건수·사유를 기록한다. 빈 문자열, null, 임의 센터를 보내지 않는다. | 현재 필수다. 누락·잘못된 소속은 전체 422다. |
 | 수동 회수 차량 | `manualRecoveryTruckCount`는 v1에서 보내지 않는다. `activeTruckCount`는 업무 중 차량 총수이며 수동 회수 차량을 따로 빼지 않는다. | 추가 필드는 422다. 자동 배차 가능 대수가 따로 필요할 때 확장한다. |
-| 서울 긴급 수거 | 정상 재고가 실제 거치대 수의 4배 이상이면 긴급 수거 대상이다. | 400% 이상으로 결정. JSON 변경 없음. 시뮬레이터의 기존 250% 설정 변경 및 FieldOps 대조 필요 |
-| 미래 현황 | 정책 관측 마감까지 확인된 현황을 우선 사용한다. 해당 값이 없거나 편성 시각이 기준보다 늦다면 그 센터만 `operationsAvailable=false`로 보낸다. | 미래 `snapshotAt`을 그대로 보내면 전체 422다. 시각을 임의로 앞당기지 않는다. |
-| 인증 | 서비스·토큰·지자체 헤더를 사용한다. 지자체별로 발급한 별도 비밀 토큰을 검증하는 안이다. | 현재 헤더 검사 미구현. 인증 실패 401, 인증된 범위와 경로 불일치 403은 도입 예정이며 합의가 필요하다. |
+| 서울·대전 긴급 수거 | 정상 재고가 실제 거치대 수의 4배 이상이면 긴급 수거 대상이다. | 400% 이상으로 결정. JSON 변경 없음. 두 지역의 시뮬레이터·FieldOps 경계값 대조 필요 |
+| 미래 현황 | T−2분에 조회한 현황을 사용한다. 해당 값이 없거나 실제 조회 시각이 기준보다 늦다면 그 센터만 `operationsAvailable=false`로 보낸다. | 미래 `snapshotAt`을 그대로 보내면 전체 422다. 시각을 임의로 앞당기지 않는다. |
+| 인증 | Prediction이 지자체별 AI 전용 토큰과 내부 호출 헤더를 보낸다. | 현행 기본 앱은 헤더 검사 미구현. 운영 배포 전 필수 |
 | 재시도 | 최초 포함 최대 두 번. `requestId`, `policySeq`, 본문과 기준 시각을 유지한다. | 로컬 호출 대역에 반영된 기준이다. 실제 Prediction에서도 적용한다. |
 
-#### 인증과 대여소 기준정보 · 운영 합의안
+#### 내부 호출 인증
 
 | 헤더 | 값 |
 |---|---|
 | `X-Internal-Service` | `prediction` |
 | `X-Tenant-ID` | 해당 지역 문자열 ID |
 | `X-Internal-Token` | 해당 호출 서비스와 지자체에 발급한 비밀값. 예제·로그에 실제 값 기록 금지 |
+| `X-Request-ID` | 요청 추적 번호. 같은 회차 재시도에서 유지한다. |
 
-`prediction.region-001`과 같은 이름은 자격을 조회하는 식별자로 사용한다. 토큰은 서비스명과 지역명으로 만들지 않는다. 토큰 누락·불일치는 401, 인증된 서비스의 권한과 헤더·경로가 다르면 403으로 제안한다. 현재 경로와 **본문**의 `tenantId` 불일치는 422다. 인증 도입 후에도 이 입력 검사는 별도로 유지하는 안이다.
+`prediction.region-001`은 자격을 찾는 키다. Prediction 자체의 백엔드 내부 토큰을 재사용하지 않는다. 토큰 누락·불일치는 401, 인증된 호출 범위와 경로가 다르면 403으로 처리한다. 인증 후 경로와 본문의 `tenantId` 불일치는 기존 422를 유지한다. 운영 서버는 인증 설정 없이 시작해 요청을 허용하지 않는다.
 
-대여소 기준정보는 `stations/{tenantId}/{YYYY-MM-DD}.csv`에 최초 및 변경 시 전체 기준판을 올리는 방식으로 제안한다. 최소 매핑 열은 `stationId,sourceStationId,centerId,changedAt`이다. 운영 여부·거치대 수·좌표 및 폐쇄 지점 표기는 기준정보 담당자와 확정한다. 같은 날 여러 번 바뀌면 변경 순서를 복원할 수 있게 판본을 보존한다. **예측 JSON에는 `stationId`와 `centerId`를 보내고, `sourceStationId`와 `changedAt`은 CSV에만 둔다.** 현재 모델은 요청의 `stationId`를 그대로 사용한다. 매핑 연결 전 모의 시험은 모델에 등록된 대여소·센터 쌍을 사용한다.
+#### 대여소 기준판과 번호 변환
+
+Prediction이 `stations/{tenantId}/{YYYY-MM-DD}.csv`에 최초 및 사본 변경일의 전체 기준판을 게시한다. 폐쇄 지점도 포함한다. 합의한 열은 `stationId,stationNo,centerId,changedAt`이며 `stationName,latitude,longitude,capacity,operating`은 백엔드 제안 열이다.
+
+- 서비스 키는 `(tenantId, stationId)`다. 학습용 번호는 `stationNo` 문자열로 변환한다. 센터도 해당 지역의 검증된 매핑을 사용한다. 응답은 요청의 서비스 ID를 유지한다. CSV의 `stationNo`와 `changedAt`을 10분 JSON에 추가하지 않는다.
+- 미확인 번호·센터는 CSV에 빈 칸으로 남긴다. 담당 센터가 없는 지점은 Prediction이 요청에서 뺀다. 번호 변환에 실패한 지점은 두 지원 플래그를 false로 반환한다. 비어 있지 않은 요청 전체를 변환할 수 없으면 운영 서버가 503을 반환한다.
+- 파일 선택 기준은 KST `baseTime`이다. 제안 설정은 03:00 게시, 03:50 마감, 04:00 적용이다. 03:50 회차는 전날까지, 04:00 회차는 당일까지 게시된 최신 기준판을 쓴다. 03:58에 호출해도 04:00 회차 기준이다. 마감을 넘기면 다음 날에 반영하고 지난 날짜 파일을 덮어쓰지 않는다.
+- 담당 센터가 바뀌었거나 한 센터라도 유효한 계획이 없으면 지자체 전체를 `FULL_PLAN`으로 요청한다. 지점과 센터 작업 목록은 같은 현황에서 구성한다. 구판의 소속으로 요청을 바꾸지 않는다.
+
+#### 독립형 정책과 v1의 호환 조건
+
+`feat/rl-independent-environment`의 `58182564`에서 확인한 v2는 재사용할 구현 후보다. Prediction에는 기존 v1 주소와 응답을 유지한다. 내부 계산 결과를 그대로 v2 JSON으로 보내지 않는다.
+
+| 차이 | 운영 처리 또는 배포 전 결정 |
+|---|---|
+| 인증·시각 | v2는 Bearer와 `receivedAt < T−2분`을 사용한다. v1은 내부 헤더와 T−2분의 실제 조회를 사용한다. 수신 시각을 꾸며 v2 검사를 통과시키지 않는다. |
+| 기준판 | v2 로더는 행별 `tenantId`와 `sourceStationId`를 요구한다. v1은 S3 지역 경로와 `stationNo`를 사용한다. 기존 로더를 연결하기 전에 변환과 지역 검사를 구현한다. |
+| 월 예산 | v1에는 예산 필드가 없다. E0-A 후보는 지자체 월 한도·잔액과 시점 검증이 필요하다. AI팀 제안은 Mileage가 지역·적용 월·배정액·승인 가능 잔액·관측 시각·판본을 제공하고 Prediction이 회차별로 고정하는 방식이다. 전달 경로·신선도와 원 제안액·표시액 중 전달할 값은 두 팀과 합의해야 한다. 월초에 전월 잔액을 재사용하지 않는다. 미수신을 0원이나 무제한으로 가정하지 않는다. |
+| 부분 성공 | 예측·마일리지·트럭을 독립적으로 계산하더라도 v1은 아래 [지원 조합](#3-응답-적용)만 허용한다. 해당 지점의 마일리지나 트럭 목표 중 하나라도 없으면 두 정책 모두 보류하고 유효한 예측과 허용된 재고 기준은 유지한다. 없는 결과를 0P나 `NONE`으로 만들지 않는다. |
+| 배포 조건 | 예산 공급과 지급액 의미, 규칙 트럭 목표의 현장 적용을 검증하기 전에는 E0-A 운영 승인을 보류한다. 마일리지 단독 적용은 별도 계약 변경이 필요하다. |
 
 ### 2. 요청 생성
 
@@ -59,7 +79,7 @@
 | `requestId` | ID | 한 논리 요청의 추적 키. 재시도 시 유지 |
 | `tenantId` | ID | 경로와 동일한 지자체 |
 | `policySeq` | 정수 | Prediction이 지자체별로 증가시키는 정책 순번. 서버가 과거 순번을 저장·검사하지는 않는다. |
-| `baseTime` | 시각 | 10분 경계. 초·소수초는 0 |
+| `baseTime` | 시각 | 정책 적용 시각인 10분 경계. 초·소수초는 0. 요청 시각은 이보다 2분 앞선다. |
 | `planType` | 문자열 | `FULL_PLAN` 또는 `TRUCK_TARGETS` |
 | `stations` | 배열 | 재고를 확보한 대여소. 빈 배열은 형식상 허용한다. |
 | `centers` | 배열 | 센터 1개 이상. 모든 최상위 대여소의 소속을 포함한다. |
@@ -79,7 +99,7 @@
 
 **예시**　08:30 적용을 위해 08:28에 관측했다면 최근 10분은 08:18 이상 08:28 미만, 30분은 07:58부터, 60분은 07:28부터 같은 마감까지다. `[0,null,8]`은 유효하고 `[4,null,3]`은 422다. 재고 자체를 모르면 최상위 배열에서 해당 지점을 제외한다. 과거 계획과 미완료 작업에는 남아 있어도 된다.
 
-**운영 전 확인**　2분 선행 수집은 운영 목표다. 현재 검증기는 `snapshotAt ≤ baseTime`을 검사하고 정확히 2분 차이를 강제하지 않는다. 대여소 시각에는 센터와 같은 10분 만료 검사가 없다. 오래된 재고 제외 기준과 관측 마감 이후의 거래 처리 방식을 Prediction과 맞춘다.
+**운영 기준**　Prediction은 `baseTime` 2분 전에 입력을 수집하고 추론을 요청한다. 재고·누적 실적은 관측 마감 이후의 거래를 포함하지 않는다. 현재 검증기는 `snapshotAt ≤ baseTime`을 검사하고 정확히 2분 차이를 강제하지 않는다. 대여소 시각에는 센터와 같은 10분 만료 검사가 없다. 오래된 재고 제외 기준은 Prediction과 맞춘다.
 
 #### 2.3 센터 `centers[]`와 API-FOP-40 변환
 
@@ -90,11 +110,11 @@
 | TRUCK_TARGETS | false | `centerId`, `operationsAvailable`, `currentPlan`만 |
 | TRUCK_TARGETS | true | 두 공통 키, 현황 전체, `currentPlan` |
 
-현황 미수신 시 제외할 키에 null이나 0을 넣으면 422다. 반대로 **확인된 차량 0대**는 true와 실제 수치를 보낸다. `baseTime − 10분 < snapshotAt ≤ baseTime`인 센터만 공동 정책에 사용한다. 정확히 10분 전은 오래된 현황으로 본다. 편성 확정 시각과 현황 관측 시각이 다르면 별도 현황 시각 제공 여부를 확인한다.
+현황 미수신 시 제외할 키에 null이나 0을 넣으면 422다. 반대로 **확인된 차량 0대**는 true와 실제 수치를 보낸다. `baseTime − 10분 < snapshotAt ≤ baseTime`인 센터만 v1 정책 제공 대상으로 본다. 정확히 10분 전은 오래된 현황으로 본다. 센터의 `snapshotAt`에는 현황을 실제 조회한 시각을 기록한다.
 
 | FieldOps 제공값 | AI 현황 필드 | 형식과 의미 |
 |---|---|---|
-| `statusAt` | `snapshotAt` | 시각. 의미와 관측 마감 일치 전제 |
+| 현황 조회 시각 | `snapshotAt` | Prediction이 센터 현황을 조회한 시각. 마지막 편성 확정 시각과 구분한다. |
 | `planVersion` | `planVersion` | 정수. 현장 편성 버전으로 AI의 계획 ID와 구분 |
 | `workingTruckCount` | `activeTruckCount` | 정수. 업무 중 총대수이며 보유 최대 대수가 아님 |
 | `normalLoad` | `normalLoad` | 정수. 정상 적재 합계 |
@@ -127,17 +147,19 @@
 
 ### 3. 응답 적용
 
+운영 저장 한도는 `policyId`, `planId`, `forecastVersion`, `policyVersion` 각각 **40자 이하**다. 미지원 응답의 정책 번호도 포함한다. 재시도 시 같은 회차·입력·모델 판본의 ID를 유지하고 중간 갱신은 기존 계획 번호를 보존한다. 현재 브랜치에서는 긴 ID를 생성할 수 있다. `fix/prediction-api-contract`의 `7f41487c` 반영 여부와 40·41자 경계를 배포 전에 확인한다.
+
 | 경로 | 형식과 해석 |
 |---|---|
 | 최상위 `requestId`, `tenantId`, `policySeq`, `baseTime`, `planType` | 요청과 모두 일치해야 한다. |
 | `policyId`, `policyUntil` | 정책 결과 ID, `baseTime + 10분` 만료 시각. ID를 UUID로 한정하지 않는다. |
-| `forecastVersion`, `policyVersion` | 각각 예측과 공동 정책의 버전 문자열. 해당 결과를 제공한 지점이 전혀 없으면 null |
+| `forecastVersion`, `policyVersion` | 각각 예측과 마일리지·트럭 정책 조합의 버전 문자열. 해당 결과를 제공한 지점이 전혀 없으면 null |
 | `stations[]` | 요청 지점마다 한 행. `stationId`, `centerId` 유지. 누락·중복·추가 불가 |
 | `centers[]` | 결과가 있는 센터만 포함한다. 빈 배열 가능 |
-| `stations[].predictionAvailable`, `rlAvailable` | 예측 제공, 공동 정책 제공 여부. 각각 아래 객체가 null이 아닌지와 일치해야 한다. |
+| `stations[].predictionAvailable`, `rlAvailable` | 예측 제공, 마일리지·트럭 목표 동시 제공 여부. 각각 아래 객체가 null이 아닌지와 일치해야 한다. |
 | `stations[].predictions` | null 또는 시간별 객체. 전체는 `"30"`, `"60"`, `"120"`, 갱신은 `"30"`, `"60"`만 |
 | 각 시간의 `rental`, `return`, `inventory` | 누적 예상 대여·반납량과 예상 재고. 소수 허용. 누적량은 음수·감소 불가. 재고는 `normalInventory − rental + return`이며 음수 가능 |
-| `stations[].mileage` | null 또는 `rentalMileageEnabled`, `rentalMileage`, `returnMileageEnabled`, `returnMileage`. 방향별 금액은 0~300 정수 P, 0이면 false, 양수면 true. 정책 F의 기본 출력은 방향별 0·100·200P다. |
+| `stations[].mileage` | null 또는 `rentalMileageEnabled`, `rentalMileage`, `returnMileageEnabled`, `returnMileage`. 방향별 금액은 0~300 정수 P, 0이면 false, 양수면 true. 운영 선택지는 미지급 또는 한 방향 100·200P다. 거래당 합산 한도 300P는 Mileage가 적용한다. |
 
 | 예측 가능 | 정책 가능 | Prediction의 처리 |
 |---|---|---|
@@ -160,7 +182,7 @@
 
 **FieldOps 전달안**　`minInventory/targetInventory/maxInventory`를 `minStock/optimalStock/maxStock`으로, `truckAction`을 `direction`으로, `truckTargetInventory`를 `truckTargetStock`으로, `policyVersion`을 `policyModelVersion`으로 변환한다. 방향 열거값과 만료 필드명은 이벤트 명세와 최종 대조한다. 내부 개입률을 별도 필드로 보내지 않는다.
 
-#### 서울 FieldOps 긴급 수거 판정
+#### 서울·대전 FieldOps 긴급 수거 판정
 
 운영 중인 대여소에서 유효한 재고 기준과 최신 정상 재고를 확인한 뒤 FieldOps가 판정한다. 예측 요청과 같은 필드명으로 표현하면 `normalInventory >= 4 * capacity`다. 거치율을 반올림하지 않는다. 실재고 또는 거치대 수가 미확인되거나 거치대 수가 0이면 판정을 보류한다.
 
@@ -174,9 +196,9 @@ Prediction은 관측한 재고와 실제 거치대 수를 그대로 보낸다. `
 
 ### 4. 연속 호출 예시
 
-아래는 동일 센터의 시험 데이터다. 08:00의 기준을 08:10 요청에 재사용한다. 계약 시험은 재고 관측 시각과 기준 시각이 같다. 2분 선행 관측은 별도 운영 시험으로 확인한다.
+아래 예시는 같은 센터의 08:00 계획을 다음 회차에 재사용한다. `snapshotAt`은 실제 관측 시각이고 `baseTime`은 정책을 적용할 시각이다.
 
-#### 08:00 전체 계획 요청
+#### 07:58 전체 계획 요청 · 08:00 적용
 
 ```json
 {
@@ -190,7 +212,7 @@ Prediction은 관측한 재고와 실제 거치대 수를 그대로 보낸다. `
       "stationId": "101",
       "centerId": "C01",
       "operating": true,
-      "snapshotAt": "2027-01-09T08:00:00+09:00",
+      "snapshotAt": "2027-01-09T07:58:00+09:00",
       "capacity": 20,
       "normalInventory": 2,
       "rentals": [5, 9, 14],
@@ -201,7 +223,7 @@ Prediction은 관측한 재고와 실제 거치대 수를 그대로 보낸다. `
     {
       "centerId": "C01",
       "operationsAvailable": true,
-      "snapshotAt": "2027-01-09T07:59:50+09:00",
+      "snapshotAt": "2027-01-09T07:58:00+09:00",
       "planVersion": 87,
       "activeTruckCount": 2,
       "normalLoad": 8,
@@ -222,7 +244,7 @@ Prediction은 관측한 재고와 실제 거치대 수를 그대로 보낸다. `
 }
 ```
 
-#### 08:00 전체 계획 응답 · 200
+#### 08:00 적용분 전체 계획 응답 · 200
 
 ```json
 {
@@ -276,7 +298,7 @@ Prediction은 관측한 재고와 실제 거치대 수를 그대로 보낸다. `
 }
 ```
 
-#### 08:10 중간 갱신 요청
+#### 08:08 중간 갱신 요청 · 08:10 적용
 
 ```json
 {
@@ -290,7 +312,7 @@ Prediction은 관측한 재고와 실제 거치대 수를 그대로 보낸다. `
       "stationId": "101",
       "centerId": "C01",
       "operating": true,
-      "snapshotAt": "2027-01-09T08:10:00+09:00",
+      "snapshotAt": "2027-01-09T08:08:00+09:00",
       "capacity": 20,
       "normalInventory": 4,
       "rentals": [0, 6, 12],
@@ -301,7 +323,7 @@ Prediction은 관측한 재고와 실제 거치대 수를 그대로 보낸다. `
     {
       "centerId": "C01",
       "operationsAvailable": true,
-      "snapshotAt": "2027-01-09T08:09:55+09:00",
+      "snapshotAt": "2027-01-09T08:08:00+09:00",
       "planVersion": 88,
       "activeTruckCount": 2,
       "normalLoad": 8,
@@ -335,7 +357,7 @@ Prediction은 관측한 재고와 실제 거치대 수를 그대로 보낸다. `
 }
 ```
 
-#### 08:10 중간 갱신 응답 · 200
+#### 08:10 적용분 중간 갱신 응답 · 200
 
 ```json
 {
@@ -389,7 +411,7 @@ Prediction은 관측한 재고와 실제 거치대 수를 그대로 보낸다. `
 | HTTP | 오류 코드 | 대표 조건 | 재시도 |
 |---|---|---|---|
 | 400 | `INVALID_JSON` | JSON 구문 오류, 읽을 수 없는 본문 | 없음 |
-| 401·403 | 인증 도입 후 확정 | 미인증 또는 권한 불일치 | 없음 |
+| 401·403 | 오류 코드명 협의 필요 | 인증 실패(401) 또는 권한 불일치(403) | 없음 |
 | 422 | `INVALID_REQUEST` | 경로·본문 불일치, 필수값 누락, 추가 필드, 중복, 미래 관측, 만료된 기준 | 없음 |
 | 500 | `INFERENCE_ERROR` | 추론 예외 또는 AI 내부 응답 검사 실패 | 한 번 |
 | 503 | `SERVICE_UNAVAILABLE` | 일시적 추론 불가 | 한 번 |
@@ -413,7 +435,7 @@ Prediction은 관측한 재고와 실제 거치대 수를 그대로 보낸다. `
 1. HTTP 상태와 본문 형식, 회차 식별값, 지점·센터 소속을 대조한다.
 2. 중간 갱신은 현재 저장된 계획과 요청에 사용한 계획이 같은지 확인한다. 뒤 회차가 시작됐거나 저장 시각이 `policyUntil` 이상이면 이전 결과를 적용하지 않는다.
 3. 지원 여부, 누적량·재고 계산과 목표 무결성을 확인한다. 서버의 재고 계산 허용 오차는 절댓값 `1e-8`이다.
-4. 동일 지역·회차의 중복 저장과 발행을 막는다. 늦거나 무효인 응답으로 기존 작업을 지우지 않는다. 미수신 시 규칙 배차로 전환하는 세부 조건은 FieldOps와 합의한다.
+4. 미리 도착한 결과는 `baseTime`에 저장·발행한다. 이때 저장이 조금 늦게 끝나도 적용 시작은 `baseTime`이다. 늦게 도착한 유효한 결과만 저장 시각부터 적용하며 `policyUntil`은 연장하지 않는다. 동일 지역·회차의 중복 저장과 발행을 막는다. 늦거나 무효인 응답으로 기존 작업을 지우지 않는다. 미수신 시 규칙 배차로 전환하는 세부 조건은 FieldOps와 합의한다.
 
 ### 6. 시험 자료 사용법
 
