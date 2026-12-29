@@ -79,8 +79,6 @@ def search_trials(
 
     def trial_end(study, trial):
         tracker.record_trial(study, trial)
-        if workflow_job and workflow_job.stopping():
-            study.stop()
 
     def progress(message):
         log.info(message)
@@ -100,8 +98,11 @@ def search_trials(
         on_study_ready=ready,
         on_trial_end=trial_end,
         on_study_exit=finished,
+        on_stop_acknowledged=lambda: summary.update(stop_acknowledged=True),
     )
     if workflow_job and workflow_job.stopping():
+        summary["stop_acknowledged"] = True
+    if summary.get("stop_acknowledged") and summary["status"] != "FAILED":
         return summary
     if not summary["ranking"]:
         raise NoRankedTrials(summary)
