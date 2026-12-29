@@ -348,6 +348,14 @@ def check_table(batch, region):
             user.find(kind=ui.button, content="비교표 열기").click()
             await user.should_see("선택한 하루 지도 재생", retries=60)
             await user.should_see(batch["batch_id"])
+            await user.should_see("자정을 넘긴 대여 재시도의 최종 결과는 제외합니다.")
+            await user.should_see("이월 재시도는 결과가 확정된 날 한 번만 포함")
+            await user.should_see("두 포기율을 직접 비교하지 마세요.")
+            assert any(
+                c["label"] == "포기율(공통 요청)"
+                for table in user.find(kind=ui.table).elements
+                for c in table.columns
+            )
             assert any(
                 {"10분 내 QR 처리 회차", "10분 내 작업 완료(건)"}
                 <= {c["label"] for c in table.columns}
