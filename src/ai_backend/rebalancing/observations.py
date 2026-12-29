@@ -1,5 +1,6 @@
 """서울 공통 정책의 10분 관측. NumPy 변환은 표준 라이브러리 전용 엔진 밖에 둔다."""
 
+from calendar import monthrange
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -9,6 +10,7 @@ from math import cos, sin, tau
 import numpy as np
 
 from .contracts import NetworkSnapshot, PolicyInput, StationState
+from .contracts.independent import MileageStation, MileageView
 from .contracts.state import _identifier
 from .fieldops.shifts import EMERGENCY_PERCENT, REGIONAL_SHIFTS
 from .neighborhood import aggregate, valid_range
@@ -206,10 +208,52 @@ MAIN_VALID_IF = {
 }
 
 
+E0A_COLUMNS = (
+    "inventory",
+    "capacity",
+    "inventory_ratio",
+    "is_empty",
+    *WINDOW_COLUMNS[:6],
+    *WINDOW_COLUMNS[-3:],
+    "hour_sin",
+    "hour_cos",
+    "weekday",
+    "is_weekend",
+    "is_holiday",
+    "nearby_station_count",
+    "nearest_station_distance",
+    "nearby_inventory_ratio",
+    "nearby_empty_count",
+    "nearby_rental_30m",
+    "nearby_return_30m",
+    "monthly_budget_ratio",
+    "remaining_month_ratio",
+)
+E0A_WIDTH = len(E0A_COLUMNS)
+E0A_VALID_IF = {
+    **{c: WINDOW_COLUMNS[7 + i // 2] for i, c in enumerate(WINDOW_COLUMNS[:6])},
+    **dict.fromkeys(E0A_COLUMNS[19:24], "nearby_station_count"),
+}
+
+
 @cache
 def state_schema(width: int):
     if type(width) is not int:
         raise ValueError("관측 열 수는 정수여야 합니다.")
+    if width == E0A_WIDTH:
+        transforms = tuple(
+            "log1p_z"
+            if name in WINDOW_COLUMNS[:6]
+            else "z"
+            if name in (*E0A_COLUMNS[:3], "weekday", *E0A_COLUMNS[18:22])
+            else "raw"
+            for name in E0A_COLUMNS
+        )
+        return (
+            E0A_COLUMNS,
+            transforms,
+            tuple(E0A_VALID_IF.get(name, "capacity") for name in E0A_COLUMNS),
+        )
     if width == len(COLUMNS):
         return COLUMNS, TRANSFORMS, VALIDITY
     if width != len(MAIN_COLUMNS):
@@ -269,6 +313,7 @@ class CityObservation:
 
     city_stats: np.ndarray
     training_rows: np.ndarray | None = None
+    missing_location: np.ndarray | None = None
 
     @property
     def width(self) -> int:
@@ -438,6 +483,8 @@ def encode_observation(
 ) -> CityObservation:
     """모든 지점은 한 스냅샷을 사용한다. 학습 묶음에서는 날짜 합집합을 layout으로 넘긴다."""
     state_schema(state_width)
+    if state_width == E0A_WIDTH:
+        raise ValueError("E0-A는 마감 예산이 있는 독립 관측으로 변환하세요.")
     snapshot = observation.snapshot
     at = snapshot.at
     layout = layout or SlotLayout.union([snapshot])
@@ -548,4 +595,155 @@ def encode_observation(
         )
         if state_width == 77
         else None,
+    )
+
+
+def _neighbors(row: MileageStation, by_id: dict[str, MileageStation]):
+    # 300m 경계 안에서 운영·재고가 유효한 지점을 먼저 거른다.
+    candidates = []
+    for key, distance in row.distances or ():
+        point = by_id.get(key)
+        if (
+            point
+            and point.operating
+            and point.capacity > 0
+            and point.inventory is not None
+            and point.distances is not None
+            and key != row.station_no
+            and 0 <= distance <= 300
+        ):
+            candidates.append((distance, key))
+    closest = sorted(candidates)[:3]
+    if not closest:
+        return (0, 0, 0, 0, 0, 0)
+    count = len(closest)
+    peers = [by_id[key] for _, key in closest]
+    counts = [p.usage[1] for p in peers]
+    if all(u.rentals is not None and u.returns is not None for u in counts):
+        transactions = (
+            np.log1p(sum(u.rentals for u in counts)),
+            np.log1p(sum(u.returns for u in counts)),
+        )
+    else:
+        transactions = -1, -1
+    return (
+        count,
+        closest[0][0],
+        sum(p.inventory / p.capacity for p in peers) / count,
+        sum(p.inventory == 0 for p in peers),
+        *transactions,
+    )
+
+
+def encode_mileage(
+    view: MileageView,
+    layout: SlotLayout,
+    *,
+    holidays: Collection[date] = (),
+    inference: bool = False,
+) -> CityObservation:
+    """E0-A는 정적 소속만 사용한다. 무효 행은 정규화와 PPO에서 제외한다."""
+    at = view.at
+    by_id = {s.station_no: s for s in view.stations}
+    if len(by_id) != len(view.stations):
+        raise ValueError("대여소 번호가 중복되었습니다.")
+    if not inference and by_id.keys() - set(layout.station_ids):
+        raise ValueError("학습 슬롯에 없는 대여소가 있습니다.")
+    centers = {key: i for i, key in enumerate(layout.center_ids)}
+    n = len(layout.station_ids)
+    rows = np.zeros((n, E0A_WIDTH), np.float32)
+    center_index = np.full(n, -1, dtype=np.int64)
+    active = np.zeros(n, dtype=bool)
+    recent = np.zeros((n, 6), np.float32)
+    valid = np.zeros((n, 6), bool)
+    reasons = []
+    missing_location = np.zeros(n, bool)
+    minutes = at.hour * 60 + at.minute
+    angle = tau * minutes / 1440
+    calendar = (
+        sin(angle),
+        cos(angle),
+        at.weekday(),
+        at.weekday() >= 5,
+        at.date() in holidays,
+    )
+    left = 1 - ((at.day - 1) * 1440 + minutes) / (
+        monthrange(at.year, at.month)[1] * 1440
+    )
+    budget = view.budget
+    for i, key in enumerate(layout.station_ids):
+        s = by_id.get(key)
+        reason = None
+        if s is None:
+            reason = "absent"
+        elif not s.operating:
+            reason = "closed"
+        elif s.inventory is None:
+            reason = "missing_inventory"
+        elif not s.capacity:
+            reason = "missing_capacity"
+        elif s.center_id not in centers:
+            reason = "missing_mapping"
+        elif budget is None:
+            reason = "missing_budget"
+        elif not budget.limit:
+            reason = "unallocated"
+        reasons.append(reason)
+        if reason:
+            continue
+        center_index[i] = centers[s.center_id]
+        active[i] = True
+        missing_location[i] = s.distances is None
+        rows[i, :4] = (
+            s.inventory,
+            s.capacity,
+            s.inventory / s.capacity,
+            s.inventory == 0,
+        )
+        for j, usage in enumerate(s.usage):
+            rental, returned = usage.rentals, usage.returns
+            pair = slice(j * 2, j * 2 + 2)
+            recent[i, pair] = (rental or 0, returned or 0)
+            valid[i, pair] = (rental is not None, returned is not None)
+            if rental is not None and returned is not None:
+                rows[i, 4 + 2 * j : 6 + 2 * j] = (rental, returned)
+                rows[i, 10 + j] = 1
+        rows[i, 13:18] = calendar
+        rows[i, 18:24] = _neighbors(s, by_id)
+        rows[i, 24:] = (budget.remaining / budget.limit, left)
+    if not np.isfinite(rows).all():
+        raise ValueError("E0-A 관측에 유한하지 않은 값이 있습니다.")
+    windows = valid.reshape(n, 3, 2).all(axis=2)
+    empty_centers = np.empty((len(centers), 0), np.float32)
+    targets = np.zeros(n, bool)
+    stats = np.empty(0, np.float32)
+    for array in (
+        rows,
+        empty_centers,
+        center_index,
+        active,
+        targets,
+        recent,
+        valid,
+        windows,
+        stats,
+        missing_location,
+    ):
+        array.setflags(write=False)
+    return CityObservation(
+        at,
+        layout,
+        rows,
+        empty_centers,
+        center_index,
+        active,
+        targets,
+        False,
+        recent,
+        valid,
+        windows,
+        tuple(reasons),
+        stats,
+        rows,
+        missing_location,
     )

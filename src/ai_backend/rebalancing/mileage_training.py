@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from .city_value import CITY_COLUMNS, CITY_TRANSFORMS
+from .city_value import CITY_TRANSFORMS
 from .engine import RewardTerms
 from .fieldops.workload import TruckWork
 from .gym_env import RebalancingEnv
@@ -118,9 +118,9 @@ def _calibrate(env: RebalancingEnv, model: StationPolicy, seed: int) -> None:
     squares = np.zeros_like(sums)
     count = np.zeros(model.width, dtype=np.int64)
     steps = 0
-    city_sums = np.zeros(len(CITY_COLUMNS), dtype=np.float64)
+    city_sums = np.zeros(model.city_mean.numel(), dtype=np.float64)
     city_squares = np.zeros_like(city_sums)
-    city_count = np.zeros(len(CITY_COLUMNS), dtype=np.int64)
+    city_count = np.zeros_like(city_sums, dtype=np.int64)
     reward_squares = 0.0
     zeros = np.zeros(len(env.layout.station_ids), dtype=np.int64)
     for i, day in enumerate(env.days):
@@ -173,15 +173,16 @@ def _calibrate(env: RebalancingEnv, model: StationPolicy, seed: int) -> None:
         model.scale,
         model.valid_count,
     )
-    freeze(
-        city_sums,
-        city_squares,
-        city_count,
-        CITY_TRANSFORMS,
-        model.city_mean,
-        model.city_scale,
-        model.city_count,
-    )
+    if city_count.size:
+        freeze(
+            city_sums,
+            city_squares,
+            city_count,
+            CITY_TRANSFORMS,
+            model.city_mean,
+            model.city_scale,
+            model.city_count,
+        )
     model.reward_scale.fill_(max(1.0, sqrt(reward_squares / steps)))
 
 
