@@ -824,7 +824,10 @@ def _review_input(region, base=None):
 
 
 @pytest.mark.parametrize("region", ["seoul", "daejeon"])
-def test_midnight_detour_keeps_one_trip_denominator_and_movement_limit(region):
+@pytest.mark.parametrize("both_detour", [False, True], ids=["model-only", "both"])
+def test_midnight_detour_keeps_one_trip_denominator_and_movement_limit(
+    region, both_detour
+):
     from ai_backend.rebalancing.evaluation import independent_review as review
 
     class Offer(NoMileage):
@@ -833,7 +836,8 @@ def test_midnight_detour_keeps_one_trip_denominator_and_movement_limit(region):
                 "c": StationAction(Mileage.RETURN_100)
             }
 
-    # 두 검증 주간에 각 6회, E0-A만 반납이 23:59:50에서 다음 날 00:00:14로 밀린다.
+    # 두 검증 주간에 각 6회, 우회한 정책의 반납은 다음 날로 밀린다.
+    # C도 우회하는 경우 주마다 2건을 더해 평균 차이가 정확히 10초가 되게 한다.
     expected = _expected_dates(region)
     rows = []
     carry = {}
@@ -849,7 +853,7 @@ def test_midnight_detour_keeps_one_trip_denominator_and_movement_limit(region):
                 "a",
                 "a",
             )
-            for n in range(7)
+            for n in range(9 if both_detour and i % 7 == 0 else 7)
         ]
         if not terminal:
             trips.append(
@@ -869,12 +873,14 @@ def test_midnight_detour_keeps_one_trip_denominator_and_movement_limit(region):
                 (CenterState("1"),),
             )
             options, originals = carry.get(policy, ({}, None))
+            detour = policy == "E0-A" or (both_detour and policy == "C")
+            meters = 196 if both_detour and policy == "E0-A" else 100
             engine = SimulationEngine(
                 initial,
                 trips,
                 **options,
-                policy=Offer() if policy == "E0-A" else NoMileage(),
-                return_options={"b": [ReturnOption.from_meters("c", 100)]},
+                policy=Offer() if detour else NoMileage(),
+                return_options={"b": [ReturnOption.from_meters("c", meters)]},
                 response=CitizenResponse(
                     region=region, intercept=100, awareness=1, seed=seed
                 ),
@@ -906,18 +912,34 @@ def test_midnight_detour_keeps_one_trip_denominator_and_movement_limit(region):
             approved_points={"B": 0, "C": 1000, "E0-A": 900}[row["policy"]],
         )
     model_rows = [r["full"] for r in rows if r["policy"] == "E0-A"]
-    assert sum(r["requests"] for r in model_rows) == 122
-    assert sum(r["extra_seconds"] for r in model_rows) == 1188
+    movements = 114 if both_detour else 110
+    model_seconds = 2328 if both_detour else 1188
+    base_seconds = 1188 if both_detour else 0
+    assert sum(r["requests"] for r in model_rows) == movements + 12
+    assert sum(r["extra_seconds"] for r in model_rows) == model_seconds
+    assert (
+        sum(r["full"]["extra_seconds"] for r in rows if r["policy"] == "C")
+        == base_seconds
+    )
     batch, reg = _review_input(region, rows)
-    for limit, verdict in ((10, "보류"), (10.8, "통과")):
+    boundary = (model_seconds - base_seconds) / movements
+    for limit, verdict in (
+        (boundary - 0.000001, "보류"),
+        (boundary, "통과"),
+        (boundary + 0.000001, "통과"),
+    ):
         result = aggregate_days(
             rows,
             expected=expected,
             safety=SAFE,
             criteria=replace(CRITERIA, max_extra_seconds=limit),
         )
-        assert result["metrics"]["E0-A"]["seconds_per_request"] == pytest.approx(10.8)
-        assert all(m["movement_requests"] == 110 for m in result["metrics"].values())
+        assert result["metrics"]["E0-A"]["seconds_per_request"] == pytest.approx(
+            model_seconds / movements
+        )
+        assert all(
+            m["movement_requests"] == movements for m in result["metrics"].values()
+        )
         assert result["judgment"]["verdict"] == verdict
         batch["criteria"]["max_extra_seconds"] = limit
         reg["criteria"]["max_extra_seconds"] = limit

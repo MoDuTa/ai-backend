@@ -525,6 +525,22 @@ def _validate(rows, expected, policies):
     return by_key
 
 
+def _within_movement_limit(rows, metrics, limit):
+    # 표시용 평균을 빼면 정확히 10초인 차이가 10.000000000000002초가 될 수 있다.
+    averages = {}
+    for policy in ("C", "E0-A"):
+        count = metrics[policy]["movement_requests"]
+        if not count:
+            return False
+        total = sum(
+            Fraction(str(row["full"]["extra_seconds"]))
+            for row in rows
+            if row["policy"] == policy
+        )
+        averages[policy] = total / count
+    return averages["E0-A"] - averages["C"] <= Fraction(str(limit))
+
+
 def _judge(rows, metrics, criteria, safety, expected, center_changes):
     hold = {"verdict": "보류", "A": False, "B": False}
     if not isinstance(criteria, Criteria):
@@ -628,10 +644,7 @@ def _judge(rows, metrics, criteria, safety, expected, center_changes):
             for r in rows
             if r["policy"] != "B"
         )
-        or model["seconds_per_request"] is None
-        or base["seconds_per_request"] is None
-        or model["seconds_per_request"] - base["seconds_per_request"]
-        > criteria.max_extra_seconds
+        or not _within_movement_limit(rows, metrics, criteria.max_extra_seconds)
     ):
         return hold | {"reason": "권역·운영량·추가 이동 허용선 초과"}
     if not protected:
