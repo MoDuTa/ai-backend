@@ -114,12 +114,25 @@ def test_e0a_training_from_calendar(tmp_path, monkeypatch, region):
     ]:
         with pytest.raises(ValueError, match="E0-A"):
             replace(req, **invalid)
+    monkeypatch.setattr(
+        "ai_backend.rebalancing.independent_run.load_plan",
+        lambda *_: pytest.fail("학습·재개 중 월 예산표 접근"),
+    )
     history = []
     train_region(tmp_path, req, lambda **row: history.append(row), Event())
     run = get_region(region).run_path(req.run_id)
     saved = read_latest(run, region=region)
     assert saved.steps == 8 and saved.policy == "E0-A"
-    assert "월 예산표" in saved.budget_label
+    assert "지자체 예산 제한 없음" in saved.budget_label
+    assert saved.spec["independent"]["budget_mode"] == "uncapped-training"
+    for day in saved.spec["inputs"]["days"].values():
+        limits = day["limits"]
+        assert limits["city_monthly"] is None
+        assert (limits["per_trip"], limits["daily"], limits["monthly"]) == (
+            300,
+            600,
+            6000,
+        )
     assert saved.spec["independent"]["simulated_fleet"]
     model, manifest = load_recorded_policy(req.run_id, region=region)
     assert model.width == model.encoder[0].in_features == 24

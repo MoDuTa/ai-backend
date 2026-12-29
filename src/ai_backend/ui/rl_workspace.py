@@ -503,7 +503,7 @@ def rl_workspace(
         caption.set_text(
             f"{POLICIES[request.policy]}  ·  {request.first} ~ {request.last}  ·  학습 {len(request.days):,}일  ·  시드 {request.seed}  ·  "
             + (
-                "월 예산표"
+                "개인 한도 적용 · 지자체 예산 제한 없음"
                 if request.policy == "E0-A"
                 else f"월 예산 {request.budget:,}P"
             )
@@ -590,7 +590,7 @@ def rl_workspace(
                 with ui.column().classes("w-full") as panel_box:
                     panel = ExperimentPanel()
                 independent_hint = ui.label(
-                    "E0-A · 예산 입력 없는 24열 · 마일리지 5종 · 적용 2분 전 마감 · R2 · 공휴일 반영 · 규칙 배차와 기준선에만 과거 평균 사용. config/rebalancing/budgets의 월 예산표가 필요합니다. 서울 개발은 권역표가 없으면 11개 모의 센터를 사용합니다. 본 실험은 지역별 criteria.json과 서울 fleet.json이 필요합니다."
+                    "E0-A · 예산 입력 없는 24열 · 마일리지 5종 · 적용 2분 전 마감 · R2 · 공휴일 반영 · 규칙 배차와 기준선에만 과거 평균 사용. 학습은 개인·거래 한도와 지급 비용을 적용합니다. 제한 예산 검증에만 config/rebalancing/budgets의 월 예산표가 필요합니다. 서울 개발은 권역표가 없으면 11개 모의 센터를 사용합니다. 본 실험은 지역별 criteria.json과 서울 fleet.json이 필요합니다."
                 ).classes("subtle")
                 independent_hint.set_visibility(False)
                 fields = (

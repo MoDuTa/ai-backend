@@ -116,6 +116,7 @@ def _files(tenant, region):
             "policy": policy_spec(layout, ActionSpace.MILEAGE, 24),
             "holidays": [],
             "independent": {
+                "budget_mode": "uncapped-training",
                 "preflight_sha256": "7" * 64,
                 "input_sha256": "8" * 64,
                 "region": region,

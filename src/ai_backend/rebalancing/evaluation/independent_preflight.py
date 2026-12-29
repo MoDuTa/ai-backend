@@ -14,6 +14,7 @@ from ..date_split import load_registered_split
 from ..engine import CitizenResponse, EventKind, Outcome, SimulationEngine
 from ..engine.budget import KST, _encoded, _publish_once
 from ..engine.cutoff import LEAD, opening_issues
+from ..engine.mileage import TRAINING_BUDGET_MODE, TrainingLimits
 from ..engine.rewards import REWARD_WEIGHTS
 from ..policies import ForecastMileage, NoMileage
 from .day import STEPS, run_day
@@ -56,7 +57,10 @@ def _check_inputs(data, region, day, seed, main):
     ):
         raise ValueError("지역별 R2 시민 반응과 시드를 확인하세요.")
     limits = data["limits"]
-    if (
+    if limits.get("budget_mode") == TRAINING_BUDGET_MODE:
+        if limits != asdict(TrainingLimits(region=region, month=day.strftime("%Y-%m"))):
+            raise ValueError("학습 원장의 지역·월·개인 한도를 확인하세요.")
+    elif (
         limits.get("region") != region
         or limits.get("month") != day.strftime("%Y-%m")
         or not limits.get("schedule")
@@ -212,17 +216,25 @@ def _check_saved_row(row, data, *, legacy=False):
             or daily < terms["approved_points"] - row["settlement_approved"]
         ):
             raise ValueError("기준선의 당일·정산 잠재 지급액 합계가 일치하지 않습니다.")
+    budget = row["budget"]
+    if data["limits"].get("budget_mode") == TRAINING_BUDGET_MODE:
+        valid_budget = budget is None
+    else:
+        valid_budget = (
+            budget is not None
+            and budget["limit"] == data["limits"]["city_monthly"]
+            and budget["opening_remaining"]
+            - budget["closing_remaining"]
+            + row["settlement_approved"]
+            == terms["approved_points"]
+        )
     if (
         row["steps"] != STEPS
         or set(terms) != set(UNITS)
         or any(not isfinite(x) or x < 0 for x in terms.values())
         or row["losses"] != {key: terms[key] * REWARD_WEIGHTS[key] for key in UNITS}
         or not isclose(row["score"], -fsum(row["losses"].values()))
-        or row["budget"]["limit"] != data["limits"]["city_monthly"]
-        or row["budget"]["opening_remaining"]
-        - row["budget"]["closing_remaining"]
-        + row["settlement_approved"]
-        != terms["approved_points"]
+        or not valid_budget
         or not row["first_rental"]["attempts"]
         or not row["coverage"]["forecast_and_range"]
     ):
@@ -258,7 +270,7 @@ def run_independent_preflight(
             _check_inputs(data, region, day, seed, main)
             if inputs.setdefault(key, data) != data:
                 raise ValueError(f"{day} B/C 입력·차량 설정이 다릅니다.")
-            for month, amount, digest in data["limits"]["schedule"]:
+            for month, amount, digest in data["limits"].get("schedule", ()):
                 if budget.setdefault(month, (amount, digest)) != (amount, digest):
                     raise ValueError(f"{month} 예산표 판본이 일치하지 않습니다.")
             results[key][policy] = _baseline(engine, policy)

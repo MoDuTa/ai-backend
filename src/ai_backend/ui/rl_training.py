@@ -285,10 +285,16 @@ def _train(drive, request, report, stop, store, timing=None):
 
             check_unused(days, region.id)
             audit.policy([d.isoformat() for d in days], [request.seed])
-            report(stage="월 예산표와 공휴일 확인")
+            report(stage="학습용 원장과 공휴일 확인")
             with measure("budget_and_calendar"):
                 prepared = IndependentDays(
-                    drive, region, days, request.purpose, store, request.experiment
+                    drive,
+                    region,
+                    days,
+                    request.purpose,
+                    store,
+                    request.experiment,
+                    training=True,
                 )
             for day in days:
                 if stop.is_set():

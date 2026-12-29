@@ -491,11 +491,8 @@ def compare_independent(
                         for d, plan in prepared.fleets.items()
                     },
                 }
-                if any(
-                    spec["independent"]["plans"].get(month, digest) != digest
-                    for month, digest in frozen["plans"].items()
-                ):
-                    raise ValueError("학습에 사용한 월 예산표가 변경되었습니다.")
+                if not frozen["plans"]:
+                    raise ValueError("제한 예산 평가에는 월 예산표가 필요합니다.")
                 if baseline is None:
                     baseline = frozen
                 elif frozen != baseline:

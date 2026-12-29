@@ -120,6 +120,7 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
     if kind not in ("E", "F", "E0-A"):
         raise ValueError("지원하지 않는 정책입니다.")
     if kind == "E0-A":
+        from .engine.mileage import TRAINING_BUDGET_MODE
         from .observations import E0A_COLUMNS
 
         evidence = spec.get("independent", {})
@@ -132,6 +133,7 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
                 for key in ("preflight_sha256", "input_sha256")
             )
             or evidence.get("region") != region
+            or evidence.get("budget_mode") != TRAINING_BUDGET_MODE
             or spec["experiment"]["lead_minutes"] != 2
         ):
             raise ValueError(

@@ -68,7 +68,7 @@ class RunRequest:
                 )
             object.__setattr__(
                 self, "budget", 0
-            )  # 직접 입력을 쓰지 않고 해당 월의 예산표를 불러온다.
+            )  # 기존 요청 형식의 자리값. E0-A 원장에는 전달하지 않는다.
         experiment_limits(self.budget)
         CitizenResponse(self.seed, self.intercept)
         if self.model_id is not None and not re.fullmatch(
@@ -154,15 +154,7 @@ class SavedRun:
     @property
     def budget_label(self) -> str:
         if self.policy == "E0-A":
-            return "월 예산표 · " + ", ".join(
-                f"{m} {a:,}P"
-                for m, a in sorted(
-                    {
-                        (d[:7], row["limits"]["city_monthly"])
-                        for d, row in self.spec["inputs"]["days"].items()
-                    }
-                )
-            )
+            return "학습 · 지자체 예산 제한 없음 · 개인 한도 적용"
         budget = self.budget
         return (
             f"월 예산 {budget:,}P"

@@ -1,4 +1,4 @@
-"""E0-A 학습과 검증에서 같은 자료·월 예산·차량 조건으로 하루를 구성한다."""
+"""E0-A 학습과 검증에서 같은 자료·차량 조건과 용도별 예산으로 하루를 구성한다."""
 
 import json
 from dataclasses import replace
@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .engine import CitizenResponse
 from .engine.budget import load_plan
-from .engine.mileage import planned_limits
+from .engine.mileage import TRAINING_BUDGET_MODE, TrainingLimits, planned_limits
 from .evaluation.day_conditions import _holidays
 from .evaluation.fleet import routed_engine
 from .evaluation.independent_preflight import (
@@ -44,7 +44,17 @@ class IndependentDays:
     """입력은 훈련/평가 시작 시 한 번만 읽는다. 거래·차량·원장은 매번 새로 만든다."""
 
     def __init__(
-        self, drive, area, days, purpose, store, experiment, *, supply=80, delay=0
+        self,
+        drive,
+        area,
+        days,
+        purpose,
+        store,
+        experiment,
+        *,
+        supply=80,
+        delay=0,
+        training=False,
     ):
         self.root = Path(drive) / "config" / "rebalancing"
         self.area = area
@@ -62,8 +72,13 @@ class IndependentDays:
             for day in days
             for at in (day, day + timedelta(days=1))
         }
-        self.plans = tuple(
-            load_plan(self.root / "budgets", month) for month in sorted(months)
+        self.training = training
+        self.plans = (
+            ()
+            if training
+            else tuple(
+                load_plan(self.root / "budgets", month) for month in sorted(months)
+            )
         )
         self.holidays = set()
         for year in sorted({d.year for d in days}):
@@ -110,12 +125,18 @@ class IndependentDays:
             fleet_plan=self.fleets[day],
             response=CitizenResponse(seed=seed, region=self.area.id),
             mileage_seed=seed,
-            mileage_limits=planned_limits(self.area.id, data.initial.at, self.plans),
+            mileage_limits=TrainingLimits(
+                region=self.area.id, month=day.strftime("%Y-%m")
+            )
+            if self.training
+            else planned_limits(self.area.id, data.initial.at, self.plans),
             **options,
         )
         return engine, fleet, data
 
     def register(self, request, progress, saved):
+        if not self.training:
+            raise ValueError("학습용 원장에서만 기준선을 등록할 수 있습니다.")
         path = preregistration(self.area, request.run_id)
         main = self.purpose == "main"
         if saved:
@@ -164,5 +185,5 @@ class IndependentDays:
             "preflight_sha256": report["sha256"],
             "simulated_fleet": any(f.simulated for f in self.fleets.values()),
             "criteria": report["criteria"],
-            "plans": {p.month: p.digest for p in self.plans},
+            "budget_mode": TRAINING_BUDGET_MODE,
         }
