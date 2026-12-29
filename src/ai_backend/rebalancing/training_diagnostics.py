@@ -68,9 +68,7 @@ class TrainingDiagnostics:
         self._samples = defaultdict(list)
         self._partial = request.completed % 144
         self._collected = []
-        self._temp = Path(gettempdir())
         self._rss = 0
-        self._free = self._initial_free = disk_usage(self._temp).free
         self.info = {
             "version": "e0a-timings-v1",
             "local_only": True,
@@ -94,6 +92,14 @@ class TrainingDiagnostics:
             "saved_step": request.completed,
             "collected_step": request.completed,
         }
+        self._free = self._initial_free = self._disk_free()
+
+    def _disk_free(self):
+        try:
+            return disk_usage(gettempdir()).free
+        except OSError:
+            self.info["sampling_incomplete"] = True
+            return None
 
     def hardware(self, torch, device, label):
         self.info.update(
@@ -112,12 +118,12 @@ class TrainingDiagnostics:
 
     def _sample(self):
         try:
-            rss = self.process.memory_info().rss
-            free = disk_usage(self._temp).free
-            self._rss = max(self._rss, rss)
-            self._free = min(self._free, free)
+            self._rss = max(self._rss, self.process.memory_info().rss)
         except (psutil.Error, OSError):
             self.info["sampling_incomplete"] = True
+        free = self._disk_free()
+        if free is not None:
+            self._free = free if self._free is None else min(self._free, free)
 
     def _watch(self):
         while not self._stop.wait(_PERIOD):
@@ -125,13 +131,19 @@ class TrainingDiagnostics:
 
     def __enter__(self):
         self._sample()
-        self._thread.start()
+        try:
+            self._thread.start()
+        except (RuntimeError, OSError):
+            # 백그라운드 계측이 불가능해도 단계별 표본과 학습 결과는 남긴다.
+            self._thread = None
+            self.info["sampling_incomplete"] = True
         self.publish()
         return self
 
     def __exit__(self, kind, error, traceback):
         self._stop.set()
-        self._thread.join()
+        if self._thread is not None:
+            self._thread.join()
         if kind and not self.info.get("paused"):
             self.info["error_type"] = kind.__name__
         self.publish(
@@ -201,7 +213,9 @@ class TrainingDiagnostics:
                 "status": status,
                 "elapsed_seconds": perf_counter() - self.started,
                 "process_cpu_seconds": process_time() - self.cpu,
-                "sample_interval_seconds": _PERIOD,
+                "sample_interval_seconds": _PERIOD
+                if self._thread is not None
+                else None,
                 "peak_sampled_process_rss_bytes": self._rss,
                 "peak_torch_allocated_bytes": peak,
                 "temp_free_start_bytes": self._initial_free,

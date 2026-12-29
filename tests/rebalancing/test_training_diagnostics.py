@@ -82,6 +82,40 @@ def test_partial_day_not_counted_as_full_estimate(tmp_path, monkeypatch, region,
     )
 
 
+@pytest.mark.parametrize("completed", [0, 144])
+def test_optional_sampler_failure_keeps_training(tmp_path, monkeypatch, completed):
+    from ai_backend.rebalancing import training_diagnostics as diagnostics
+
+    monkeypatch.chdir(tmp_path)
+    day = date(2025, 1, 1)
+    request = RunRequest(
+        "trial", "E0-A", day, day, 0, 288, experiment=Experiment(lead_minutes=2)
+    )
+
+    def no_disk(path):
+        raise OSError("disk unavailable")
+
+    def no_thread(self):
+        raise RuntimeError("thread unavailable")
+
+    def train(drive, req, report, stop, store, timing):
+        with timing.measure("collect"):
+            pass
+
+    monkeypatch.setattr(diagnostics, "disk_usage", no_disk)
+    monkeypatch.setattr(diagnostics.Thread, "start", no_thread)
+    monkeypatch.setattr(rl_training, "_train", train)
+    rl_training.train_region(
+        tmp_path, replace(request, completed=completed), lambda **kw: None, Event()
+    )
+    [row] = reports("seoul")
+    assert row["status"] == "completed" and row["sampling_incomplete"]
+    assert row["collected_step"] == completed + 1
+    assert row["sample_interval_seconds"] is None
+    assert row["temp_free_start_bytes"] is None and row["temp_free_min_bytes"] is None
+    assert row["peak_sampled_process_rss_bytes"] > 0
+
+
 def test_missing_cuda_counter_preserves_other_diagnostics(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

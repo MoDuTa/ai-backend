@@ -1132,4 +1132,4 @@ uv run --locked python -m ai_backend.rebalancing.budget_plans ./inputs.json --dr
 ### 3. 학습과 재개
 
 1. CPU에서는 `uv run --locked --group rl python -m ai_backend.ui.dashboard`로 시작한다. 지역과 **강화학습 → E0-A · 독립 마일리지**를 선택한다. 날짜·시드·장치·실행 목적을 확인한다. 10분마다 하루 144단계를 실행한다. R2를 사용하고 입력은 적용 2분 전에 마감한다. 모델 C를 선택할 필요가 없다.
-2. 학습 중단 후에는 같은 지역에서 같은 판본과 설정으로 이어 실행한다. 실행별 시간과 자원 기록은 해당 지역의 `rebalancing_preflight` 아래 `*.timings.json`에서 확인한다.
+2. 학습 중단 후에는 같은 지역에서 같은 판본과 설정으로 이어 실행한다. 실행별 시간과 자원 기록(`*.timings.json`)은 대시보드를 실행한 **로컬 작업 디렉터리**를 기준으로 서울은 `data/rebalancing_preflight/`, 대전은 `data/regions/daejeon/rebalancing_preflight/`에서 확인한다. 일부 계측에 실패하면 `sampling_incomplete`가 표시되며, 확인하지 못한 디스크 여유 공간은 `null`로 기록한다.
