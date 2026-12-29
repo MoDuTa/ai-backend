@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from .features import FeatureInputs
     from .mileage import MileageProvider
     from .releases import Bundle
+    from .truck import TruckProvider
 
 type Predictor = Callable[[PredictRequest], dict]
 type OpenPredictors = Callable[[], AbstractAsyncContextManager[Mapping[str, Predictor]]]
@@ -30,15 +31,16 @@ def create_server(
     feature_provider: Callable[[PredictRequest, "Bundle"], "FeatureInputs"]
     | None = None,
     mileage_provider: "MileageProvider | None" = None,
+    truck_provider: "TruckProvider | None" = None,
 ) -> FastAPI:
     """프로세스 기동 시 지역별 추론기를 열고 종료할 때 자원을 반납한다.
 
     공급자는 지역명으로 추론기를 제공한다. 모델이 없는 지역은 비워 둔다.
     앱을 만들 때 두 지역의 인증 설정을 검사한다. 모델이 없는 지역은 인증 후 503이다.
     """
-    if (feature_provider is not None or mileage_provider is not None) and (
-        open_predictors is not None or infer is not None
-    ):
+    if any(
+        p is not None for p in (feature_provider, mileage_provider, truck_provider)
+    ) and (open_predictors is not None or infer is not None):
         raise ValueError(
             "실시간 입력 공급자는 기본 운영 추론기에만 연결할 수 있습니다."
         )
@@ -51,6 +53,7 @@ def create_server(
         from .mileage import predict_mileage
         from .releases import open_models
         from .station_mapping import infer_mapped
+        from .truck import predict_truck_targets
 
         def forecast(request, bundle):
             sources = (
@@ -58,9 +61,24 @@ def create_server(
                 if feature_provider is not None
                 else None
             )
-            response = forecast_response(request, bundle, sources)
+            truck = predict_truck_targets(request, bundle, truck_provider)
+            response = forecast_response(
+                request,
+                bundle,
+                sources,
+                rule_ranges=truck.ranges if truck_provider is not None else None,
+            )
             mileage = predict_mileage(request, bundle, mileage_provider)
-            # v1은 트럭 목표와 함께만 게시한다. 목표 연결 전에는 내부 제안만 검증한다.
+            # v1 정책 게시 전까지 두 결과를 독립적으로 검증한다.
+            logging.getLogger(__name__).info(
+                "규칙 배차 region=%s average=%s status=%s centers=%d stations=%d excluded=%d",
+                bundle.region,
+                truck.average_version,
+                truck.status,
+                len(truck.by_center),
+                sum(len(rows) for rows in truck.by_center.values()),
+                len(truck.excluded),
+            )
             logging.getLogger(__name__).info(
                 "E0-A region=%s version=%s status=%s stations=%d",
                 bundle.region,

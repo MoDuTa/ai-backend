@@ -1,6 +1,7 @@
 """운영 모델 C의 세 구간 수요를 Prediction v1의 누적 수요와 재고 전망에 연결한다."""
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import numpy as np
@@ -8,7 +9,12 @@ import numpy as np
 from ai_backend.api.full_plan import TenantModels, full_plan, truck_targets
 from ai_backend.api.main import ServiceUnavailable
 from ai_backend.api.prediction_input import FullRequest, PredictRequest
-from ai_backend.rebalancing.contracts import Demand, NetworkSnapshot, StationForecast
+from ai_backend.rebalancing.contracts import (
+    Demand,
+    InventoryRange,
+    NetworkSnapshot,
+    StationForecast,
+)
 
 from .artifacts import HORIZON, Component
 from .features import FeatureInputs, ForecastBatch, build_features
@@ -74,7 +80,11 @@ class RoundPredictor:
 
 
 def forecast_response(
-    request: PredictRequest, bundle: Bundle, sources: FeatureInputs | None = None
+    request: PredictRequest,
+    bundle: Bundle,
+    sources: FeatureInputs | None = None,
+    *,
+    rule_ranges: Mapping[str, InventoryRange] | None = None,
 ) -> dict:
     """번호 변환 이후 호출한다. 정책이 연결되기 전에는 예측과 유효한 재고 기준만 제공한다."""
     batch = build_features(request, bundle, sources)
@@ -85,5 +95,5 @@ def forecast_response(
     )
     # 지정일 검증과 같은 누적 수요·재고·응답 규칙을 쓴다. 정책 F는 등록하지 않는다.
     if isinstance(request, FullRequest):
-        return full_plan(request, models)
+        return full_plan(request, models, rule_ranges=rule_ranges)
     return truck_targets(request, models)

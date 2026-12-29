@@ -19,7 +19,7 @@
 | 대기 | 시도당 30초. 네트워크 오류·시간 초과·500·503만 동일 요청으로 1회 재시도 |
 | 구현 기준 | [운영 진입점](../../src/ai_backend/inference/server.py)의 OpenAPI에 헤더 4개와 401·403을 포함한다. 예시 6쌍은 JSON 본문이며 40자 저장 제한은 별도 확인 대상이다. |
 
-**구현 범위**　[서버 실행 경로](architecture.md#서버-실행-경로)에 따라 모델 미등록 시 계약 확인용 앱은 200과 전 지점 미지원 결과를, 운영 진입점은 인증·권한 확인 후 503을 반환한다. 두 지역의 패키지 복원, ID 변환, [피처 구성](architecture.md#실시간-지도학습-피처), [수요 예측](architecture.md#서울대전-수요-예측)과 [E0-A 내부 제안](architecture.md#e0-a-마일리지-추론)을 합성 자료로 검증했다. 트럭 목표 연결 전에는 마일리지와 트럭 목표를 함께 보류하고 `rlAvailable=false`로 반환한다. 외부 자료 자동 공급 및 실제 S3·Prediction 통합 검증은 남아 있다. 아래 정상 결과는 계약 시험용 예시다.
+**구현 범위**　[서버 실행 경로](architecture.md#서버-실행-경로)에 따라 모델 미등록 시 계약 확인용 앱은 200과 전 지점 미지원 결과를, 운영 진입점은 인증·권한 확인 후 503을 반환한다. 두 지역의 패키지 복원, ID 변환, [피처 구성](architecture.md#실시간-지도학습-피처), [수요 예측](architecture.md#서울대전-수요-예측), [E0-A 내부 제안](architecture.md#e0-a-마일리지-추론)과 [규칙 트럭 목표](architecture.md#규칙-기반-트럭-목표)를 합성 자료로 검증했다. 정책 응답 통합 전에는 마일리지와 트럭 목표를 함께 보류하고 `rlAvailable=false`로 반환한다. 외부 자료 자동 공급 및 실제 S3·Prediction 통합 검증은 남아 있다. 아래 정상 결과는 계약 시험용 예시다.
 
 ### 1. 운영 요청과 입력 기준
 
@@ -128,7 +128,7 @@ stationId,stationNo,centerId,changedAt
 | TRUCK_TARGETS | false | `centerId`, `operationsAvailable`, `currentPlan`만 |
 | TRUCK_TARGETS | true | 두 공통 키, 현황 전체, `currentPlan` |
 
-현황 미수신 시 제외할 키에 null이나 0을 넣으면 422다. 반대로 **확인된 차량 0대**는 true와 실제 수치를 보낸다. `baseTime − 10분 < snapshotAt ≤ baseTime`인 센터만 v1 정책 제공 대상으로 본다. 정확히 10분 전은 오래된 현황으로 본다. 센터의 `snapshotAt`에는 현황을 실제 조회한 시각을 기록한다.
+현황 미수신 시 제외할 키에 null이나 0을 넣으면 422다. 반대로 **확인된 차량 0대**는 true와 실제 수치를 보낸다. v1의 현황 유효 범위는 `baseTime − 10분 < snapshotAt ≤ baseTime`이다. 운영 규칙의 트럭 목표 계산에는 이 중 T−2분 관측 마감까지의 현황만 사용한다. 정확히 10분 전은 오래된 현황으로 본다. 센터의 `snapshotAt`에는 현황을 실제 조회한 시각을 기록한다.
 
 | FieldOps 제공값 | AI 현황 필드 | 형식과 의미 |
 |---|---|---|

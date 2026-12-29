@@ -10,6 +10,7 @@ from math import fsum
 
 from ai_backend.rebalancing.contracts import (
     DemandPredictor,
+    InventoryRange,
     MileagePolicy,
     NetworkSnapshot,
     PolicyDecision,
@@ -219,14 +220,25 @@ def _infer(request: PredictRequest, models: TenantModels):
     return header, stations, obs, policy_goals(decision)
 
 
-def full_plan(request: FullRequest, models: TenantModels) -> dict:
+def full_plan(
+    request: FullRequest,
+    models: TenantModels,
+    *,
+    rule_ranges: Mapping[str, InventoryRange] | None = None,
+) -> dict:
+    if rule_ranges is not None and models.joint is not None:
+        raise ValueError(
+            "공동 정책의 재고 기준을 규칙 배차 기준으로 교체할 수 없습니다."
+        )
     header, stations, obs, goals = _infer(request, models)
+    # 운영 규칙의 기준을 지정한 경우, 빈 결과도 유지해 모델 C 기준과 섞지 않는다.
+    ranges = obs.ranges if rule_ranges is None else rule_ranges
     groups = defaultdict(list)
     for s in obs.snapshot.stations:
         key = s.station_no
-        if key not in obs.ranges:
+        if key not in ranges or key not in obs.projections:
             continue
-        band = obs.ranges[key]
+        band = ranges[key]
         row = {
             "stationId": key,
             "minInventory": band.minimum,

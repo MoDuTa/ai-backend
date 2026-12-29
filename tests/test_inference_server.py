@@ -73,6 +73,9 @@ def test_default_forecast(monkeypatch, tenant, region, number, kind):
     from ai_backend.inference.artifacts import HORIZON, Component, Reference
     from ai_backend.inference.features import FeatureInputs
     from ai_backend.inference.stations import parse_table
+    from ai_backend.inference.truck import TruckInputs
+    from ai_backend.rebalancing.contracts import Demand
+    from ai_backend.rebalancing.predictors import HistoricalAveragePredictor
 
     table = parse_table(
         tenant,
@@ -170,6 +173,49 @@ def test_default_forecast(monkeypatch, tenant, region, number, kind):
             assert (
                 server.post(path, json=body, headers=headers(tenant)).status_code == 503
             )
+
+    if kind != "full":
+        return
+    scorer.predict.return_value = outputs
+    at = mapped.base_time
+    averages = HistoricalAveragePredictor(
+        at.date(),
+        [
+            (
+                number,
+                at.isoweekday(),
+                48 + i,
+                Demand(3 if i == 0 else 0, 6 if i == 3 else 0),
+            )
+            for i in range(12)
+        ],
+    )
+    inputs = TruckInputs(
+        tenant,
+        at,
+        table.digest,
+        "avg1",
+        date(2026, 12, 31),
+        at - timedelta(minutes=2),
+        averages,
+    )
+    supply = Mock(side_effect=[inputs, None])
+    with TestClient(
+        create_server(feature_provider=provide, truck_provider=supply)
+    ) as server:
+        planned = server.post(path, json=body, headers=headers(tenant)).json()
+        assert planned["stations"] == result["stations"]
+        assert planned["centers"][0]["stations"] == [
+            {
+                "stationId": "svc",
+                "minInventory": 5,
+                "targetInventory": 10,
+                "maxInventory": 15,
+            }
+        ]
+        missing = server.post(path, json=body, headers=headers(tenant)).json()
+        assert missing["stations"] == result["stations"]
+        assert missing["centers"] == []
 
 
 def test_s3_lifespan_serves_healthy_region_only(monkeypatch):
