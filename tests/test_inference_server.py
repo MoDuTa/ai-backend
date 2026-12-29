@@ -59,6 +59,112 @@ def test_unconfigured_server_never_reports_a_successful_prediction():
         assert result.json()["retryable"] is True
 
 
+@pytest.mark.parametrize(
+    ("tenant", "region", "number"),
+    [("001", "seoul", "101"), ("002", "daejeon", "ST0003")],
+)
+@pytest.mark.parametrize("kind", ["full", "targets"])
+def test_default_forecast(monkeypatch, tenant, region, number, kind):
+    from datetime import date, timedelta
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from ai_backend.inference import releases
+    from ai_backend.inference.artifacts import HORIZON, Component, Reference
+    from ai_backend.inference.features import FeatureInputs
+    from ai_backend.inference.stations import parse_table
+
+    table = parse_table(
+        tenant,
+        date(2027, 1, 9),
+        (
+            "stationId,stationNo,centerId,changedAt\n"
+            f"svc,{number},C01,2027-01-09T01:00:00+09:00\n"
+        ).encode(),
+    )
+    ref = Reference(version="v01", sha256="a" * 64)
+    columns = ["slot_10min", "rental_last_30m", "nx"]
+    manifest = {
+        "region": region,
+        "feature_columns": columns,
+        "algorithm": "lightgbm",
+        "category_values": {},
+        "categorical": [],
+    }
+    values = [[5.5], [1.25], [-1.0], [3.0], [2.0], [1.0]]
+    outputs = dict(reversed(list(zip(HORIZON.targets, values, strict=True))))
+    scorer = Mock()
+    scorer.predict.return_value = outputs
+    bundle = releases.Bundle(
+        region,
+        SimpleNamespace(center_map=None),
+        Component(ref, manifest, {}, scorer),
+        Component(ref, {"spec": {"policy": {"center_ids": ["C01"]}}}, {}),
+    )
+
+    @asynccontextmanager
+    async def open_models(bucket):
+        yield {
+            region: SimpleNamespace(
+                select=lambda at: bundle,
+                stations=SimpleNamespace(select=lambda at: table),
+            )
+        }
+
+    def provide(request, selected):
+        assert request.stations[0].station_id == number
+        at = request.base_time
+        return FeatureInputs(
+            region,
+            at,
+            at - timedelta(minutes=2),
+            selected.stations.digest,
+            "ctx",
+            stations={number: {"nx": 60, "ny": 125}},
+        )
+
+    monkeypatch.setenv("MODUTA_MODEL_BUCKET", "test")
+    monkeypatch.setattr(releases, "open_models", open_models)
+    body = json.loads(json.dumps(SAMPLES[kind]["request"]).replace('"101"', '"svc"'))
+    body["tenantId"] = tenant
+    body["stations"][0]["normalInventory"] = 2
+    path = URL.format(tenant)
+    with TestClient(create_server()) as server:
+        assert server.post(path, json=body, headers=headers(tenant)).status_code == 503
+        scorer.predict.assert_not_called()
+    with TestClient(create_server(feature_provider=provide)) as server:
+        response = server.post(path, json=body, headers=headers(tenant))
+        assert response.status_code == 200, response.text
+        scorer.predict.assert_called_once()
+        batch = scorer.predict.call_args.args[0]
+        assert batch.schema.names == columns
+        assert batch.column(1).to_pylist() == [body["stations"][0]["rentals"][1]]
+        result = response.json()
+        assert result["forecastVersion"] == "v01" and result["policyVersion"] is None
+        assert len(result["policyId"]) <= 40
+        (station,) = result["stations"]
+        assert station["stationId"] == "svc" and station["predictionAvailable"]
+        assert not station["rlAvailable"] and station["mileage"] is None
+        expected = {
+            "30": {"rental": 5.5, "return": 1.25, "inventory": -2.25},
+            "60": {"rental": 5.5, "return": 4.25, "inventory": 0.75},
+        }
+        if kind == "full":
+            expected["120"] = {"rental": 7.5, "return": 5.25, "inventory": -0.25}
+            assert len(result["centers"][0]["planId"]) <= 40
+        else:
+            assert result["centers"] == []
+        assert station["predictions"] == expected
+        assert server.post(path, json=body, headers=headers(tenant)).json() == result
+        for invalid in ({}, [float("nan")], [1, 2]):
+            scorer.predict.return_value = (
+                {**outputs, HORIZON.targets[0]: invalid} if invalid else {}
+            )
+            assert (
+                server.post(path, json=body, headers=headers(tenant)).status_code == 503
+            )
+
+
 def test_s3_lifespan_serves_healthy_region_only(monkeypatch):
     import io
     from datetime import datetime

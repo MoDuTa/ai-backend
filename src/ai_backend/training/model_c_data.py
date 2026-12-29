@@ -12,7 +12,6 @@ import pyarrow.parquet as pq
 
 from ai_backend.features import target_bundle
 from ai_backend.features.data_versions import file_versions
-from ai_backend.features.dataset_catalog import MONTH_PATTERN
 from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.scratch import check_space
 from ai_backend.training import daejeon_policy
@@ -46,6 +45,8 @@ def feature_batch_rows(width: int, row_limit: int = BATCH_ROWS) -> int:
 
 
 def parse_months(values: object) -> tuple[str, ...]:
+    from ai_backend.features.dataset_catalog import MONTH_PATTERN
+
     if not isinstance(values, list) or any(
         not isinstance(month, str) or not MONTH_PATTERN.fullmatch(month)
         for month in values
@@ -73,6 +74,8 @@ def validation_months(
     end: str,
     available: set[str],
 ) -> tuple[str, ...]:
+    from ai_backend.features.dataset_catalog import MONTH_PATTERN
+
     if not training:
         raise ValueError("학습할 월을 선택하세요.")
     if any(not MONTH_PATTERN.fullmatch(month) for month in (*training, start, end)):

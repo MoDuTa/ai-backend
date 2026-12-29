@@ -41,7 +41,7 @@ $env:PYTHONPATH = (Resolve-Path src).Path
 uv run --isolated --locked --only-group inference python -m ai_backend.inference.server --host 127.0.0.1 --port 8000
 ```
 
-기본 주소는 `127.0.0.1:8000`입니다. [로컬 API 문서](http://127.0.0.1:8000/docs)에서 [예시](examples.json)의 `full.request`를 서울 `001`에 보냅니다. [인증 헤더](api.md#내부-호출-인증) 없이 호출하면 401, 유효한 서울 자격으로 대전 URL을 호출하면 403, 서울 URL에 정상 호출하면 현재 모델 미연결로 503입니다. 로컬 검증에는 시험용 토큰만 사용합니다. 기존 Docker 이미지는 서울 검증 경로를 유지합니다.
+기본 주소는 `127.0.0.1:8000`입니다. [로컬 API 문서](http://127.0.0.1:8000/docs)에서 [예시](examples.json)의 `full.request`를 서울 `001`에 보냅니다. [인증 헤더](api.md#내부-호출-인증) 없이 호출하면 401, 유효한 서울 자격으로 대전 URL을 호출하면 403, 서울 URL에 정상 호출하더라도 모델이 준비되지 않으면 503입니다. 로컬 검증에는 시험용 토큰만 사용합니다. 기존 Docker 이미지는 서울 검증 경로를 유지합니다.
 
 [`create_server(open_predictors=...)`](../../src/ai_backend/inference/server.py)는 앱 시작 시 비동기 컨텍스트 관리자를 한 번 열어 `seoul`·`daejeon`별 추론 함수를 받고 종료 시 반납합니다. 각 함수는 검증된 v1 요청을 받아 응답 사전을 반환합니다. [회귀 검사](../../tests/test_inference_server.py)는 두 지역 라우팅, 입력·출력 검증, 자원 해제와 학습 모듈 의존성을 확인합니다.
 
@@ -118,7 +118,7 @@ uv run --isolated --locked --only-group inference-s3 --only-group rl python -m a
 - 일정은 적용 시각 오름차순으로 1~2건을 둡니다. 재기동 때 직전 판본도 복구하려면 두 건을 함께 게시합니다. 한국 시간 10분 경계에서 `validFrom ≤ baseTime < validUntil`을 적용합니다. 겹치면 준비된 최신 시작 시각을 우선하며 전환 후 그 판본이 만료되면 구판으로 자동 복귀하지 않습니다.
 - 프로세스별로 지역당 두 조합을 메모리에 보관하고 같은 모델은 재사용합니다. 최근 144개 요청 회차는 최초 선택에 고정하며 이미 교체되어 복원할 수 없는 고정 판본은 503으로 처리합니다. [장애 복구와 롤백](../operations/runbook.md#추론-모델-복구)을 참고하세요.
 
-서버에서 `create_server(infer=...)`에 연결한 함수는 번호가 변환된 요청과 해당 회차의 `Bundle`을 받습니다. `bundle.stations`에는 기준 파일 날짜·SHA-256·서비스 ID별 원본 행이 들어 있습니다. 현재 CLI는 모델·기준판 로딩까지 담당하며 운영 피처·정책·응답 조립이 연결되기 전에는 인증된 정상 예측 요청에도 503을 유지합니다. 아래 사항은 최종 운영 검증 기준입니다.
+기본 서버는 번호가 변환된 요청과 해당 회차의 `Bundle`로 [수요 예측](#서울대전-수요-예측)을 실행합니다. `bundle.stations`에는 기준 파일 날짜·SHA-256·서비스 ID별 원본 행이 들어 있습니다. 검증용으로 전체 추론 함수를 교체할 때는 `create_server(infer=...)`를 사용합니다. 아래 사항은 최종 운영 검증 기준입니다.
 
 1. 시작 또는 판본 전환 시 지역·모델·전처리·정규화·입력 순서·체크섬과 기준 응답을 검사합니다. [버전 이력](../operations/model-versions.md)에 이미지와 모델 조합을 남깁니다.
 2. 검사를 통과한 묶음을 메모리에 올립니다. 요청 도중 판본을 교체하지 않습니다. 같은 회차의 재시도와 다른 Pod에서도 같은 모델·기준판을 고르도록 적용 시각과 판본을 함께 고정합니다.
@@ -142,6 +142,17 @@ uv run --isolated --locked --only-group inference-s3 --only-group rl python -m a
 외부 입력이 필요하면 공급자가 위 색인을 `FeatureInputs`로 묶어 전달합니다. `region`, `base_time`, `station_sha256`은 해당 지역·회차·CSV와 같아야 합니다. 자료 판본 `version`과 가장 늦은 수신 시각 `available_at`을 기록합니다. 관측 마감 T−2분 이후의 자료는 사용하지 않습니다. 요청 처리 중에 Drive, S3나 외부 API에 접속하지 않습니다. 공급 주체·배포 경로와 재시도 시 같은 입력 판본을 제공하는 방식은 협의 중입니다. v1 JSON에 외부 자료를 추가하지 않습니다.
 
 운영 중단, 마감 후 관측, 개별 피처 행 누락과 이력 불일치는 지점별로 기록합니다. 전체 미운영이면 빈 배치를 반환합니다. 지원하지 않는 피처(사용자 정의·교통·행사·유동인구 등), 필수 공급원 누락이나 전 지점 입력 실패는 `MissingFeatures`로 구분합니다. [합성 회귀 검사](../../tests/test_inference_features.py)에서 LightGBM·Random Forest의 저장 범주 코드, CatBoost의 문자열 변환과 XGBoost의 범주 적용 전 원본 값을 기존 평가 SQL과 대조합니다. 실자료 공급과 운영 모델의 예측 일치 검사는 남아 있습니다.
+
+### 서울·대전 수요 예측
+
+기본 CLI는 승인된 지역별 모델 조합과 대여소 기준판이 준비되면 요청에서 구성 가능한 피처로 [모델 C](../../src/ai_backend/inference/forecast.py)를 실행합니다. 날씨·격자·평소 실적 등 추가 입력을 쓰는 모델은 `create_server(feature_provider=...)`에 변환된 요청과 `Bundle`을 받아 `FeatureInputs`를 반환하는 함수를 연결해야 합니다. CLI에 외부 자료 자동 공급은 아직 없습니다. 필수 자료가 없으면 503입니다.
+
+1. 모델을 불러올 때 LightGBM·XGBoost·CatBoost·Random Forest 중 해당 알고리즘의 평가용 변환기를 준비합니다. 같은 모델의 동시 호출은 순서대로 처리합니다.
+2. 매 회차 대상 대여소를 한 배치로 묶고 0~30분, 30~60분, 60~120분의 대여·반납을 각각 한 번씩 예측합니다. 타깃 누락, 행 수 불일치, NaN·Inf 또는 예측기 장애는 503으로 처리합니다.
+3. 구간별 음수 수요는 0으로 바꾸고 소수점은 유지합니다. 예상 재고는 관측 정상 재고에 누적 반납을 더하고 누적 대여를 뺀 값입니다. 음수 전망은 부족 규모를 나타냅니다. `FULL_PLAN`은 30·60·120분과 유효한 재고 범위를, `TRUCK_TARGETS`는 30·60분 전망만 제공합니다.
+4. 08번은 수요 예측까지 연결합니다. 승인 조합에는 마일리지 파일도 필요하지만 정책 실행 전이므로 `rlAvailable=false`, `mileage=null`, `policyVersion=null`이고 트럭 목표는 없습니다.
+
+[패키지 검사](../../tests/test_inference_package.py)는 합성 자료로 학습한 네 알고리즘의 복원 결과를 확인합니다. [서버 검사](../../tests/test_inference_server.py)는 두 지역·계획 유형에서 ID 복원, 누적값, 장애 처리를 검증합니다. 운영 선정 모델과 실제 S3·Prediction 연동은 별도 검증 대상입니다.
 
 ### 운영 전 검증
 

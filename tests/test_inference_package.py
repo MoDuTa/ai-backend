@@ -6,10 +6,14 @@ from hashlib import sha256
 
 import lightgbm as lgb
 import numpy as np
+import pyarrow as pa
 import pytest
 
 from ai_backend.inference.artifacts import Reference, load_component
+from ai_backend.inference.features import ForecastBatch
+from ai_backend.inference.forecast import predict_intervals
 from ai_backend.inference.package import build_package, main
+from ai_backend.rebalancing.contracts import Demand, StationForecast
 from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.prediction_horizons import PredictionHorizon
 
@@ -99,6 +103,12 @@ def test_export_forecast(tmp_path, forecast):
     assert saved["prediction_intervals"] == [[0, 30], [30, 60], [60, 120]]
     assert len(saved["sha256"]) == 6
     restored = reload_package(out, path, "forecast")
+    batch = ForecastBatch(
+        ("101",), pa.record_batch({"slot": [48.0], "station_no": [1.0]}), {}, None
+    )
+    assert predict_intervals(restored, batch) == {
+        "101": StationForecast(Demand(1, 2), Demand(3, 4), Demand(5, 6))
+    }
     sample = np.array([[48.0, 1.0]])
     for target in saved["models"]:
         old = load_lightgbm_model(folder / record["models"][target])
@@ -201,9 +211,20 @@ def test_other_forecast_formats(tmp_path, algorithm):
         record["model_sha256"][target] = digest(path)
     write_record(source, record)
     path = build_package(source, tmp_path, "daejeon", "forecast", "v02")
-    saved = reload_package(tmp_path, path, "forecast").manifest
+    restored = reload_package(tmp_path, path, "forecast")
+    saved = restored.manifest
     assert saved["algorithm"] == algorithm
     assert len(saved["sha256"]) == 6
+    batch = ForecastBatch(
+        ("ST0003", "ST0004"), pa.record_batch({"slot": [0.0, 9.0]}), {}, None
+    )
+    sample = x[[0, 9]]
+    if algorithm == "xgboost":
+        sample = xgboost.DMatrix(sample, feature_names=["slot"], nthread=1)
+    result = predict_intervals(restored, batch)
+    for key, expected in zip(batch.station_numbers, model.predict(sample), strict=True):
+        demand = Demand(float(expected), float(expected))
+        assert result[key] == StationForecast(demand, demand, demand)
 
 
 @pytest.fixture

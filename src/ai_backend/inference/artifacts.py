@@ -5,11 +5,12 @@ import math
 import re
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Annotated
+from threading import Lock
+from typing import TYPE_CHECKING, Annotated
 
 from pydantic import Field
 
@@ -19,6 +20,9 @@ from ai_backend.training.prediction_horizons import PredictionHorizon
 
 from .package import PREFIXES
 from .package_e0a import inference_spec, validate_weights
+
+if TYPE_CHECKING:
+    from ai_backend.training.model_c_metrics import ScoringFeatures
 
 type Read = Callable[[str, int], bytes]
 Version = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")]
@@ -44,6 +48,9 @@ class Component:
     manifest: dict
     # 예측기는 타깃별 회귀 모델, 마일리지는 검증된 CPU state_dict.
     models: dict
+    scorer: "ScoringFeatures | None" = None
+    # 같은 CPU 모델의 동시 호출만 직렬화한다. 다른 지역·판본의 로딩과 예측은 독립이다.
+    predict_lock: Lock = field(default_factory=Lock, compare=False, repr=False)
 
 
 def read_s3(
@@ -171,6 +178,37 @@ def _forecast_model(path: Path, target: str, record: dict):
     return model
 
 
+def _forecast_scorer(record: dict, models: dict) -> "ScoringFeatures":
+    """기존 평가 변환기를 판본당 한 번 준비한다. 운영 입력은 이미 Arrow 배치다."""
+    names = tuple(record["feature_columns"])
+    match record["algorithm"]:
+        case "lightgbm":
+            from ai_backend.training.model_c_metrics import lightgbm_scoring
+
+            return lightgbm_scoring("", "", len(names), models, threads=1)
+        case "random_forest":
+            from ai_backend.training.random_forest_adapter import random_forest_scoring
+
+            return random_forest_scoring("", "", len(names), models, threads=1)
+        case "xgboost":
+            from ai_backend.training.xgboost_adapter import xgboost_scoring
+
+            return xgboost_scoring(names, record["category_values"], models, threads=1)
+        case "catboost":
+            from ai_backend.training.catboost_adapter import catboost_scoring
+
+            return catboost_scoring(
+                names,
+                record["categorical"],
+                models,
+                threads=1,
+                missing_token=record.get("category_missing_token"),
+                encoding=record.get("category_encoding"),
+            )
+        case _:
+            raise ValueError("지원하지 않는 모델 C 알고리즘입니다.")
+
+
 def load_component(read: Read, region: str, kind: str, ref: Reference) -> Component:
     root = f"models/{region}/{PREFIXES[kind]}/{ref.version}/"
     if read(root + "COMPLETE", 64) != ref.sha256.encode("ascii"):
@@ -208,4 +246,5 @@ def load_component(read: Read, region: str, kind: str, ref: Reference) -> Compon
             else:
                 models = validate_weights(path, record["normalization"])
             path.unlink()
-    return Component(ref, record, models)
+    scorer = _forecast_scorer(record, models) if kind == "forecast" else None
+    return Component(ref, record, models, scorer)

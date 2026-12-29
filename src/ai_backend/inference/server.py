@@ -14,6 +14,7 @@ from ai_backend.api.prediction_input import PredictRequest
 from .auth import TENANT_REGIONS, prediction_router
 
 if TYPE_CHECKING:
+    from .features import FeatureInputs
     from .releases import Bundle
 
 type Predictor = Callable[[PredictRequest], dict]
@@ -24,31 +25,48 @@ def create_server(
     *,
     open_predictors: OpenPredictors | None = None,
     infer: Callable[[PredictRequest, "Bundle"], dict] | None = None,
+    feature_provider: Callable[[PredictRequest, "Bundle"], "FeatureInputs"]
+    | None = None,
 ) -> FastAPI:
     """프로세스 기동 시 지역별 추론기를 열고 종료할 때 자원을 반납한다.
 
     공급자는 지역명으로 추론기를 제공한다. 모델이 없는 지역은 비워 둔다.
     앱을 만들 때 두 지역의 인증 설정을 검사한다. 모델이 없는 지역은 인증 후 503이다.
     """
+    if feature_provider is not None and (
+        open_predictors is not None or infer is not None
+    ):
+        raise ValueError(
+            "실시간 피처 공급자는 기본 운영 추론기에만 연결할 수 있습니다."
+        )
     predictors: dict[str, Predictor] = {}
     bucket = os.environ.get("MODUTA_MODEL_BUCKET", "").strip()
 
     @asynccontextmanager
     async def regional_predictors(app: FastAPI):
+        from .forecast import forecast_response
         from .releases import open_models
         from .station_mapping import infer_mapped
+
+        def forecast(request, bundle):
+            sources = (
+                feature_provider(request, bundle)
+                if feature_provider is not None
+                else None
+            )
+            return forecast_response(request, bundle, sources)
 
         async with open_models(bucket) as models:
             app.state.models = models
 
             def predict_with_models(request: PredictRequest):
-                if infer is None:
-                    # 운영 피처·정책 연동 전에는 유효한 추론을 가장하지 않는다.
-                    raise ServiceUnavailable
                 store = models[TENANT_REGIONS[request.tenant_id]]
                 table = store.stations.select(request.base_time)
                 return infer_mapped(
-                    request, store.select(request.base_time), table, infer
+                    request,
+                    store.select(request.base_time),
+                    table,
+                    infer if infer is not None else forecast,
                 )
 
             try:

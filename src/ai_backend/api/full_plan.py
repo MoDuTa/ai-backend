@@ -165,7 +165,8 @@ def _identifier(prefix, *values):
         separators=(",", ":"),
         allow_nan=False,
     )
-    return prefix + "-" + sha256(data.encode()).hexdigest()
+    # Prediction 저장 한도 40자. 입력 및 모델 파일의 원래 체크섬은 그대로 둔다.
+    return prefix + "-" + sha256(data.encode()).hexdigest()[:32]
 
 
 def _infer(request: PredictRequest, models: TenantModels):
