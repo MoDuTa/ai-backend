@@ -980,10 +980,12 @@ def dashboard(
         metric = selection_metric.value
         origin = None
         copied = settings.copied_model
-        study_months = copied.validation_months if copied else ()
+        study_months = copied.optuna_months if copied else ()
+        evidence = copied.optuna_evidence if copied else None
         if recommendation := settings.recommendation:
             study, trial = recommendation
             study_months = tuple(study["validation_months"])
+            evidence = optuna_period_evidence(study)
             if effective == trial["training_settings"] and matches_study_selection(
                 study
             ):
@@ -1043,11 +1045,8 @@ def dashboard(
             expected_datasets=pinned,
             tuning_origin=origin,
             tuning_validation_months=study_months,
-            copied_optuna_evidence=(
-                optuna_period_evidence(recommendation[0])
-                if recommendation is not None and origin is None
-                else None
-            ),
+            copied_validation_months=copied.validation_months if copied else (),
+            copied_optuna_evidence=evidence if origin is None else None,
             tuning_local_only=bool(
                 (copied and copied.local_only)
                 or (recommendation and recommendation[0].get("local_only"))

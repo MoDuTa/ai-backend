@@ -282,6 +282,8 @@ def snapshot_model(run: ModelRun, folder: Path) -> ModelRun:
         or snapshot.manifest.get("target_basis") != run.manifest.get("target_basis")
         or snapshot.validation_months != run.validation_months
         or snapshot.tuning_validation_months != run.tuning_validation_months
+        or snapshot.manifest.get("copied_validation_months")
+        != run.manifest.get("copied_validation_months")
         or snapshot.manifest.get("selection_metric")
         != run.manifest.get("selection_metric")
         or snapshot.manifest.get("tuning_origin") != run.manifest.get("tuning_origin")

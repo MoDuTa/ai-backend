@@ -457,6 +457,7 @@ def train_model_c(
     require_tracking: bool = False,
     tuning_origin: dict | None = None,
     tuning_validation_months: tuple[str, ...] = (),
+    copied_validation_months: tuple[str, ...] = (),
     copied_optuna_evidence: dict | None = None,
     tuning_local_only: bool = False,
     source_study: dict | None = None,
@@ -497,10 +498,15 @@ def train_model_c(
     study_months = tuning_validation_periods(
         list(tuning_validation_months), tuning_origin
     )
+    # 독립 평가에서는 모든 선정 월을 제외하되 Study의 정답 경계는 원래 월로 검사한다.
+    copied_only = sorted(
+        set(parse_months(list(copied_validation_months))) - set(study_months)
+    )
+    selection_months = tuple(sorted(set(study_months).union(copied_only)))
     if region == DAEJEON:
         check_training_periods(
             training,
-            (selection.validation_start, selection.validation_end, *study_months),
+            (selection.validation_start, selection.validation_end, *selection_months),
         )
     created_at = datetime.now(timezone(timedelta(hours=9)))
     # 제목은 표시용이며 중복될 수 있다. 경로와 이력 연결은 실행 ID만 사용한다.
@@ -536,8 +542,8 @@ def train_model_c(
         "evaluation_kind": "training_validation",
         **versions,
     }
-    if study_months:
-        params["tuning_validation_months"] = ",".join(study_months)
+    if selection_months:
+        params["tuning_validation_months"] = ",".join(selection_months)
     warning = None
     tracking = None
 
@@ -769,7 +775,11 @@ def train_model_c(
                 "training_rows": data.training_rows,
                 "datasets": references,
                 "default_training_settings": resolve_training_settings(algorithm),
-                **({"tuning_validation_months": study_months} if study_months else {}),
+                **(
+                    {"tuning_validation_months": selection_months}
+                    if selection_months else {}
+                ),
+                **({"copied_validation_months": copied_only} if copied_only else {}),
                 **(
                     {"tuning_origin": tuning_origin}
                     if tuning_origin is not None

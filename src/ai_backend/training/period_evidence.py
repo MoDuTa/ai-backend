@@ -67,6 +67,21 @@ def optuna_period_evidence(study):
     return None
 
 
+def saved_optuna_evidence(manifest):
+    """저장 모델을 다시 복사할 때도 최초 Study의 경계만 가져온다."""
+    evidence = manifest.get("period_evidence") or {}
+    if not evidence.get("optuna_training_months"):
+        return optuna_period_evidence(manifest.get("tuning_origin") or {})
+    return {
+        "training_months": list(evidence["optuna_training_months"]),
+        "targets": [
+            {**row, "partition": row["partition"].removeprefix("optuna_")}
+            for row in evidence["targets"]
+            if row.get("partition") in ("optuna_training", "optuna_validation")
+        ],
+    }
+
+
 def add_optuna_boundaries(boundaries, evidence, validation_months):
     """원래 Study의 학습과 검증을 최종 모델의 분할과 구별한다."""
     result = {"schema_version": SCHEMA_VERSION, "targets": list(boundaries)}

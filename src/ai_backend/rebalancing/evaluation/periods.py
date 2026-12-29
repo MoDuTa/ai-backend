@@ -207,6 +207,10 @@ def check_model_period(
     validation = set(model.get("validation_months") or ())
     tuning = set(model.get("tuning_months") or ())
     selected = validation | tuning
+    copied = set(model.get("copied_validation_months") or ())
+    if not copied <= tuning:
+        raise PeriodConflict("복사한 검증 월이 모델 선정 기간에 없습니다.")
+    optuna_validation = tuning - copied
     if not training or (independent and not selected):
         raise InsufficientInput(
             f"{purpose}에는 모델 C 학습 및 검증·튜닝 월 기록이 필요합니다."
@@ -242,12 +246,14 @@ def check_model_period(
         "training": (training, "학습"),
         "validation": (validation, "검증"),
         "optuna_training": (optuna_training, "Optuna 학습"),
-        "optuna_validation": (tuning, "Optuna 검증"),
+        "optuna_validation": (optuna_validation, "Optuna 검증"),
         "refit": (refit, "재학습"),
         "feature_selection": (selection, "피처 선정"),
     }
-    if generated and tuning and not optuna_training:
+    if generated and optuna_validation and not optuna_training:
         missing.append("120분 Optuna 학습 정답 경계")
+    if generated and optuna_training and not optuna_validation:
+        missing.append("120분 Optuna 검증 정답 경계")
     # 각 분할·정답 종류별 마지막 학습 표본과 가장 늦게 확인된 추정 근거를 검사한다.
     checked = set()
     for index, row in enumerate(evidence.get("targets", [])):

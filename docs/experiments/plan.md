@@ -577,6 +577,7 @@ Prediction이 자료를 조립하고 지역별 AI API를 호출한 뒤 응답을
 
 - **모델**의 `period_evidence.available_at`은 회고 실험에서 해당 모델을 사용할 수 있었다는 별도 근거가 확인된 시각이다. 자동 기록한 실제 완료 시각이 관측 마감 이전이면 이를 가용성 근거로 쓴다. 과거 평가일보다 늦게 완료한 모델의 경우 실제 완료 기록만으로는 회고 본 실험을 통과하지 않는다.
 - **정답 경계**의 `period_evidence.targets`에는 `partition`, `prediction_at`, `target_end`, `minutes`, `kind`(`transactions` 또는 `inventory`), `split_end`(배타적 마감)를 기록한다. 본 학습, 검증, Optuna 학습과 검증의 마지막 사용 월은 각각 120분 거래 근거를 확인한다.
+- **저장 설정 복사** 시 독립 평가에서 제외할 이전 검증·튜닝 월 전체를 `tuning_validation_months`에 유지한다. 그중 일반 검증에만 쓴 월은 `copied_validation_months`로 구분한다. 두 용도가 겹치면 Optuna 검증 월로 취급한다. 재복사해도 최초 Study의 학습·검증 경계를 유지하며, 구판의 출처가 불분명한 선정 월은 계속 Optuna 근거를 요구한다.
 - **추정 0건**을 쓴 분할에만 `include_estimated_zeros: true`와 가장 늦게 확인된 근거 `estimated_zero`를 담는다. `event_time`과 `available_at`을 확인하고 `estimation_method`가 `future_28d`인 경우에만 28일 대기를 검사한다. 날짜가 지났다는 사실만으로 증거가 확보됐다고 보지 않는다.
 - **월별 피처**는 선택 열에 따라 `rental_profile`·`usual_pf`의 `end_exclusive`를 검사한다. `period_evidence["YYYY-MM-DD"]`에는 자료별·회차별 가장 늦은 근거를 배열로 담는다. `source`는 `weather`, `pressure`, `sd`, `od`, `dc` 중 하나다. `decision_at`을 생략할 수 있는 것은 자정부터 유효한 정적 이웃 관계뿐이다. 날씨는 발표 시각을 `available_at`으로 기록한다. 예시는 한 회차이며 하루 검사는 144회차 기준이다.
 

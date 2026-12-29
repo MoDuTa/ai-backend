@@ -27,12 +27,13 @@ from ai_backend.training.train_model_c import Selection, train_model_c
 from ai_backend.training.tune_model_c import study_summary, tune_model_c
 from ai_backend.training.tuning_origin import trial_origin
 from ai_backend.training.tuning_space import build_tuning_space
+from ai_backend.ui.training_settings_state import TrainingSettingsState
 
 HORIZON = PredictionHorizon(120)
 
 
-def make_inputs(root, region):
-    for day in (datetime(2025, 6, 30, 21), datetime(2025, 7, 31, 21)):
+def make_inputs(root, region, *extra):
+    for day in (datetime(2025, 6, 30, 21), datetime(2025, 7, 31, 21), *extra):
         features, targets = make_month(root, day, EXPECTED)
         if region == DAEJEON:
             for path in features, targets:
@@ -54,11 +55,65 @@ def make_inputs(root, region):
         )
 
 
+def fit_copy_in_process(data, target, algorithm, rounds, params, progress, artifacts):
+    # 설정 복사 반복에서는 타깃마다 새 Python 프로세스를 띄우는 비용만 줄인다.
+    assert algorithm == "lightgbm"
+    artifacts.save(
+        target,
+        model_training.fit_lightgbm_regressor(data, target, rounds, params, progress),
+    )
+
+
+def refit_saved(tmp_path, model, month):
+    state = TrainingSettingsState()
+    state.load_model(model)
+    source = state.copied_model
+    path = train_model_c(
+        tmp_path / "sets",
+        tmp_path / "models",
+        Selection("features-base", ("2025-06",), month, month, 120),
+        region=model.region,
+        settings=state.resolved(),
+        tuning_validation_months=source.optuna_months,
+        copied_validation_months=source.validation_months,
+        copied_optuna_evidence=source.optuna_evidence,
+    )
+    return read_model_run(path, "local")
+
+
+def test_ordinary_settings_copy_keeps_exclusion_without_requiring_study(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(model_training, "tracked_run", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(model_training, "_fit_in_worker", fit_copy_in_process)
+    make_inputs(tmp_path / "sets", SEOUL, datetime(2025, 8, 31, 21))
+    path = train_model_c(
+        tmp_path / "sets",
+        tmp_path / "models",
+        Selection("features-base", ("2025-06",), "2025-08", "2025-08", 120),
+        rounds=1,
+    )
+    model = read_model_run(path, "local")
+    for _ in range(2):
+        model = refit_saved(tmp_path, model, "2025-07")
+        record = {**model.manifest, "tuning_months": model.tuning_validation_months}
+        assert "2025-08" in record["copied_validation_months"]
+        assert "2025-08" in model.tuning_validation_months
+        with pytest.raises(PeriodConflict, match="2025-08"):
+            check_model_period(record, date(2025, 8, 1), "본 실험")
+        assert not check_model_period(record, date(2099, 1, 1), "본 실험")
+    # 출처가 사라진 구판은 Optuna 근거가 없는 것으로 계속 보수적으로 판정한다.
+    del record["copied_validation_months"]
+    assert "120분 Optuna 학습 정답 경계" in check_model_period(
+        record, date(2099, 1, 1), "본 실험"
+    )
+
+
 @pytest.mark.parametrize("region", [SEOUL, DAEJEON])
 def test_study_and_saved_model_record_actual_boundaries(tmp_path, monkeypatch, region):
     monkeypatch.setattr(model_training, "tracked_run", lambda *a, **kw: nullcontext())
     datasets = tmp_path / "sets"
-    make_inputs(datasets, region)
+    make_inputs(datasets, region, datetime(2025, 8, 31, 21))
     choice = Selection("features-base", ("2025-06",), "2025-07", "2025-07", 120)
     space = build_tuning_space(
         "lightgbm", ranges={}, fixed_settings={"rounds": 1, "num_threads": 1}
@@ -119,7 +174,25 @@ def test_study_and_saved_model_record_actual_boundaries(tmp_path, monkeypatch, r
     future = max(finished.date(), date(2025, 8, 2)) + timedelta(days=2)
     assert not check_model_period(record, future, "본 실험", lead_minutes=2)
     selected = read_model_run(fitted, "local")
-    changed = {**evidence, "artifact_available_at": future.isoformat() + "T00:00:00+09:00"}
+    monkeypatch.setattr(model_training, "_fit_in_worker", fit_copy_in_process)
+    # Study는 7월에 검증했다. 새 모델의 8월 검증이 Study의 종료일을 밀면 안 된다.
+    refit = refit_saved(tmp_path, selected, "2025-08")
+    refit = refit_saved(tmp_path, refit, "2025-07")
+    assert refit.tuning_validation_months == ("2025-07", "2025-08")
+    assert refit.manifest["copied_validation_months"] == ["2025-08"]
+    copied_rows = refit.manifest["period_evidence"]["targets"]
+    assert [r for r in copied_rows if r["partition"].startswith("optuna_")] == [
+        r for r in evidence["targets"] if r["partition"].startswith("optuna_")
+    ]
+    assert not check_model_period(
+        {**refit.manifest, "tuning_months": refit.tuning_validation_months},
+        future,
+        "본 실험",
+    )
+    changed = {
+        **evidence,
+        "artifact_available_at": future.isoformat() + "T00:00:00+09:00",
+    }
     (fitted / "manifest.json").write_text(
         json.dumps({**manifest, "period_evidence": changed}), encoding="utf-8"
     )
