@@ -50,11 +50,14 @@ class IndependentRuntime:
     truck: Callable[[PolicyInput], Mapping[str, TruckIntervention]] | None = None
     station_day: date | None = None
     stations_changed_at: datetime | None = None
+    calendar_years: frozenset[int] = frozenset()
 
     def missing_at(self, slot: datetime) -> list[str]:
         """배포 전환과 준비 상태 조회는 같은 회차·같은 항목으로 판단한다."""
         required = ("forecast", "average", "mileage", "offer_network")
         missing = [name for name in required if getattr(self, name) is None]
+        if slot.year not in self.calendar_years:
+            missing.append("calendar")
         for name in ("forecast", "average"):
             ready = getattr(getattr(self, name), "ready_at", None)
             if ready is not None and not ready(slot):
@@ -267,7 +270,9 @@ def infer(
     use_truck = runtime.truck is not None and open_now
     policy = IndependentPolicy(
         mileage=runtime.mileage.offers
-        if runtime.mileage is not None and runtime.offer_network is not None
+        if runtime.mileage is not None
+        and runtime.offer_network is not None
+        and request.base_time.year in runtime.calendar_years
         else lambda _: {},
         truck=runtime.truck if use_truck else None,
         allow_partial=True,

@@ -78,6 +78,9 @@ class Release(WireModel):
     average: Ref
     mileage: Ref
     probe: Probe
+    calendars: dict[Annotated[str, Field(pattern=r"^[1-9][0-9]{3}$")], Ref] = Field(
+        default_factory=dict, max_length=4
+    )
     forecast: Ref | None = None
     truck: Literal["RULE"] = "RULE"
 
@@ -141,6 +144,44 @@ def verify_offer(model, release: Release, stations):
         raise ValueError("배포 전 로컬 추론 결과와 다릅니다.")
 
 
+def _calendar(read: Reader, release: Release) -> frozenset[date]:
+    """운영 연도별 특일 API 원본을 확인한다. 부분 응답은 평일 판정에 쓸 수 없다."""
+    days = set()
+    for year, ref in release.calendars.items():
+        path = f"models/{release.region}/calendar/{ref.version}/{year}.json"
+        response = json.loads(_verified(read, path, ref.sha256, MIB))["response"]
+        body = response["body"]
+        rows = body["items"]["item"]
+        if isinstance(rows, dict):
+            rows = [rows]
+        # 같은 날짜에 여러 기념일이 있어 중복 제거 전의 건수를 사용한다.
+        size = str(body.get("numOfRows"))
+        if (
+            response["header"]["resultCode"] != "00"
+            or not isinstance(rows, list)
+            or str(body.get("pageNo")) != "1"
+            or str(body.get("totalCount")) != str(len(rows))
+            or not size.isdecimal()
+            or int(size) < len(rows)
+        ):
+            raise ValueError(f"{year}년 공휴일 응답이 불완전합니다.")
+        annual = set()
+        for row in rows:
+            raw = str(row["locdate"])
+            if not re.fullmatch(year + r"[0-9]{4}", raw) or row["isHoliday"] not in (
+                "Y",
+                "N",
+            ):
+                raise ValueError(f"{year}년 공휴일 항목이 올바르지 않습니다.")
+            day = date.fromisoformat(raw)
+            if row["isHoliday"] == "Y":
+                annual.add(day)
+        if not annual:
+            raise ValueError(f"{year}년 공휴일이 비어 있습니다.")
+        days.update(annual)
+    return frozenset(days)
+
+
 def _mileage(read: Reader, release: Release, stations):
     ref = release.mileage
     root = f"models/{release.region}/policy/mileage/{ref.version}"
@@ -169,7 +210,9 @@ def _mileage(read: Reader, release: Release, stations):
         )
     _restore_policy(model, manifest, state)
     model.eval()
+    # 저장 시점의 기준 응답만 학습 달력으로 재현하고, 실제 요청에는 운영 달력만 쓴다.
     verify_offer(model, release, stations)
+    model.holidays = _calendar(read, release)
     return model
 
 
@@ -368,6 +411,7 @@ def load_release(read: Reader, tenant: str, release: Release, *, slot: datetime)
         station_day=release.stations.day,
         stations_changed_at=latest_change,
         mileage=_mileage(read, release, stations),
+        calendar_years=frozenset(map(int, release.calendars)),
         offer_network=network,
         average=average,
         forecast=_Forecast(read, release, sources) if release.forecast else None,

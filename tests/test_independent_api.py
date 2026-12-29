@@ -114,6 +114,7 @@ def runtime(tenant="001"):
         forecast=forecast,
         average=average,
         mileage=mileage,
+        calendar_years=frozenset({AT.year}),
         offer_network=OfferNetwork({}, ReturnLimit.UNLIMITED),
     )
 
@@ -193,6 +194,19 @@ def test_truck_status_and_forecast_outage_do_not_leak_to_mileage(value):
     assert degraded["truck"]["value"] is None
     assert degraded["mileage"] == original["mileage"]
     assert rt.mileage.offers.call_args_list[0] == rt.mileage.offers.call_args_list[1]
+
+
+def test_missing_operating_calendar_only_disables_e0a():
+    rt = replace(runtime(), calendar_years=frozenset({AT.year - 1}))
+    assert rt.missing_at(AT) == ["calendar"]
+    with client_for(rt) as client:
+        assert client.get("/readyz/001").status_code == 503
+        row = first(client, body())
+    rt.mileage.offers.assert_not_called()
+    assert row["mileage"]["policy"] == "C"
+    assert row["truck"]["available"] and row["forecast"]["available"]
+    with client_for(replace(rt, average=None)) as client:
+        assert not first(client, body())["mileage"]["available"]
 
 
 def test_mileage_and_truck_fallback_never_read_each_other_or_the_service_forecast():

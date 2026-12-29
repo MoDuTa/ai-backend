@@ -31,7 +31,7 @@ from ai_backend.rebalancing.contracts.independent import MileageView
 from ai_backend.rebalancing.gym_env import policy_spec
 from ai_backend.rebalancing.joint_policy import ActionSpace
 from ai_backend.rebalancing.mileage_model import MileageModel
-from ai_backend.rebalancing.observations import SlotLayout
+from ai_backend.rebalancing.observations import E0A_COLUMNS, SlotLayout
 from ai_backend.rebalancing.policy_checkpoints import _stats
 from ai_backend.rebalancing.version import CHECKPOINT_SCHEMA, execution_version
 
@@ -48,6 +48,22 @@ def _parquet(data, **metadata):
     buf = io.BytesIO()
     pq.write_table(pa.table(data).replace_schema_metadata(metadata), buf)
     return buf.getvalue()
+
+
+def _calendar_file(day, total=1):
+    return _dump(
+        {
+            "response": {
+                "header": {"resultCode": "00"},
+                "body": {
+                    "pageNo": 1,
+                    "totalCount": total,
+                    "numOfRows": 100,
+                    "items": {"item": [{"locdate": day, "isHoliday": "Y"}]},
+                },
+            }
+        }
+    )
 
 
 def _files(tenant, region):
@@ -156,7 +172,9 @@ def _files(tenant, region):
             }
         ),
     )
+    calendar = put(root + "/calendar/h/2025.json", _calendar_file(20250101))
     active = {
+        "calendars": {"2025": {"version": "h", "sha256": calendar}},
         "format": "independent-v1",
         "approved": True,
         "tenantId": tenant,
@@ -214,6 +232,58 @@ def _body(tenant):
             **times,
         },
     }
+
+
+@pytest.mark.parametrize("tenant,region", [("001", "seoul"), ("002", "daejeon")])
+@pytest.mark.parametrize("day,expected", [(1, 1), (2, 0)])
+def test_operating_holiday_feature_after_training_year(
+    files, tenant, region, day, expected, monkeypatch
+):
+    fs = files.copy()
+    pointer = f"models/{region}/active.json"
+    active = json.loads(fs[pointer])
+    raw = _calendar_file(20260101)
+    fs[f"models/{region}/calendar/h/2026.json"] = raw
+    active["calendars"]["2026"] = {"version": "h", "sha256": sha256(raw).hexdigest()}
+    fs[pointer] = _dump(active)
+    when = AT.replace(year=2026, month=1, day=day)
+    resolver = BundleResolver(lambda key, limit: fs[key], clock=lambda: when)
+    model = resolver(tenant).mileage
+    predict = Mock(wraps=model.predict)
+    monkeypatch.setattr(model, "predict", predict)
+    body = _body(tenant)
+    body["baseTime"] = when.isoformat()
+    body["budget"]["month"] = "2026-01"
+    for row in (body["budget"], body["stations"][0]):
+        row["snapshotAt"] = (when - timedelta(minutes=4)).isoformat()
+        row["receivedAt"] = (when - timedelta(minutes=3)).isoformat()
+    token = secrets.token_hex()
+    app = create_independent_app(resolver, token=token, clock=lambda: when)
+    with TestClient(app, headers={"Authorization": f"Bearer {token}"}) as api:
+        result = api.post(f"/api/v2/tenants/{tenant}/predict", json=body)
+    assert result.status_code == 200, result.text
+    assert result.json()["stations"][0]["mileage"]["policy"] == "E0-A"
+    city = predict.call_args.args[0]
+    assert city.stations[0, E0A_COLUMNS.index("is_holiday")] == expected
+
+
+@pytest.mark.parametrize(
+    "raw", [None, _calendar_file(20250101, 2), _calendar_file(20260101)]
+)
+def test_missing_or_incomplete_calendar_cannot_replace_ready_bundle(files, raw):
+    fs = files.copy()
+    now = AT
+    resolver = BundleResolver(lambda key, limit: fs[key], clock=lambda: now)
+    original = resolver("001")
+    active = json.loads(fs[POINTER]) | {"version": "v2"}
+    if raw is None:
+        del active["calendars"]
+    else:
+        fs["models/seoul/calendar/h/2025.json"] = raw
+        active["calendars"]["2025"]["sha256"] = sha256(raw).hexdigest()
+    fs[POINTER] = _dump(active)
+    now += STEP
+    assert resolver("001") is original
 
 
 def test_cpu_s3_and_tenants(files):
@@ -324,6 +394,7 @@ def test_rollout_boundary_failure_and_restore(files):
     "name",
     [
         "stations/001/2025-04-01.csv",
+        "models/seoul/calendar/h/2025.json",
         "models/seoul/forecast/c/features.parquet",
         "models/seoul/forecast/c/return_60_120.txt",
         "models/seoul/forecast/a/average.parquet",
