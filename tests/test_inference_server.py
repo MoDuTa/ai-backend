@@ -61,12 +61,14 @@ def test_unconfigured_server_never_reports_a_successful_prediction():
 
 def test_s3_lifespan_serves_healthy_region_only(monkeypatch):
     import io
+    from datetime import datetime
     from threading import Event
     from time import monotonic, sleep
     from unittest.mock import Mock
 
     from ai_backend.inference import releases
     from ai_backend.inference.artifacts import Component
+    from ai_backend.inference.stations import StationStore
 
     sample = SAMPLES["full"]
     raw = json.dumps(
@@ -88,8 +90,22 @@ def test_s3_lifespan_serves_healthy_region_only(monkeypatch):
     ).encode()
     broken = Event()
 
-    def get(*, Bucket, Key):
+    csv = (
+        b"stationId,stationNo,centerId,changedAt\n101,101,C01,2027-01-09T02:00:00+09:00"
+    )
+    now = datetime.fromisoformat(sample["request"]["baseTime"])
+    refresh = StationStore.refresh
+    monkeypatch.setattr(
+        StationStore,
+        "refresh",
+        lambda self, client, bucket: refresh(self, client, bucket, now=now),
+    )
+
+    def get(*, Bucket, Key, IfMatch=None):
         assert Bucket == "test-bucket"
+        if Key == "stations/001/2027-01-09.csv":
+            assert IfMatch == '"file"'
+            return {"Body": io.BytesIO(csv), "ContentLength": len(csv)}
         if Key == "models/daejeon/active.json":
             broken.set()
             raise OSError
@@ -98,16 +114,30 @@ def test_s3_lifespan_serves_healthy_region_only(monkeypatch):
 
     client = Mock()
     client.get_object.side_effect = get
+    client.get_paginator.return_value.paginate.return_value = [
+        {
+            "Contents": [
+                {
+                    "Key": "stations/001/2027-01-09.csv",
+                    "ETag": '"file"',
+                    "LastModified": now.replace(hour=3),
+                }
+            ]
+        }
+    ]
     monkeypatch.setenv("MODUTA_MODEL_BUCKET", "test-bucket")
     monkeypatch.setattr(releases, "_client", lambda: client)
     monkeypatch.setattr(
         releases,
         "load_component",
-        lambda read, region, kind, ref: Component(ref, {}, {}),
+        lambda read, region, kind, ref: Component(
+            ref, {"spec": {"policy": {"center_ids": ["C01"]}}}, {}
+        ),
     )
 
     def infer(request, bundle):
         assert request.tenant_id == "001" and bundle.region == "seoul"
+        assert bundle.stations.day == now.date()
         return {**sample["response"], "forecastVersion": bundle.forecast.ref.version}
 
     with TestClient(create_server(infer=infer)) as server:
@@ -130,7 +160,8 @@ def test_s3_lifespan_serves_healthy_region_only(monkeypatch):
             ).status_code
             == 503
         )
-    assert client.get_object.call_count == client.close.call_count == 2
+    assert client.get_object.call_count == 3
+    assert client.close.call_count == 2
 
 
 def test_one_lifespan_routes_both_plan_types_by_tenant():

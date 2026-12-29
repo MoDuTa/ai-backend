@@ -136,6 +136,7 @@ def test_no_lock_held_during_download(loader):
     [
         {"approved": False},
         {"approved": 1},
+        {"centerMap": {"service1": "c1", "service2": "c1"}},
         {"version": "../escape"},
         {"validFrom": "2027-01-09T08:02:00+09:00"},
         {"forecast": {"version": "c1", "sha256": "bad"}},
@@ -149,6 +150,18 @@ def test_bad_schedule_never_loads(loader, change):
     loader.assert_not_called()
     with pytest.raises(ServiceUnavailable):
         store.select(START)
+
+
+def test_unknown_model_center_rejects_new_release(loader):
+    loader.side_effect = lambda read, region, kind, ref: Component(
+        ref, {"spec": {"policy": {"center_ids": ["c1"]}}}, {}
+    )
+    store = RegionalModels("001")
+    first = {**release(0), "centerMap": {"service": "c1"}}
+    assert store.refresh(lambda *_: schedule(first))
+    second = {**release(1), "centerMap": {"service": "c2"}}
+    assert not store.refresh(lambda *_: schedule(first, second))
+    assert store.select(START + STEP).release.version == "v0"
 
 
 @pytest.mark.parametrize("size", [0, 2, 4, 10])

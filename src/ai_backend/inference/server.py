@@ -36,6 +36,7 @@ def create_server(
     @asynccontextmanager
     async def regional_predictors(app: FastAPI):
         from .releases import open_models
+        from .station_mapping import infer_mapped
 
         async with open_models(bucket) as models:
             app.state.models = models
@@ -45,7 +46,10 @@ def create_server(
                     # 운영 피처·정책 연동 전에는 유효한 추론을 가장하지 않는다.
                     raise ServiceUnavailable
                 store = models[TENANT_REGIONS[request.tenant_id]]
-                return infer(request, store.select(request.base_time))
+                table = store.stations.select(request.base_time)
+                return infer_mapped(
+                    request, store.select(request.base_time), table, infer
+                )
 
             try:
                 yield dict.fromkeys(models, predict_with_models)

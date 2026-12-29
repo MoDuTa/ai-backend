@@ -11,7 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.types import Lifespan
 
-from .prediction_input import PredictRequest, WireModel
+from .prediction_input import PredictRequest, StationInput, WireModel
 from .prediction_output import PredictResponse, checked_response
 
 logger = logging.getLogger(__name__)
@@ -65,6 +65,17 @@ def _field(location):
     return path or None
 
 
+def unsupported_station(station: StationInput) -> dict:
+    return {
+        "stationId": station.station_id,
+        "centerId": station.center_id,
+        "predictionAvailable": False,
+        "rlAvailable": False,
+        "predictions": None,
+        "mileage": None,
+    }
+
+
 def unsupported(request: PredictRequest) -> dict:
     """모델 미등록 상태에서도 수신한 모든 지점에 지원 불가를 명시한다."""
     identity = sha256(request.model_dump_json(by_alias=True).encode()).hexdigest()
@@ -72,21 +83,11 @@ def unsupported(request: PredictRequest) -> dict:
         **request.model_dump(
             by_alias=True, mode="json", exclude={"stations", "centers"}
         ),
-        "policyId": f"unsupported-{identity}",
+        "policyId": f"na-{identity[:32]}",
         "policyVersion": None,
         "forecastVersion": None,
         "policyUntil": (request.base_time + timedelta(minutes=10)).isoformat(),
-        "stations": [
-            {
-                "stationId": s.station_id,
-                "centerId": s.center_id,
-                "predictionAvailable": False,
-                "rlAvailable": False,
-                "predictions": None,
-                "mileage": None,
-            }
-            for s in request.stations
-        ],
+        "stations": [unsupported_station(s) for s in request.stations],
         "centers": [],
     }
 

@@ -4,6 +4,7 @@ import json
 import math
 import re
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -43,6 +44,21 @@ class Component:
     manifest: dict
     # 예측기는 타깃별 회귀 모델, 마일리지는 검증된 CPU state_dict.
     models: dict
+
+
+def read_s3(
+    client, bucket: str, key: str, limit: int, *, etag: str | None = None
+) -> bytes:
+    condition = {"IfMatch": etag} if etag is not None else {}
+    response = client.get_object(Bucket=bucket, Key=key, **condition)
+    with closing(response["Body"]) as body:
+        size = response["ContentLength"]
+        if not 0 < size <= limit:
+            raise ValueError("S3 객체 크기를 확인하세요.")
+        raw = body.read(size + 1)
+        if len(raw) != size:
+            raise ValueError("S3 객체 전송이 완료되지 않았습니다.")
+        return raw
 
 
 def _verified(read: Read, key: str, limit: int, expected: str) -> bytes:

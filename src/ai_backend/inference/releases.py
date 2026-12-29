@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from collections import OrderedDict
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from threading import Lock
@@ -12,10 +12,11 @@ from typing import Literal, Self
 from pydantic import Field, model_validator
 
 from ai_backend.api.main import ServiceUnavailable
-from ai_backend.api.prediction_input import Kst, WireModel
+from ai_backend.api.prediction_input import Identifier, Kst, WireModel
 
-from .artifacts import Component, Read, Reference, Version, load_component
+from .artifacts import Component, Read, Reference, Version, load_component, read_s3
 from .auth import TENANT_REGIONS
+from .stations import StationStore, StationTable
 
 LOG = logging.getLogger(__name__)
 
@@ -27,11 +28,17 @@ class Release(WireModel, frozen=True):
     valid_until: Kst
     forecast: Reference
     mileage: Reference
+    center_map: dict[Identifier, Identifier] | None = None
 
     @model_validator(mode="after")
     def check_window(self) -> Self:
         if not self.approved:
             raise ValueError("운영 승인이 필요합니다.")
+        if self.center_map is not None and (
+            not self.center_map
+            or len(set(self.center_map.values())) != len(self.center_map)
+        ):
+            raise ValueError("센터 매핑은 일대일이어야 합니다.")
         if self.valid_from >= self.valid_until or any(
             t.minute % 10 or t.second or t.microsecond
             for t in (self.valid_from, self.valid_until)
@@ -53,6 +60,7 @@ class Bundle:
     release: Release
     forecast: Component
     mileage: Component
+    stations: StationTable | None = None
 
 
 class RegionalModels:
@@ -61,6 +69,7 @@ class RegionalModels:
     def __init__(self, tenant: str):
         self.tenant = tenant
         self.region = TENANT_REGIONS[tenant]
+        self.stations = StationStore(tenant)
         self._refresh_lock = Lock()
         self._lock = Lock()
         self._bundles: tuple[Bundle, ...] = ()
@@ -139,11 +148,16 @@ class RegionalModels:
             if release.valid_from in ready:
                 continue
             try:
+                policy = component("mileage", release.mileage)
+                if release.center_map and not set(release.center_map.values()) <= set(
+                    policy.manifest["spec"]["policy"]["center_ids"]
+                ):
+                    raise ValueError("정책 입력에 없는 센터가 매핑됐습니다.")
                 ready[release.valid_from] = Bundle(
                     self.region,
                     release,
                     component("forecast", release.forecast),
-                    component("mileage", release.mileage),
+                    policy,
                 )
             except Exception as exc:  # noqa: BLE001 - 개별 판본 로딩 실패 격리
                 LOG.warning(
@@ -161,18 +175,6 @@ class RegionalModels:
             self._versions = identities
             self._bundles = tuple(ready[t] for t in sorted(ready)[-2:])
         return ok
-
-
-def read_s3(client, bucket: str, key: str, limit: int) -> bytes:
-    response = client.get_object(Bucket=bucket, Key=key)
-    with closing(response["Body"]) as body:
-        size = response["ContentLength"]
-        if not 0 < size <= limit:
-            raise ValueError("S3 객체 크기를 확인하세요.")
-        raw = body.read(size + 1)
-        if len(raw) != size:
-            raise ValueError("S3 객체 전송이 완료되지 않았습니다.")
-        return raw
 
 
 def _client():
@@ -207,6 +209,8 @@ async def open_models(bucket: str, *, interval: float = 60):
         try:
             while not stop.is_set():
                 await asyncio.to_thread(store.refresh, read)
+                if client is not None:
+                    await asyncio.to_thread(store.stations.refresh, client, bucket)
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=interval)
                 except TimeoutError:
