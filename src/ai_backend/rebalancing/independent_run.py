@@ -1,6 +1,7 @@
 """E0-A 학습과 검증에서 같은 자료·월 예산·차량 조건으로 하루를 구성한다."""
 
 import json
+from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -86,26 +87,33 @@ class IndependentDays:
         self.store.add(day, fleet.prepare(raw), forecast)
         self.fleets[day] = fleet
 
-    def engine(self, day, seed, policy=None, *, model=None, opening=None):
+    def engine(self, day, seed, policy=None):
+        return self.build(day, seed, policy)[0]
+
+    def build(self, day, seed, policy, *, model=None, carry=None):
         data, forecast = self.store.get(day)
         options = {}
+        if carry is not None:
+            ledger, walks, rides = carry
+            data = replace(data, carry_in=rides)
+            options.update(mileage_opening=ledger, walk_opening=walks)
         if policy == "E0-A":
             options["independent_policy"] = IndependentPolicy(model.offers)
         elif policy in ("B", "C"):
             options["policy"] = NoMileage() if policy == "B" else ForecastMileage()
         elif policy is not None:
             raise ValueError("지원하지 않는 독립 비교 정책입니다.")
-        return routed_engine(
+        engine, fleet = routed_engine(
             data,
             forecast,
             experiment=self.experiment,
             fleet_plan=self.fleets[day],
             response=CitizenResponse(seed=seed, region=self.area.id),
             mileage_seed=seed,
-            mileage_opening=opening,
             mileage_limits=planned_limits(self.area.id, data.initial.at, self.plans),
             **options,
-        )[0]
+        )
+        return engine, fleet, data
 
     def register(self, request, progress, saved):
         path = preregistration(self.area, request.run_id)

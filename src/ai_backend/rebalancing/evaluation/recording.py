@@ -174,7 +174,8 @@ def _stored_manifest(key, region):
         or stored.get("purpose") != meta.get("purpose")
         or stored.get("policy") != meta["policy"]["kind"]
         or (
-            stored["policy"] in ("E", "F") and meta["policy"].get("execution") != stored
+            stored["policy"] in ("E", "F", "E0-A")
+            and meta["policy"].get("execution") != stored
         )
     ):
         raise ValueError("재생 명세의 지역 또는 실행 판본이 일치하지 않습니다.")
@@ -234,6 +235,8 @@ def _purpose_label(meta):
     if meta["schema"] == 1:
         return "구판 사건 재생 전용"
     label = "본 실험" if meta["purpose"] == "main" else "개발"
+    if meta.get("independent_batch"):
+        return f"{label} · 독립형 {meta['condition']}"
     if meta["execution"]["environment_version"] != ENVIRONMENT_VERSION:
         return f"{label} · 구판 사건 재생 전용"
     return label
