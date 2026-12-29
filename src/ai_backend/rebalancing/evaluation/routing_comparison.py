@@ -167,6 +167,7 @@ def compare(
                 "checkpoint": checkpoint,
                 "code": code_hash(),
                 "ortools": ortools.__version__,
+                "quantity_basis": "station-direction-v2",
                 "split": load_registered_split(region).identity(),
             }
         )

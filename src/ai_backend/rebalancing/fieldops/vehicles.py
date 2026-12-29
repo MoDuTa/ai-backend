@@ -487,7 +487,17 @@ class VehicleFleet:
                 previous,
                 pending,
                 self.locations,
-                {i.station_no for i in items if i.need.source == "emergency"},
+                # 반대 방향의 보호 작업 때문에 후보가 없어도 현장 요청은 남는다.
+                {
+                    i.station_no: i.need
+                    for i in items
+                    if i.need.delivery or i.need.pickup or i.need.source == "emergency"
+                },
+                tuple(
+                    v
+                    for truck in self.groups[center]
+                    for v in self._held.get(truck.truck_id, ())
+                ),
                 self.settings,
             )
             if self.capture is not None:

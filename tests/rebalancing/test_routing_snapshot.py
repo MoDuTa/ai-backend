@@ -70,6 +70,78 @@ def test_live_and_replayed_quality_and_budget():
     assert distribution(range(1, 21))["p95"] == 19
 
 
+def test_emergency_delivery_while_opposite_pickup_is_protected():
+    from test_vehicle_routing import A
+
+    from ai_backend.rebalancing.contracts import InventoryRange
+    from ai_backend.rebalancing.engine import Trip
+    from ai_backend.rebalancing.evaluation.routing_metrics import measure, replay
+    from ai_backend.rebalancing.fieldops import Direction
+
+    # 10분 경계 직전까지 4대를 수거한 뒤 시민 11명이 나머지를 대여한다.
+    trips = tuple(
+        Trip(
+            str(i),
+            AT + timedelta(seconds=580 + i),
+            AT + timedelta(hours=1),
+            "101",
+            "101",
+        )
+        for i in range(11)
+    )
+    engine, fleet, truck = setup(
+        (replace(A, inventory=15),),
+        normal=0,
+        locations={"101": (37.5, 127.016)},
+        ranges={"101": InventoryRange(5, 10, 12)},
+        trips=trips,
+    )
+    captured, live = [], []
+    fleet.capture = captured.append
+    fleet.measure = lambda *args: live.append(measure(*args))
+    first = engine.step()
+    assert first.snapshot.by_station["101"].inventory == 0
+    assert truck.route[0].started and truck.route[0].pickup == 1
+    check = engine.step().dispatch_checks[0]
+    assert check.direction == Direction.DELIVERY
+    assert {"emergency", "started", "wait_for_completion"} <= set(check.override_reason)
+    assert check.after[0][1].pickup == 1
+    for row in (live[-1], replay(captured[-1], fleet.settings)):
+        assert row["urgent_requested"] == check.requested_quantity == 10
+        assert row["urgent_unassigned"] == check.unassigned_quantity == 10
+        assert row["normal_requested"] == 0
+        assert row["protection_violations"] == 0
+
+
+def test_held_visits_cannot_offset_another_station_or_direction():
+    from ai_backend.rebalancing.evaluation.routing_metrics import replay
+    from ai_backend.rebalancing.fieldops.goals import Need
+    from ai_backend.rebalancing.fieldops.planning import Visit
+
+    engine, fleet, _ = setup()
+    raw = []
+    fleet.capture = raw.append
+    engine.step()
+    case = replace(
+        DispatchInput.loads(raw[0]),
+        trucks=[],
+        previous={},
+        pending=[],
+        needs={
+            "101": Need("emergency", delivery=1),
+            "102": Need("emergency", delivery=5),
+        },
+        held=(
+            Visit("a", "C01", "101", delivery=4),
+            Visit("b", "C01", "102", pickup=3),
+            Visit("c", "C01", "102", delivery=2),
+        ),
+    )
+    row = replay(case.dumps(), fleet.settings)
+    assert row["urgent_requested"] == 6
+    assert row["urgent_unassigned"] == 3
+
+
 def test_fieldops_shared_contract():
     import json
     from datetime import datetime

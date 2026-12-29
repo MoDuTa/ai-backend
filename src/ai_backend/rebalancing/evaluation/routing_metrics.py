@@ -2,6 +2,7 @@
 
 from collections import Counter
 from dataclasses import replace
+from itertools import chain
 from math import ceil
 from statistics import mean, pstdev
 from time import perf_counter
@@ -10,29 +11,39 @@ from ..fieldops.routing import feasible_prefix, physical_stops, within_shift
 from ..fieldops.snapshot import DispatchInput
 
 
+def _quantities(case, routes):
+    """DispatchCheck와 같이 지점별 현재 요청에서 같은 방향의 배정량만 뺀다."""
+    delivery, pickup = Counter(), Counter()
+    damaged = 0
+    # 교대 등으로 이번 탐색에서 빠진 차량의 확정 방문도 한 번만 반영한다.
+    for v in chain(case.held, *routes.values()):
+        delivery[v.station_no] += v.delivery
+        pickup[v.station_no] += v.pickup
+        damaged += v.damaged
+    requested, unassigned = Counter(), Counter()
+    for key, need in case.needs.items():
+        kind = "urgent" if need.source == "emergency" else "normal"
+        requested[kind] += need.delivery + need.pickup
+        unassigned[kind] += max(0, need.delivery - delivery[key]) + max(
+            0, need.pickup - pickup[key]
+        )
+    requested["damaged"] = sum(
+        v.damaged for v in chain(case.held, case.pending, *case.previous.values())
+    )
+    unassigned["damaged"] = requested["damaged"] - damaged
+    return requested, unassigned
+
+
 def measure(case, routes, status, stats, elapsed_ms):
     cfg = case.settings
-
-    def counts(visits):
-        result = Counter()
-        for v in visits:
-            result["urgent" if v.station_no in case.urgent else "normal"] += (
-                v.delivery + v.pickup
-            )
-            result["damaged"] += v.damaged
-        return result
-
-    requested = counts(case.pending)
-    assigned = Counter()
+    requested, unassigned = _quantities(case, routes)
     checks = Counter()
     durations = []
     stops = []
     for truck in case.trucks:
         key = truck.truck_id
         old = case.previous[key]
-        requested.update(counts(old))
         route = routes[key]
-        assigned.update(counts(route))
         checks["changed_routes"] += route != truck.route
         checks["capacity_violations"] += feasible_prefix(truck, route) != route
         checks["shift_violations"] += (
@@ -70,7 +81,7 @@ def measure(case, routes, status, stats, elapsed_ms):
         durations.append(duration)
     for kind in ("urgent", "damaged", "normal"):
         checks[f"{kind}_requested"] = requested[kind]
-        checks[f"{kind}_unassigned"] = requested[kind] - assigned[kind]
+        checks[f"{kind}_unassigned"] = unassigned[kind]
     search = stats.get("search_ms")
     return {
         "center": case.center,

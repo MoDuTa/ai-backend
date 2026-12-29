@@ -4,6 +4,7 @@ import json
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 
+from .goals import Need
 from .planning import Visit
 from .routing import RoutingFailure, Truck, feasible_prefix, solve, within_shift
 from .routing_settings import Point, RoutingSettings
@@ -19,8 +20,13 @@ class DispatchInput:
     previous: dict[str, tuple[Visit, ...]]
     pending: list[Visit]
     locations: dict[str, Point]
-    urgent: set[str]
+    needs: dict[str, Need]
+    held: tuple[Visit, ...]
     settings: RoutingSettings
+
+    @property
+    def urgent(self) -> set[str]:
+        return {key for key, need in self.needs.items() if need.source == "emergency"}
 
     def dumps(self) -> str:
         keys = {v.station_no for v in self.pending}
@@ -29,7 +35,7 @@ class DispatchInput:
             self, locations={k: self.locations[k] for k in keys if k in self.locations}
         )
         return json.dumps(
-            {**asdict(local), "schema": 1, "urgent": sorted(self.urgent)},
+            {**asdict(local), "schema": 2},
             default=datetime.isoformat,
             sort_keys=True,
             allow_nan=False,
@@ -38,8 +44,10 @@ class DispatchInput:
     @classmethod
     def loads(cls, raw: str):
         obj = json.loads(raw)
-        if obj.pop("schema", None) != 1:
-            raise ValueError("배차 입력 판본을 확인하세요.")
+        if obj.pop("schema", None) != 2:
+            raise ValueError(
+                "배차 입력 판본을 확인하세요. 지점별 요청이 없는 구판은 다시 생성하세요."
+            )
 
         def visits(rows):
             return tuple(Visit(**v) for v in rows)
@@ -63,7 +71,8 @@ class DispatchInput:
             {k: visits(v) for k, v in obj["previous"].items()},
             list(visits(obj["pending"])),
             {k: tuple(v) for k, v in obj["locations"].items()},
-            set(obj["urgent"]),
+            {k: Need(**v) for k, v in obj["needs"].items()},
+            visits(obj["held"]),
             RoutingSettings(**obj["settings"]),
         )
 

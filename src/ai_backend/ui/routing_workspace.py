@@ -27,6 +27,10 @@ def results(report):
     ui.label(f"{report['created']} · {len(rows)}/{report['count']}건 완료").classes(
         "font-bold"
     )
+    if "quantity_basis" not in report["inputs"]:
+        ui.label(
+            "구판 결과입니다. 미배정량은 기존 방문과 탐색 후보 기준이므로 현재 요청 기준과 다를 수 있습니다."
+        )
     if not rows:
         ui.label("아직 완료된 비교 단위가 없습니다.")
     else:
