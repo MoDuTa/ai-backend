@@ -223,8 +223,24 @@ def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
             "source_hash": meta["files"]["report.json"],
             "model_id": meta["model_id"] if name == "E0-A" else None,
             "overlap": report["overlap"],
+            **_budget_evidence(report),
         },
     )
+
+
+def _budget_evidence(report):
+    mileage = report["mileage"]
+    budget = mileage["budget"]
+    potential = mileage["episode_potential_points"]
+    approved = mileage["episode_approved_points"]
+    if not 0 <= approved <= potential or approved > budget["opening_remaining"]:
+        raise ValueError("정산 포함 잠재 지급액·승인액과 시작 잔액을 확인하세요.")
+    return {
+        "potential_points": potential,
+        "opening_remaining": budget["opening_remaining"],
+        "remaining_after_settlement": budget["opening_remaining"] - approved,
+        "exhausted_at": budget["exhausted_at"],
+    }
 
 
 def _case(prepared, days, seed, condition, model, meta, progress):
@@ -319,7 +335,7 @@ def read_batch(region, key, *, verify=True):
     if (
         batch["batch_id"] != key
         or batch["region"] != region
-        or batch["schema"] not in (1, 2, 3, 4, 5, 6, 7, BATCH_SCHEMA)
+        or batch["schema"] not in (1, 2, 3, 4, 5, 6, 7, 8, BATCH_SCHEMA)
     ):
         raise ValueError("비교표 지역·ID·판본이 다릅니다.")
     if verify:
@@ -347,6 +363,12 @@ def read_batch(region, key, *, verify=True):
                 != record["files"]["timeline.jsonl.gz"]
             ):
                 raise ValueError("지도 기록과 비교표의 조건이 다릅니다.")
+            if batch["schema"] == BATCH_SCHEMA:
+                report = json.loads((replay_dir / "report.json").read_bytes())
+                if row["approved_points"] != report["mileage"][
+                    "episode_approved_points"
+                ] or any(row.get(k) != v for k, v in _budget_evidence(report).items()):
+                    raise ValueError("지도 기록과 비교표의 예산 근거가 다릅니다.")
     return batch
 
 

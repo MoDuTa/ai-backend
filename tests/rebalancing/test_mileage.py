@@ -294,6 +294,25 @@ def test_budget_hides_display_only_and_does_not_reserve():
         assert p.requested == p.potential == 100 and p.approved == shown
 
 
+@pytest.mark.parametrize("limit", [0, 100, 200])
+def test_budget_exhaustion_does_not_erase_potential(limit):
+    class Always:
+        def decide(self, observation):
+            return ACTIONS
+
+    sim = SimulationEngine(
+        city(),
+        [RIDE],
+        policy=Always(),
+        mileage_limits=experiment_limits(limit),
+        mileage_opening=MileageState(AT, {}),
+    )
+    report = run_day(sim, mock=False)["mileage"]
+    assert report["episode_potential_points"] == 200
+    assert report["episode_approved_points"] == limit
+    assert report["budget"]["exhausted_at"] == (RIDE.end if limit else AT).isoformat()
+
+
 def test_month_budget_report_opening_daily_reset_and_month_reset():
     class Always:
         def decide(self, observation):
@@ -312,6 +331,7 @@ def test_month_budget_report_opening_daily_reset_and_month_reset():
     assert report["budget"]["opening_remaining"] == 105
     assert report["budget"]["closing_remaining"] == 5
     assert report["budget"]["offer_unavailable_at"] == RIDE.end.isoformat()
+    assert report["budget"]["exhausted_at"] is None
     assert sim.budget.remaining == 5
     assert sim.mileage_state.monthly == {"r": 200} and not sim.mileage_state.daily
     book = ledger(limit=500)

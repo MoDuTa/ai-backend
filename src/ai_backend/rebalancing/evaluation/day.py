@@ -149,6 +149,10 @@ def run_day(
     limited_by = Counter()
     opening_budget = engine.budget
     stopped_at = start.at if opening_budget and not opening_budget.can_offer else None
+    # 노출 차단(잔액 부족)과 정확히 0P가 된 시각은 다르다. 시작부터 0P면 관측 시작 시각이다.
+    exhausted_at = (
+        start.at if opening_budget and opening_budget.remaining == 0 else None
+    )
     midnight = start.at + timedelta(days=1)
     for choice in engine.pending_choices.values():
         _travel(responses[choice.kind], choice, start.at, midnight)
@@ -234,10 +238,12 @@ def run_day(
         for payment in result.payments:
             responses[payment.kind][payment.route + "_paid"] += payment.approved
             mileage[payment.kind]["potential_points"] += payment.potential
-            if budget and payment.approved and stopped_at is None:
+            if budget and payment.approved:
                 budget = replace(budget, remaining=budget.remaining - payment.approved)
-                if not budget.can_offer:
+                if not budget.can_offer and stopped_at is None:
                     stopped_at = payment.at
+                if budget.remaining == 0:
+                    exhausted_at = payment.at
             paid = mileage[payment.kind]
             paid["requested_points"] += payment.requested
             paid["approved_points"] += payment.approved
@@ -360,6 +366,18 @@ def run_day(
         # 월이 바뀌면 원장 누계가 초기화되므로 정산 사건에서 직접 합산한다.
         settlement_potential = sum(p.potential for p in closing_day.payments)
         execution += perf_counter() - before
+    if budget_report is not None:
+        # 독립일 마감 후 정산도 같은 처리월의 지급이면 포함한다. 자정 잔액은 변하지 않는다.
+        if terminal and exhausted_at is None and midnight.month == start.at.month:
+            remaining = budget_report["closing_remaining"]
+            for payment in closing_day.payments:
+                remaining -= payment.approved
+                if remaining == 0:
+                    exhausted_at = payment.at
+                    break
+        budget_report["exhausted_at"] = (
+            exhausted_at.isoformat() if exhausted_at else None
+        )
     elapsed = perf_counter() - begin
     return {
         "settlement": settlement,

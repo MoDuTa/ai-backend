@@ -39,7 +39,11 @@ HEADINGS = {
     "return_failures": "반납 실패",
     "requests": "공통 요청",
     "abandonments": "포기",
+    "potential_points": "잠재 지급(P)",
     "approved_points": "승인(P)",
+    "opening_remaining": "시작 잔액(P)",
+    "remaining_after_settlement": "정산 후 잔액(P)",
+    "exhausted_at": "잔액 0P 최초 관측(KST)",
     "distance_m": "실주행(m)",
     "work_seconds": "작업(초)",
     "overlap_slots": "겹침 회차",
@@ -60,7 +64,7 @@ def daily_rows(batch):
     rows = []
     for row in batch["rows"]:
         values = {**row["overlap"], **row, "settlement_status": settlement_status(row)}
-        rows.append({k: values[k] for k in HEADINGS})
+        rows.append({k: values.get(k, "미기록") for k in HEADINGS})
     return rows
 
 
@@ -141,7 +145,9 @@ def _report(batch, open_saved):
             "rent": "첫 대여 실패율",
             "returns": "첫 반납 실패율",
             "quit": "포기율(공통 요청)",
+            "potential": "잠재 지급(P)",
             "approved": "승인(P)",
+            "exhausted": "잔액 0P 최초 관측(KST)",
             "km": "주행(km)",
             "excluded": "제외 요청",
         },
@@ -151,7 +157,9 @@ def _report(batch, open_saved):
                 "rent": _rate(m["rental_rate"]),
                 "returns": _rate(m["return_rate"]),
                 "quit": _rate(m["abandonment_rate"]),
+                "potential": m.get("potential_points", "미기록"),
                 "approved": m["approved_points"],
+                "exhausted": m.get("first_exhausted_at", "미기록") or "미소진",
                 "km": round(m["distance_m"] / 1000, 2),
                 "excluded": m["excluded_requests"],
             }
@@ -160,6 +168,9 @@ def _report(batch, open_saved):
         ],
         "name",
     )
+    ui.label(
+        "잠재 지급액은 개인·예산 제한 전 거래당 최대 300P입니다. 각 검증 주는 별도 원장으로 시작하며 시작 잔액이 0P이면 자정으로 표시합니다. 잔액이 제안액보다 적으면 소진 전에도 표시가 중단됩니다."
+    ).classes("subtle")
     if batch["costs"]:
         with ui.expansion("비용 민감도와 손익분기점", icon="calculate").classes(
             "w-full"

@@ -408,6 +408,12 @@ def check_table(batch, region):
     for csv_row, r in zip(csv_rows, batch["rows"], strict=True):
         assert csv_row["재생 ID"] == r["replay_id"]
         assert int(csv_row["승인(P)"]) == r["approved_points"]
+        assert int(csv_row["잠재 지급(P)"]) >= r["approved_points"]
+        assert (
+            int(csv_row["정산 후 잔액(P)"])
+            == r["opening_remaining"] - r["approved_points"]
+        )
+        assert csv_row["잔액 0P 최초 관측(KST)"] == (r["exhausted_at"] or "")
         assert int(csv_row["실주행(m)"]) == r["distance_m"]
         assert int(csv_row["10분 내 QR 처리 회차"]) == r["overlap"]["matched_qr_slots"]
         assert int(csv_row["10분 내 작업 완료(건)"]) == r["overlap"]["completed_visits"]
