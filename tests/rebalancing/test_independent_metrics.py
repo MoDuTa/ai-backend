@@ -550,23 +550,54 @@ def test_zero_points_does_not_close_unreturned_ride():
     assert row["full"]["movement_requests"] == 1
 
 
-def test_week_opening_carry_counts_once_for_movement():
-    initial = _engine(stock=1, trips=False).snapshot
+@pytest.mark.parametrize("return_day", [0, 3, 7, 8])
+def test_week_opening_carry_counts_once_for_movement(return_day):
     minute = timedelta(minutes=1)
-    ride = Trip("opening", AT - minute, AT + minute, "a", "b")
-    engine = SimulationEngine(
-        initial,
-        [],
-        carry_in=[ride],
-        response=CitizenResponse(seed=1),
-        policy=NoMileage(),
+    ride = Trip(
+        "opening", AT - minute, AT + timedelta(days=return_day) + minute, "a", "b"
     )
-    collector = SampleCollector(engine)
-    report = run_day(engine, mock=False, on_step=collector.on_step, terminal=False)
-    full = collector.finish(report, day=DAY, seed=1, policy="B").meta["full"]
-    assert full["movement_requests"] == 1
-    assert full["rental"]["original"] == 0
-    assert full["return"]["original"] == 1
+    initial = _engine(stock=1, trips=False).snapshot
+    options = {"carry_in": [ride]}
+    originals = None
+    rows, expected = [], []
+    for i in range(7):
+        day = initial.at.date().isoformat()
+        expected.append((day, 1))
+        engine = SimulationEngine(
+            initial, [], **options, response=CitizenResponse(seed=1), policy=NoMileage()
+        )
+        collector = SampleCollector(engine, originals=originals)
+        report = run_day(engine, mock=False, on_step=collector.on_step, terminal=i == 6)
+        item = collector.finish(report, day=day, seed=1, policy="B")
+        full = item.meta["full"]
+        # 일별 시도는 반납일에만, 기간 이동시간 분모는 시작일에만 집계한다.
+        assert full["requests"] == full["return"]["original"] == int(i == return_day)
+        assert full["rental"]["original"] == 0
+        assert full["movement_requests"] == int(i == 0)
+        assert full["opening_only_movements"] == int(i == 0 and return_day > 0)
+        rows.extend(
+            common_day(
+                [replace(item, meta={**item.meta, "policy": p}) for p in POLICIES]
+            )
+        )
+        if i < 6:
+            initial = engine.snapshot
+            rides, walks = tuple(engine.in_transit.values()), engine.walk_opening
+            options = {
+                "carry_in": rides,
+                "walk_opening": walks,
+                "mileage_opening": engine.mileage_state,
+            }
+            originals = collector.next_originals(rides, walks)
+
+    totals = aggregate_days(rows, expected=expected)["metrics"]
+    for metrics in totals.values():
+        assert metrics["movement_requests"] == 1
+        assert metrics["seconds_per_request"] == 0
+        assert metrics["return_attempts"] == int(return_day < 7)
+    rows[0]["full"]["movement_requests"] += 1
+    with pytest.raises(ValueError, match="원 운행 수"):
+        aggregate_days(rows, expected=expected)
 
 
 def test_refuse_bad_joins_and_missing_day():
@@ -987,7 +1018,7 @@ def test_review_cannot_override_adverse_service_reversal(region):
     pending = approved()
     assert pending["verdict"] == "보류"
     assert pending["unsettled"][0]["condition"] != "baseline"
-    for schema in (1, 2, 3, 4, 5, 6):
+    for schema in (1, 2, 3, 4, 5, 6, 7):
         with pytest.raises(ValueError, match="조회 전용"):
             review.review_template(dict(batch, schema=schema))
 

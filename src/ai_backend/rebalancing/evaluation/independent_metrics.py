@@ -26,7 +26,7 @@ from .request_samples import (
 )
 
 POLICIES = ("B", "C", "E0-A")
-BATCH_SCHEMA = 7
+BATCH_SCHEMA = 8
 # 실행 코드에서 검증할 항목과 별도 민감도·시민 부담 검토가 필요한 항목이다.
 SAFETY_CHECKS = (
     "registration",
@@ -145,17 +145,20 @@ class SampleCollector:
             data,
             carried_rental_retries=(w.trip.trip_id for w in walks if w.choice.retry),
         )
-        # 일별 이동 표본에는 대여일과 반납일 모두 들어간다. 기간 분모에서는
-        # 앞서 센 이월 운행만 뺀다. 검증 주간 첫날의 기존 운행은 여기서 처음 센다.
+        # 주간 시작 시 이동 중인 운행은 주간 내내 반납되지 않아도 첫날에 센다.
+        # 일별 표본과 겹치면 한 번만 세고, 이후 반납일에는 다시 더하지 않는다.
         self.repeated_movements = 0
+        self.opening_only_movements = 0
         for trip in carry:
             key = trip.trip_id
             i = source.index[key]
-            if source.group[RENT][i] >= 0 or source.group[RETURN][i] >= 0:
-                if key in self.originals:
-                    self.repeated_movements += 1
-                else:
-                    self.originals[key] = trip
+            in_daily = source.group[RENT][i] >= 0 or source.group[RETURN][i] >= 0
+            if key not in self.originals:
+                self.originals[key] = trip
+                if not in_daily:
+                    self.opening_only_movements += 1
+            elif in_daily:
+                self.repeated_movements += 1
         # 전날 재고 미상으로 시작한 재시도는 포기율의 확정 표본에도 넣지 않는다.
         self.prior_retries = [
             source.index[w.trip.trip_id]
@@ -247,7 +250,10 @@ class SampleCollector:
         )
         summary["carried_retry_abandonments"] = carried
         summary["carried_retry_successes"] = int((retries == SUCCESS).sum())
-        summary["movement_requests"] = summary["requests"] - self.repeated_movements
+        summary["opening_only_movements"] = self.opening_only_movements
+        summary["movement_requests"] = (
+            summary["requests"] - self.repeated_movements + self.opening_only_movements
+        )
         mileage = report["mileage"]
         if (
             (settlement is None) != (self.engine.settlement is None)
@@ -490,8 +496,12 @@ def _validate(rows, expected, policies):
             or row["full"]["extra_seconds"] < 0
         ):
             raise ValueError("우회 시간은 음이 아닌 유한한 수여야 합니다.")
+        daily = row["full"].get("requests")
+        opening = row["full"].get("opening_only_movements")
         movements = row["full"].get("movement_requests")
-        if type(movements) is not int or not 0 <= movements <= row["full"]["requests"]:
+        if any(
+            type(n) is not int or n < 0 for n in (daily, opening, movements)
+        ) or not (opening <= movements <= daily + opening):
             raise ValueError("추가 이동시간 계산에 사용한 원 운행 수를 확인하세요.")
         denominators = [
             (r["rental_attempts"], r["return_attempts"], r["requests"])
