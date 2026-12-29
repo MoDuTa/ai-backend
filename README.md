@@ -6,6 +6,8 @@
 
 [기술 문서 목차](docs/README.md) · [빠른 시작](#빠른-시작) · [서울 학습](docs/platform/guide.md#서울-따릉이-첫-실행) · [대전 학습](docs/platform/guide.md#대전-타슈-첫-실행) · [재배치 실험](docs/simulation/rebalancing.md) · [OR-Tools 배차 비교와 재개](docs/simulation/rebalancing.md#배차-전략-비교와-재개) · [API 계약](docs/inference/api.md)
 
+**다음 정책 실험**은 [서울·대전 E0-A](docs/models/reinforcement.md#설계-결정표)입니다. 같은 차량과 배차 규칙에서 마일리지 지급 방식을 바꿔 시민의 이용 실패와 운영 부담을 비교합니다. [트럭 T 추가 검증](docs/experiments/plan.md#독립형-정책-비교)은 선택 단계입니다. 두 정책은 설계 중이며 현재 실행 가능한 E/F와 구분합니다.
+
 ## 작동 방식
 
 ```mermaid
