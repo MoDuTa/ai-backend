@@ -720,9 +720,11 @@ Windows, Python 3.13.18, uv.lock, DuckDB 2GB 제한, XGBoost 3.4.1, 단일 스�
 
 #### Optuna 예산과 Pruning 결정
 
-Study는 전체 구간·방향의 타깃별 선택 지표(MAE·MSE·RMSE 중 하나)를 같은 비중으로 평균한다. [상태 분류](../../src/ai_backend/training/tuning_storage.py)는 `interrupted_trial_numbers`와 Trial의 `interrupted` 표식을 우선한다. COMPLETE·FAIL·PRUNED만 소비하고 INTERRUPTED·RUNNING·WAITING은 제외한다. 같은 총 목표로 재개하면 소비한 수를 뺀 잔여만 실행한다. 전체 검증이 유효한 COMPLETE만 순위에 포함한다. 시간 제한은 해당 호출의 새 Trial 시작을 제한한다. 진행 중인 한 건의 종료까지 여유를 둔다. 알고리즘 내부 스레드와 DuckDB, 임시 파일, 워커 메모리가 겹치므로 n_jobs=1을 유지한다.
+Study는 전체 구간·방향의 타깃별 선택 지표(MAE·MSE·RMSE 중 하나)를 같은 비중으로 평균한다. [상태 분류](../../src/ai_backend/training/tuning_storage.py)는 `interrupted_trial_numbers`와 Trial의 `interrupted` 표식을 우선한다. COMPLETE·FAIL·PRUNED만 소비하고 INTERRUPTED·RUNNING·WAITING은 제외한다. 같은 총 목표로 재개하면 소비한 수를 뺀 잔여만 실행한다. Study 순위와 MLflow의 최적 후보는 같은 기준으로 정한다. COMPLETE 중 학습 설정이 있고 예측 구간과 선택 지표가 일치하며 전체 타깃의 검증 점수를 다시 계산한 값이 Optuna 저장값과 같은 후보만 포함한다. 시간 제한은 해당 호출의 새 Trial 시작을 제한한다. 진행 중인 한 건의 종료까지 여유를 둔다. 알고리즘 내부 스레드와 DuckDB, 임시 파일, 워커 메모리가 겹치므로 n_jobs=1을 유지한다.
 
 [일반 튜닝 제어](../../src/ai_backend/training/tuning_control.py)는 로컬 Study 폴더의 `runtime.sqlite3`에 진행 이벤트와 별도인 `stop_requests`를 둔다. 실행 등록 직후 일반 튜닝만 제어를 열고 준비 완료 시 UUID를 결합한다. 지역·Study 이름·실행 ID별 첫 요청과 승인 시각, 각 시도 번호와 마지막 확정 Trial 번호를 보존한다. 자동 재시도는 시도 번호만 올리고 명시적 재개는 새 실행 ID를 쓴다. 실행 키와 소유자가 현재 유효한지 확인하고, 요청과 후보 시작 승인을 같은 쓰기 트랜잭션으로 직렬화한다. Optuna 결과 확정과 Trial 추적 뒤 다음 시작을 판정하고, 최종 추적 동기화 뒤 접수 마감과 마지막 승인을 함께 확정한 다음 실행을 비활성화한다. 이 상태는 공유 명세와 학습 조건에 넣지 않는다.
+
+요청 저장 결과가 불분명하면 클릭 당시 실행 키로 다시 읽어 접수 여부를 확인한다. UUID 결합과 Trial 경계 판정에서 SQLite 잠금이 발생하면 기존 트랜잭션을 벗어나 한 번 더 시도한다. 확인할 수 없는 상태에서는 다음 Trial을 시작하지 않는다. 입력 준비나 기록이 실패하면 최초 오류를 유지하고, 중지 제어 처리 중 추가로 발생한 오류를 함께 남긴다.
 
 정상 정지 시 잔여가 있으면 PARTIAL, 소진하면 유효 순위 유무에 따라 COMPLETE 또는 FAILED다. 실행별 `stop_acknowledged`가 있으면 COMPLETE여도 자동 후속 작업을 시작하지 않는다. 입력·저장 실패는 별도 오류로 전파한다. 통합 워크플로우는 기존 작업별 정지 요청과 경계 검사를 사용한다.
 
