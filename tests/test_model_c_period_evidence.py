@@ -228,6 +228,65 @@ def test_generated_boundaries_keep_partial_evidence_and_cutoff_checks():
         check_model_period(record, date(2025, 7, 1), "검증", lead_minutes=2)
 
 
+@pytest.mark.parametrize(
+    "partition, field",
+    [
+        ("training", "training_months"),
+        ("validation", "validation_months"),
+        ("optuna_training", "optuna_training_months"),
+        ("optuna_validation", "tuning_months"),
+    ],
+)
+def test_generated_boundaries_reject_gap_in_each_partition(partition, field):
+    row = {
+        "partition": partition,
+        "kind": "transactions",
+        "minutes": 120,
+        "prediction_at": "2025-05-31T22:10:00+09:00",
+        "target_end": "2025-06-01T00:10:00+09:00",
+        "split_end": "2025-09-15T00:00:00+09:00",
+    }
+    evidence = {"schema_version": 1, "targets": [row]}
+    record = {"training_months": ["2025-04"], "period_evidence": evidence}
+    group = evidence if field == "optuna_training_months" else record
+    group[field] = ["2025-05", "2025-07"]
+    with pytest.raises(PeriodConflict, match="split_end"):
+        check_model_period(record, date(2025, 9, 2), "검증")
+    # split_end가 빠졌어도 실제 정답 종료가 6월을 침범한 사실은 확인할 수 있다.
+    del row["split_end"]
+    with pytest.raises(PeriodConflict, match="분할 경계"):
+        check_model_period(record, date(2025, 9, 2), "검증")
+
+
+def test_contiguous_months_use_partition_end_not_observation_cutoff():
+    row = {
+        "partition": "training",
+        "kind": "transactions",
+        "minutes": 120,
+        "prediction_at": "2025-05-31T22:10:00+09:00",
+        "target_end": "2025-06-01T00:10:00+09:00",
+        "split_end": "2025-07-01T00:00:00+09:00",
+    }
+    record = {
+        "training_months": ["2025-05", "2025-06"],
+        "period_evidence": {"schema_version": 1, "targets": [row]},
+    }
+    missing = check_model_period(record, date(2025, 7, 1), "검증", lead_minutes=2)
+    assert "120분 학습 정답 경계" in missing  # 마지막 6월 표본은 아직 없음
+    row.update(
+        prediction_at="2025-06-30T21:50:00+09:00",
+        target_end="2025-06-30T23:50:00+09:00",
+    )
+    missing = check_model_period(record, date(2025, 7, 1), "검증", lead_minutes=2)
+    assert "120분 학습 정답 경계" not in missing
+    row.update(
+        prediction_at="2025-06-30T22:00:00+09:00",
+        target_end="2025-07-01T00:00:00+09:00",
+    )
+    with pytest.raises(PeriodConflict, match="분할 경계"):
+        check_model_period(record, date(2025, 7, 1), "검증", lead_minutes=2)
+
+
 def test_seoul_attests_only_estimates_retained_after_masking(tmp_path):
     sources = {
         "2025-06": make_month(tmp_path, datetime(2025, 6, 30, 21), EXPECTED),

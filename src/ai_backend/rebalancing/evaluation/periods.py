@@ -254,6 +254,13 @@ def check_model_period(
         missing.append("120분 Optuna 학습 정답 경계")
     if generated and optuna_training and not optuna_validation:
         missing.append("120분 Optuna 검증 정답 경계")
+    if generated:
+        from ai_backend.training.model_c_data import period_cutoffs
+
+        # 자료 생성 때처럼 같은 분할의 연속된 월만 묶는다. 관측 마감과는 별개다.
+        cutoffs = {
+            key: period_cutoffs(tuple(group)) for key, (group, _) in groups.items()
+        }
     # 각 분할·정답 종류별 마지막 학습 표본과 가장 늦게 확인된 추정 근거를 검사한다.
     checked = set()
     for index, row in enumerate(evidence.get("targets", [])):
@@ -277,14 +284,19 @@ def check_model_period(
             month = at.strftime("%Y-%m")
             if month not in months:
                 raise PeriodConflict("모델 정답 기간이 기록된 사용 범위를 벗어났습니다.")
-            if generated and month not in groups[partition][0]:
-                raise PeriodConflict("모델 정답 월과 학습·선정 분할이 다릅니다.")
-            role_months = (
-                (groups[partition][0],)
-                if generated
-                else (training, validation, tuning, refit, selection)
-            )
-            if any(group and month == max(group) for group in role_months):
+            if generated:
+                if month not in cutoffs[partition]:
+                    raise PeriodConflict("모델 정답 월과 학습·선정 분할이 다릅니다.")
+                expected = datetime.combine(cutoffs[partition][month], time.min, KST)
+                if split and split != expected:
+                    raise PeriodConflict(
+                        f"{partition} {month} 정답의 split_end가 분할 경계 {expected}와 다릅니다."
+                    )
+                boundary = min(boundary, expected)
+            elif any(
+                group and month == max(group)
+                for group in (training, validation, tuning, refit, selection)
+            ):
                 next_month = (at.replace(day=1) + timedelta(days=32)).replace(
                     day=1, hour=0, minute=0, second=0, microsecond=0
                 )
