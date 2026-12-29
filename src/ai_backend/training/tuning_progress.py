@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
+from time import sleep
 from uuid import uuid4
 
 import psutil
@@ -19,7 +20,7 @@ from ai_backend.training.tuning_storage import local_study_database
 logger = logging.getLogger(__name__)
 
 
-def _busy(error):
+def is_sqlite_busy(error: sqlite3.Error) -> bool:
     # Extended SQLite codes keep the primary result in the low byte.
     return (getattr(error, "sqlite_errorcode", 0) & 0xFF) in {
         sqlite3.SQLITE_BUSY,
@@ -279,11 +280,25 @@ class TuningRuntime:
             )
 
     def ready(self, key: Execution, study_uuid: str) -> Execution:
-        with self.transaction() as db:
-            if not study_uuid or key.study_uuid is not None or self.active(db) != key:
-                raise ValueError("활성 튜닝 실행과 Study를 확인하세요.")
-            db.execute("UPDATE attempts SET study_uuid=? WHERE active=1", (study_uuid,))
-            return replace(key, study_uuid=study_uuid)
+        # A reader can block COMMIT even after BEGIN IMMEDIATE succeeded.
+        # Recheck ownership in a fresh transaction on every attempt.
+        for attempt in range(3):
+            try:
+                with self.transaction() as db:
+                    if (
+                        not study_uuid
+                        or key.study_uuid is not None
+                        or self.active(db) != key
+                    ):
+                        raise ValueError("활성 튜닝 실행과 Study를 확인하세요.")
+                    db.execute(
+                        "UPDATE attempts SET study_uuid=? WHERE active=1", (study_uuid,)
+                    )
+                return replace(key, study_uuid=study_uuid)
+            except sqlite3.OperationalError as exc:
+                if not is_sqlite_busy(exc) or attempt == 2:
+                    raise
+                sleep(0.05 * (attempt + 1))
 
     def save(
         self,
@@ -303,7 +318,7 @@ class TuningRuntime:
             if (
                 self._pending is None
                 or (trial is None and event.stage not in {"done", "error"})
-                or not _busy(exc)
+                or not is_sqlite_busy(exc)
             ):
                 raise
             # A reserved writer still allows reads. An exclusive lock postpones
@@ -314,7 +329,7 @@ class TuningRuntime:
                     if self._active(row) != event.key or event.seq <= row["seq"]:
                         return False
             except sqlite3.OperationalError as read_error:
-                if not _busy(read_error):
+                if not is_sqlite_busy(read_error):
                     raise
             self._defer(event, summary, trial)
             logger.warning("튜닝 진행 기록 임시 보관 · %s", exc)

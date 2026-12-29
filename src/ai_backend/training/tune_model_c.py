@@ -264,16 +264,15 @@ def tune_model_c(
         def finished(current: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
             observer.recorded()
             snapshot = study_summary(current)
-            if trial.state == TrialState.COMPLETE:
-                notify(
-                    f"Trial {trial.number} 완료 · {metric.upper()} {trial.value:.6g} · 현재 최저 {current.best_value:.6g}"
-                )
-            else:
-                notify(
-                    f"Trial {trial.number} {trial.state.name} · {trial.user_attrs.get('error', '')}"
-                )
-
             try:
+                if trial.state == TrialState.COMPLETE:
+                    notify(
+                        f"Trial {trial.number} 완료 · {metric.upper()} {trial.value:.6g} · 현재 최저 {current.best_value:.6g}"
+                    )
+                else:
+                    notify(
+                        f"Trial {trial.number} {trial.state.name} · {trial.user_attrs.get('error', '')}"
+                    )
                 if on_trial_end is not None:
                     on_trial_end(current, trial)
             finally:

@@ -132,7 +132,10 @@ class TuningObserver:
                     saved = self._emit(force=True)
             finally:
                 if not saved:
-                    self.runtime.finish(self.key)
+                    try:
+                        self.runtime.finish(self.key)
+                    except (OSError, sqlite3.OperationalError):
+                        logger.exception("튜닝 종료 기록 실패")
 
     def _close(self):
         now = self.clock()
@@ -168,15 +171,20 @@ class TuningObserver:
         saved = False
         if force or now - self.last_save >= 5:
             self.last_save = now
-            try:
-                saved = self.runtime.save(
-                    self.event, summary={"seconds": dict(self.seconds)}, trial=trial
-                )
+            # A failed journal write can leave a confirmed Trial only in memory.
+            # Retry its exact snapshot once, without repeating the training callback.
+            critical = trial is not None or self.event.stage in {"done", "error"}
+            for _ in range(2 if critical else 1):
+                try:
+                    saved = self.runtime.save(
+                        self.event, summary={"seconds": dict(self.seconds)}, trial=trial
+                    )
+                except (OSError, sqlite3.OperationalError) as exc:
+                    logger.warning("튜닝 진행 기록 실패 · %s", exc)
+                    continue
                 if not saved:
                     return False
-            except sqlite3.OperationalError as exc:
-                # A transient busy reader should not turn a valid candidate into FAIL.
-                logger.warning("튜닝 진행 저장 지연 · %s", exc)
+                break
         if self.on_progress:
             try:
                 self.on_progress(self.event)
@@ -296,7 +304,8 @@ class TuningObserver:
     def confirmed(self, report, state):
         with self.lock:
             self._counts(report)
-            self.trial["state"] = state
-            self._remember(self.trial)
-            self._emit(force=True, trial=self.trial)
-            self.trial = None
+            # From here the FrozenTrial is final, even if telemetry fails.
+            trial, self.trial = self.trial, None
+            trial["state"] = state
+            self._remember(trial)
+            self._emit(force=True, trial=trial)

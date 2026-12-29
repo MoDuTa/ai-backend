@@ -1,6 +1,7 @@
 """Exercise durable study identity, budgets and recovery on real monthly datasets."""
 
 import json
+import sqlite3
 import sys
 from functools import partial
 
@@ -37,6 +38,57 @@ def search(tmp_path):
         study_name="test-1",
         n_trials=2,
     )
+
+
+def test_notification_failure_preserves_frozen_trial(search):
+    from ai_backend.training.tuning_progress import TuningRuntime
+
+    def progress(message):
+        if message.startswith("Trial 0 완료"):
+            raise RuntimeError("notification failed")
+
+    with pytest.raises(RuntimeError, match="notification failed"):
+        search(progress=progress)
+    storage = search.keywords["storage_dir"]
+    study = load_local_study(storage, "test-1")
+    runtime = TuningRuntime(storage, "test-1", region="seoul")
+    timings = runtime.timings(study.user_attrs["study_uuid"])
+    assert study.user_attrs["status"] == "FAILED"
+    assert timings["trials"][0]["state"] == study.trials[0].state.name == "COMPLETE"
+    assert runtime.active() is None
+
+
+def test_failed_pending_write_retries_telemetry_without_repeating_trial(
+    search, monkeypatch
+):
+    from contextlib import ExitStack, closing
+
+    from ai_backend.training import tuning_progress
+
+    runtime = tuning_progress.TuningRuntime(
+        search.keywords["storage_dir"], "test-1", region="seoul"
+    )
+    calls = []
+
+    def lock(current, trial):
+        calls.append(trial.number)
+        if trial.number == 0:
+            writer = stack.enter_context(closing(sqlite3.connect(runtime.path)))
+            writer.execute("BEGIN IMMEDIATE")
+
+            def fail_once(**kwargs):
+                writer.rollback()
+                raise OSError("pending write failed")
+
+            monkeypatch.setattr(tuning_progress, "NamedTemporaryFile", fail_once)
+
+    with ExitStack() as stack:
+        study = search(on_trial_end=lock)
+    assert calls == [0, 1]
+    assert study.user_attrs["status"] == "COMPLETE"
+    trials = runtime.timings(study.user_attrs["study_uuid"])["trials"]
+    assert {n: t["state"] for n, t in trials.items()} == {0: "COMPLETE", 1: "COMPLETE"}
+    assert runtime.active() is None
 
 
 def test_cli_resume_retains_timeout_until_explicitly_overridden(

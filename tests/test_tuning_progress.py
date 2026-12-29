@@ -78,6 +78,57 @@ def record_trial(observer, number):
     observer.recorded()
 
 
+@pytest.mark.parametrize("replace_owner", [False, True])
+def test_ready_retries_blocked_commit_with_fresh_ownership(
+    tmp_path, monkeypatch, replace_owner
+):
+    from ai_backend.training import tuning_progress
+
+    runtime = TuningRuntime(tmp_path, "demo", region="seoul")
+    key = Execution("seoul", "demo")
+    runtime.register(key)
+    retry = replace(key, attempt=2)
+    with closing(sqlite3.connect(runtime.path)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM attempts").fetchall()
+        waits = []
+
+        def unlock(delay):
+            waits.append(delay)
+            reader.rollback()
+            assert runtime.active() == key
+            if replace_owner:
+                runtime.register(retry)
+
+        monkeypatch.setattr(tuning_progress, "sleep", unlock)
+        if replace_owner:
+            with pytest.raises(ValueError, match="활성 튜닝 실행"):
+                runtime.ready(key, "uuid")
+            assert runtime.active() == retry
+        else:
+            bound = runtime.ready(key, "uuid")
+            assert runtime.active() == bound == replace(key, study_uuid="uuid")
+        assert len(waits) == 1
+
+
+def test_ready_limits_retries_to_busy_errors(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from ai_backend.training import tuning_progress
+
+    runtime = TuningRuntime(tmp_path, "demo", region="seoul")
+    key = Execution("seoul", "demo")
+    monkeypatch.setattr(tuning_progress, "sleep", lambda _: None)
+    for code, expected in ((sqlite3.SQLITE_LOCKED, 3), (sqlite3.SQLITE_READONLY, 1)):
+        error = sqlite3.OperationalError("failure")
+        error.sqlite_errorcode = code
+        transaction = Mock(side_effect=error)
+        monkeypatch.setattr(runtime, "transaction", transaction)
+        with pytest.raises(sqlite3.OperationalError):
+            runtime.ready(key, "uuid")
+        assert transaction.call_count == expected
+
+
 def test_locked_confirmation_survives_next_trial(tmp_path, monkeypatch):
     observer = locked_observer(tmp_path, monkeypatch, "daejeon")
     with observer.observe():
