@@ -1,12 +1,20 @@
 """E와 F의 공통 행동 번호, 지점별 마스크와 한 결정 시각의 일괄 추론."""
 
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date
 from enum import StrEnum
 
 import numpy as np
 
-from .contracts import Mileage, PolicyInput, StationAction, TruckIntervention
+from .contracts import (
+    CityBudget,
+    Mileage,
+    PolicyInput,
+    StationAction,
+    TruckIntervention,
+)
+from .contracts.independent import MileageView, SeparateDecision
 from .observations import CityObservation, SlotLayout, encode_observation
 
 MILEAGE = tuple(Mileage)
@@ -128,3 +136,60 @@ class BatchedPolicy:
             # 동점이면 가장 작은 유효 행동 번호를 고른다.
             values[rows] = np.where(allowed[rows], scores, -np.inf).argmax(axis=1)
         return self.space.decode(city, values)
+
+
+@dataclass(frozen=True, slots=True)
+class IndependentPolicy:
+    """같은 마감의 두 입력을 먼저 확정한다. 한쪽 출력은 다른 쪽에 전달하지 않는다.
+
+    기본 배차는 개입률을 생략해 FieldOps에 위임한다. 학습·검증에서는 오류를
+    숨기지 않고, 서비스에서만 명시적으로 부분 결과를 허용한다.
+    """
+
+    mileage: Callable[[MileageView], Mapping[str, Mileage]]
+    truck: Callable[[PolicyInput], Mapping[str, TruckIntervention]] | None = None
+    allow_partial: bool = False
+    truck_first: bool = False
+
+    def evaluate(
+        self, state: PolicyInput, budget: CityBudget | None
+    ) -> SeparateDecision:
+        view = MileageView.from_input(state, budget)
+        valid = {
+            s.station_no
+            for s in view.stations
+            if s.operating and s.inventory is not None and s.capacity > 0
+        }
+
+        def run(fn, arg, kind):
+            try:
+                values = dict(fn(arg))
+                if not values.keys() <= valid or not all(
+                    isinstance(value, kind) for value in values.values()
+                ):
+                    raise ValueError(
+                        "독립 정책의 지점 또는 행동 유형이 잘못되었습니다."
+                    )
+                return values, None
+            except Exception as exc:
+                if not self.allow_partial:
+                    raise
+                return {}, type(exc).__name__
+
+        def offers():
+            if budget is None or budget.limit == 0:
+                return {}, "budget_unavailable" if budget is None else "unallocated"
+            return run(self.mileage, view, Mileage)
+
+        def dispatch():
+            if self.truck is None:
+                return {}, None
+            return run(self.truck, state, TruckIntervention)
+
+        if self.truck_first:
+            interventions, truck_error = dispatch()
+            proposals, offer_error = offers()
+        else:
+            proposals, offer_error = offers()
+            interventions, truck_error = dispatch()
+        return SeparateDecision(proposals, interventions, offer_error, truck_error)

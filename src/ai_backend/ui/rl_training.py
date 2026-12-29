@@ -1,6 +1,7 @@
 """지역별 E·F 학습을 NiceGUI 이벤트 루프 밖에서 실행하고 최근 상태만 보관한다."""
 
 import logging
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from importlib.util import find_spec
 from pathlib import Path
@@ -86,8 +87,10 @@ class PolicyJob:
             self._status = replace(self._status, **values)
 
     def start(self, slot, drive: Path, request: RunRequest):
+        queued_at = perf_counter()
         task = slot.start_task(
-            f"{request.region}-rl", lambda: run.io_bound(self._execute, drive, request)
+            f"{request.region}-rl",
+            lambda: run.io_bound(self._execute, drive, request, queued_at),
         )
         if task is None:
             return None
@@ -98,9 +101,10 @@ class PolicyJob:
             )
         return task
 
-    def _execute(self, drive, request):
+    def _execute(self, drive, request, queued_at=None):
         try:
-            train_region(drive, request, self.report, self._stop)
+            timing = {"queued_at": queued_at} if request.policy == "E0-A" else {}
+            train_region(drive, request, self.report, self._stop, **timing)
         except _Paused:
             self.report(stage="저장 후 중단", running=False)
         except Exception as exc:
@@ -168,15 +172,25 @@ def _prepare(drive, request, report, region, inputs, store, audit):
         )
 
 
-def train_region(drive, request, report, stop):
+def train_region(drive, request, report, stop, *, queued_at=None):
     """입력 준비 실패, 일시 중단, 정상 완료 때 모두 이번 실행의 캐시를 해제한다."""
     from ai_backend.rebalancing.day_cache import DayCache
 
-    with DayCache(request.days) as store:
-        _train(drive, request, report, stop, store)
+    diagnostics = nullcontext()
+    if request.policy == "E0-A":
+        from ai_backend.rebalancing.training_diagnostics import TrainingDiagnostics
+
+        diagnostics = TrainingDiagnostics(request, queued_at=queued_at)
+    with diagnostics as timing, DayCache(request.days) as store:
+        try:
+            _train(drive, request, report, stop, store, timing)
+        except _Paused:
+            if timing:
+                timing.info["paused"] = True
+            raise
 
 
-def _train(drive, request, report, stop, store):
+def _train(drive, request, report, stop, store, timing=None):
     import torch
 
     from ai_backend.rebalancing.date_split import check_resume_dates
@@ -197,19 +211,27 @@ def _train(drive, request, report, stop, store):
     from ai_backend.rebalancing.version import state_width_for
 
     region = get_region(request.region)
+    measure = timing.measure if timing else nullcontext
     days = request.days
     saved = None
     settings = PPOSettings()
     if request.completed:
-        saved = read_latest(region.run_path(request.run_id), region=region.id)
+        with measure("resume_manifest"):
+            saved = read_latest(region.run_path(request.run_id), region=region.id)
         if not saved or saved.steps != request.completed:
             raise ValueError("저장 단계가 바뀌었습니다. 목록을 새로고침하세요.")
     report(stage="학습 장치 확인")
     device = resolve_device(request.device)
     report(device_label=device_label(device))
+    if timing:
+        timing.info.update(
+            device=device, device_label=device_label(device), code_sha256=_code_hash()
+        )
     report(stage="공유 날짜표와 학습일 확인")
     split = verify_registered_split(drive, region.id, request.split_version)
     identity = split.identity()
+    if timing:
+        timing.info["split_id"] = identity["split_id"]
     if request.split_id is not None and request.split_id != identity["split_id"]:
         raise ValueError("선택 후 공유 날짜표가 바뀌었습니다. 날짜표를 새로고침하세요.")
     split.require_training_days(days)
@@ -243,6 +265,7 @@ def _train(drive, request, report, stop, store):
         date_split=split,
         drive=drive,
     )
+    independent = request.policy == "E0-A"
     with Preflight(
         region,
         days,
@@ -251,7 +274,59 @@ def _train(drive, request, report, stop, store):
         request.run_id,
         lead_minutes=request.experiment.lead_minutes,
     ) as audit:
-        _prepare(drive, request, report, region, inputs, store, audit)
+        if not independent:
+            _prepare(drive, request, report, region, inputs, store, audit)
+        else:
+            from ai_backend.rebalancing.evaluation.holdout import (
+                check_unused,
+                record_usage,
+            )
+            from ai_backend.rebalancing.independent_run import IndependentDays
+
+            check_unused(days, region.id)
+            audit.policy([d.isoformat() for d in days], [request.seed])
+            report(stage="월 예산표와 공휴일 확인")
+            with measure("budget_and_calendar"):
+                prepared = IndependentDays(
+                    drive, region, days, request.purpose, store, request.experiment
+                )
+            for day in days:
+                if stop.is_set():
+                    raise _Paused
+                report(stage=f"{region.label} · {day} 자료와 권역 준비")
+                with measure("prepare_day"):
+                    audit.begin(day)
+                    record_usage([day], "training", region.id)
+                    with measure("read_files"):
+                        forecast = inputs.load_average(drive, day)
+                        data = audit.load_day(
+                            inputs, drive, day, region.directory("cache")
+                        )
+                    audit.inspect(data, selected=forecast)
+                    prepared.add(day, data, forecast)
+                timing.info["day_cache_bytes"] = store.size
+                report(cache_bytes=store.size)
+
+            before = perf_counter()
+
+            def diagnostic(done, total):
+                nonlocal before
+                timing.baseline_day(done, perf_counter() - before)
+                report(stage=f"B·C 학습일 보상 검산 {done}/{total}")
+                if stop.is_set():
+                    raise _Paused
+                before = perf_counter()
+
+            with measure("baseline_registration"):
+                checkpoint = replace(
+                    checkpoint,
+                    independent=prepared.register(request, diagnostic, saved),
+                )
+                timing.info.update(
+                    input_sha256=checkpoint.independent["input_sha256"],
+                    preflight_sha256=checkpoint.independent["preflight_sha256"],
+                )
+            timing.publish()
     layout = store.layout
     process = psutil.Process()
     started = None
@@ -259,6 +334,11 @@ def _train(drive, request, report, stop, store):
     report(stage="입력 판본 대조" if request.completed else "관측 통계 준비")
 
     def build(day, seed):
+        if independent:
+            with measure("build_day"):
+                engine = prepared.engine(day, seed)
+                engine.measure = measure
+                return engine
         data, forecast = store.get(day)
         return routed_engine(
             data,
@@ -273,6 +353,10 @@ def _train(drive, request, report, stop, store):
     replay = request.completed % 144
 
     class Monitor(RebalancingEnv):
+        def _observe(self, engine):
+            with measure("observation"):
+                return super()._observe(engine)
+
         # 표준화와 당일 복원도 같은 step을 사용하므로 실제 학습 진도에서 분리한다.
         def reset(self, *, seed=None, options=None):
             self.calibrating = bool(options and "day" in options)
@@ -319,6 +403,9 @@ def _train(drive, request, report, stop, store):
         nonlocal saved_steps
         # 첫 행동 전에는 저장을 미루므로 이번 저장에 여러 갱신이 포함될 수 있다.
         saved_steps = collected
+        if timing:
+            timing.info["saved_step"] = saved_steps
+            timing.publish()
         report(
             saved=saved_steps,
             mean_reward=row.seoul.score(weights=request.experiment.weights) / row.steps,
@@ -327,16 +414,19 @@ def _train(drive, request, report, stop, store):
         if stop.is_set() and saved_steps < request.steps:
             raise _Paused
 
-    train = train_mileage if request.policy == "E" else train_joint
+    train = train_joint if request.policy == "F" else train_mileage
     original = torch.get_num_threads()
     try:
         torch.set_num_threads(2)
+        if timing:
+            timing.hardware(torch, device, device_label(device))
         with Monitor(
             days,
             layout,
             build,
-            space=ActionSpace(request.policy),
-            state_width=state_width_for(request.purpose),
+            space=ActionSpace.MILEAGE if independent else ActionSpace(request.policy),
+            state_width=state_width_for(request.purpose, request.policy),
+            holidays=prepared.holidays if independent else (),
             experiment=request.experiment,
         ) as env:
             train(
@@ -348,6 +438,7 @@ def _train(drive, request, report, stop, store):
                 checkpoint=checkpoint,
                 resume=bool(request.completed),
                 device=device,
+                **({"measure": measure} if timing else {}),
             )
     finally:
         torch.set_num_threads(original)

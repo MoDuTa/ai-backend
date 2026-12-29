@@ -6,6 +6,7 @@ from datetime import time, timedelta
 from uuid import uuid4
 
 from ..contracts.state import check_lead
+from ..engine.cutoff import Opening, opening_issues
 from ..predictors import HistoricalAveragePredictor
 from ..regions import DAEJEON
 from .periods import (
@@ -81,7 +82,7 @@ def forecast_coverage(data, predictor, *, lead_minutes=0):
             # 별도 슬롯 정보가 없는 대역도 정책과 동일한 마감을 지킨다.
             visible = data.initial
             if lead_minutes:
-                from ..engine.cutoff import CutoffWindow, Opening
+                from ..engine.cutoff import CutoffWindow
 
                 visible = CutoffWindow(visible, data.opening or Opening()).snapshot
             slots = [predictor.predict(visible, full_plan=True)] * 144
@@ -173,7 +174,7 @@ class Preflight:
         if at.date().isoformat() != row["day"] or at.time() != time():
             raise PeriodConflict("초기 재고의 자정 기준일이 다릅니다.")
         row.update(coverage(data, self.report["region"]))
-        opening = data.opening
+        opening = data.opening or Opening(assumed_receipt=True)
         cutoff = at - timedelta(minutes=self.lead_minutes)
         row["observation"] = {
             "first_cutoff": cutoff.isoformat(),
@@ -182,18 +183,10 @@ class Preflight:
             if not self.lead_minutes
             else (
                 "development_assumed_receipt"
-                if not opening or opening.assumed_receipt
+                if opening.assumed_receipt
                 else "timestamped"
             ),
-            "first_stock_count": sum(s.inventory is not None for s in opening.stations)
-            if opening
-            else 0,
-            "observed_at": opening.observed_at.isoformat()
-            if opening and opening.observed_at
-            else None,
-            "received_at": opening.received_at.isoformat()
-            if opening and opening.received_at
-            else None,
+            **opening.evidence(),
         }
         row["forecasts"] = {}
         missing = []
@@ -201,10 +194,8 @@ class Preflight:
             missing.append(
                 "적용 직전 관측은 개발 전용입니다. 본 실험은 2분 선행 관측이 필요합니다."
             )
-        if self.lead_minutes and (not opening or opening.assumed_receipt):
-            missing.append("전날 거래 수신 시각 미확인")
-        if self.lead_minutes and not row["observation"]["first_stock_count"]:
-            missing.append("전날 23:58 재고 미확인")
+        if self.lead_minutes:
+            missing.extend(opening_issues(row["observation"], cutoff))
         for name, predictor in predictors.items():
             if getattr(predictor, "day", at.date()) != at.date():
                 raise PeriodConflict("예측 자료의 기준일이 다릅니다.")

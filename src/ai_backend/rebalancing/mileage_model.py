@@ -9,13 +9,16 @@ import torch
 from torch import Tensor, nn
 
 from .city_value import CITY_COLUMNS, CITY_MASKS, CITY_VALID_IF
-from .contracts import PolicyInput, StationAction
+from .contracts import Mileage, PolicyInput, StationAction
+from .contracts.independent import MileageView
 from .joint_policy import ActionSpace
 from .observations import (
     CENTER_COLUMNS,
+    E0A_WIDTH,
     STATION_COLUMNS,
     CityObservation,
     SlotLayout,
+    encode_mileage,
     encode_observation,
     state_schema,
 )
@@ -65,6 +68,8 @@ class StationPolicy(nn.Module):
         state_width: int = WIDTH,
     ):
         super().__init__()
+        if state_width == E0A_WIDTH and self.space is not ActionSpace.MILEAGE:
+            raise ValueError("E0-A 관측은 마일리지 행동만 지원합니다.")
         self.layout = layout
         self.width = state_width
         self.columns, self.transforms, validity = state_schema(state_width)
@@ -95,7 +100,10 @@ class StationPolicy(nn.Module):
             nn.Linear(256, 128), nn.Tanh(), nn.Linear(128, self.space.width)
         )
         # 도시 통계는 지점 수와 무관하게 시각당 한 번 정규화한다. Actor에는 연결하지 않는다.
-        size = len(CITY_COLUMNS)
+        independent = self.width == E0A_WIDTH
+        city_columns = () if independent else CITY_COLUMNS
+        city_masks = () if independent else CITY_MASKS
+        size = len(city_columns)
         self.register_buffer("city_mean", torch.zeros(size))
         self.register_buffer("city_scale", torch.ones(size))
         self.register_buffer("city_count", torch.zeros(size, dtype=torch.long))
@@ -106,18 +114,19 @@ class StationPolicy(nn.Module):
                     CITY_COLUMNS.index(CITY_VALID_IF[name])
                     if name in CITY_VALID_IF
                     else size
-                    for name in CITY_COLUMNS
-                ]
+                    for name in city_columns
+                ],
+                dtype=torch.long,
             ),
             persistent=False,
         )
         self.register_buffer(
             "_city_masks",
-            torch.tensor([CITY_COLUMNS.index(c) for c in CITY_MASKS]),
+            torch.tensor([city_columns.index(c) for c in city_masks], dtype=torch.long),
             persistent=False,
         )
         self.critic = nn.Sequential(
-            nn.Linear(self.width + size + len(CITY_MASKS), 128),
+            nn.Linear(self.width + (1 if independent else size + len(city_masks)), 128),
             nn.Tanh(),
             nn.Linear(128, 128),
             nn.Tanh(),
@@ -203,6 +212,8 @@ class StationPolicy(nn.Module):
             if len(rows.features)
             else self.mean.new_zeros(self.width)
         )
+        if self.width == E0A_WIDTH:
+            return torch.cat((pooled, pooled.new_tensor([bool(len(rows.features))])))
         stats = rows.city_stats
         valid = self.city_valid(stats)
         # 보정 전 연결 시험을 제외하고 학습 때 관측하지 못한 선택 통계는 사용하지 않는다.
@@ -244,6 +255,14 @@ class MileageModel(StationPolicy):
     """모델 E는 트럭 개입률을 지정하지 않고 규칙 배차에 위임한다."""
 
     space = ActionSpace.MILEAGE
+
+    def offers(self, view: MileageView) -> dict[str, Mileage]:
+        """예측·차량이 없는 입력으로만 추론한다. 비활성은 미지급으로 세지 않는다."""
+        if self.width != E0A_WIDTH:
+            raise ValueError("기존 E를 E0-A로 사용할 수 없습니다.")
+        city = encode_mileage(view, self.layout, holidays=self.holidays, inference=True)
+        decoded = self.space.decode(city, self.predict(city))
+        return {key: action.mileage for key, action in decoded.items()}
 
 
 class JointModel(StationPolicy):

@@ -24,8 +24,9 @@ from .routing import (
     units,
     within_shift,
 )
-from .shifts import Schedule
+from .shifts import REGIONAL_SHIFTS, Schedule
 from .snapshot import DispatchInput
+from .supply import FleetPlan
 from .workload import DispatchCheck, reconcile
 
 
@@ -100,9 +101,16 @@ class VehicleFleet:
         settings: RoutingSettings | None = None,
         *,
         schedule: Schedule | None = None,
+        fleet_plan: FleetPlan | None = None,
     ):
         self.settings = settings or RoutingSettings()
-        self.schedule = schedule
+        self.fleet_plan = fleet_plan
+        self.schedule = (
+            schedule if fleet_plan is None else REGIONAL_SHIFTS[fleet_plan.region]
+        )
+        self._center_shifts = fleet_plan.schedules if fleet_plan else {}
+        # 이동 중 관측 마감이 걸려도 같은 구간에 이동 지연을 다시 적용하지 않는다.
+        self._in_motion: dict[str, tuple[Point, int, int]] = {}
         self.capture = None
         self.measure = None
         self._held: dict[str, tuple[Visit, ...]] = {}
@@ -117,6 +125,11 @@ class VehicleFleet:
             if t.center_id not in self.groups:
                 raise ValueError("차량의 소속 센터 위치가 필요합니다.")
             self.groups[t.center_id].append(t)
+        if fleet_plan and (
+            dict(fleet_plan.depots) != depots
+            or {k: len(v) for k, v in self.groups.items()} != fleet_plan.owned
+        ):
+            raise ValueError("차량 배정과 거점이 공급 계획과 다릅니다.")
         for lat, lon in [
             *depots.values(),
             *locations.values(),
@@ -165,6 +178,8 @@ class VehicleFleet:
 
     @property
     def shift_settings(self):
+        if self.fleet_plan:
+            return self.fleet_plan.signature
         return (
             asdict(self.schedule)
             if self.schedule
@@ -193,8 +208,9 @@ class VehicleFleet:
         self._held.clear()
         if self.schedule is None:
             return
-        for group in self.groups.values():
-            roster = self.schedule.roster(at, [t.truck_id for t in group])
+        for center, group in self.groups.items():
+            schedule = self._center_shifts.get(center, self.schedule)
+            roster = schedule.roster(at, [t.truck_id for t in group])
             for t in group:
                 end = roster.get(t.truck_id)
                 expired = t.duty_end is not None and t.duty_end <= at
@@ -421,6 +437,7 @@ class VehicleFleet:
             t.leg_m = 0
             t.service_left = None
             self._partial_service.pop(t.truck_id, None)
+            self._in_motion.pop(t.truck_id, None)
         t.route = route
 
     def _plan_center(
@@ -607,8 +624,15 @@ class VehicleFleet:
         destination = (
             self.locations[visit.station_no] if visit else self.depots[t.center_id]
         )
-        distance = self.settings.distance(t.position, destination)
-        travel = self.settings.travel(distance)
+        # 경로 탐색과 ETA는 계획 속도 그대로 둔다. 실제 이동만 지연시킨다.
+        progress = self._in_motion.pop(t.truck_id, None)
+        if progress is not None and progress[0] == destination:
+            _, distance, travel = progress
+        else:
+            distance = self.settings.distance(t.position, destination)
+            travel = self.settings.travel(distance)
+            if self.fleet_plan and self.fleet_plan.delay_percent:
+                travel = (travel * (100 + self.fleet_plan.delay_percent) + 99) // 100
         remaining = int((self._stop - at).total_seconds())
         if not visit and not (distance or t.damaged or t.returning):
             return
@@ -633,6 +657,12 @@ class VehicleFleet:
                 )
             self.metrics["overtime_seconds"] += min(remaining, travel + service)
         if travel > remaining:
+            if self.fleet_plan:
+                self._in_motion[t.truck_id] = (
+                    destination,
+                    distance - moved,
+                    travel - remaining,
+                )
             t.position = tuple(
                 a + (b - a) * remaining / travel
                 for a, b in zip(t.position, destination, strict=True)

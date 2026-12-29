@@ -152,8 +152,9 @@ def load_recorded_policy(
     if env is not None:
         env.check_policy(policy)
     layout = SlotLayout(tuple(policy["station_ids"]), tuple(policy["center_ids"]))
-    space = ActionSpace(policy["policy"])
-    width = state_width_for(spec["purpose"])
+    kind = policy["policy"]
+    space = ActionSpace.MILEAGE if kind == "E0-A" else ActionSpace(kind)
+    width = state_width_for(spec["purpose"], kind)
     if policy_spec(layout, space, width) != policy:
         raise ValueError("저장된 관측 열 또는 행동 형식이 현재 정책과 다릅니다.")
     model_type = MileageModel if space is ActionSpace.MILEAGE else JointModel
@@ -175,6 +176,7 @@ class CheckpointRun:
     purpose: str = DEVELOPMENT
     date_split: DateSplit | None = None
     drive: Path | None = None
+    independent: dict | None = None
 
     def __post_init__(self):
         check_purpose(self.purpose)
@@ -188,9 +190,10 @@ class CheckpointRun:
     def prepare(self, env: RebalancingEnv, settings, seed: int, resume: bool) -> dict:
         if not resume and _latest(get_region(self.region).run_path(self.run_id)):
             raise FileExistsError("기존 실행입니다. 재개하거나 새 ID를 사용하세요.")
-        if env.state_width != state_width_for(self.purpose):
+        kind = env.policy_spec()["policy"]
+        if env.state_width != state_width_for(self.purpose, kind):
             raise ValueError(
-                "체크포인트 용도와 관측 열이 다릅니다. 개발은 56열, 본 학습은 77열입니다."
+                "체크포인트 용도와 관측 열이 다릅니다. E0-A는 26열, E/F 개발은 56열, 본 학습은 77열입니다."
             )
         assumptions = get_region(self.region).assumptions
         # 화면에서 고른 날짜표도 학습 준비 중에 공유본이 바뀔 수 있다.
@@ -215,7 +218,7 @@ class CheckpointRun:
             "purpose": self.purpose,
             "date_split": split.identity(),
             "execution": execution_version(
-                self.region, self.purpose, self.predictor_version, env.space.value
+                self.region, self.purpose, self.predictor_version, kind
             ),
             **({"assumptions": assumptions} if assumptions else {}),
             "code_sha256": _code_hash(),
@@ -230,6 +233,9 @@ class CheckpointRun:
             "holidays": sorted(d.isoformat() for d in env.holidays),
             "inputs": env.training_inputs(),
         }
+        if kind == "E0-A":
+            spec["independent"] = self.independent or {}
+            spec["mapping_version"] = "regional-supply-v1"
         check_checkpoint(
             {"schema": CHECKPOINT_SCHEMA, "spec": spec}, self.region, self.purpose
         )

@@ -1,0 +1,160 @@
+"""E0-A 학습과 검증에서 같은 자료·월 예산·차량 조건으로 하루를 구성한다."""
+
+import json
+from datetime import date, timedelta
+from pathlib import Path
+
+from .engine import CitizenResponse
+from .engine.budget import load_plan
+from .engine.mileage import planned_limits
+from .evaluation.day_conditions import _holidays
+from .evaluation.fleet import routed_engine
+from .evaluation.independent_preflight import (
+    load_independent_preflight,
+    run_independent_preflight,
+)
+from .evaluation.p68 import Criteria
+from .fieldops.supply import FleetPlan
+from .joint_policy import IndependentPolicy
+from .policies import ForecastMileage, NoMileage
+from .regions import SEOUL
+
+
+def preregistration(area, run_id):
+    area.run_path(run_id)
+    return area.directory("preflight") / f"{run_id}.baseline.json"
+
+
+def diagnostic_days(days):
+    days = sorted(set(days))
+    if len(days) <= 14:
+        return days
+    chosen = {days[round(i * (len(days) - 1) / 13)] for i in range(14)}
+    for weekday in (True, False):
+        if not any((d.weekday() < 5) == weekday for d in chosen):
+            extra = next((d for d in days if (d.weekday() < 5) == weekday), None)
+            if extra:
+                chosen.remove(sorted(chosen)[1])
+                chosen.add(extra)
+    return sorted(chosen)
+
+
+class IndependentDays:
+    """입력은 훈련/평가 시작 시 한 번만 읽는다. 거래·차량·원장은 매번 새로 만든다."""
+
+    def __init__(
+        self, drive, area, days, purpose, store, experiment, *, supply=80, delay=0
+    ):
+        self.root = Path(drive) / "config" / "rebalancing"
+        self.area = area
+        self.experiment = experiment
+        self.store = store
+        self.purpose = purpose
+        self.supply = supply
+        self.delay = delay
+        self.fleets = {}
+        # 독립일 종료 정산은 다음 날 자정부터 24시간 미만이다. 월말에는
+        # 반납 처리 월의 표도 미리 확정해 원장과 재개 명세에 함께 넣는다.
+        days = tuple(days)
+        months = {
+            at.strftime("%Y-%m")
+            for day in days
+            for at in (day, day + timedelta(days=1))
+        }
+        self.plans = tuple(
+            load_plan(self.root / "budgets", month) for month in sorted(months)
+        )
+        self.holidays = set()
+        for year in sorted({d.year for d in days}):
+            holidays, complete = _holidays(drive, year)
+            if not complete:
+                raise ValueError(f"{year}년 전체 공휴일 자료가 필요합니다.")
+            self.holidays.update(holidays)
+
+    def add(self, day, raw, forecast):
+        if raw.region != self.area.id:
+            raise ValueError("입력 지역이 선택한 지역과 다릅니다.")
+        if self.area.id == SEOUL:
+            path = self.root / SEOUL / "fleet.json"
+            params = {"supply_percent": self.supply, "delay_percent": self.delay}
+            if self.purpose == "development" and not path.exists():
+                fleet = FleetPlan.synthetic(raw, **params)
+            else:
+                fleet = FleetPlan.from_manifest(raw, path, **params)
+        else:
+            fleet = FleetPlan.daejeon(raw)
+        self.store.add(day, fleet.prepare(raw), forecast)
+        self.fleets[day] = fleet
+
+    def engine(self, day, seed, policy=None, *, model=None, opening=None):
+        data, forecast = self.store.get(day)
+        options = {}
+        if policy == "E0-A":
+            options["independent_policy"] = IndependentPolicy(model.offers)
+        elif policy in ("B", "C"):
+            options["policy"] = NoMileage() if policy == "B" else ForecastMileage()
+        elif policy is not None:
+            raise ValueError("지원하지 않는 독립 비교 정책입니다.")
+        return routed_engine(
+            data,
+            forecast,
+            experiment=self.experiment,
+            fleet_plan=self.fleets[day],
+            response=CitizenResponse(seed=seed, region=self.area.id),
+            mileage_seed=seed,
+            mileage_opening=opening,
+            mileage_limits=planned_limits(self.area.id, data.initial.at, self.plans),
+            **options,
+        )[0]
+
+    def register(self, request, progress, saved):
+        path = preregistration(self.area, request.run_id)
+        main = self.purpose == "main"
+        if saved:
+            report = load_independent_preflight(
+                path,
+                region=self.area.id,
+                expected_digest=saved.spec["independent"]["preflight_sha256"],
+                require_main=main,
+            )
+        else:
+            criteria_path = self.root / self.area.id / "criteria.json"
+            if main or criteria_path.exists():
+                criteria = Criteria(
+                    **json.loads(criteria_path.read_text(encoding="utf-8-sig"))
+                )
+            else:
+                # 개발용으로 숫자 형식만 검사한다. 채택 판정에는 사용할 수 없다.
+                criteria = Criteria(1, 1, 1, 1, 0, 0, 0, 0)
+            # 첫 달만 검산하지 않도록 선택한 학습 기간 전체에 걸쳐 날짜를 분산한다.
+            days = diagnostic_days(request.days) if main else request.days[:1]
+            report = run_independent_preflight(
+                self.engine,
+                days,
+                request.seed,
+                region=self.area.id,
+                criteria=criteria,
+                registration=path,
+                purpose=self.purpose,
+                progress=progress,
+            )
+        if (
+            report["purpose"] != self.purpose
+            or report["seed"] != request.seed
+            or report["split"]["version"] != request.split_version
+        ):
+            raise ValueError("진단 시드·용도·날짜표를 확인하세요.")
+        for key, expected in report["inputs"].items():
+            current = self.engine(
+                date.fromisoformat(key), request.seed
+            ).input_signature(include_opening_evidence=main)
+            if json.loads(json.dumps(current)) != expected:
+                raise ValueError(f"{key} 기준선과 학습의 입력·차량 조건이 다릅니다.")
+        return {
+            "region": self.area.id,
+            "input_sha256": report["input_sha256"],
+            "preflight_sha256": report["sha256"],
+            "simulated_fleet": any(f.simulated for f in self.fleets.values()),
+            "criteria": report["criteria"],
+            "plans": {p.month: p.digest for p in self.plans},
+        }
