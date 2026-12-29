@@ -142,7 +142,7 @@ def _report(batch, open_saved):
                 },
                 [
                     {
-                        "pair": f"{CONDITIONS[r['condition']]} · {r['baseline_id']} → E0-A",
+                        "pair": f"{CONDITIONS[r['condition']]} · {r['baseline_id']} → {r['candidate_id']}",
                         "price": r["rate_krw_per_km"]
                         if r["rate_krw_per_km"] is not None
                         else "미확정",

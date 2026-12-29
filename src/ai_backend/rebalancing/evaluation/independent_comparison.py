@@ -94,13 +94,15 @@ def _costs(rows, expected, region, condition, verdict):
                 model_id=r["model_id"],
             )
         )
+    pairs = [("C", "E0-A")]
+    if condition == "baseline":
+        pairs.extend([("B", "E0-A"), ("B", "C")])
     return [
         row
-        for name in ("C", "B")
-        if records[name]
+        for name, candidate in pairs
         for row in compare_costs(
             records[name],
-            records["E0-A"],
+            records[candidate],
             expected=[(d, s, 0) for d, s in expected],
             service_result=verdict if name == "C" else "무지급 대비 참고",
         )

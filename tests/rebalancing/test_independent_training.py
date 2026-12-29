@@ -228,6 +228,20 @@ def test_independent_comparison_and_replay(tmp_path, monkeypatch, region):
     assert batch["sensitivity"]["complete"] == extended
     assert batch["reports"]["baseline"]["judgment"]["verdict"] == "보류"
     assert batch["costs"]
+    expected_pairs = {("baseline", "B", "C"), ("baseline", "B", "E0-A")}
+    expected_pairs.update((case, "C", "E0-A") for case in batch["reports"])
+    assert {
+        (r["condition"], r["baseline_id"], r["candidate_id"]) for r in batch["costs"]
+    } == expected_pairs
+    assert len(batch["costs"]) == len(expected_pairs) * (4 if region == "seoul" else 1)
+    baseline = batch["reports"]["baseline"]["metrics"]
+    for r in batch["costs"]:
+        if r["candidate_id"] == "C":
+            assert r["baseline_points"] == baseline["B"]["approved_points"] == 0
+            assert r["candidate_points"] == baseline["C"]["approved_points"]
+            assert r["candidate_m"] == baseline["C"]["distance_m"]
+            assert r["candidate_model"] is None
+            assert r["service_result"] == "무지급 대비 참고"
     check_table(batch, region)
     from ai_backend.rebalancing.evaluation.replay_comparison import compare_replays
 
@@ -315,6 +329,7 @@ def check_table(batch, region):
     from nicegui import ui
     from nicegui.testing import user_simulation
 
+    from ai_backend.rebalancing.evaluation.economics import costs_csv
     from ai_backend.ui.independent_workspace import daily_csv, independent_workspace
 
     replay_ids = []
@@ -333,11 +348,22 @@ def check_table(batch, region):
             user.find(kind=ui.button, content="비교표 열기").click()
             await user.should_see("선택한 하루 지도 재생", retries=60)
             await user.should_see(batch["batch_id"])
+            assert any(
+                row.get("pair") == "기본 · B → C"
+                for table in user.find(kind=ui.table).elements
+                for row in table.rows
+            )
             user.find(kind=ui.button, content="선택한 하루 지도 재생").click()
             await asyncio.sleep(0.05)
             assert replay_ids == [batch["rows"][0]["replay_id"]]
 
     asyncio.run(check())
+    costs = list(csv.DictReader(StringIO(costs_csv(batch["costs"]))))
+    assert {(r["baseline_id"], r["candidate_id"]) for r in costs} == {
+        ("B", "C"),
+        ("B", "E0-A"),
+        ("C", "E0-A"),
+    }
     csv_rows = list(csv.DictReader(StringIO(daily_csv(batch))))
     assert len(csv_rows) == len(batch["rows"])
     for csv_row, r in zip(csv_rows, batch["rows"], strict=True):
