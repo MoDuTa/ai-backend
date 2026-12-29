@@ -63,7 +63,7 @@ def test_regional_policy_tabs(tmp_path, monkeypatch, tab):
                 await user.should_see("대전 전역", retries=100)
                 await user.should_see("모의 초기값")
                 [policy] = [t for t in user.find(kind=ui.toggle).elements if "E" in t.options]
-                assert set(policy.options) == {"E"}
+                assert set(policy.options) == {"E", "E0-A"}
                 await user.should_see(marker="rl-date-2026-01-01", retries=100)
                 [start] = user.find(kind=ui.select, marker="rl-first-month").elements
                 [end] = user.find(kind=ui.select, marker="rl-last-month").elements
@@ -78,7 +78,7 @@ def test_regional_policy_tabs(tmp_path, monkeypatch, tab):
             assert rl.enabled and simulation.enabled
             if tab == "rl":
                 await user.should_see("서울 전역", retries=100)
-                assert set(policy.options) == {"E", "F"}
+                assert set(policy.options) == {"E", "F", "E0-A"}
                 await user.should_see(marker="rl-date-2025-01-01", retries=100)
                 assert start.value == end.value == "2025-01"
             else:
@@ -105,7 +105,7 @@ def test_regional_policy_tabs(tmp_path, monkeypatch, tab):
                 assert rl.tabs.value == "rl"
                 await user.should_see("대전 전역", retries=100)
                 await user.should_see("모의 초기값")
-                assert set(policy.options) == {"E"}
+                assert set(policy.options) == {"E", "E0-A"}
                 await user.should_see(marker="rl-date-2026-05-01", retries=100)
                 assert (start.value, end.value) == ("2026-05", "2026-06")
                 user.find(kind=ui.tab, content="시뮬레이션").click()
