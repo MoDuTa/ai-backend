@@ -224,14 +224,6 @@ def _body(tenant):
                 **times,
             }
         ],
-        "budget": {
-            "tenantId": tenant,
-            "month": "2025-04",
-            "limit": 1000,
-            "remaining": 500,
-            "version": "budget",
-            **times,
-        },
     }
 
 
@@ -254,8 +246,7 @@ def test_operating_holiday_feature_after_training_year(
     monkeypatch.setattr(model, "predict", predict)
     body = _body(tenant)
     body["baseTime"] = when.isoformat()
-    body["budget"]["month"] = "2026-01"
-    for row in (body["budget"], body["stations"][0]):
+    for row in body["stations"]:
         row["snapshotAt"] = (when - timedelta(minutes=4)).isoformat()
         row["receivedAt"] = (when - timedelta(minutes=3)).isoformat()
     token = secrets.token_hex()

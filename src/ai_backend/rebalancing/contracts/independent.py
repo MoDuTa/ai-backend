@@ -6,7 +6,7 @@ from datetime import datetime
 from types import MappingProxyType
 from typing import Protocol
 
-from .decision import CityBudget, Mileage, PolicyInput, StationAction, TruckIntervention
+from .decision import Mileage, PolicyInput, StationAction, TruckIntervention
 from .state import Usage
 
 
@@ -82,6 +82,4 @@ class SeparateDecision:
 
 
 class SplitPolicy(Protocol):
-    def evaluate(
-        self, state: PolicyInput, budget: CityBudget | None
-    ) -> SeparateDecision: ...
+    def evaluate(self, state: PolicyInput) -> SeparateDecision: ...

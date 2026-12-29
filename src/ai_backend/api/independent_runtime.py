@@ -96,10 +96,10 @@ class Component[T](WireModel):
 
 
 class Offer(WireModel):
+    """방향별 제안 포인트. 표시와 적립은 Mileage에서 별도로 심사한다."""
+
     rental_mileage: Count
     return_mileage: Count
-    display_rental_mileage: Count
-    display_return_mileage: Count
 
 
 class Work(WireModel):
@@ -130,8 +130,6 @@ class IndependentResponse(WireModel):
     base_time: datetime
     cutoff: datetime
     bundle_version: Identifier
-    budget_version: Identifier | None
-    budget_status: str
     stations: list[StationResult]
 
 
@@ -168,10 +166,8 @@ def _forecast(inputs, model, full, runtime, *, historical=False):
     ), ("MODEL_UNAVAILABLE" if model is None else "MODEL_ERROR")
 
 
-def _mileage(inputs, key, decisions, fallback):
-    budget = inputs.budget
-    if budget is None:
-        return None, "BUDGET_" + inputs.budget_status.upper(), None
+def _mileage(key, decisions, fallback):
+    # 지급 조건, 시민 표시액과 최종 승인은 Mileage의 책임이다.
     offer = decisions.offers.get(key)
     policy = "E0-A"
     reason = None
@@ -181,18 +177,12 @@ def _mileage(inputs, key, decisions, fallback):
         offer = fallback[key].mileage
         policy, reason = "C", "MILEAGE_FALLBACK"
 
-    # 소진 뒤에도 잠재 지급액 산정용 원 제안은 보존한다. 실제 승인은 Mileage가 담당한다.
-    display = offer if budget.remaining >= offer.points else Mileage.NONE
-    if display is not offer:
-        reason = "BUDGET_INSUFFICIENT"
     return (
         policy,
         reason,
         Offer(
             rentalMileage=offer.rental_points,
             returnMileage=offer.return_points,
-            displayRentalMileage=display.rental_points,
-            displayReturnMileage=display.return_points,
         ),
     )
 
@@ -277,8 +267,8 @@ def infer(
         truck=runtime.truck if use_truck else None,
         allow_partial=True,
     )
-    decisions = policy.evaluate(state, inputs.budget)
-    fallback = ForecastMileage().decide(state) if inputs.budget else {}
+    decisions = policy.evaluate(state)
+    fallback = ForecastMileage().decide(state)
     goals = policy_goals(
         PolicyDecision(
             state,
@@ -317,7 +307,7 @@ def infer(
                     )
                 except (ArithmeticError, ValueError):
                     forecast = component(None, "INVALID_FORECAST", None)
-            mileage = component(*_mileage(inputs, key, decisions, fallback))
+            mileage = component(*_mileage(key, decisions, fallback))
             truck = component(
                 *_truck(
                     request,
@@ -346,7 +336,5 @@ def infer(
         baseTime=request.base_time,
         cutoff=request.cutoff,
         bundleVersion=runtime.version,
-        budgetVersion=request.budget.version if request.budget else None,
-        budgetStatus=inputs.budget_status,
         stations=rows,
     )

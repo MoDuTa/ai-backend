@@ -604,9 +604,7 @@ class SimulationEngine:
         if self._independent_policy is not None:
             if actions is not None:
                 raise ValueError("독립 정책에 외부 행동을 중복 지정할 수 없습니다.")
-            independent = self._independent_policy.evaluate(
-                observation, self.policy_budget
-            )
+            independent = self._independent_policy.evaluate(observation)
             actions = independent.actions()
         if actions is None:
             actions = (

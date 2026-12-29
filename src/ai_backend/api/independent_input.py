@@ -9,7 +9,6 @@ from pydantic import Field, model_validator
 
 from ai_backend.rebalancing.contracts import (
     CenterState,
-    CityBudget,
     InventoryRange,
     NetworkSnapshot,
     StationState,
@@ -25,7 +24,6 @@ from .prediction_input import (
     Kst,
     Round,
     StationInput,
-    WireModel,
     next_boundary,
     unique,
 )
@@ -72,21 +70,9 @@ class NoOperations(FullMissing):
     current_plan: CurrentPlan | None = None
 
 
-class MonthlyBudget(WireModel):
-    tenant_id: Identifier
-    month: str = Field(pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$")
-    version: Identifier
-    snapshot_at: Kst
-    received_at: Kst
-    limit: Count | None
-    remaining: Count | None
-
-
 @dataclass(frozen=True, slots=True)
 class Inputs:
     snapshot: NetworkSnapshot
-    budget: CityBudget | None
-    budget_status: str
     bands: Mapping[str, InventoryRange]
     plans: Mapping[str, CurrentPlan]
     service_ids: Mapping[str, str]
@@ -99,7 +85,14 @@ class IndependentRequest(Round):
     plan_type: Literal["FULL_PLAN", "TRUCK_TARGETS"]
     stations: list[StationRecord] = Field(min_length=1)
     centers: list[Operations | NoOperations] = Field(default_factory=list)
-    budget: MonthlyBudget | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_legacy_budget(cls, value):
+        """구 v2의 예산은 입력 검증과 동일 회차 재시도 판정 전에 버린다."""
+        if isinstance(value, dict) and "budget" in value:
+            return {k: v for k, v in value.items() if k != "budget"}
+        return value
 
     @property
     def cutoff(self) -> datetime:
@@ -109,8 +102,6 @@ class IndependentRequest(Round):
     def check_identifiers(self) -> Self:
         if self.tenant_id not in REGIONS:
             raise ValueError("지원하지 않는 지자체입니다.")
-        if self.budget and self.tenant_id != self.budget.tenant_id:
-            raise ValueError("예산과 요청의 지역이 다릅니다.")
         unique(self.stations, "station_id")
         unique(self.centers, "center_id")
         for center in self.centers:
@@ -126,27 +117,6 @@ class IndependentRequest(Round):
         except OverflowError as exc:
             raise ValueError("입력 마감이 허용 범위를 벗어납니다.") from exc
         return self
-
-    def budget_state(self) -> tuple[CityBudget | None, str]:
-        budget = self.budget
-        if budget is None:
-            return None, "missing"
-        if budget.month != self.base_time.strftime("%Y-%m"):
-            return None, "wrong_month"
-        if not _fresh(budget.snapshot_at, budget.received_at, self.cutoff):
-            return None, "stale"
-        if budget.limit is None and budget.remaining is None:
-            return None, "unallocated"
-        if (
-            budget.limit is None
-            or budget.remaining is None
-            or budget.remaining > budget.limit
-        ):
-            return None, "invalid"
-        if budget.limit == 0:
-            return None, "zero_allocation"
-        value = CityBudget(budget.limit, budget.remaining)
-        return value, "available" if value.remaining else "exhausted"
 
     def bind(self, refs: Mapping[str, StationRef]) -> Inputs:
         """같은 서비스 ID라도 지역을 넘나들지 않는다. 마감 뒤 재고는 0 대신 결측이다."""
@@ -239,5 +209,4 @@ class IndependentRequest(Round):
             tuple(centers[key] for key in sorted(centers)),
             lead_minutes=2,
         )
-        budget, status = self.budget_state()
-        return Inputs(snapshot, budget, status, bands, plans, service_ids)
+        return Inputs(snapshot, bands, plans, service_ids)

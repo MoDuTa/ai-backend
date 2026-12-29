@@ -128,7 +128,6 @@ def _request(tenant, seq, slot):
     }
     payload.update(policySeq=seq, requestId=f"cpu-{seq}", baseTime=slot.isoformat())
     payload["stations"][0].update(**times, normalInventory=1 if tenant == "001" else 4)
-    payload["budget"].update(times)
     payload["centers"] = [
         {
             "centerId": "c",

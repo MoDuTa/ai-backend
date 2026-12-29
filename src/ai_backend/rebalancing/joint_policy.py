@@ -8,7 +8,6 @@ from enum import StrEnum
 import numpy as np
 
 from .contracts import (
-    CityBudget,
     Mileage,
     PolicyInput,
     StationAction,
@@ -151,9 +150,7 @@ class IndependentPolicy:
     allow_partial: bool = False
     truck_first: bool = False
 
-    def evaluate(
-        self, state: PolicyInput, budget: CityBudget | None
-    ) -> SeparateDecision:
+    def evaluate(self, state: PolicyInput) -> SeparateDecision:
         view = MileageView.from_input(state)
         valid = {
             s.station_no

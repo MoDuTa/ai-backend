@@ -7,7 +7,6 @@ import pytest
 
 from ai_backend.rebalancing.contracts import (
     CenterState,
-    CityBudget,
     Mileage,
     NetworkSnapshot,
     StationAction,
@@ -55,10 +54,7 @@ def test_independent_inputs_combined_once():
     assert plan.decision.actions["002"] == StationAction(Mileage.RETURN_100)
     assert engine.snapshot.at == AT + 10 * M
     reverse = replace(policy, truck_first=True)
-    assert (
-        reverse.evaluate(plan.decision.observation, CityBudget(300, 300))
-        == plan.independent
-    )
+    assert reverse.evaluate(plan.decision.observation) == plan.independent
     assert calls[2:] == ["truck", "mileage"]
 
 
@@ -69,25 +65,21 @@ def test_failures_and_missing_budget(truck_first):
 
     state = SimulationEngine(CITY, []).observe()
     policy = IndependentPolicy(lambda _: {"001": Mileage.NONE}, fail, True, truck_first)
-    # 소진 후에도 산정액을 남길 수 있다. 무배정과 미수신은 각각 보류한다.
-    empty = CityBudget(100, 0)
-    assert policy.evaluate(state, empty).offers == {"001": Mileage.NONE}
-    assert policy.evaluate(state, empty).truck_error == "RuntimeError"
-    for budget in (None, CityBudget(0, 0), CityBudget(100, 100)):
-        assert policy.evaluate(state, budget) == policy.evaluate(state, empty)
+    assert policy.evaluate(state).offers == {"001": Mileage.NONE}
+    assert policy.evaluate(state).truck_error == "RuntimeError"
     truck = {"002": TruckIntervention.FULL}
     bad = replace(policy, mileage=fail, truck=lambda _: truck)
-    assert bad.evaluate(state, empty).interventions == truck
-    assert bad.evaluate(state, empty).offer_error == "RuntimeError"
+    assert bad.evaluate(state).interventions == truck
+    assert bad.evaluate(state).offer_error == "RuntimeError"
     with pytest.raises(RuntimeError):
-        replace(bad, allow_partial=False).evaluate(state, empty)
+        replace(bad, allow_partial=False).evaluate(state)
     with pytest.raises(ValueError):
         replace(
             policy,
             truck=None,
             mileage=lambda _: {"unknown": Mileage.NONE},
             allow_partial=False,
-        ).evaluate(state, empty)
+        ).evaluate(state)
     with pytest.raises(ValueError):
         SimulationEngine(CITY, [], policy=NoMileage(), independent_policy=policy)
 
