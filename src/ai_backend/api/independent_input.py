@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import ConfigDict, Field, model_validator
 
 from ai_backend.rebalancing.contracts import (
     CenterState,
@@ -78,8 +78,18 @@ class Inputs:
     service_ids: Mapping[str, str]
 
 
+def _request_schema(schema: dict) -> None:
+    # 구 클라이언트의 값은 역직렬화 전에 버린다. 정책 입력과 회차 해시에 넣지 않는다.
+    schema["properties"]["budget"] = {
+        "deprecated": True,
+        "description": "이전 v2 요청 호환용. 값의 형식과 관계없이 무시하므로 새 요청에서는 생략하세요.",
+    }
+
+
 class IndependentRequest(Round):
     """한 회차 전체 입력. 배차 현황이 없을 때도 대여소 기준판은 독립적으로 검증한다."""
+
+    model_config = ConfigDict(json_schema_extra=_request_schema)
 
     bundle_version: Identifier
     plan_type: Literal["FULL_PLAN", "TRUCK_TARGETS"]

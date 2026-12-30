@@ -550,6 +550,10 @@
             },
             "type": "array",
             "title": "Centers"
+          },
+          "budget": {
+            "description": "이전 v2 요청 호환용. 값의 형식과 관계없이 무시하므로 새 요청에서는 생략하세요.",
+            "deprecated": true
           }
         },
         "additionalProperties": false,

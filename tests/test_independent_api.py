@@ -540,12 +540,29 @@ def contract_examples():
     return examples
 
 
+def test_legacy_budget_is_the_only_ignored_extension():
+    rt = runtime()
+    with client_for(rt) as client:
+        payload = body()
+        assert client.post(URL, json={**payload, "extraBudget": 10}).status_code == 422
+        expected = client.post(URL, json=payload)
+        assert expected.status_code == 200
+        for value in (None, 100, "legacy", [], {"balance": 10}):
+            retry = client.post(URL, json={**payload, "budget": value})
+            assert retry.status_code == 200 and retry.json() == expected.json()
+    rt.mileage.offers.assert_called_once()
+
+
 def test_documented_independent_contract():
     import json
     from pathlib import Path
 
     folder = Path(__file__).resolve().parents[1] / "docs" / "inference"
     schema = create_independent_app(lambda _: None, token=TOKEN).openapi()
+    request = schema["components"]["schemas"]["IndependentRequest"]
+    assert request["additionalProperties"] is False
+    assert "budget" not in request["required"]
+    assert request["properties"]["budget"]["deprecated"] is True
     for name, expected in (("openapi", schema), ("examples", contract_examples())):
         doc = (folder / f"{name}-v2.json").read_text(encoding="utf8")
         assert TOKEN not in doc

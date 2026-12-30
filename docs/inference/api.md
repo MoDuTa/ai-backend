@@ -22,7 +22,7 @@
 
 ### 적용 월과 작업 경계
 
-**v2.1 연동 변경** · URL은 `/api/v2/tenants/{tenantId}/predict`를 유지한다. Prediction은 예산을 보내지 않는다. 이전 요청의 최상위 `budget`만 검증·재시도 비교 전에 무시한다. 그 외 입력 변경은 기존 충돌 검사를 거친다.
+**v2.1 연동 변경** · URL은 `/api/v2/tenants/{tenantId}/predict`를 유지한다. Prediction은 예산을 보내지 않는다. OpenAPI에서 최상위 `budget`은 이전 요청 호환용 선택 항목(`deprecated`)이다. 어떤 형식이든 검증·재시도 비교 전에 버린다. 그 외 정의되지 않은 항목은 422로 거절한다. 그 외 입력 변경은 기존 충돌 검사를 거친다.
 
 `mileage.value.rentalMileage`와 `returnMileage`는 지급 후보 금액이다. 응답에서 `displayRentalMileage`, `displayReturnMileage`, `budgetVersion`, `budgetStatus`를 삭제했다. 기존 소비자는 필수 필드 검사를 갱신하고 제안액을 그대로 표시하지 않아야 한다. Mileage가 적용 월·배정 상태와 잔액을 확인해 시민 표시액을 정하고 반납 후 개인·운행 한도와 지급 조건을 심사한다. 예산이 확인되지 않으면 표시·지급을 보류하고 전월 잔액을 재사용하지 않는다. 소진 후에도 [잠재액 심사](../simulation/rebalancing.md#지자체-월-예산)용 원 제안을 보존한다.
 
