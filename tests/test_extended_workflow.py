@@ -29,10 +29,25 @@ from ai_backend.training.tuning_space import build_tuning_space
 
 
 @pytest.fixture
-def extended_workflow(tmp_path, monkeypatch):
+def early():
+    return False
+
+
+@pytest.fixture
+def extended_workflow(tmp_path, monkeypatch, early):
     monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
     drive = tmp_path / "drive"
     write_workflow_inputs(drive)
+    if early:
+        # Make rental and return validation trends diverge in the synthetic month.
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from test_training_workflow import RENTAL_COUNTS
+
+        path = drive / RENTAL_COUNTS / "2024-06.parquet"
+        counts = pq.read_table(path).to_pydict()
+        counts["return_count"] = [0] * len(counts["return_count"])
+        pq.write_table(pa.table(counts), path)
     req = WorkflowRequest(
         str(drive),
         str(tmp_path / "data"),
@@ -112,8 +127,48 @@ def test_extended_training_and_publishing(tmp_path, extended_workflow):
 
 
 @pytest.mark.parametrize("failure", ["timestamp", "upload"])
-def test_resume_after_publication_failure(extended_workflow, monkeypatch, failure):
+@pytest.mark.parametrize("early", [False, True])
+@pytest.mark.parametrize("prune", [False, True])
+def test_resume_after_publication_failure(extended_workflow, monkeypatch, failure, early, prune):
     job, req, datasets = extended_workflow
+    if early or prune:
+        from dataclasses import replace as changed
+
+        from ai_backend.flows import tuning_pipeline
+
+        space = build_tuning_space(
+            "lightgbm", objectives=["regression"], ranges={},
+            fixed_settings={"rounds": 5, "num_threads": 1, "min_data_in_leaf": 1}
+        )
+        req = changed(
+            req, rounds=None, settings=None, tuning_trials=1, tuning_space=space.to_dict(),
+            tuning_options={
+                "early_stopping": {"min_rounds": 2, "patience": 1, "min_delta": 0.0} if early else None,
+                "pruning": {} if prune else None,
+            },
+        )
+        job = create_workflow(job.path.parent, req)
+        original_request = job.experiment().request
+
+        def search(*args, workflow_job, tracking_dir, operator, **kwargs):
+            return study_summary(tune_model_c(*args, **kwargs))
+
+        monkeypatch.setattr(tuning_pipeline, "run_tuning_flow", search)
+        req = flow.tune_workflow_settings(job, original_request, datasets)
+        pinned = job.read()["steps"]["tune"]
+        assert pinned["best_trial"] == 0
+        if early:
+            assert set(pinned["best_rounds_by_target"].values()) == {1, 5}
+        else:
+            assert "best_rounds_by_target" not in pinned
+        assert "monitor_metadata" not in original_request.to_record()
+        monkeypatch.setattr(tuning_pipeline, "run_tuning_flow", lambda *a, **kw: pytest.fail("재탐색"))
+        if early:
+            job.update_step("tune", best_rounds_by_target={})
+            with pytest.raises(ValueError, match="최적 반복"):
+                flow.tune_workflow_settings(job, original_request, datasets)
+            job.update_step("tune", best_rounds_by_target=pinned["best_rounds_by_target"])
+        assert flow.tune_workflow_settings(job, original_request, datasets) == req
     folder = req.model_root / job.model_id
     path = folder / "manifest.json"
     drive = Path(req.drive)
@@ -164,6 +219,15 @@ def test_resume_after_publication_failure(extended_workflow, monkeypatch, failur
 
     # 같은 실행이라도 다른 명세를 덮어쓰지 않는다.
     original = path.read_bytes()
+    if early:
+        assert manifest["best_rounds_by_target"] == pinned["best_rounds_by_target"]
+        assert manifest["rounds"] == 5
+        changed_map = {**manifest["best_rounds_by_target"], "rental_0_30": 2}
+        path.write_text(json.dumps({**manifest, "best_rounds_by_target": changed_map}), encoding="utf-8")
+        with pytest.raises(ValueError, match="최적 반복"):
+            flow.train_workflow_model.fn(job, req, datasets)
+        assert json.loads(path.read_bytes())["best_rounds_by_target"] == changed_map
+        assert client.get_run(run_id).info.status == "FAILED"
     path.write_text(json.dumps({**manifest, "run_title": "다른 판본"}), encoding="utf-8")
     with pytest.raises(ValueError, match="게시 명세"):
         flow.train_workflow_model.fn(job, req, datasets)

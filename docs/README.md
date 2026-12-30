@@ -6,9 +6,9 @@
 
 ## 서울·대전 독립형 정책을 검토할 때
 
-1. [설계 결정표와 관측 26열](models/reinforcement.md#설계-결정표)에서 마일리지 E0-A와 선택 확장인 트럭 T의 입력 경계를 확인합니다.
+1. [설계 결정표와 관측 24열](models/reinforcement.md#설계-결정표)에서 마일리지 E0-A와 선택 확장인 트럭 T의 입력 경계를 확인합니다.
 2. [시뮬레이션 조건](simulation/rebalancing.md#독립형-환경)과 [검증일](experiments/training-strategy.md#독립형-검증일)을 맞춘 뒤 [구현 순서](experiments/plan.md#커밋-순서)와 [비교·채택 기준](experiments/plan.md#독립형-정책-비교)을 확인합니다.
-3. [분리 추론 API](inference/prediction-v2.md)는 24열 E0-A와 57열 T를 사용합니다. [공통 실행기와 판본](inference/architecture.md#분리-api-전환-작업)에서 기존 통합형 26열 계약과 구분합니다.
+3. [분리 추론 API](inference/prediction-v2.md)는 24열 E0-A와 57열 T를 사용합니다. [공통 실행기와 판본](inference/architecture.md#분리-api-전환-작업)에서 기존 v1 26열 계약과 구분합니다.
 
 ## 무엇을 어디에 기록할까
 
@@ -22,6 +22,8 @@
 | 평가 | [실험 및 평가 계획](experiments/plan.md) · [학습 전략과 월별 검증일](experiments/training-strategy.md) | 실험 전 비교군·기간·지표·판정 기준 확정 |
 | 추론 | [서버 아키텍처](inference/architecture.md) · [API 명세](inference/api.md) · [OpenAPI](inference/openapi.json) · [예시](inference/examples.json) | 계약이나 배포 방식 변경 |
 | 운영 | [모델 버전 이력](operations/model-versions.md) · [장애 대응](operations/runbook.md) | 승인·교체·롤백 또는 복구 절차 변경 |
+
+후순위 대전 공동 정책 F를 재개할 때는 [결정 현황과 남은 협의](models/reinforcement.md#대전-f-결정-현황)를 먼저 확인합니다. 기존 E/F 이력과 현재 독립형 실험의 결과는 분리합니다.
 
 ## 평가 결과
 
@@ -41,4 +43,4 @@
 
 [학습 입력과 화면](platform/guide.md#독립-마일리지-실행) → [관측 및 행동](models/reinforcement.md#독립-마일리지-실행-경계) → [검증 및 재판정](experiments/plan.md#독립형-구현-검증과-인수) → [v2 계약](inference/api.md#독립형-정책-v2-구현-및-연동-확인) → [판본 전환·복구](operations/runbook.md#독립형-v2-추론-서버).
 
-구현 범위는 마일리지 E0-A와 규칙 배차다. 트럭 학습 모델 T는 후속 범위다. 지역별 보고서에서 합성 입력 검증과 실제 운영 성과를 구분한다.
+구현 범위는 마일리지 E0-A와 규칙 배차다. 독립 트럭 T는 별도 학습 후보이며 조합 평가와 운영 배포는 남아 있다. 지역별 보고서에서 합성 입력 검증과 실제 운영 성과를 구분한다.

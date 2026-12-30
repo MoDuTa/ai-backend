@@ -127,6 +127,8 @@ class PolicyInput:
     dispatch_open: bool | None = None
     offer_network: "OfferNetwork | None" = field(default=None, repr=False)
     rostered_trucks: Mapping[str, int] | None = None
+    # 근무 중이어도 정기 배차 사이에는 T가 재배치에 개입할 수 없다.
+    dispatch_due: bool = True
 
     def __post_init__(self) -> None:
         _count(self.safety_stock)

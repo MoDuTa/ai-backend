@@ -60,7 +60,7 @@ def estimate_seconds(event, history, targets, bounds):
                     row["targets"][target]["fit"]
                     + row["targets"][target].get("monitor", 0)
                 )
-                / row["rounds"]
+                / row.get("executed_rounds_by_target", {}).get(target, row["rounds"])
                 for row in history
             )
             seconds += future * (matrix + rate * rounds)
@@ -104,6 +104,7 @@ class TuningObserver:
         self._pending_trials = deque()
         self._resume_uuid = None
         self.seconds = Counter()
+        self.monitor_seconds = 0.0
         self.trial = None
         self.status = "FAILED"
         self.resources = TrainingTelemetry(scratch_root(), on_sample=self.tick)
@@ -155,10 +156,28 @@ class TuningObserver:
                     except (OSError, sqlite3.OperationalError):
                         logger.exception("튜닝 종료 기록 실패")
 
+    def monitor_score(self, elapsed):
+        # Native validation prediction stays in fit. Split out only the Python score.
+        self.monitor_seconds += elapsed
+
+    def pruning_decision(self, elapsed):
+        # 보고·비교도 fit에서 한 번만 빼고, 세부 비용은 Trial에 별도로 보존한다.
+        self.monitor_score(elapsed)
+        self.trial["pruning_decision_seconds"] = (
+            self.trial.get("pruning_decision_seconds", 0.0) + elapsed
+        )
+
     def _close(self):
         now = self.clock()
         if self.phase:
             elapsed = now - self.since
+            if self.phase == "fit" and self.monitor_seconds and self.trial is not None:
+                score = min(elapsed, self.monitor_seconds)
+                self.monitor_seconds = 0.0
+                elapsed -= score
+                self.seconds["monitor"] += score
+                self.trial["seconds"]["monitor"] += score
+                self.trial["targets"].setdefault(self.event.target, Counter())["monitor"] += score
             self.seconds[self.phase] += elapsed
             if self.trial is not None:
                 self.trial["seconds"][self.phase] += elapsed
@@ -315,11 +334,19 @@ class TuningObserver:
     def iteration(self, progress):
         if progress.iteration is not None:
             with self.lock:
+                if self.trial is not None and self.event.target:
+                    self.trial.setdefault("executed_rounds_by_target", {})[
+                        self.event.target
+                    ] = progress.iteration
                 self.event = replace(self.event, iteration=progress.iteration)
                 # Send a short fit's final iteration without another disk checkpoint.
                 self._emit(
                     target_finished=progress.iteration == self.event.max_iterations
                 )
+        elif progress.target_index and progress.fitted == progress.target_index:
+            # 조기 종료 직전의 실제 반복을 유지한 채 마지막 알림의 속도 제한만 푼다.
+            with self.lock:
+                self._emit(target_finished=True)
 
     def validation(self, month):
         with self.lock:
@@ -349,6 +376,11 @@ class TuningObserver:
             and row.get("state") == "COMPLETE"
             and type(row.get("rounds")) is int
             and 0 < row["rounds"] <= sys.maxsize
+            and isinstance(row.get("executed_rounds_by_target", {}), dict)
+            and all(
+                type(n) is int and 1 <= n <= row["rounds"]
+                for n in row.get("executed_rounds_by_target", {}).values()
+            )
             and valid_stage_seconds(row.get("seconds"))
             and isinstance(row.get("targets"), dict)
             and all(

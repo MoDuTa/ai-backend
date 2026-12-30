@@ -8,15 +8,23 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ai_backend.features.publish_directory import publish_directory
-from ai_backend.features.regions import SEOUL, shared_artifact_dir, training_region
+from ai_backend.features.regions import (
+    DAEJEON,
+    SEOUL,
+    shared_artifact_dir,
+    training_region,
+)
 from ai_backend.features.sharing_policy import NOTICE, restricted
+from ai_backend.training.daejeon_policy import metadata as policy_metadata
 from ai_backend.training.experiment_metadata import study_inputs
+from ai_backend.training.lightgbm_early_stopping import trial_rounds
 from ai_backend.training.model_c_data import validation_months
 from ai_backend.training.model_c_metrics import SELECTION_METRICS, target_average
 from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.run_history import redact_user_home
 from ai_backend.training.training_settings import resolve_training_settings
 from ai_backend.training.tuning_options import saved_tuning_options
+from ai_backend.training.tuning_pruning import validate_pruning_history
 from ai_backend.training.tuning_storage import local_study_database, rank_trial_records
 
 UUID = re.compile(r"[a-f0-9]{32}")
@@ -101,6 +109,10 @@ def _validate(report: dict) -> None:
 
     # Every completed trial is part of the shared snapshot, even if unranked.
     for trial in trials:
+        if controls.pruning and trial["state"] == "PRUNED":
+            space.validate_trial(trial.get("params"), trial["training_settings"])
+            if any(k in trial for k in ("validation", "best_rounds_by_target", "executed_rounds_by_target")):
+                raise ValueError("Pruning 탈락 후보에는 전체 검증이나 반복 맵을 기록할 수 없습니다.")
         if trial["state"] != "COMPLETE":
             continue
         settings = trial["training_settings"]
@@ -123,6 +135,8 @@ def _validate(report: dict) -> None:
         ):
             raise ValueError("Trial의 점수가 선택한 지표와 일치하지 않습니다.")
     ranked = rank_trial_records(trials, report)
+    if controls.pruning:
+        validate_pruning_history(report, controls.pruning, trials, set(dict(ranked)))
     if not ranked or report["ranking"] != [{"trial": n, "score": v} for n, v in ranked]:
         raise ValueError("추천 순위와 완료한 Trial의 점수가 일치하지 않습니다.")
 
@@ -153,6 +167,7 @@ def _portable_report(report: dict) -> dict:
             "selection_metric",
             "search_space",
             "tuning_options",
+            "monitor_metadata",
             "sampler",
             "seed",
             "timeout_seconds",
@@ -167,6 +182,10 @@ def _portable_report(report: dict) -> dict:
         )
         metadata = {k: report[k] for k in fields if k in report}
         metadata.update(study_inputs(report))
+        controls = saved_tuning_options(report)
+        if controls.pruning and report["region"] == DAEJEON:
+            # 단일 정답도 통합 학습셋과 같은 정책 필드로 비교 해시를 복원한다.
+            metadata.update(policy_metadata(report["target_basis"]))
         public_trials = []
         for t in report["trials"]:
             item = {
@@ -182,6 +201,19 @@ def _portable_report(report: dict) -> dict:
                 )
                 if k in t
             }
+            if t["state"] == "COMPLETE":
+                item.update(trial_rounds(
+                    t, PredictionHorizon(report.get("max_minutes", 60)).targets,
+                    controls.early_stopping is not None,
+                ))
+            if controls.pruning and t["state"] in {"COMPLETE", "PRUNED"}:
+                # _validate가 허용 필드와 값 전체를 재구성한 결과와 대조했다.
+                item["pruning_context"] = t["pruning_context"]
+                if "pruning_steps" in t:
+                    item["pruning_steps"] = t["pruning_steps"]
+                if t["state"] == "PRUNED":
+                    item["score"] = None
+                    item.pop("validation", None)
             # New snapshots exclude free-form local exceptions (paths and credentials).
             if t.get("error") and "tuning_options" not in report:
                 item["error"] = redact_user_home(t["error"])

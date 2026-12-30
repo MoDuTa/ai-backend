@@ -186,7 +186,7 @@ def create_independent_app(
     clock = clock or (lambda: datetime.now(KST))
     slots = {key: _Sequence() for key in REGIONS}
     app = FastAPI(
-        title="모두타 독립 정책 추론", version="2.0", docs_url=None, redoc_url=None
+        title="모두타 독립 정책 추론", version="2.1", docs_url=None, redoc_url=None
     )
 
     def authenticate(

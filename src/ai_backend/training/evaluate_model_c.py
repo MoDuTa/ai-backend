@@ -79,6 +79,7 @@ from ai_backend.training.run_history import (
     redact_user_home,
     tracked_run,
 )
+from ai_backend.training.seoul_weight import saved_weight, weight_metadata
 from ai_backend.training.tuning_comparison import comparison_model
 from ai_backend.training.xgboost_adapter import xgboost_scoring
 
@@ -364,6 +365,7 @@ def evaluate_saved_model(
     )
     if choice and run.region == SEOUL:
         policy = {"selected_policy": choice, "target_policy_version": run.manifest["target_policy_version"]}
+    policy.update(weight_metadata(saved_weight(run.manifest)))
     tracking_context = (
         tracked_run(
             tracking_dir or local_tracking_dir(),

@@ -114,9 +114,7 @@ def demo_files(tenant, region, at, *, with_truck=False):
             },
             "predictor_version": "historical",
             "experiment": {"lead_minutes": 2},
-            "execution": execution_version(
-                region, "main", "historical", "E0-A", split=True
-            ),
+            "execution": execution_version(region, "main", "historical", "E0-A"),
             "inputs": {"days": {"2025-01-02": {}}},
         },
         "normalization": _stats(model),
@@ -208,7 +206,7 @@ def demo_files(tenant, region, at, *, with_truck=False):
             mileage_partner={"policy": "C"},
             experiment={"lead_minutes": 2, "approved_points": 0},
             rewards={"approved_points": 0},
-            execution=execution_version(region, "main", "historical", "T", split=True),
+            execution=execution_version(region, "main", "historical", "T"),
         )
         active["truck"] = {
             "version": "t",

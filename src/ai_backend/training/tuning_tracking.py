@@ -12,6 +12,7 @@ from optuna import Study
 from optuna.trial import FrozenTrial, TrialState
 
 from ai_backend.training.experiment_metadata import experiment_tags
+from ai_backend.training.lightgbm_early_stopping import ROUND_FIELDS
 from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.run_history import (
     CONTEXT_TAG,
@@ -125,6 +126,12 @@ class TuningTracking:
             "seed",
         ]
         if controls := attrs.get("tuning_options"):
+            if spec := controls.get("pruning"):
+                self.client.set_tag(parent, "moduta.pruning", spec["method"], synchronous=True)
+            self.client.set_tag(
+                parent, "moduta.early_stopping",
+                str(controls.get("early_stopping") is not None).lower(), synchronous=True,
+            )
             self.client.set_tag(
                 parent, "moduta.tuning_preset", controls["preset"], synchronous=True
             )
@@ -218,8 +225,25 @@ class TuningTracking:
         ):
             if value is not None:
                 scores[f"validation/{mean_metric}/{metric}"] = value
+        if (
+            not interrupted and trial.state == TrialState.PRUNED
+            and (steps := trial.user_attrs.get("pruning_steps"))
+            and steps[-1].get("reason") == "above_same_step_median"
+        ):
+            decision = steps[-1]
+            tags.append(RunTag("moduta.pruning_reason", decision["reason"]))
+            scores.update({
+                f"pruning/{key}": decision[key]
+                for key in ("step", "value", "threshold", "reference_count",
+                            "completed_targets", "skipped_targets", "total_targets")
+            })
+        rounds = {}
         if not interrupted and trial.state == TrialState.COMPLETE:
             scores["validation/score"] = trial.value
+            for field in ROUND_FIELDS:
+                if field in trial.user_attrs:
+                    rounds[field] = trial.user_attrs[field]
+                    scores.update({f"{field}/{k}": v for k, v in rounds[field].items()})
         scores["duration_seconds"] = trial.duration.total_seconds()
         # Stable timestamps keep a retry after a partial write idempotent.
         client.log_batch(
@@ -230,7 +254,7 @@ class TuningTracking:
             synchronous=True,
         )
         client.log_dict(
-            run_id, {"sampled": trial.params, "resolved": settings}, "settings.json"
+            run_id, {"sampled": trial.params, "resolved": settings, **rounds}, "settings.json"
         )
         if report:
             client.log_dict(run_id, report, "validation.json")

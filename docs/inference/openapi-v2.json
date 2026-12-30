@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "모두타 독립 정책 추론",
-    "version": "2.0"
+    "version": "2.1"
   },
   "paths": {
     "/healthz": {
@@ -553,14 +553,8 @@
             "title": "Centers"
           },
           "budget": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/MonthlyBudget"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "description": "이전 v2 요청 호환용. 값의 형식과 관계없이 무시하므로 새 요청에서는 생략하세요.",
+            "deprecated": true
           }
         },
         "additionalProperties": false,
@@ -620,23 +614,6 @@
             "pattern": "^\\S(?:.*\\S)?$",
             "title": "Bundleversion"
           },
-          "budgetVersion": {
-            "anyOf": [
-              {
-                "type": "string",
-                "minLength": 1,
-                "pattern": "^\\S(?:.*\\S)?$"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Budgetversion"
-          },
-          "budgetStatus": {
-            "type": "string",
-            "title": "Budgetstatus"
-          },
           "stations": {
             "items": {
               "$ref": "#/components/schemas/StationResult"
@@ -655,80 +632,9 @@
           "baseTime",
           "cutoff",
           "bundleVersion",
-          "budgetVersion",
-          "budgetStatus",
           "stations"
         ],
         "title": "IndependentResponse"
-      },
-      "MonthlyBudget": {
-        "properties": {
-          "tenantId": {
-            "type": "string",
-            "minLength": 1,
-            "pattern": "^\\S(?:.*\\S)?$",
-            "title": "Tenantid"
-          },
-          "month": {
-            "type": "string",
-            "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])$",
-            "title": "Month"
-          },
-          "version": {
-            "type": "string",
-            "minLength": 1,
-            "pattern": "^\\S(?:.*\\S)?$",
-            "title": "Version"
-          },
-          "snapshotAt": {
-            "type": "string",
-            "pattern": "\\+09:00$",
-            "format": "date-time",
-            "title": "Snapshotat"
-          },
-          "receivedAt": {
-            "type": "string",
-            "pattern": "\\+09:00$",
-            "format": "date-time",
-            "title": "Receivedat"
-          },
-          "limit": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "minimum": 0.0
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Limit"
-          },
-          "remaining": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "minimum": 0.0
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Remaining"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "tenantId",
-          "month",
-          "version",
-          "snapshotAt",
-          "receivedAt",
-          "limit",
-          "remaining"
-        ],
-        "title": "MonthlyBudget"
       },
       "NoOperations": {
         "properties": {
@@ -773,27 +679,16 @@
             "type": "integer",
             "minimum": 0.0,
             "title": "Returnmileage"
-          },
-          "displayRentalMileage": {
-            "type": "integer",
-            "minimum": 0.0,
-            "title": "Displayrentalmileage"
-          },
-          "displayReturnMileage": {
-            "type": "integer",
-            "minimum": 0.0,
-            "title": "Displayreturnmileage"
           }
         },
         "additionalProperties": false,
         "type": "object",
         "required": [
           "rentalMileage",
-          "returnMileage",
-          "displayRentalMileage",
-          "displayReturnMileage"
+          "returnMileage"
         ],
-        "title": "Offer"
+        "title": "Offer",
+        "description": "방향별 제안 포인트. 표시와 적립은 Mileage에서 별도로 심사한다."
       },
       "Operations": {
         "properties": {

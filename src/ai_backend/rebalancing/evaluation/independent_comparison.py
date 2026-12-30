@@ -3,6 +3,8 @@
 import gzip
 import json
 import re
+from collections import Counter
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta
 from hashlib import sha256
@@ -13,33 +15,42 @@ from uuid import uuid4
 import ortools
 
 from ai_backend.features.publish_directory import publish_directory
+from ai_backend.simulation.archive_batch import archive_batch
 
 from ..date_split import DateRole
 from ..date_split_sharing import verify_registered_split
 from ..day_cache import DayCache
 from ..engine.budget import KST
 from ..experiment_settings import Experiment
+from ..fieldops.routing_settings import DispatchSettings
 from ..independent_run import IndependentDays, preregistration
 from ..regions import SEOUL, get_region
+from ..resource_scenario import RESOURCE_SCHEMA, ResourceScenario, comparison_scenarios
+from ..truck_inference import TruckInference
+from ..truck_partner import MileageReference
 from ..version import code_hash, execution_version
 from .day import run_day
 from .economics import CostDay, compare_costs, costs_csv
 from .holdout import check_unused, record_usage
 from .independent_metrics import (
     BATCH_SCHEMA,
+    MATRIX_POLICIES,
+    POLICIES,
     SampleCollector,
     aggregate_days,
     common_day,
+    common_matrix,
     settlement_status,
     weekly_boundaries_match,
 )
 from .independent_overlap import _CASES, OverlapDiagnostic, compare_sensitivity
 from .independent_preflight import load_independent_preflight
 from .p68 import Criteria
+from .policy_analysis import PAIRS, analyze, pairs_csv
 from .preflight import Preflight
 from .recording import Recorder, checksum, encode, publish, read_manifest, root
 
-POLICIES = ("B", "C", "E0-A")
+MATRIX_SCHEMA = "policy-matrix-v2"
 STARTS = {
     SEOUL: (date(2025, 1, 13), date(2025, 9, 4)),
     "daejeon": (date(2026, 1, 12), date(2026, 8, 8)),
@@ -79,14 +90,14 @@ def _stock(data, amount):
     return replace(data, initial=replace(data.initial, stations=stations))
 
 
-def _costs(rows, expected, region, condition, verdict):
+def _costs(rows, expected, region, condition, verdict, pairs=None):
     if not weekly_boundaries_match(rows, expected):
         return []
     statuses = {settlement_status(r) for r in rows}
     if "금액 미정산" in statuses:
         return []
     provisional = "운행 미결" in statuses
-    records = {name: [] for name in POLICIES}
+    records = {r["policy"]: [] for r in rows}
     for r in rows:
         records[r["policy"]].append(
             CostDay(
@@ -106,9 +117,10 @@ def _costs(rows, expected, region, condition, verdict):
                 model_id=r["model_id"],
             )
         )
-    pairs = [("C", "E0-A")]
-    if condition == "baseline":
-        pairs.extend([("B", "E0-A"), ("B", "C")])
+    if pairs is None:
+        pairs = [("C", "E0-A")]
+        if condition == "baseline":
+            pairs.extend([("B", "E0-A"), ("B", "C")])
     results = [
         row
         for name, candidate in pairs
@@ -116,7 +128,9 @@ def _costs(rows, expected, region, condition, verdict):
             records[name],
             records[candidate],
             expected=[(d, s, 0) for d, s in expected],
-            service_result=verdict if name == "C" else "무지급 대비 참고",
+            service_result=verdict
+            if name != "B" or verdict == "진단 전용"
+            else "무지급 대비 참고",
         )
     ]
     for row in results:
@@ -131,12 +145,28 @@ def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
         day, seed, name, model=model, carry=carry[:3] if carry else None
     )
     signature = engine.input_signature()
+    # 실제 지역별 운행 설정까지 모든 정책·날짜·민감도 조건에서 대조한다.
+    routes = signature["routes"]
+    if (
+        routes["routing"] != meta["dispatch"]["routing"]
+        or routes.get("cadence", "R1") != meta["dispatch"]["cadence"]
+    ):
+        raise ValueError("학습과 평가의 실제 배차 조건이 다릅니다.")
     collector = SampleCollector(
         engine, signature=signature, originals=carry[3] if carry else None
     )
     overlap = OverlapDiagnostic(engine)
     key = uuid4().hex
-    kind = {"B": "none", "C": "rule", "E0-A": "E0-A"}[name]
+    activity = Counter()
+    if "truck_model" in meta:
+
+        def observe(at, seconds):
+            if seconds:
+                activity[at] += 1
+                activity[at + timedelta(seconds=seconds)] -= 1
+
+        fleet.activity_observer = observe
+    kind = {"B": "none", "C": "rule", "E0-A": "E0-A"}.get(name, "T")
     execution = execution_version(
         prepared.area.id, prepared.purpose, meta["forecast"]["version"], kind
     )
@@ -146,6 +176,13 @@ def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
             run_id=meta["model_id"],
             steps=meta["model_steps"],
             checksum=meta["policy_sha256"],
+        )
+    if kind == "T":
+        policy.update(
+            **meta["truck_model"],
+            mileage=model.mileage.metadata()
+            if model.mileage
+            else {"policy": "B" if name == "T0" else "C"},
         )
     meta = {
         **meta,
@@ -193,6 +230,20 @@ def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
         report.update(
             scenario=name, shifts=fleet.shift_report(), overlap=overlap.summary()
         )
+        operations = {}
+        if "truck_model" in meta:
+            active = peak = 0
+            for at in sorted(activity):
+                active += activity[at]
+                peak = max(peak, active)
+            operations = {
+                "active_peak": peak,
+                **{
+                    k: report["reward"]["seoul"][k]
+                    for k in ("empty_minutes", "excess_minutes")
+                },
+            }
+            report["operations"] = operations
         paid = report["mileage"]["episode_approved_points"]
         if (
             report["balance_error"]
@@ -221,16 +272,32 @@ def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
         {
             "replay_id": key,
             "source_hash": meta["files"]["report.json"],
-            "model_id": meta["model_id"] if name == "E0-A" else None,
+            "model_id": policy.get("run_id"),
+            **operations,
             "overlap": report["overlap"],
+            **_budget_evidence(report),
         },
     )
 
 
-def _case(prepared, days, seed, condition, model, meta, progress):
-    supply, delay, stock = _CASES[prepared.area.id][condition]
-    names = POLICIES if condition == "baseline" else POLICIES[1:]
-    rows = []
+def _budget_evidence(report):
+    mileage = report["mileage"]
+    budget = mileage["budget"]
+    potential = mileage["episode_potential_points"]
+    approved = mileage["episode_approved_points"]
+    if not 0 <= approved <= potential or approved > budget["opening_remaining"]:
+        raise ValueError("정산 포함 잠재 지급액·승인액과 시작 잔액을 확인하세요.")
+    return {
+        "potential_points": potential,
+        "opening_remaining": budget["opening_remaining"],
+        "remaining_after_settlement": budget["opening_remaining"] - approved,
+        "exhausted_at": budget["exhausted_at"],
+    }
+
+
+def _sample_days(
+    prepared, days, seed, condition, model, meta, progress, names, variants
+):
     carry = {}
     previous = None
     for index, day in enumerate(days):
@@ -251,13 +318,17 @@ def _case(prepared, days, seed, condition, model, meta, progress):
                 day,
                 seed,
                 name,
-                model,
+                variants.get(name, model),
                 carry.get(name),
                 {**meta, "previous_hash": previous},
                 terminal,
                 tick,
             )
             current = _common(signature, previous)
+            if prepared.resources is not None:
+                extra["available_peak"] = prepared.resources.verify(
+                    day.isoformat(), signature
+                )
             if common is not None and common != current:
                 raise ValueError(
                     f"{day} 정책별 초기 재고·시드·원장·배차 조건이 다릅니다."
@@ -266,6 +337,19 @@ def _case(prepared, days, seed, condition, model, meta, progress):
             items[name] = extra
             samples.append(sample)
             carry[name] = following
+        yield samples, items, common
+        previous = common
+        if terminal:
+            carry.clear()
+
+
+def _case(prepared, days, seed, condition, model, meta, progress):
+    supply, delay, stock = _CASES[prepared.area.id][condition]
+    names = POLICIES if condition == "baseline" else POLICIES[1:]
+    rows = []
+    for samples, items, common in _sample_days(
+        prepared, days, seed, condition, model, meta, progress, names, {}
+    ):
         for row in common_day(samples, policies=names):
             rows.append(
                 {
@@ -278,10 +362,96 @@ def _case(prepared, days, seed, condition, model, meta, progress):
                     "stock": stock,
                 }
             )
-        previous = common
-        if terminal:
-            carry.clear()
     return rows
+
+
+def _matrix(
+    originals,
+    drive,
+    area,
+    days,
+    experiment,
+    model,
+    variants,
+    meta,
+    progress,
+    *,
+    dispatch,
+):
+    """동일한 원본에서 편성과 수락률만 바꾸고 정책별 주간 원장은 분리한다."""
+    generators = {}
+    fixed = None
+    with ExitStack() as stack:
+        for condition, settings in meta["matrix"].items():
+            progress(f"{condition} · 편성 준비")
+            scenario = ResourceScenario.restore(area.id, settings)
+            cache = stack.enter_context(DayCache(days))
+            prepared = IndependentDays(
+                drive,
+                area,
+                days,
+                meta["purpose"],
+                cache,
+                experiment,
+                dispatch=dispatch,
+                resources=scenario,
+            )
+            if prepared.holidays != variants["T"].holidays:
+                raise ValueError("공휴일 판본이 달라졌습니다.")
+            for index, day in enumerate(days, start=1):
+                progress(f"{condition} · {day} · 입력 준비 {index}/{len(days)}")
+                prepared.add(day, *originals.get(day))
+            frozen = _fixed(prepared)
+            if fixed is None:
+                fixed = frozen
+            elif fixed != frozen:
+                raise ValueError("자원 조건 사이 월 예산표·센터 설정이 변경됐습니다.")
+            generators[condition] = _sample_days(
+                prepared,
+                days,
+                meta["seed"],
+                condition,
+                model,
+                {**meta, "condition": condition, "resources": settings},
+                progress,
+                MATRIX_POLICIES,
+                variants,
+            )
+        rows = []
+        movement_carry = {}
+        for day in days:
+            groups = {}
+            evidence = {}
+            for condition, stream in generators.items():
+                groups[condition], items, common = next(stream)
+                evidence[condition] = (items, common)
+            for row in common_matrix(groups, movement_carry):
+                condition = row["condition"]
+                items, common = evidence[condition]
+                rows.append({**row, **items[row["policy"]], "input_hash": common})
+    return rows, fixed
+
+
+def _fixed(prepared):
+    if not prepared.plans:
+        raise ValueError("제한 예산 평가에는 월 예산표가 필요합니다.")
+    return {
+        "plans": {p.month: p.digest for p in prepared.plans},
+        "assignments": {
+            str(d): {
+                k: v
+                for k, v in plan.signature.items()
+                if k
+                not in (
+                    "schedules",
+                    "delay_percent",
+                    "supply_percent",
+                    "staffing_percent",
+                )
+            }
+            for d, plan in prepared.fleets.items()
+        },
+    }
 
 
 def _root(area):
@@ -295,6 +465,10 @@ def _save(area, report):
         stage = Path(tmp) / "result"
         stage.mkdir()
         (stage / "summary.json").write_text(encode(report), encoding="utf8")
+        if "analysis" in report:
+            (stage / "pairs.csv").write_text(
+                pairs_csv(report["analysis"]), encoding="utf-8-sig", newline=""
+            )
         if report["costs"]:
             (stage / "costs.csv").write_text(
                 costs_csv(report["costs"]), encoding="utf-8-sig", newline=""
@@ -316,13 +490,36 @@ def read_batch(region, key, *, verify=True):
     if sha256(raw).hexdigest() != (folder / "COMPLETE").read_text(encoding="ascii"):
         raise ValueError("비교표가 변경되었습니다.")
     batch = json.loads(raw)
+    if batch.get("schema") == "policy-matrix-v1":
+        raise ValueError(
+            "구판에는 공통 요청의 이동 근거가 없습니다. 여섯 정책 비교를 다시 실행하세요."
+        )
     if (
         batch["batch_id"] != key
         or batch["region"] != region
-        or batch["schema"] not in (1, 2, 3, 4, 5, 6, 7, BATCH_SCHEMA)
+        or batch["schema"]
+        not in (1, 2, 3, 4, 5, 6, 7, 8, BATCH_SCHEMA, RESOURCE_SCHEMA, MATRIX_SCHEMA)
     ):
         raise ValueError("비교표 지역·ID·판본이 다릅니다.")
+    if (batch["schema"] == RESOURCE_SCHEMA) != ("resources" in batch):
+        raise ValueError("운영 자원 진단 판본과 설정이 일치하지 않습니다.")
+    resources = (
+        ResourceScenario.restore(region, batch["resources"])
+        if "resources" in batch
+        else None
+    )
+    matrix = batch["schema"] == MATRIX_SCHEMA
+    if matrix != ("matrix" in batch) or matrix != ("truck_model" in batch):
+        raise ValueError("정책 비교 판본과 모델 설정이 다릅니다.")
     if verify:
+        if matrix and any(batch[k] != v for k, v in _matrix_results(batch).items()):
+            raise ValueError("정책 분석과 일별 근거가 다릅니다.")
+        if matrix:
+            csv_path = folder / "pairs.csv"
+            if csv_path.resolve() != csv_path or csv_path.read_bytes() != pairs_csv(
+                batch["analysis"]
+            ).encode("utf-8-sig"):
+                raise ValueError("정책 차이 CSV와 비교표가 다릅니다.")
         if batch["costs"]:
             csv_path = folder / "costs.csv"
             if csv_path.resolve() != csv_path or csv_path.read_bytes() != costs_csv(
@@ -331,6 +528,46 @@ def read_batch(region, key, *, verify=True):
                 raise ValueError("비용 CSV와 비교표가 다릅니다.")
         for row in batch["rows"]:
             record = read_manifest(row["replay_id"], region)
+            if record.get("dispatch") != batch.get("dispatch"):
+                raise ValueError("지도 기록과 비교표의 배차 조건이 다릅니다.")
+            settings = batch.get("resources")
+            if matrix:
+                if row["policy"].startswith("T"):
+                    mileage = (
+                        MileageReference(
+                            batch["model_id"],
+                            batch["model_steps"],
+                            batch["policy_sha256"],
+                        ).metadata()
+                        if row["policy"] == "T+E0-A"
+                        else {"policy": "B" if row["policy"] == "T0" else "C"}
+                    )
+                    if record["policy"].get("mileage") != mileage or any(
+                        record["policy"].get(k) != v
+                        for k, v in batch["truck_model"].items()
+                    ):
+                        raise ValueError(
+                            "지도 기록의 두 정책과 비교표의 가중치가 다릅니다."
+                        )
+                settings = batch["matrix"][row["condition"]]
+                resources = ResourceScenario.restore(region, settings)
+                if (
+                    record.get("truck_model") != batch["truck_model"]
+                    or record.get("matrix") != batch["matrix"]
+                    or record.get("sweep") != batch["sweep"]
+                    or record.get("model_steps") != batch["model_steps"]
+                    or record["policy"].get("run_id") != row["model_id"]
+                ):
+                    raise ValueError("재생 기록의 T 실행 정보가 다릅니다.")
+            if record.get("resources") != settings or (
+                resources is not None
+                and (
+                    (not matrix and row["condition"] != "baseline")
+                    or resources.verify(row["day"], record["signature"])
+                    != row["available_peak"]
+                )
+            ):
+                raise ValueError("지도 기록과 운영 자원 실험 조건이 다릅니다.")
             replay_dir = root(region) / row["replay_id"]
             if (
                 record["independent_batch"] != key
@@ -347,6 +584,17 @@ def read_batch(region, key, *, verify=True):
                 != record["files"]["timeline.jsonl.gz"]
             ):
                 raise ValueError("지도 기록과 비교표의 조건이 다릅니다.")
+            if matrix or batch["schema"] == BATCH_SCHEMA:
+                report = json.loads((replay_dir / "report.json").read_bytes())
+                if matrix and any(
+                    row[k] != report["operations"][k]
+                    for k in ("empty_minutes", "excess_minutes", "active_peak")
+                ):
+                    raise ValueError("재생 기록의 운영량과 다릅니다.")
+                if row["approved_points"] != report["mileage"][
+                    "episode_approved_points"
+                ] or any(row.get(k) != v for k, v in _budget_evidence(report).items()):
+                    raise ValueError("지도 기록과 비교표의 예산 근거가 다릅니다.")
     return batch
 
 
@@ -362,6 +610,15 @@ def list_batches(region):
                 labels[path.name] = (
                     f"{batch['created']} · {batch['model_id']} · {len(batch['rows'])}건"
                 )
+                if "truck_model" in batch:
+                    labels[path.name] += (
+                        f" · 6개 정책 · T {batch['truck_model']['run_id']}"
+                    )
+                if "resources" in batch:
+                    labels[path.name] += (
+                        " · 자원 진단 · "
+                        + ResourceScenario.restore(region, batch["resources"]).label
+                    )
             except (KeyError, TypeError, ValueError, OSError):
                 labels[path.name] = f"손상된 기록 · {path.name[:8]}"
     return dict(sorted(labels.items(), key=lambda item: item[1], reverse=True))
@@ -376,11 +633,24 @@ def compare_independent(
     *,
     purpose,
     stress=False,
+    resources: ResourceScenario | None = None,
+    truck: dict | None = None,
+    sweep: str = "selected",
     progress=lambda message: None,
 ):
     """검증일을 임의로 교체하지 않는다. 마지막 시험 구간은 열지 않는다."""
     from ..policy_checkpoints import load_recorded_policy
 
+    if truck is None and sweep != "selected":
+        raise ValueError("일괄 진단에는 T 모델을 지정하세요.")
+    if resources is not None and (
+        not isinstance(resources, ResourceScenario)
+        or resources.region != region
+        or stress
+    ):
+        raise ValueError(
+            "운영 자원 진단은 같은 지역에서 기존 민감도 검사와 따로 실행하세요."
+        )
     area = get_region(region)
     days = validation_days(region)
     model, record = load_recorded_policy(
@@ -419,6 +689,9 @@ def compare_independent(
         raise ValueError("학습과 검증의 과거 평균 판본이 다릅니다.")
     seed = spec["seed"]
     experiment = Experiment(**spec["experiment"])
+    training_days = spec["inputs"]["days"]
+    dispatch = DispatchSettings.from_training_days(training_days)
+    training_routes = next(iter(training_days.values()))["routes"]
     batch_id = uuid4().hex
     expected = [(d.isoformat(), seed) for d in days]
     meta = {
@@ -431,6 +704,11 @@ def compare_independent(
         "created": datetime.now(KST).isoformat(timespec="seconds"),
         "model_id": run_id,
         "model_steps": steps,
+        "dispatch": {
+            "preset": dispatch.routing_preset,
+            "cadence": dispatch.cadence.value,
+            "routing": training_routes["routing"],
+        },
         "policy_sha256": policy_sha256,
         "seed": seed,
         "intercept": -1.5,
@@ -442,24 +720,83 @@ def compare_independent(
         "assumptions": area.assumptions,
         "code_sha256": code_hash(),
         "preflight_sha256": reg["sha256"],
+        **({"opening_mode": reg["opening_mode"]} if "opening_mode" in reg else {}),
     }
+    if truck is not None:
+        if (
+            stress
+            or not isinstance(truck, dict)
+            or set(truck) != {"run_id", "steps", "checksum"}
+        ):
+            raise ValueError(
+                "T 실행·단계·해시를 지정하고 기존 민감도 검사를 해제하세요."
+            )
+        joint = TruckInference.load(
+            drive,
+            region=region,
+            purpose=purpose,
+            **truck,
+            expected_dispatch=dispatch,
+            mileage=MileageReference(run_id, steps, policy_sha256),
+        )
+        target = resources or ResourceScenario(region)
+        scenarios = comparison_scenarios(target, sweep)
+        meta["sweep"] = sweep
+        meta["matrix"] = {c.label: asdict(c) for c in scenarios}
+        meta["truck_model"] = {**truck, "training_partner": joint.training_partner}
+    elif resources is not None:
+        meta["resources"] = asdict(resources)
     rows = []
     reports = {}
     costs = []
     cases = _CASES[region]
     with (
         DayCache(days) as originals,
-        Preflight(area, days, "validation", purpose, batch_id, lead_minutes=2) as audit,
+        Preflight(
+            area,
+            days,
+            "validation",
+            purpose,
+            batch_id,
+            lead_minutes=2,
+            historical="opening_mode" in reg,
+        ) as audit,
     ):
         audit.policy(spec["inputs"]["days"], [seed])
-        for day in days:
-            progress(f"{day} 입력 확인")
-            audit.begin(day)
-            record_usage([day], "validation", region)
-            forecast = inputs.load_average(drive, day)
-            data = audit.load_day(inputs, drive, day, area.directory("cache"))
-            audit.inspect(data, selected=forecast)
-            originals.add(day, data, forecast)
+        with archive_batch():
+            for day in days:
+                progress(f"{day} 입력 확인")
+                audit.begin(day)
+                record_usage([day], "validation", region)
+                forecast = inputs.load_average(drive, day)
+                data = audit.load_day(inputs, drive, day, area.directory("cache"))
+                audit.inspect(data, selected=forecast)
+                originals.add(day, data, forecast)
+        if truck is not None:
+            rows, fixed = _matrix(
+                originals,
+                drive,
+                area,
+                days,
+                experiment,
+                model,
+                joint.variants(),
+                meta,
+                progress,
+                dispatch=dispatch,
+            )
+            batch = {
+                **meta,
+                "schema": MATRIX_SCHEMA,
+                "batch_id": batch_id,
+                "fixed": fixed,
+                "split": split.identity(),
+                "criteria": asdict(criteria),
+                "rows": rows,
+            }
+            _save(area, {**batch, **_matrix_results(batch)})
+            audit.published = True
+            return batch_id
         baseline = None
         for condition, (supply, delay, stock) in cases.items():
             if condition != "baseline" and not stress:
@@ -472,30 +809,17 @@ def compare_independent(
                     purpose,
                     cache,
                     experiment,
+                    dispatch=dispatch,
                     supply=supply,
                     delay=delay,
+                    resources=resources,
                 )
                 if set(spec["holidays"]) != {d.isoformat() for d in prepared.holidays}:
                     raise ValueError("공휴일 판본이 달라졌습니다.")
                 for day in days:
                     data, forecast = originals.get(day)
                     prepared.add(day, _stock(data, stock), forecast)
-                frozen = {
-                    "plans": {p.month: p.digest for p in prepared.plans},
-                    "assignments": {
-                        str(d): {
-                            k: v
-                            for k, v in plan.signature.items()
-                            if k not in ("schedules", "delay_percent", "supply_percent")
-                        }
-                        for d, plan in prepared.fleets.items()
-                    },
-                }
-                if any(
-                    spec["independent"]["plans"].get(month, digest) != digest
-                    for month, digest in frozen["plans"].items()
-                ):
-                    raise ValueError("학습에 사용한 월 예산표가 변경되었습니다.")
+                frozen = _fixed(prepared)
                 if baseline is None:
                     baseline = frozen
                 elif frozen != baseline:
@@ -528,9 +852,15 @@ def compare_independent(
                     )
                 )
                 rows.extend(case_rows)
+        if resources is not None:
+            for item in costs:
+                item.update(
+                    staffing_percent=resources.staffing_percent,
+                    response_multiplier=resources.response_multiplier,
+                )
         result = {
             **meta,
-            "schema": BATCH_SCHEMA,
+            "schema": RESOURCE_SCHEMA if resources is not None else BATCH_SCHEMA,
             "batch_id": batch_id,
             "fixed": baseline,
             "split": split.identity(),
@@ -543,3 +873,47 @@ def compare_independent(
         _save(area, result)
         audit.published = True
     return batch_id
+
+
+def _matrix_results(batch):
+    """저장·다시 열기 모두 같은 집계 경로를 이용한다."""
+    region = batch["region"]
+    expected = [(d.isoformat(), batch["seed"]) for d in validation_days(region)]
+    criteria = Criteria(**batch["criteria"])
+    reports = {}
+    costs = []
+    rows = batch["rows"]
+    if (
+        {r["condition"] for r in rows} != set(batch["matrix"])
+        or len({r["replay_id"] for r in rows}) != len(rows)
+        or ResourceScenario(region).label not in batch["matrix"]
+    ):
+        raise ValueError("기준 편성·정책별 재생 기록을 확인하세요.")
+    target = ResourceScenario.restore(region, list(batch["matrix"].values())[-1])
+    if batch["matrix"] != {
+        s.label: asdict(s) for s in comparison_scenarios(target, batch["sweep"])
+    }:
+        raise ValueError("요청한 일괄 검증 조건이 누락되거나 섞였습니다.")
+    for label, settings in batch["matrix"].items():
+        if ResourceScenario.restore(region, settings).label != label:
+            raise ValueError("편성 조건과 표시 이름이 다릅니다.")
+        group = [row for row in rows if row["condition"] == label]
+        reports[label] = aggregate_days(
+            group, expected=expected, policies=MATRIX_POLICIES, criteria=criteria
+        )
+        for row in group:
+            expected_model = (
+                batch["truck_model"]["run_id"]
+                if row["policy"].startswith("T")
+                else batch["model_id"]
+                if row["policy"] == "E0-A"
+                else None
+            )
+            if row["region"] != region or row["model_id"] != expected_model:
+                raise ValueError("정책의 모델 또는 지역이 다릅니다.")
+        costs.extend(_costs(group, expected, region, label, "진단 전용", PAIRS))
+    return {
+        "reports": reports,
+        "costs": costs,
+        "analysis": analyze(batch, reports, criteria, expected),
+    }

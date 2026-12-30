@@ -265,6 +265,10 @@ def validation_workspace(
                 ).classes("subtle")
             if item.region == DAEJEON:
                 ui.label(f"정답 정책 · {daejeon_policy.label(item.manifest.get('target_basis'))}")
+            else:
+                from ai_backend.training.seoul_weight import weight_label
+                if label := weight_label(item.manifest):
+                    ui.label(label.removeprefix(" · "))
             if item.description:
                 ui.label("실행 설명").classes("subtle")
                 ui.label(item.description).classes(
@@ -330,8 +334,6 @@ def validation_workspace(
             except ValueError:
                 selection_months = ()
                 ui.label("튜닝 검증 월 기록을 확인할 수 없습니다.").classes("subtle")
-            if rounds := item.manifest.get("rounds"):
-                ui.label(f"학습 반복 · {rounds}회").classes("subtle")
             settings_panel(item, load_settings)
             training_panel(item, stored.get(saved_key(item), ("", {}))[1])
             datasets = item.manifest.get("datasets")

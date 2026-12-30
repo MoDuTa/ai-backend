@@ -44,6 +44,7 @@ from ai_backend.training.period_evidence import target_boundaries
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 from ai_backend.training.queue_staging import staging_for
 from ai_backend.training.run_history import dataset_reference, dataset_version
+from ai_backend.training.seoul_weight import checked_weight
 from ai_backend.training.target_data import TargetData
 from ai_backend.training.tuning_control import StopCheck
 
@@ -146,6 +147,7 @@ def prepare_model_c_data(
     expected_datasets: dict[str, str] | None = None,
     training_features: tuple[str, ...] | None = None,
     policy: str | None = None,
+    seoul_weight: float = 1.0,
     check_stop: StopCheck | None = None,
 ) -> Iterator[PreparedModelCData]:
     """Join the selected split once; keep all validation features for inventory scoring."""
@@ -187,6 +189,9 @@ def prepare_model_c_data(
             check_stop(force=True)
         local_sources = sources | snapshots
         target_basis = validate_target_basis(local_sources, months, policy)
+        seoul_weight = checked_weight(
+            seoul_weight, estimated=region == SEOUL and target_basis == ESTIMATED_TARGET_BASIS
+        )
         available_columns = feature_columns([local_sources[month][0] for month in months])
         # 사용하지 않는 열도 학습셋 전체의 공유 제한 및 원본 검사를 유지한다.
         columns = available_columns
@@ -245,13 +250,15 @@ def prepare_model_c_data(
                 key = None
                 cached = None
                 staged_columns = columns
+                # 가중치 값은 학습 시 계산한다. 표식 유무가 같은 결합본만 재사용한다.
+                keep_weight_markers = month in training and seoul_weight != 1.0
                 if cache is not None:
                     if local_only:
                         cache.discard(month)
                     else:
                         key = (
                             dataset_id, checksum(files[-1]), available_columns,
-                            target_basis, cutoffs[month],
+                            target_basis, cutoffs[month], keep_weight_markers,
                         )
                         cached = cache.lookup(month, key, columns)
                         if cached is None:
@@ -273,6 +280,7 @@ def prepare_model_c_data(
                         staged_columns,
                         region=region,
                         horizon=horizon, policy=policy,
+                        keep_weight_markers=keep_weight_markers,
                     )
                 if file_versions(files) != versions:
                     raise ValueError(
@@ -316,6 +324,7 @@ def prepare_model_c_data(
                 training_rows=total_rows(training),
                 validation_rows=total_rows(validation),
                 target_basis=target_basis,
+                seoul_weight=seoul_weight,
                 target_boundaries=(
                     target_boundaries(
                         db,

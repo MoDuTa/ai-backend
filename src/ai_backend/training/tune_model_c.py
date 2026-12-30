@@ -30,6 +30,7 @@ from ai_backend.training.daejeon_policy import metadata as policy_metadata
 from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
 from ai_backend.training.experiment_metadata import experiment_metadata
 from ai_backend.training.feature_selection import training_groups
+from ai_backend.training.lightgbm_early_stopping import EarlyStoppingSpec, RoundSummary
 from ai_backend.training.model_c_metrics import (
     SELECTION_METRICS,
     normalize_selection_metric,
@@ -43,6 +44,7 @@ from ai_backend.training.prediction_horizons import (
     PredictionHorizon,
 )
 from ai_backend.training.run_history import dataset_reference, local_tracking_dir
+from ai_backend.training.seoul_weight import saved_weight, weight_metadata
 from ai_backend.training.train_model_c import (
     Selection,
     fit_model_c,
@@ -55,15 +57,23 @@ from ai_backend.training.training_settings import (
 )
 from ai_backend.training.tuning_context import TuningContext
 from ai_backend.training.tuning_control import TuningControl, TuningStopRequested
+from ai_backend.training.tuning_monitor import TuningMonitor, build_monitor
 from ai_backend.training.tuning_observer import TuningObserver
 from ai_backend.training.tuning_options import (
     PRESETS,
+    add_early_stopping_arguments,
+    add_pruning_arguments,
     cli_options,
     resolve_tuning_options,
     saved_tuning_options,
     search_budget,
 )
 from ai_backend.training.tuning_progress import Execution, TuningProgress, TuningRuntime
+from ai_backend.training.tuning_pruning import (
+    PruningSpec,
+    TrialPruning,
+    pruning_comparison_text,
+)
 from ai_backend.training.tuning_space import TuningSpace
 from ai_backend.training.tuning_storage import (
     consumed_trials,
@@ -84,6 +94,10 @@ def _evaluate_trial(
     space: TuningSpace,
     metric: str,
     observer: TuningObserver,
+    *,
+    monitor: TuningMonitor | None = None,
+    early_stopping: EarlyStoppingSpec | None = None,
+    pruning: PruningSpec | None = None,
 ) -> float:
     # Prepare and fingerprint the data outside the objective. Only fit and score per trial.
     try:
@@ -92,9 +106,39 @@ def _evaluate_trial(
         settings = space.sample(trial)
         observer.candidate(settings["rounds"])
         trial.set_user_attr("training_settings", settings)
+        records: list[RoundSummary] = []
+        callbacks = {}
+        if early_stopping is not None:
+            callbacks.update(
+                monitor=monitor, early_stopping=early_stopping, on_rounds=records.append
+            )
+        pruning_run = None
+        if pruning is not None:
+            if monitor is None:
+                raise ValueError("Pruning에는 검증 표본이 필요합니다.")
+            pruning_run = TrialPruning(
+                trial, monitor, check_stop=data.check_stop,
+                on_monitor_seconds=data.on_monitor_seconds,
+                on_decision_seconds=observer.pruning_decision,
+            )
+            callbacks["on_model"] = pruning_run.on_model
         models = fit_model_c(
-            data, algorithm=space.algorithm, settings=settings, report=observer.iteration
+            data, algorithm=space.algorithm, settings=settings, report=observer.iteration,
+            **callbacks,
         )
+        if (early_stopping is not None or pruning_run is not None) and data.check_stop:
+            data.check_stop(force=True)
+        if pruning_run is not None:
+            pruning_run.finish()
+        if early_stopping is not None:
+            if len(records) != 1 or not isinstance(records[0], RoundSummary):
+                raise ValueError("전체 타깃의 반복 기록이 한 번 필요합니다.")
+            summary = records[0]
+            summary.validate(data.horizon.targets, settings["rounds"])
+            trial.set_user_attr("executed_rounds_by_target", summary.executed_rounds_by_target)
+            if data.check_stop:
+                data.check_stop(force=True)
+            trial.set_user_attr("best_rounds_by_target", summary.best_rounds_by_target)
         if data.check_stop:
             data.check_stop(force=True)
         observer.stage("validate")
@@ -152,6 +196,34 @@ def _preparation_stop(control, on_stop_acknowledged, observer):
         observer.status = "STOPPED"
         if on_stop_acknowledged:
             on_stop_acknowledged()
+
+
+def _tracking_inputs(saved, study_uuid, selection, groups, expected_datasets):
+    """Reopen the same stopped execution without re-staging large input files."""
+    from ai_backend.features.target_bundle import policy_for
+
+    months = saved["validation_months"]
+    if (
+        not study_uuid or study_uuid != saved["study_uuid"]
+        or sorted(set(selection.training)) != saved["training_months"]
+        or not months or selection.validation_start != months[0]
+        or selection.validation_end != months[-1]
+        or policy_for(saved) != selection.policy
+        or saved_weight(saved) != selection.seoul_weight
+        or saved.get("training_features") != (list(groups) if groups is not None else None)
+        or (expected_datasets is not None and any(
+            expected_datasets.get(row["name"].rsplit("/", 1)[-1]) != row["sha256"]
+            for row in saved["datasets"]
+        ))
+    ):
+        raise ValueError("중지한 Study와 추적 복구 요청의 입력이 다릅니다.")
+    return {
+        key: saved[key] for key in (
+            "study_uuid", "training_months", "validation_months", "datasets",
+            "target_basis", "training_rows", "validation_rows", "local_only",
+            "training_features", "feature_columns", "target_boundaries", "monitor_metadata",
+        ) if key in saved
+    }
 
 
 @local_job()
@@ -213,7 +285,9 @@ def tune_model_c(
         if resume and tuning_options is None:
             options = saved_tuning_options(saved)
         else:
-            options = resolve_tuning_options(space.algorithm, tuning_options, sampler=sampler)
+            options = resolve_tuning_options(
+                space.algorithm, tuning_options, sampler=sampler, selection_metric=selection_metric
+            )
         options.validate_space(space)
         if n_trials is None:
             n_trials = saved.get("n_trials", options.default_trials)
@@ -238,6 +312,8 @@ def tune_model_c(
         horizon = PredictionHorizon(selection.max_minutes)
         bundle_size = horizon.model_count
         notify("탐색 계획 · " + search_budget(space, n_trials, bundle_size))
+        if options.pruning:
+            notify(f"Pruning · 최소 비교 {options.pruning.min_references}개 · 30분은 보고 전용")
         if notice := options.startup_notice(sampler, n_trials):
             notify(notice)
         schema = training_schema(space.algorithm)
@@ -254,64 +330,88 @@ def tune_model_c(
         if control is not None:
             stack.enter_context(_preparation_stop(control, on_stop_acknowledged, observer))
             stack.enter_context(_finalize_control(control.close))
+            # 입력 준비 오류로 닫힌 실행은 Study 연결 전에 중지가 확정될 수 있다.
+            if control.state.stop_acknowledged and control.state.study_uuid is None:
+                raise TuningStopRequested
         # A retry after a tracking error must reopen the Study to repair its runs.
         retry_sync = resume and control and control.state.stop_acknowledged
         check_stop = control.check_stop if control and not retry_sync else None
         if check_stop:
             check_stop(force=True)
-        dataset_dir, sources, training, validation = TuningContext(region).inputs(
-            dataset_dir, selection
-        )
-        data = stack.enter_context(
-            prepare_model_c_data(
-                dataset_dir,
-                selection.profile,
-                sources,
-                training,
-                validation,
-                region=region,
-                threads=space.fixed_settings[schema.thread_key],
-                progress=lambda month: notify(f"{month} 입력 준비"),
-                check_stop=check_stop,
-                expected_datasets=expected_datasets,
-                policy=selection.policy,
-                training_features=groups,
-                horizon=horizon,
+        trial_options = {}
+        if retry_sync:
+            # The acknowledged execution may only mirror its already committed Trials.
+            # No data access or model fit is needed to repair MLflow.
+            inputs = _tracking_inputs(
+                saved, control.state.study_uuid, selection, groups, expected_datasets
             )
-        )
-        if check_stop:
-            check_stop(force=True)
-        data = replace(data, on_stage=observer.stage)
-        for label, counts in (
-            ("학습", data.training_rows),
-            ("검증", data.validation_rows),
-        ):
-            if missing := [
-                horizon.model_labels[key] for key in horizon.targets if not counts[key]
-            ]:
-                raise ValueError(
-                    f"{label} 표본이 없어 공통 설정을 비교할 수 없습니다. {', '.join(missing)}"
+        else:
+            dataset_dir, sources, training, validation = TuningContext(region).inputs(
+                dataset_dir, selection
+            )
+            data = stack.enter_context(
+                prepare_model_c_data(
+                    dataset_dir,
+                    selection.profile,
+                    sources,
+                    training,
+                    validation,
+                    region=region,
+                    threads=space.fixed_settings[schema.thread_key],
+                    progress=lambda month: notify(f"{month} 입력 준비"),
+                    check_stop=check_stop,
+                    expected_datasets=expected_datasets,
+                    policy=selection.policy,
+                    seoul_weight=selection.seoul_weight,
+                    training_features=groups,
+                    horizon=horizon,
                 )
+            )
+            if check_stop:
+                check_stop(force=True)
+            data = replace(data, on_stage=observer.stage)
+            for label, counts in (
+                ("학습", data.training_rows),
+                ("검증", data.validation_rows),
+            ):
+                if missing := [
+                    horizon.model_labels[key] for key in horizon.targets if not counts[key]
+                ]:
+                    raise ValueError(
+                        f"{label} 표본이 없어 공통 설정을 비교할 수 없습니다. {', '.join(missing)}"
+                    )
+            inputs = {
+                "training_months": list(training),
+                "validation_months": list(validation),
+                "datasets": [dataset_reference(item) for item in data.inputs],
+                "target_basis": data.target_basis,
+                "training_rows": data.training_rows,
+                "validation_rows": data.validation_rows,
+            }
+            if data.local_only:
+                inputs["local_only"] = True
+            if groups is not None:
+                inputs.update(training_features=list(groups), feature_columns=list(data.columns))
+            if horizon.max_minutes == 120:
+                inputs["target_boundaries"] = data.target_boundaries
+            if options.monitor is not None:
+                observer.stage("monitor")
+                monitor = build_monitor(data, options.monitor)
+                inputs["monitor_metadata"] = monitor.metadata()
+                observer.stage("prepare")
+                data = replace(data, on_monitor_seconds=observer.monitor_score)
+                trial_options.update(monitor=monitor, early_stopping=options.early_stopping)
+                if options.pruning is not None:
+                    trial_options["pruning"] = options.pruning
 
         metadata = {
+            **inputs,
             **experiment_metadata(workflow_experiment),
-            **(
-                {
-                    "training_features": list(groups),
-                    "feature_columns": list(data.columns),
-                }
-                if groups is not None
-                else {}
-            ),
-            **({"local_only": True} if data.local_only else {}),
             "region": region,
             "profile": selection.profile,
             "algorithm": space.algorithm,
-            "training_months": list(training),
-            "validation_months": list(validation),
-            "datasets": [dataset_reference(item) for item in data.inputs],
-            "target_basis": data.target_basis,
-            **(policy_metadata(data.target_basis) if region == DAEJEON else {}),
+            **(policy_metadata(inputs["target_basis"]) if region == DAEJEON else {}),
+            **weight_metadata(selection.seoul_weight),
             "scoring_version": FLOW_SCORING_VERSION,
             "selection_metric": metric,
             "search_space": space.to_dict(),
@@ -322,13 +422,6 @@ def tune_model_c(
             "max_minutes": horizon.max_minutes,
             "planned_trial_fits": n_trials * bundle_size,
             "final_refit_fits": bundle_size,
-            "training_rows": data.training_rows,
-            "validation_rows": data.validation_rows,
-            **(
-                {"target_boundaries": data.target_boundaries}
-                if horizon.max_minutes == 120
-                else {}
-            ),
             "algorithm_version": version(
                 "scikit-learn"
                 if space.algorithm == "random_forest"
@@ -350,7 +443,7 @@ def tune_model_c(
                 notify(
                     f"Trial {trial.number} 시작 · {space.algorithm} 모델 {bundle_size}개"
                 )
-                return _evaluate_trial(trial, data, space, metric, observer)
+                return _evaluate_trial(trial, data, space, metric, observer, **trial_options)
             except TuningStopRequested as stop:
                 # Optuna may retain the traceback for logging. Release the unwound
                 # learner frames (and their Windows memory maps) before handing it off.
@@ -386,6 +479,13 @@ def tune_model_c(
                 snapshot = study_summary(current)
                 if trial.user_attrs.get("interrupted"):
                     notify(f"Trial {trial.number} 중단 · 탐색 예산 미소비")
+                elif trial.state == TrialState.PRUNED and trial.user_attrs.get("pruning_steps"):
+                    row = trial.user_attrs["pruning_steps"][-1]
+                    notify(
+                        f"Trial {trial.number} PRUNED · {row['step']}단계 "
+                        f"{pruning_comparison_text(row)} · "
+                        f"모델 {row['skipped_targets']}개 생략"
+                    )
                 elif trial.state == TrialState.COMPLETE:
                     notify(
                         f"Trial {trial.number} 완료 · {metric.upper()} {trial.value:.6g} · 현재 최저 {current.best_value:.6g}"
@@ -422,7 +522,7 @@ def tune_model_c(
                     (n for n, s in states.items() if s not in {"WAITING", "RUNNING"}),
                     default=None,
                 )
-                if may_start(last) and remaining:
+                if may_start(last) and remaining and not retry_sync:
                     study.optimize(
                         objective,
                         n_trials=remaining,
@@ -484,7 +584,7 @@ def study_summary(study: optuna.Study) -> dict:
                 **t.user_attrs,
                 "number": t.number,
                 "state": states[t.number],
-                "score": t.value,
+                "score": None if states[t.number] == "PRUNED" and "pruning_steps" in t.user_attrs else t.value,
                 "duration_seconds": t.duration.total_seconds()
                 if t.duration is not None
                 else None,
@@ -522,6 +622,7 @@ def main() -> None:
     parser.add_argument("--dataset-dir", type=Path, default=storage_settings.TRAINING_SETS)
     from ai_backend.features.target_bundle import policy_for
     parser.add_argument("--target-policy", choices=("T01", "T02", "A", "B", "C"))
+    parser.add_argument("--seoul-weight", type=float, help="서울 T02 추정 구간 학습 가중치 (0.1~1.0)")
     parser.add_argument("--profile")
     parser.add_argument("--train-months", nargs="+")
     parser.add_argument("--validation-start")
@@ -530,6 +631,8 @@ def main() -> None:
     space_source = parser.add_mutually_exclusive_group()
     space_source.add_argument("--preset", choices=PRESETS)
     parser.add_argument("--tpe-startup-trials", type=int)
+    add_early_stopping_arguments(parser)
+    add_pruning_arguments(parser)
     space_source.add_argument(
         "--space", type=Path, help="손실함수 후보, 탐색 범위 및 고정값을 담은 JSON"
     )
@@ -544,10 +647,12 @@ def main() -> None:
         help="이번 탐색의 시간 제한(초). 재개 시 생략하면 저장된 제한을 사용합니다.",
     )
     args = parser.parse_args()
-    if (args.resume or args.show_study) and (
-        args.preset is not None or args.tpe_startup_trials is not None
-    ):
-        parser.error("프리셋과 초기 후보 수는 새 Study에서만 지정하세요.")
+    try:
+        requested = cli_options(args.preset, args.tpe_startup_trials, args)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if (args.resume or args.show_study) and requested:
+        parser.error("프리셋과 초기 후보 수, 조기 종료, Pruning은 새 Study에서만 지정하세요.")
     context = TuningContext(args.region)
 
     def output(report: dict) -> None:
@@ -572,7 +677,7 @@ def main() -> None:
             controls = saved_tuning_options(saved)
         else:
             controls = resolve_tuning_options(
-                algorithm, cli_options(args.preset, args.tpe_startup_trials), sampler=sampler
+                algorithm, requested, sampler=sampler, selection_metric=args.selection_metric or "mae"
             )
         options = (
             load_training_settings(args.space)
@@ -587,6 +692,7 @@ def main() -> None:
             args.validation_end or validation[-1],
             args.max_minutes or saved.get("max_minutes", 60),
             args.target_policy or policy_for(saved),
+            saved_weight(saved) if args.seoul_weight is None else args.seoul_weight,
         )
         if not all(
             (

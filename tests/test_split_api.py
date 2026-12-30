@@ -39,7 +39,6 @@ def client(monkeypatch):
 
 def payload(kind="forecast", tenant="001", **kwargs):
     p = body(tenant, **kwargs)
-    p.pop("budget")
     if kind != "truck":
         p.pop("centers")
         p.pop("planType")
@@ -187,11 +186,16 @@ def test_split_policy_cpu():
     inputs = Stations.model_validate(payload()).bind(rt.stations)
     from dataclasses import replace
 
-    for width in (24, 26):
-        model = MileageModel(SlotLayout(("101",), ("center",)), state_width=width)
-        with torch.no_grad():
-            result = mileage_results(replace(rt, mileage=model), inputs)["service-1"]
-        assert result[0] == ("E0-A" if width == 24 else "C")
+    layout = SlotLayout(("101",), ("center",))
+    model = MileageModel(layout, state_width=24)
+    with torch.no_grad():
+        result = mileage_results(replace(rt, mileage=model), inputs)["service-1"]
+    assert result[0] == "E0-A"
+    with pytest.raises(ValueError):
+        MileageModel(layout, state_width=26)
+    rt.mileage.width = 26
+    assert mileage_results(rt, inputs)["service-1"][0] == "C"
+    rt.mileage.offers.assert_not_called()
     rt.forecast.predict.assert_not_called()
 
 

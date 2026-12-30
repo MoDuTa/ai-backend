@@ -73,6 +73,7 @@ from ai_backend.training.evaluate_model_c import (
 )
 from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
 from ai_backend.training.inventory_benchmarks import METHODS
+from ai_backend.training.lightgbm_early_stopping import refit_rounds
 from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.model_c_data import manifest_target_basis
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
@@ -86,6 +87,7 @@ from ai_backend.training.run_history import (
     read_run_export,
     redact_user_home,
 )
+from ai_backend.training.seoul_weight import saved_weight
 from ai_backend.training.study_sharing import publish_study
 from ai_backend.training.train_model_c import (
     DEFAULT_MODELS_DIR,
@@ -100,6 +102,8 @@ from ai_backend.training.training_settings import (
 from ai_backend.training.tuning_context import TuningContext
 from ai_backend.training.tuning_options import (
     PRESETS,
+    add_early_stopping_arguments,
+    add_pruning_arguments,
     cli_options,
     resolve_tuning_options,
     search_budget,
@@ -432,6 +436,8 @@ def checked_model(
     # a bundle that records its complete settings before it can reuse or publish it.
     if run.region != request.region:
         raise ValueError("저장 모델과 워크플로우의 지역이 다릅니다.")
+    if request.seoul_weight != saved_weight(run.manifest):
+        raise ValueError("저장 모델과 워크플로우의 추정 0건 가중치가 다릅니다.")
     if request.unified_revision and target_bundle.policy_for(run.manifest) != request.monthly.selected_policy:
         raise ValueError("저장 모델과 워크플로우의 공통 정답 정책이 다릅니다.")
     if request.region == DAEJEON and (
@@ -465,8 +471,10 @@ def checked_model(
         )
     else:
         settings_match = request.algorithm == "lightgbm" and request.settings is None
+    origin = _workflow_origin(job, request)
     if (
         not settings_match
+        or run.manifest.get("best_rounds_by_target") != (origin or {}).get("best_rounds_by_target")
         or request.selection_metric != run.manifest.get("selection_metric", "mae")
         or run.manifest.get("max_minutes", 60) != request.max_minutes
         or run.profile != request.profile
@@ -481,7 +489,7 @@ def checked_model(
         or run.manifest.get("run_id") != job.model_id
         or run.manifest.get("rounds") != request.rounds
         or actual != expected
-        or run.manifest.get("tuning_origin") != _workflow_origin(job, request)
+        or run.manifest.get("tuning_origin") != origin
     ):
         raise ValueError("저장 모델의 요청 설정 또는 데이터 버전이 일치하지 않습니다.")
     _verify_model_checksums(run)
@@ -494,7 +502,26 @@ def checked_model(
 def _workflow_origin(job: WorkflowRecord, request: WorkflowRequest) -> dict | None:
     if request.tuning_trials is None:
         return None
-    return job.read()["steps"]["tune"].get("tuning_origin")
+    saved = job.read()["steps"]["tune"]
+    origin = saved.get("tuning_origin")
+    controls = request.tuning_options or {}
+    active = controls.get("early_stopping") is not None
+    if (
+        (origin or {}).get("best_rounds_by_target") != saved.get("best_rounds_by_target")
+        or active != ("best_rounds_by_target" in saved)
+        or ((active or controls.get("pruning") is not None) and (
+            not origin or origin.get("tuning_options") != request.tuning_options
+            or origin.get("training_settings") != saved.get("training_settings")
+            or origin.get("trial_number") != saved.get("best_trial")
+        ))
+    ):
+        raise ValueError("워크플로우의 추천 Trial과 최적 반복 수를 확인하세요.")
+    if active:
+        refit_rounds(
+            request.algorithm, request.horizon.targets, saved["training_settings"],
+            saved["best_rounds_by_target"], origin,
+        )
+    return origin
 
 
 def _can_share_study(origin: dict | None) -> bool:
@@ -543,6 +570,7 @@ def train_workflow_model(
                 request.start,
                 request.end,
                 request.max_minutes, request.monthly.selected_policy,
+                request.seoul_weight,
             ),
             region=request.region,
             inventory_dir=input_path(drive, INVENTORY_COUNTS)
@@ -616,6 +644,11 @@ def validate_and_publish(
             export["params"].get(key) != str(value) for key, value in settings.items()
         ):
             raise ValueError("MLflow와 저장 모델의 학습 설정이 일치하지 않습니다.")
+        if any(
+            export["params"].get(f"best_rounds_by_target/{target}") != str(n)
+            for target, n in run.manifest.get("best_rounds_by_target", {}).items()
+        ):
+            raise ValueError("MLflow와 저장 모델의 최적 반복 수가 다릅니다.")
         if "max_minutes" in run.manifest and (
             export["params"].get("max_minutes") != str(request.max_minutes)
             or export["params"].get("model_count") != str(request.horizon.model_count)
@@ -775,7 +808,7 @@ def validate_and_publish(
 def tune_workflow_settings(
     job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
 ) -> WorkflowRequest:
-    from ai_backend.flows.tuning_pipeline import run_tuning_flow
+    from ai_backend.flows.tuning_pipeline import NoRankedTrials, run_tuning_flow
     from ai_backend.training.tune_model_c import study_summary
 
     context = TuningContext(request.region)
@@ -796,7 +829,7 @@ def tune_workflow_settings(
                     "이미 선택한 Trial과 월별 데이터 버전이 다릅니다. 새 워크플로우로 실행하세요."
                 )
             number = saved["best_trial"]
-            pinned = saved.get("tuning_origin")
+            pinned = _workflow_origin(job, request)
             if pinned is None and (request.model_root / job.model_id).is_dir():
                 # A pre-provenance bundle can finish its original interrupted publish.
                 return True, f"{study_name} · Trial {number} 기존 모델 게시 재개"
@@ -817,6 +850,7 @@ def tune_workflow_settings(
                 or origin["study_id"] != saved["study_id"]
                 or origin["score"] != saved["score"]
                 or origin["training_settings"] != saved["training_settings"]
+                or origin.get("best_rounds_by_target") != saved.get("best_rounds_by_target")
             ):
                 raise ValueError("선택해 둔 원본 Study·Trial이 변경되었습니다.")
         else:
@@ -842,6 +876,7 @@ def tune_workflow_settings(
                     request.start,
                     request.end,
                     request.max_minutes, request.monthly.selected_policy,
+                    request.seoul_weight,
                 ),
                 tuning_space_from_config(request.algorithm, request.tuning_space),
                 region=request.region,
@@ -861,6 +896,8 @@ def tune_workflow_settings(
             job.boundary()
             if report.get("stop_acknowledged"):
                 raise WorkflowStopped("Trial 완료 후 중지 승인")
+            if not report.get("ranking"):
+                raise NoRankedTrials(report)
             number = report["ranking"][0]["trial"]
             origin = trial_origin(report, number)
 
@@ -870,6 +907,8 @@ def tune_workflow_settings(
             or request.tuning_space != report.get("search_space")
         ):
             raise ValueError("추천 Study와 워크플로우의 튜닝 설정이 다릅니다.")
+        if request.seoul_weight != saved_weight(report):
+            raise ValueError("추천 Study와 워크플로우의 추정 0건 가중치가 다릅니다.")
         if request.unified_revision and target_bundle.policy_for(report) != request.monthly.selected_policy:
             raise ValueError("추천 Study와 워크플로우의 정답 정책이 다릅니다.")
         if (
@@ -892,6 +931,8 @@ def tune_workflow_settings(
             score=origin["score"],
             training_settings=origin["training_settings"],
             tuning_origin=origin,
+            **({"best_rounds_by_target": origin["best_rounds_by_target"]}
+               if "best_rounds_by_target" in origin else {}),
         )
         job.boundary()
         if _can_share_study(origin) and not report.get("share_digest"):
@@ -1165,6 +1206,7 @@ def main() -> None:
     )
     parser.add_argument("--prepare-missing", action="store_true")
     parser.add_argument("--include-estimated-zeros", action="store_true")
+    parser.add_argument("--seoul-weight", type=float, help="서울 T02 추정 구간 학습 가중치 (0.1~1.0)")
     parser.add_argument("--target-policy", choices=("A", "B", "C"))
     parser.add_argument("--rounds", type=int)
     parser.add_argument("--selection-metric", choices=SELECTION_METRICS)
@@ -1180,6 +1222,8 @@ def main() -> None:
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--preset", choices=PRESETS)
     parser.add_argument("--tpe-startup-trials", type=int)
+    add_early_stopping_arguments(parser)
+    add_pruning_arguments(parser)
     source.add_argument(
         "--tune-space", type=Path, help="튜닝 후보 및 고정값을 담은 JSON"
     )
@@ -1212,7 +1256,7 @@ def main() -> None:
                         args.tune_trials,
                         args.tune_space,
                         args.preset,
-                        args.tpe_startup_trials,
+                        cli_options(args.preset, args.tpe_startup_trials, args),
                         args.run_title,
                         args.run_description,
                         args.group_id,
@@ -1221,6 +1265,7 @@ def main() -> None:
                 or args.prepare_missing
                 or args.max_minutes is not None
                 or args.include_estimated_zeros
+                or args.seoul_weight is not None
                 or args.target_policy
             ):
                 parser.error(
@@ -1259,10 +1304,11 @@ def main() -> None:
                 training_features=args.training_features,
                 unified_revision=args.unified_revision,
                 include_estimated_zeros=args.include_estimated_zeros,
+                seoul_weight=1.0 if args.seoul_weight is None else args.seoul_weight,
                 target_policy=args.target_policy,
                 max_minutes=args.max_minutes or 60,
                 tuning_trials=args.tune_trials,
-                tuning_options=cli_options(args.preset, args.tpe_startup_trials),
+                tuning_options=cli_options(args.preset, args.tpe_startup_trials, args),
                 tuning_space=load_training_settings(args.tune_space)
                 if args.tune_space
                 else None,
@@ -1273,7 +1319,9 @@ def main() -> None:
                 else None,
             )
             if request.tuning_trials is not None:
-                controls = resolve_tuning_options(request.algorithm, request.tuning_options)
+                controls = resolve_tuning_options(
+                    request.algorithm, request.tuning_options, selection_metric=request.selection_metric
+                )
                 space = controls.space(request.algorithm, request.tuning_space)
                 print("실험별 탐색 계획 · " + search_budget(
                     space, request.tuning_trials, request.horizon.model_count

@@ -13,8 +13,9 @@ from ..experiment_settings import DEFAULT_EXPERIMENT
 from ..fieldops.routing import Truck
 from ..fieldops.routing_settings import (
     CAPACITY,
-    DEFAULT_ROUTING_PRESET,
-    routing_settings,
+    DispatchCadence,
+    DispatchSettings,
+    RoutingSettings,
     units,
 )
 from ..fieldops.shifts import EMERGENCY_PERCENT, REGIONAL_SHIFTS
@@ -25,17 +26,33 @@ from .day import STEPS, ratio, run_day
 from .dispatch import mock_network
 
 
+def _dispatch_settings(dispatch, routing_preset, routing_override) -> DispatchSettings:
+    if dispatch is None:
+        return DispatchSettings(routing_preset, routing_override=routing_override)
+    if (
+        not isinstance(dispatch, DispatchSettings)
+        or routing_preset is not None
+        or routing_override is not None
+    ):
+        raise ValueError("공통 배차 설정과 기존 배차 인자를 함께 지정할 수 없습니다.")
+    return dispatch
+
+
 def routed_engine(
     data,
     predictor,
     *,
     experiment=DEFAULT_EXPERIMENT,
-    routing_preset: str = DEFAULT_ROUTING_PRESET,
-    routing_override=None,
+    dispatch: DispatchSettings | None = None,
+    routing_preset: str | None = None,
+    routing_override: RoutingSettings | None = None,
     fleet_plan: FleetPlan | None = None,
     **components,
 ):
     """하루 평가와 학습 환경의 초기 차량·차고지 조건을 동일하게 구성한다."""
+    dispatch = _dispatch_settings(dispatch, routing_preset, routing_override)
+    if components.get("midpoint_dispatch") and dispatch.cadence != DispatchCadence.R1:
+        raise ValueError("5분 중간 점검은 기본 10분 배차에서만 지원합니다.")
     if fleet_plan is not None:
         data = fleet_plan.prepare(data)
         depots = dict(fleet_plan.depots)
@@ -47,7 +64,7 @@ def routed_engine(
     else:
         data, depots, trucks = _uniform_fleet(data, experiment.trucks_per_center)
     settings = replace(
-        routing_override or routing_settings(routing_preset),
+        dispatch.routing,
         speed_kmh=experiment.speed_kmh,
         service_seconds=experiment.service_seconds,
         emergency_percent=EMERGENCY_PERCENT[data.region],
@@ -58,6 +75,7 @@ def routed_engine(
         data.locations,
         settings,
         schedule=REGIONAL_SHIFTS[data.region],
+        cadence=dispatch.cadence,
         fleet_plan=fleet_plan,
     )
     engine = data.engine(
@@ -99,15 +117,18 @@ def routed_day(
     log,
     *,
     experiment=DEFAULT_EXPERIMENT,
-    routing_preset: str = DEFAULT_ROUTING_PRESET,
+    dispatch: DispatchSettings | None = None,
+    routing_preset: str | None = None,
+    routing_override: RoutingSettings | None = None,
     **components,
 ):
     before = perf_counter()
+    dispatch = _dispatch_settings(dispatch, routing_preset, routing_override)
     engine, fleet = routed_engine(
         data,
         predictor,
         experiment=experiment,
-        routing_preset=routing_preset,
+        dispatch=dispatch,
         **components,
     )
     setup = perf_counter() - before
@@ -118,9 +139,9 @@ def routed_day(
         progress=lambda n: log(f"ortools {n}/{STEPS}"),
     )
     # 같은 방문이 여러 회차에 남을 수 있어 계획 수와 실제 사건 수는 구분한다.
-    dispatch = result["dispatch"]
-    dispatch["planned_visit_slots"] = dispatch.pop("planned")
-    dispatch["completed_visits"] = fleet.metrics["completed_visits"]
+    totals = result["dispatch"]
+    totals["planned_visit_slots"] = totals.pop("planned")
+    totals["completed_visits"] = fleet.metrics["completed_visits"]
     if (
         round(result["reward"]["seoul"]["distance_km"] * 1000)
         != fleet.metrics["distance_m"]
@@ -138,7 +159,9 @@ def routed_day(
             else None
         ),
         "ortools_version": ortools.__version__,
-        "routing_preset": routing_preset,
+        "routing_preset": dispatch.routing_preset,
+        "dispatch_cadence": fleet.cadence.value,
+        "dispatch_rounds": dict(fleet.dispatch_rounds),
         "settings": asdict(fleet.settings),
         "shifts": fleet.shift_report(),
         "travel_and_handling": dict(fleet.metrics),

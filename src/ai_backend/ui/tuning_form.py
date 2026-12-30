@@ -8,9 +8,65 @@ from ai_backend.training.tuning_options import (
     FAST,
     search_budget,
 )
-from ai_backend.ui.training_settings_state import TrainingSettingsState
+from ai_backend.ui.training_settings_state import (
+    EarlyStoppingDraft,
+    PruningDraft,
+    TrainingSettingsState,
+)
 
 PRESET_LABELS = {"standard": "기본 탐색", FAST: "LightGBM 빠른 탐색"}
+
+
+def early_stopping_fields(draft: EarlyStoppingDraft, prefix: str, changed):
+    def toggle(event):
+        draft.enabled = event.value
+        changed()
+
+    def edit(key, value):
+        draft.values[key] = value
+        changed()
+
+    with ui.column().classes("w-full gap-1") as panel:
+        enabled = ui.checkbox(
+            "Early Stopping 사용", value=draft.enabled, on_change=toggle,
+        ).mark(f"{prefix}-early-stopping")
+        with ui.row().classes("w-full gap-2").bind_visibility_from(enabled, "value"):
+            for key, label in (
+                ("min_rounds", "최소 반복 수"), ("patience", "개선 대기 반복 수"),
+                ("min_delta", "최소 개선 폭"),
+            ):
+                ui.input(
+                    label, value=draft.values[key],
+                    on_change=lambda e, k=key: edit(k, e.value),
+                ).props("outlined dense").classes("flex-1 min-w-32").mark(f"{prefix}-{key}")
+            ui.label(
+                "검증 표본의 개선이 멈추면 해당 모델만 종료하고 최적 반복 모델로 전체 검증합니다."
+            ).classes("subtle w-full")
+    return panel
+
+
+def pruning_fields(draft: PruningDraft, prefix: str, changed):
+    def toggle(event):
+        draft.enabled = event.value
+        changed()
+
+    def edit(event):
+        draft.minimum = event.value
+        changed()
+
+    with ui.column().classes("w-full gap-1") as panel:
+        enabled = ui.checkbox(
+            "Pruning 사용 · 후보 조기 탈락", value=draft.enabled, on_change=toggle,
+        ).mark(f"{prefix}-pruning")
+        with ui.column().classes("w-full gap-1").bind_visibility_from(enabled, "value"):
+            ui.input(
+                "최소 비교 후보 수 (3 이상)", value=draft.minimum, on_change=edit,
+            ).props("outlined dense inputmode=numeric").mark(f"{prefix}-pruning-min-references")
+            ui.label(
+                "같은 단계의 완료 후보 중앙값보다 오차가 크면 남은 모델을 생략합니다. "
+                "30분은 보고 전용입니다. 장기 예측이 좋은 후보도 탈락할 수 있습니다."
+            ).classes("subtle")
+    return panel
 
 
 def tuning_form(
@@ -102,7 +158,8 @@ def tuning_form(
         try:
             controls = state.controls()
             notice.set_text(controls.startup_notice("tpe", count))
-            cost.set_text(search_budget(state.tuning_space(), count, state.model_count))
+            space = state.tuning_space()
+            cost.set_text(search_budget(space, count, state.model_count))
         except ValueError:
             cost.set_text("탐색 설정을 확인하세요.")
         slider.props["max"] = max(100, count)
@@ -113,6 +170,13 @@ def tuning_form(
         update_cost()
         on_change()
 
+    if state.algorithm == "lightgbm":
+        def early_changed():
+            update_cost()
+            on_change()
+
+        early_stopping_fields(state.early, "tuning", early_changed)
+        pruning_fields(state.pruning, "tuning", early_changed)
     trial_input.on_value_change(change_trials)
     slider.on_value_change(lambda e: trial_input.set_value(str(int(e.value))))
     update_cost()

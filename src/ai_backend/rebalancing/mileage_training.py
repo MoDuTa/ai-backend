@@ -13,7 +13,13 @@ from .city_value import CITY_TRANSFORMS
 from .engine import RewardTerms
 from .fieldops.workload import TruckWork
 from .gym_env import RebalancingEnv
-from .mileage_model import ActiveRows, JointModel, MileageModel, StationPolicy
+from .mileage_model import (
+    ActiveRows,
+    JointModel,
+    MileageModel,
+    StationPolicy,
+    TruckModel,
+)
 from .observations import SlotLayout
 from .policy_checkpoints import CheckpointRun
 from .ppo_objective import (
@@ -64,7 +70,7 @@ class PPOSettings:
 @dataclass(frozen=True)
 class Update:
     steps: int
-    # 활성 지점의 행동 번호별 횟수. E는 5개, F는 15개다.
+    # 활성 지점의 행동 번호별 횟수. E는 5개, T는 3개, F는 15개다.
     actions: tuple[int, ...]
     seoul: RewardTerms
     policy_loss: float
@@ -429,6 +435,35 @@ def train_mileage(
     return _train(
         env,
         MileageModel,
+        steps,
+        seed,
+        settings,
+        on_update,
+        checkpoint,
+        resume,
+        device,
+        measure,
+    )
+
+
+def train_truck(
+    env: RebalancingEnv,
+    *,
+    steps: int = 288,
+    seed: int = 42,
+    settings: PPOSettings = PPOSettings(),
+    on_update: Callable[[Update], None] | None = None,
+    checkpoint: CheckpointRun | None = None,
+    resume: bool = False,
+    device: str = "cpu",
+    measure: Callable = nullcontext,
+) -> tuple[TruckModel, list[Update]]:
+    """같은 시각의 지급 행동을 관측하지 않고 트럭 개입률만 학습한다."""
+    if env.space is not TruckModel.space:
+        raise ValueError("모델 T는 트럭 전용 환경에서만 학습합니다.")
+    return _train(
+        env,
+        TruckModel,
         steps,
         seed,
         settings,

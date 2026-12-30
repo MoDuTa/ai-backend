@@ -16,12 +16,12 @@ import pyarrow.parquet as pq
 
 from ai_backend.core.paths import DAEJEON, RegionPaths
 from ai_backend.duckdb_config import duckdb_memory_limit
-from ai_backend.features.data_versions import checksum
 from ai_backend.preprocessing import tashu_10min
 from ai_backend.preprocessing.daejeon_srtm import STATIONS
 from ai_backend.preprocessing.daejeon_stations import check_ids, validate_coordinates
 from ai_backend.preprocessing.publication import PENDING
 from ai_backend.preprocessing.station_transit_map import Snapshot
+from ai_backend.simulation.archive_batch import replace_cache, verified_archive
 from ai_backend.storage.filesystem import FileStore
 
 from . import DAY, EPOCH, MissingTripMonth
@@ -183,10 +183,10 @@ def _cache_month(archive, record, month, digest, cache, verified):
     stat = archive.stat()
     identity = (archive, digest, stat.st_size, stat.st_mtime_ns)
     if identity not in verified:
-        if checksum(archive) != digest:
-            raise ValueError(f"{month} 타슈 운행 원본 체크섬 불일치")
-        verified[identity] = tashu_10min.archive_members(archive)
-    member = verified[identity].get(month)
+        local = verified_archive(archive, digest, month)
+        verified[identity] = local, tashu_10min.archive_members(local)
+    local, members = verified[identity]
+    member = members.get(month)
     if not member or member != record.get("member"):
         raise ValueError(f"{month} 타슈 ZIP과 10분 집계의 판본이 다릅니다.")
 
@@ -220,7 +220,7 @@ def _cache_month(archive, record, month, digest, cache, verified):
             }
         ) as db:
             rows, internal, *_ = tashu_10min.load_trips(
-                db, archive, record["member"], month
+                db, local, record["member"], month
             )
             if (rows, internal) != (record["rows"], record["internal_trips"]):
                 raise ValueError(f"{month} 타슈 원본과 10분 실적의 건수 불일치")
@@ -247,8 +247,8 @@ def _cache_month(archive, record, month, digest, cache, verified):
             encoding="utf-8",
         )
         # 명세는 마지막에 게시한다. 중단돼 두 파일이 맞지 않으면 다음 조회에서 복구한다.
-        staged.replace(output)
-        staged_meta.replace(metadata)
+        replace_cache(staged, output)
+        replace_cache(staged_meta, metadata)
     return output, content
 
 

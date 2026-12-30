@@ -42,6 +42,7 @@ def test_interrupted_run_remains_private_and_retry_is_isolated(tmp_path, monkeyp
     before = marker.read_bytes()
     progress = json.loads(before)
     assert progress["manifest"]["run_id"] == RUN_ID
+    assert progress["manifest"]["training_order_version"] == "month-station-time-v1"
     assert tuple(progress["completed"]) == DEFAULT_HORIZON.targets[:2]
     for entry in progress["completed"].values():
         content = (marker.parent / "bundle" / entry["filename"]).read_bytes()
@@ -192,6 +193,29 @@ def test_resume_only_intact_matching_targets(tmp_path, monkeypatch):
     retry.resume(1)
     assert list(retry.completed) == [first]
     assert (retry.bundle / f"{first}.txt").read_bytes() == b"good"
+
+
+def test_lightgbm_resume_only_combines_targets_with_matching_order(tmp_path, monkeypatch):
+    from ai_backend.training import model_artifacts as mod
+
+    base = {"run_id": RUN_ID, "algorithm": "lightgbm"}
+    current = {**base, "training_order_version": "month-station-time-v1"}
+    other = {**base, "training_order_version": "different-order"}
+    # 각각 유효한 체크섬과 학습 식별자를 가진 세 시도에서 서로 다른 타깃을 저장한다.
+    targets = DEFAULT_HORIZON.targets[:3]
+    for manifest, target in zip((base, other, current), targets, strict=True):
+        previous = ModelArtifacts(tmp_path, manifest, DEFAULT_HORIZON)
+        with previous.stage(target) as path:
+            path.write_bytes(b"model")
+
+    def read_matching_model(path, target, manifest, threads):
+        assert target == targets[2]
+        return object()
+
+    monkeypatch.setattr(mod, "read_model", read_matching_model)
+    retry = ModelArtifacts(tmp_path, current, DEFAULT_HORIZON)
+    retry.resume(threads=1)
+    assert list(retry.completed) == [targets[2]]
 
 
 def test_six_model_resume_skips_legacy_eight_target_marker(tmp_path, monkeypatch):

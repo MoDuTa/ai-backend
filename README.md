@@ -6,7 +6,13 @@
 
 [기술 문서 목차](docs/README.md) · [빠른 시작](#빠른-시작) · [서울 학습](docs/platform/guide.md#서울-따릉이-첫-실행) · [대전 학습](docs/platform/guide.md#대전-타슈-첫-실행) · [재배치 실험](docs/simulation/rebalancing.md) · [OR-Tools 배차 비교와 재개](docs/simulation/rebalancing.md#배차-전략-비교와-재개) · [기존 API 계약](docs/inference/api.md) · [분리 추론 서버와 Docker 실행](docs/inference/prediction-v2.md)
 
-**다음 정책 실험**은 [서울·대전 E0-A](docs/models/reinforcement.md#설계-결정표)입니다. 같은 차량과 배차 규칙에서 마일리지 지급 방식을 바꿔 시민의 이용 실패와 운영 부담을 비교합니다. [트럭 T 추가 검증](docs/experiments/plan.md#독립형-정책-비교)은 선택 단계입니다. [E0-A 학습과 14일 비교](docs/platform/guide.md#독립-마일리지-실행)는 두 지역에서 합성 입력으로 검증했습니다. 실자료 평가와 운영 승인은 남아 있습니다. 트럭 T는 아직 학습할 수 없습니다.
+서울·대전의 **강화학습** 탭에서 [마일리지 E0-A](docs/platform/guide.md#독립-마일리지-실행)와 [트럭 T](docs/platform/guide.md#독립-트럭-t-학습)를 각각 학습할 수 있습니다. E0-A는 24열을 입력받아 마일리지를 제안합니다. 구 26열 모델은 새로 학습해야 합니다. T는 정기 배차 시점에 개입률을 선택하고 FieldOps가 차량과 경로를 정합니다.
+
+E0-A 단독 학습에서는 지자체 월 예산 제한을 해제하고 개인 한도는 유지합니다. **월 예산표**는 T 학습, 규칙 C 판정표 보정과 제한 예산 비교에 필요합니다. 14일 비교 화면은 선택한 E0-A의 학습 배차 조건으로 무지급 B·규칙 C·E0-A를 평가합니다. 두 지역에서 합성 입력으로 연결을 확인했습니다. [T 조합 비교](docs/experiments/plan.md#독립형-정책-비교), 실자료 정책 평가와 운영 승인은 별도 단계입니다.
+
+**다음 정책 실험**은 [서울·대전 E0-A](docs/models/reinforcement.md#설계-결정표)입니다. 같은 차량과 배차 규칙에서 마일리지 지급 방식을 바꿔 시민의 이용 실패와 운영 부담을 비교합니다. [트럭 T 추가 검증](docs/experiments/plan.md#독립형-정책-비교)은 선택 단계입니다. [E0-A 학습과 14일 비교](docs/platform/guide.md#독립-마일리지-실행)는 두 지역에서 합성 입력으로 검증했습니다. 실자료 평가와 운영 승인은 남아 있습니다. 서울·대전에서 [독립 트럭 T 학습](docs/platform/guide.md#독립-트럭-t-학습)도 지원합니다. [14일 정책 조합 비교](docs/platform/guide.md#여섯-정책-비교)는 두 모델을 고정해 서울 편성별·두 지역 시민 반응별 효과를 분석합니다. T의 운영 배포는 후속 작업입니다.
+
+시뮬레이션의 [운영 자원 실험 조건](docs/platform/guide.md#운영-자원-실험-조건)에서 서울의 차량 편성과 두 지역의 시민 수락 확률을 조절해 저장한 모델을 검증할 수 있습니다. 진단 결과는 공식 정책 채택에서 제외합니다.
 
 ## 작동 방식
 

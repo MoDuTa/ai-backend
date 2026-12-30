@@ -32,7 +32,7 @@ from ai_backend.api.prediction_input import (
 from ai_backend.api.prediction_output import FullHorizons
 from ai_backend.rebalancing.contracts import Mileage, PolicyInput
 from ai_backend.rebalancing.contracts.independent import MileageView
-from ai_backend.rebalancing.observations import MILEAGE_WIDTH
+from ai_backend.rebalancing.observations import E0A_WIDTH
 from ai_backend.rebalancing.policies import ForecastMileage
 
 from .auth import prediction_router
@@ -190,10 +190,8 @@ def mileage_results(runtime, inputs):
     )
     if runtime.mileage is not None and state.snapshot.at.year in runtime.calendar_years:
         try:
-            if getattr(runtime.mileage, "width", MILEAGE_WIDTH) == MILEAGE_WIDTH:
-                offers = dict(
-                    runtime.mileage.offers(MileageView.from_input(state, None))
-                )
+            if getattr(runtime.mileage, "width", E0A_WIDTH) == E0A_WIDTH:
+                offers = dict(runtime.mileage.offers(MileageView.from_input(state)))
         except Exception as exc:  # noqa: BLE001
             logging.getLogger(__name__).warning(
                 "마일리지 정책 실패 (%s)", type(exc).__name__

@@ -81,6 +81,29 @@ def test_month_end_loads_settlement_plan_and_charges_next_month(tmp_path, monkey
     assert closed.reward.seoul.approved_points == 200
 
 
+@pytest.mark.parametrize("cross_month", [True, False])
+def test_settlement_exhaustion_belongs_to_payment_month(cross_month):
+    class Policy:
+        def decide(self, observation):
+            return ACTIONS
+
+    shift = timedelta(days=0 if cross_month else 1)
+    trip = replace(RIDE, start=RIDE.start - shift, end=RIDE.end - shift)
+    sim = SimulationEngine(
+        replace(CITY, at=AT - shift),
+        [trip],
+        policy=Policy(),
+        mileage_limits=MileageLimits(city_monthly=200),
+        mileage_opening=MileageState(AT - shift, {}),
+    )
+    report = run_day(sim, mock=False)["mileage"]
+    assert report["episode_approved_points"] == 200
+    assert report["budget"]["closing_remaining"] == 200
+    assert report["budget"]["exhausted_at"] == (
+        None if cross_month else trip.end.isoformat()
+    )
+
+
 def test_month_end_payment_no_new_requests_and_no_next_day_denominators():
     class Policy:
         calls = 0

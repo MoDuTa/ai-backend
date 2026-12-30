@@ -230,6 +230,42 @@ def test_prior_emergency_thresholds_replay_only(region, version):
         )
 
 
+@pytest.mark.parametrize("kind", ["E", "F"])
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"inputs": None},
+        {"inputs": []},
+        {"inputs": {}},
+        {"inputs": {"days": {}}},
+        {"inputs": {"days": {"2026-01-01": None}}},
+    ],
+)
+def test_execution_version_checked_before_invalid_daily_inputs(kind, fields):
+    from ai_backend.rebalancing.version import (
+        CHECKPOINT_SCHEMA,
+        check_checkpoint,
+        execution_version,
+    )
+
+    current = execution_version("seoul", "main", "average", kind)
+    spec = {
+        "region": "seoul",
+        "purpose": "main",
+        "policy": {"policy": kind},
+        "predictor_version": "average",
+        "execution": dict(current, environment_version="city-day-v11"),
+        **fields,
+    }
+    record = {"schema": CHECKPOINT_SCHEMA, "spec": spec}
+    with pytest.raises(ValueError, match="실행 판본"):
+        check_checkpoint(record, "seoul")
+    spec["execution"] = current
+    with pytest.raises(ValueError, match="날짜별 학습 입력"):
+        check_checkpoint(record, "seoul")
+
+
 def _synthetic_area(monkeypatch, region):
     from ai_backend.rebalancing import regions
     from ai_backend.rebalancing.adapters.base import CityDay

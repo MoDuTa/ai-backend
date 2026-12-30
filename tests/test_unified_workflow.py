@@ -16,8 +16,11 @@ from ai_backend.training.train_model_c import Selection, train_model_c
 from ai_backend.training.tuning_context import TuningContext
 
 
-@pytest.mark.parametrize("choice", ["A", "C", "T02"])
-def test_unified_tune_resume(monthly, tmp_path, monkeypatch, choice):
+@pytest.mark.parametrize(
+    ("choice", "prune"),
+    [("A", False), ("C", False), ("T02", False), ("C", True), ("T02", True)],
+)
+def test_unified_tune_resume(monthly, tmp_path, monkeypatch, choice, prune):
     from test_target_bundle import seoul_plan
     from test_unified import identity_inputs
 
@@ -39,7 +42,10 @@ def test_unified_tune_resume(monthly, tmp_path, monkeypatch, choice):
         train, valid = "2025-06", "2025-07"
     for month in (train, valid):
         plan.generate(month)
-    selection = Selection(plan.profile, (train,), valid, valid, policy=choice)
+    selection = Selection(
+        plan.profile, (train,), valid, valid, policy=choice,
+        seoul_weight=0.3 if choice == "T02" else 1.0,
+    )
     groups = ("month",) if choice == "T02" else ("month", "weather")
     model = read_model_run(
         train_model_c(
@@ -62,10 +68,12 @@ def test_unified_tune_resume(monthly, tmp_path, monkeypatch, choice):
         station_identity=plan.station_identity,
         target_policy=plan.target_policy,
         include_estimated_zeros=plan.include_estimated_zeros,
+        seoul_weight=selection.seoul_weight,
         training_features=groups,
         rounds=None,
         settings=None,
         tuning_trials=1,
+        tuning_options={"pruning": {}} if prune else None,
         tuning_space={
             "ranges": {"rounds": [1, 2]},
             "fixed_settings": {"num_threads": 1},
@@ -89,6 +97,16 @@ def test_unified_tune_resume(monthly, tmp_path, monkeypatch, choice):
     )
     assert policy_for(study.user_attrs) == policy_for(run.manifest) == choice
     assert policy_for(run.manifest["tuning_origin"]) == choice
+    if prune:
+        origin = run.manifest["tuning_origin"]
+        assert origin["tuning_options"]["pruning"]["min_references"] == 3
+        assert origin["monitor_metadata"] == study.user_attrs["monitor_metadata"]
+        assert origin["estimated_weight"] == study.user_attrs["estimated_weight"]
+        assert "best_rounds_by_target" not in origin
+        assert study.trials[0].user_attrs["pruning_steps"][0]["reference_count"] == 0
+    if choice == "T02":
+        assert study.user_attrs["estimated_weight"] == run.manifest["estimated_weight"] == 0.3
+        assert run.manifest["tuning_origin"]["estimated_weight"] == 0.3
     assert job.experiment().request.monthly.selected_policy == choice
     if choice == "C":
         with pytest.raises(ValueError, match="고정한 정답"):

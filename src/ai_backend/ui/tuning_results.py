@@ -13,8 +13,11 @@ from ai_backend.training.prediction_horizons import (
     PredictionHorizon,
 )
 from ai_backend.training.run_history import redact_user_home
+from ai_backend.training.seoul_weight import saved_weight, weight_label
 from ai_backend.training.tuning_options import saved_tuning_options
+from ai_backend.training.tuning_origin import refit_digest
 from ai_backend.training.tuning_progress import TuningProgress, valid_stage_seconds
+from ai_backend.training.tuning_pruning import pruning_comparison_text
 from ai_backend.ui.training_settings_form import ALGORITHM_LABELS
 from ai_backend.ui.tuning_form import PRESET_LABELS
 
@@ -51,9 +54,28 @@ def search_description(summary: dict) -> str:
     if summary["sampler"] == "tpe":
         startup = options.tpe_startup_trials
         parts.append("초기 후보 Optuna 기본값" if startup is None else f"초기 후보 {startup}개")
+    if spec := options.early_stopping:
+        parts.append(
+            f"Early Stopping · 최소 {spec.min_rounds}회 · 대기 {spec.patience}회 · "
+            f"최소 개선 폭 {spec.min_delta} · 표본 최대 {options.monitor.max_rows}행/타깃"
+        )
+    if options.pruning:
+        mode = "30분 보고 전용" if summary.get("max_minutes") == 30 else "동일 단계 중앙값"
+        parts.append(f"Pruning · {mode} · 최소 비교 {options.pruning.min_references}개")
     if "seed" in summary:
         parts.append(f"시드 {summary['seed']}")
     return " · ".join(parts)
+
+
+def pruning_description(trial: dict) -> str:
+    steps = trial.get("pruning_steps")
+    if trial["state"] != "PRUNED" or not steps or not steps[-1].get("pruned"):
+        return ""
+    last = steps[-1]
+    return (
+        f"{last['step']}단계 · {pruning_comparison_text(last)} · "
+        f"모델 {last['completed_targets']}개 완료, {last['skipped_targets']}개 생략"
+    )
 
 
 def cumulative_rows(overall: dict) -> list[dict]:
@@ -204,6 +226,7 @@ class TuningResults:
                                 "state": "상태",
                                 "score": "검증 점수",
                                 "duration": "소요 시간",
+                                "pruning": "Pruning 탈락 근거",
                                 "error": "오류",
                             }
                         ),
@@ -270,6 +293,7 @@ class TuningResults:
                         "재배치 목적이라면 누적 RMSE도 비교하세요. 순위는 선택한 구간 지표를 따릅니다. "
                         "— 표시는 미산출입니다."
                     ).classes("subtle")
+                self.rounds = ui.label().classes("whitespace-pre-line").mark("trial-rounds")
                 self.config = (
                     ui.label()
                     .classes("training-config-json w-full")
@@ -367,6 +391,7 @@ class TuningResults:
             self.space,
             self.progress_text,
             self.best,
+            self.rounds,
             self.config,
         ):
             element.set_text("")
@@ -427,7 +452,7 @@ class TuningResults:
         if months and validation:
             policy = (
                 f" · 정답 정책 {daejeon_policy.label(summary.get('target_basis'))}"
-                if summary.get("region") == DAEJEON else ""
+                if summary.get("region") == DAEJEON else weight_label(summary)
             )
             self.split.set_text(
                 f"{summary['profile']} · 학습 {', '.join(months)} · 검증 {validation[0]} ~ {validation[-1]}"
@@ -490,6 +515,7 @@ class TuningResults:
                     "state": TRIAL_STATUS.get(t["state"], t["state"]),
                     "score": score_text(scores.get(number)),
                     "duration": "—" if duration is None else f"{duration:.1f}초",
+                    "pruning": pruning_description(t),
                     "error": redact_user_home(t.get("error") or ""),
                 }
             )
@@ -575,6 +601,7 @@ class TuningResults:
         self._show_trial()
 
     def _show_trial(self) -> None:
+        self.rounds.set_text("")
         self.cumulative_panel.set_visibility(False)
         self.cumulative.rows = []
         trial = self.recommendations.get(self.picker.value)
@@ -610,6 +637,13 @@ class TuningResults:
             )
             self.feedback.set_visibility(True)
             return
+        if best := trial.get("best_rounds_by_target"):
+            executed = trial["executed_rounds_by_target"]
+            self.rounds.set_text("\n".join([
+                f"반복 상한 {trial['training_settings']['rounds']}회 · 재학습에 최적 반복 수 사용",
+                *(f"{label} · 실제 실행 {executed[key]}회 · 최적 {best[key]}회"
+                  for key, label in horizon.model_labels.items()),
+            ]))
         for key, label in horizon.model_labels.items():
             row = validation["overall"][key]
             rows.append(
@@ -646,6 +680,8 @@ class TuningResults:
                 "tuning_validation_months": months,
             }
             from ai_backend.features.target_bundle import policy_for
+            if (factor := saved_weight(self.report)) != 1:
+                payload["seoul_weight"] = factor
             if choice := policy_for(self.report):
                 payload["target_choice"] = choice
             if "training_features" in self.report:
@@ -656,6 +692,9 @@ class TuningResults:
                 payload["local_only"] = True
             if evidence := optuna_period_evidence(self.report):
                 payload["optuna_period_evidence"] = evidence
+            if "best_rounds_by_target" in trial:
+                payload["best_rounds_by_target"] = trial["best_rounds_by_target"]
+                payload["refit_sha256"] = refit_digest(payload)
             ui.clipboard.write(
                 json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
             )

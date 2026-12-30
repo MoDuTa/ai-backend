@@ -20,14 +20,14 @@ import torch
 from pydantic import Field
 
 from ai_backend.rebalancing.adapters.base import return_options
-from ai_backend.rebalancing.contracts import CityBudget, Demand, StationForecast, Usage
+from ai_backend.rebalancing.contracts import Demand, StationForecast, Usage
 from ai_backend.rebalancing.contracts.independent import MileageStation, MileageView
 from ai_backend.rebalancing.engine import ReturnLimit
 from ai_backend.rebalancing.engine.citizens import OfferNetwork
 from ai_backend.rebalancing.gym_env import policy_spec
 from ai_backend.rebalancing.joint_policy import ActionSpace
 from ai_backend.rebalancing.mileage_model import MileageModel
-from ai_backend.rebalancing.observations import E0A_WIDTH, MILEAGE_WIDTH, SlotLayout
+from ai_backend.rebalancing.observations import E0A_WIDTH, SlotLayout
 from ai_backend.rebalancing.policy_checkpoints import _restore_policy
 from ai_backend.rebalancing.predictors import HistoricalAveragePredictor
 from ai_backend.rebalancing.version import check_checkpoint
@@ -148,13 +148,7 @@ def verify_offer(model, release: Release, stations):
     row = MileageStation(
         ref.source_id, ref.center_id, True, 1, ref.capacity, (Usage(0, 0),) * 3, ()
     )
-    view = MileageView(
-        release.region,
-        probe.at,
-        probe.at - LEAD,
-        (row,),
-        None if release.format == "split-v2" else CityBudget(1000, 500),
-    )
+    view = MileageView(release.region, probe.at, probe.at - LEAD, (row,))
     if model.offers(view)[ref.source_id].value != probe.expected:
         raise ValueError("배포 전 로컬 추론 결과와 다릅니다.")
 
@@ -204,8 +198,8 @@ def _mileage(read: Reader, release: Release, stations):
         _verified(read, root + "/manifest.json", ref.sha256, 16 * MIB)
     )
     split = release.format == "split-v2"
-    width = MILEAGE_WIDTH if split else E0A_WIDTH
-    check_checkpoint(manifest, release.region, "main", split=split)
+    width = E0A_WIDTH
+    check_checkpoint(manifest, release.region, "main")
     spec = manifest["spec"]
     policy = spec["policy"]
     layout = SlotLayout(tuple(policy["station_ids"]), tuple(policy["center_ids"]))
@@ -438,7 +432,7 @@ def _truck_policy(read, release):
     manifest = json.loads(
         _verified(read, root + "/manifest.json", ref.sha256, 16 * MIB)
     )
-    check_checkpoint(manifest, release.region, "main", split=True)
+    check_checkpoint(manifest, release.region, "main")
     policy = manifest["spec"]["policy"]
     layout = SlotLayout(tuple(policy["station_ids"]), tuple(policy["center_ids"]))
     if (

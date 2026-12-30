@@ -3,8 +3,6 @@
 import logging
 from dataclasses import replace
 
-import numpy as np
-
 from ai_backend.api.full_plan import _identifier
 from ai_backend.api.independent_runtime import _forecast, _truck
 from ai_backend.api.prediction_input import next_boundary
@@ -17,13 +15,7 @@ from ai_backend.rebalancing.contracts import (
 from ai_backend.rebalancing.fieldops.goals import policy_goals
 from ai_backend.rebalancing.fieldops.shifts import REGIONAL_SHIFTS
 from ai_backend.rebalancing.fieldops.supply import seoul_supply
-from ai_backend.rebalancing.joint_policy import INTERVENTIONS
-from ai_backend.rebalancing.observations import (
-    TRUCK_COLUMNS,
-    TRUCK_WIDTH,
-    encode_observation,
-    state_schema,
-)
+from ai_backend.rebalancing.observations import TRUCK_WIDTH
 
 
 def roster(region, at, centers):
@@ -39,56 +31,15 @@ def roster(region, at, centers):
     return {"mock-1": 1} if "mock-1" in centers else {}
 
 
-class TruckActions:
-    width = len(INTERVENTIONS)
-
-    @staticmethod
-    def masks(city):
-        mask = np.repeat(city.active[:, None], len(INTERVENTIONS), axis=1)
-        mask[city.truck_delegate | city.at_target] = False
-        gap = (
-            city.stations[:, TRUCK_COLUMNS.index("inventory")]
-            - city.stations[:, TRUCK_COLUMNS.index("target_inventory")]
-        )
-        mask[np.abs(gap) == 1, 1] = False
-        mask[:, 0] = True
-        return mask.ravel()
-
-
 def truck_spec(layout):
-    columns, transforms, validity = state_schema(TRUCK_WIDTH)
-    return {
-        "version": 6,
-        "policy": "T",
-        "actions_per_station": 3,
-        "columns": list(columns),
-        "transforms": list(transforms),
-        "valid_if": list(validity),
-        "station_ids": list(layout.station_ids),
-        "center_ids": list(layout.center_ids),
-        "critic": {"pool": "active_station_mean", "masks": ["any_active"]},
-    }
+    from ai_backend.rebalancing.gym_env import policy_spec
+    from ai_backend.rebalancing.joint_policy import ActionSpace
+
+    return policy_spec(layout, ActionSpace.TRUCK, TRUCK_WIDTH)
 
 
 def truck_model(layout, holidays):
-    from ai_backend.rebalancing.mileage_model import StationPolicy
-
-    class TruckModel(StationPolicy):
-        space = TruckActions
-
-        def interventions(self, state):
-            city = encode_observation(
-                state,
-                layout=self.layout,
-                holidays=self.holidays,
-                inference=True,
-                state_width=TRUCK_WIDTH,
-            )
-            choices = self.predict(city)
-            return {
-                city.layout.station_ids[i]: INTERVENTIONS[int(choices[i])]
-                for i in np.flatnonzero(city.active & ~city.truck_delegate)
-            }
+    from ai_backend.rebalancing.mileage_model import TruckModel
 
     return TruckModel(layout, holidays, state_width=TRUCK_WIDTH)
 

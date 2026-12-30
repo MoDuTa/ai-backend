@@ -313,6 +313,8 @@ def test_policy_models(tmp_path, region, request, monkeypatch):
     estimates, datasets = {}, {}
     for policy in bundle.policies(region):
         selected = Selection(plan.profile, (train,), valid, valid, policy=policy)
+        if policy == "T02":
+            selected = replace(selected, seoul_weight=0.4)
         report = period_report(plan.output / plan.profile, (train,), (valid,), policy)
         estimates[policy] = estimate(
             EstimateInput(
@@ -337,6 +339,9 @@ def test_policy_models(tmp_path, region, request, monkeypatch):
         )
         run = read_model_run(folder, "로컬")
         assert bundle.policy_for(run.manifest) == policy
+        if policy == "T02":
+            assert run.manifest["estimated_weight"] == 0.4
+            assert evaluate_saved_model(run, plan.datasets, valid, valid)["estimated_weight"] == 0.4
         assert study_dataset_location(run.manifest, {"local": sources}) == "local"
         datasets[policy] = run.manifest["datasets"]
         assert {row["selected_policy"] for row in datasets[policy]} == {policy}

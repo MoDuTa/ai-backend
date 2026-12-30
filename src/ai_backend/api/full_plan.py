@@ -182,7 +182,13 @@ def _identifier(prefix, *values):
     return prefix + "-" + sha256(data.encode()).hexdigest()[:32]
 
 
-def _infer(request: PredictRequest, models: TenantModels, policy: RoundPolicy | None):
+def _infer(
+    request: PredictRequest,
+    models: TenantModels,
+    policy: RoundPolicy | None,
+    *,
+    rule_ranges: Mapping[str, InventoryRange] | None = None,
+):
     if policy is not None and models.joint is not None:
         raise ValueError("한 회차에 공동 정책과 독립 정책을 함께 적용할 수 없습니다.")
     snapshot = request.snapshot()
@@ -209,6 +215,7 @@ def _infer(request: PredictRequest, models: TenantModels, policy: RoundPolicy | 
     )
     decision = _joint_decision(obs, models.joint)
     goals = policy_goals(decision)
+    ranges = obs.ranges if rule_ranges is None else rule_ranges
     version = models.joint.version if decision.actions else None
     stations = []
     for s in snapshot.stations:
@@ -218,7 +225,12 @@ def _infer(request: PredictRequest, models: TenantModels, policy: RoundPolicy | 
         mileage = _mileage(action) if action else None
         if policy is not None and available and key in policy.proposals:
             offer, goal = policy.proposals[key]
-            if goal.at == snapshot.at and goal.valid_for(snapshot.at, s.capacity):
+            bounds = ranges.get(key)
+            if (
+                bounds
+                and goal.at == snapshot.at
+                and goal.valid_for(snapshot.at, bounds)
+            ):
                 mileage = offer.model_dump(by_alias=True)
                 goals[key] = goal
                 version = policy.version
@@ -254,7 +266,9 @@ def full_plan(
         raise ValueError(
             "공동 정책의 재고 기준을 규칙 배차 기준으로 교체할 수 없습니다."
         )
-    header, stations, obs, goals = _infer(request, models, policy)
+    header, stations, obs, goals = _infer(
+        request, models, policy, rule_ranges=rule_ranges
+    )
     # 운영 규칙의 기준을 지정한 경우, 빈 결과도 유지해 모델 C 기준과 섞지 않는다.
     ranges = obs.ranges if rule_ranges is None else rule_ranges
     groups = defaultdict(list)

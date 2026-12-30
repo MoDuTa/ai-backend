@@ -36,7 +36,7 @@ class MileageLimits:
     per_trip: int = 300
     daily: int = 600
     monthly: int = 6000
-    # None은 예산 제약을 두지 않는 단위 시험용. 0은 무배정, 미저장은 별도 상태다.
+    # None은 예산 제약을 두지 않는 학습·시험용. 0은 무배정, 미저장은 별도 상태다.
     city_monthly: int | None = None
     show_available: bool = False
     allocation_pending: bool = False
@@ -62,6 +62,20 @@ class MileageLimits:
         if type(points) not in (int, float) or not isfinite(points):
             raise ValueError("제안액을 확인하세요.")
         return min(int(points), self.per_event) if points >= MIN_POINTS else 0
+
+
+TRAINING_BUDGET_MODE = "uncapped-training"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TrainingLimits(MileageLimits):
+    """개인·거래 제약을 유지하고 지자체 한도만 해제한 E0-A 독립일 원장."""
+
+    region: str
+    month: str
+    budget_mode: str = field(default=TRAINING_BUDGET_MODE, init=False)
+    city_monthly: None = field(default=None, init=False)
+    allocation_pending: bool = field(default=False, init=False)
 
 
 def experiment_limits(budget: int) -> MileageLimits:
@@ -131,6 +145,11 @@ def _limits_data(limits: MileageLimits) -> dict:
 
 
 def _restore_limits(data: dict) -> MileageLimits:
+    if data.get("budget_mode") == TRAINING_BUDGET_MODE:
+        limits = TrainingLimits(region=data["region"], month=data["month"])
+        if data != asdict(limits):
+            raise ValueError("학습 원장의 한도 설정이 다릅니다.")
+        return limits
     if "schedule" not in data:
         return MileageLimits(**data)
     return PlannedLimits(

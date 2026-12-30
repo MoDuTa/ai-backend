@@ -37,6 +37,20 @@ def _settings(item):
     return values if isinstance(values, dict) else {}
 
 
+def _round_parameters(item) -> dict:
+    rounds = _settings(item).get("rounds", item.manifest.get("rounds"))
+    best = item.manifest.get("best_rounds_by_target")
+    if not isinstance(best, dict) or not best:
+        return {"반복": rounds}
+    return {
+        "탐색 상한": rounds,
+        **{
+            f"최종 학습 · {label}": best.get(target)
+            for target, label in item.horizon.model_labels.items()
+        },
+    }
+
+
 def parameter_panel(selected: dict, labels: dict, models: dict) -> None:
     """한 모델의 재검증도 해당 모델에 기록된 실제 설정으로 연결한다."""
     if len(selected) < 2 or not models:
@@ -53,11 +67,12 @@ def parameter_panel(selected: dict, labels: dict, models: dict) -> None:
                 parameters[name] = {}
                 continue
             params = dict(_settings(model))
+            params.pop("rounds", None)
             loss = params.pop("objective", None) or params.pop("loss_function", None)
             parameters[name] = {
                 "알고리즘": model.algorithm,
                 "손실함수": loss,
-                "반복": params.pop("rounds", model.manifest.get("rounds")),
+                **_round_parameters(model),
                 **params,
             }
         rows = []
@@ -79,6 +94,11 @@ def parameter_panel(selected: dict, labels: dict, models: dict) -> None:
 
 def settings_panel(item, load_settings) -> None:
     values = _settings(item)
+    counts = _round_parameters(item)
+    for name, count in counts.items():
+        label = "학습 반복" if name == "반복" else name
+        if count is not None:
+            ui.label(f"{label} · {count}회").classes("subtle")
     with ui.expansion("저장된 학습 설정", icon="tune").classes("w-full"):
         if not values:
             ui.label("이 실행에는 전체 학습 설정이 기록되지 않았습니다.").classes(
@@ -95,6 +115,8 @@ def settings_panel(item, load_settings) -> None:
                 if key in ("objective", "loss_function")
                 else ""
             )
+            if key == "rounds" and "탐색 상한" in counts:
+                label = "탐색 상한"
             ui.label(f"{label}  {key} = {val}").classes("text-sm break-all")
         if load_settings:
             ui.label(

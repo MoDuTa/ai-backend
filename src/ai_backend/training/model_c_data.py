@@ -195,7 +195,7 @@ def feature_columns(paths: list[Path]) -> tuple[str, ...]:
                 or pa.types.is_floating(dtype)
                 or pa.types.is_boolean(dtype)
             ) or name.startswith(
-                ("target_", "estimated_slots_", "weight_0_30", "weight_30_60", "weight_60_120")
+                ("target_", "last_estimate_", "estimated_slots_", "weight_0_30", "weight_30_60", "weight_60_120")
             ):
                 raise ValueError(f"학습에 사용할 수 없는 피처입니다. {name}")
     return columns
@@ -241,6 +241,7 @@ def stage_month(
     horizon: PredictionHorizon = DEFAULT_HORIZON,
     region: str = SEOUL,
     policy: str | None = None,
+    keep_weight_markers: bool = False,
 ) -> dict[str, int]:
     features, targets = source
     target_cols = horizon.target_columns
@@ -302,8 +303,8 @@ def stage_month(
             factor = daejeon_policy.WEIGHT if policy == "C" else 1.0
             value = f"(CASE WHEN {slots} > 0 THEN {factor} WHEN {slots} = 0 THEN 1 END)::FLOAT"
         expressions.append(f"CASE WHEN {condition} THEN {value} END AS {name}")
-    if guarded and horizon.max_minutes == 120:
-        # 기간 마스킹에서 살아남은 추정 구간만 근거에 포함한다.
+    if guarded and (horizon.max_minutes == 120 or keep_weight_markers):
+        # 120분 경계 근거와 가중 학습에만 표식을 남긴다. 가려진 구간은 제외한다.
         for lo, hi in horizon.intervals:
             marker = f"last_estimate_{lo}_{hi}"
             expressions.append(

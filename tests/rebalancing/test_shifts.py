@@ -48,6 +48,7 @@ def build(
     trips=(),
     stock=20,
     schedule=SEOUL,
+    cadence="R1",
 ):
     truck = truck or Truck("T", "C", HOME)
     station = StationState("A", "C", 25, stock, True)
@@ -64,6 +65,7 @@ def build(
             partial_ms=1000,
         ),
         schedule=schedule,
+        cadence=cadence,
     )
     engine = SimulationEngine(
         NetworkSnapshot(at, (station,), (center,)),
@@ -76,6 +78,123 @@ def build(
         else lambda _: {"A": InventoryRange(2, 15, 15)},
     )
     return engine, fleet
+
+
+@pytest.mark.parametrize(
+    "cadence, expected", [("R1", 90), ("R2", 30), ("R3", 15), ("R4", 8), ("R5", 8)]
+)
+def test_dispatch_frequency_keeps_shift_and_decision_clock(cadence, expected):
+    engine, fleet = build(DAY, stock=15, cadence=cadence)
+    history = engine.track_dispatch()
+    for _ in range(144):
+        observed = engine.observe()
+        scheduled = fleet.dispatch_rounds["scheduled"]
+        engine.step()
+        assert (fleet.dispatch_rounds["scheduled"] > scheduled) == (
+            observed.dispatch_open and observed.dispatch_due
+        )
+    assert engine.snapshot.at == DAY + timedelta(days=1)
+    assert fleet.dispatch_rounds["scheduled"] == expected
+    assert fleet.dispatch_rounds["keep"] == 90 - expected
+    assert fleet.dispatch_rounds.total() == 90
+    assert fleet.shift_report()["inactive_steps"] == 54
+    assert len(history.records) == len(fleet.reports) == expected
+    assert [
+        r.at.hour
+        for r in fleet.reports
+        if r.at.minute == 0 and (r.at.hour == 7 or r.at.hour % 2 == 0)
+    ] == [7, 8, 10, 12, 14, 16, 18, 20]
+
+
+def test_held_route_continues_between_scheduled_rounds():
+    engine, fleet = build(DAY.replace(hour=8), distance=850, cadence="R4")
+    engine.step()
+    visit = fleet.trucks["T"].route[0]
+    result = engine.step()
+    assert len(fleet.reports) == 1 and not result.new_assignments
+    (check,) = result.dispatch_checks
+    assert check.retained_quantity == 5
+    assert check.assigned_quantity == check.requested_quantity == 0
+    assert check.before[0][1].visit_id == check.after[0][1].visit_id == visit.visit_id
+    assert len(result.completed_tasks) == 5
+    assert {e.visit_id for e in fleet.events if e.kind == "applied"} == {visit.visit_id}
+    assert not fleet.metrics["cancelled_visits"]
+    assert result.snapshot.by_station["A"].inventory == 15
+
+
+@pytest.mark.parametrize(
+    "stock, load, expected",
+    [(0, 5, True), (1, 5, False), (99, 0, False), (100, 0, True)],
+)
+def test_r5_only_adds_emergency_to_idle_vehicles(stock, load, expected):
+    truck = Truck("T", "C", HOME, normal=load)
+    engine, fleet = build(
+        DAY.replace(hour=8, minute=10), truck=truck, stock=stock, cadence="R5"
+    )
+    history = engine.track_dispatch()
+    plan = engine.plan()
+    assert bool(plan.new_assignments) is expected
+    assert len(history.records) == int(expected)
+    assert fleet.dispatch_rounds["emergency"] == int(expected)
+    if expected:
+        assert not history.records[0]["full"]
+        task = plan.new_assignments[0]
+        assert (task.delivery if stock == 0 else task.pickup) > 0
+
+
+def test_r5_never_duplicates_an_existing_visit():
+    old = Visit("old", "C", "A", delivery=2)
+    truck = Truck("T", "C", HOME, normal=3, route=(old,))
+    engine, fleet = build(
+        DAY.replace(hour=8, minute=10), truck=truck, stock=0, cadence="R5"
+    )
+    assert not engine.plan().new_assignments
+    assert truck.route[0].visit_id == "old" and not fleet.reports
+    assert engine.step().snapshot.by_station["A"].inventory == 2
+
+
+def test_r5_protects_busy_and_returning_trucks_and_replays_only_new_routes():
+    at = DAY.replace(hour=8, minute=10)
+
+    def start():
+        trucks = [
+            Truck("busy", "C", HOME, route=(Visit("old", "C", "A", pickup=1),)),
+            Truck("returning", "C", HOME, returning=True),
+            Truck("idle", "C", HOME),
+        ]
+        fleet = VehicleFleet(
+            trucks,
+            {"C": HOME},
+            {"A": (37.1, 127.0), "B": HOME},
+            schedule=SEOUL,
+            cadence="R5",
+        )
+        stations = (
+            StationState("A", "C", 10, 15, True),
+            StationState("B", "C", 10, 40, True),
+        )
+        engine = SimulationEngine(
+            NetworkSnapshot(at, stations, (CenterState("C", 3, 0, 0, 45),)),
+            [],
+            vehicles=fleet,
+            operating_ranges=lambda _: dict.fromkeys(
+                ("A", "B"), InventoryRange(2, 5, 8)
+            ),
+        )
+        return engine, fleet, engine.track_dispatch()
+
+    engine, fleet, history = start()
+    plan = engine.plan()
+    assert plan.new_assignments
+    assert {(task.truck_id, task.station_no) for task in plan.new_assignments} == {
+        ("idle", "B")
+    }
+    assert fleet.trucks["busy"].route[0].visit_id == "old"
+    assert not fleet.trucks["returning"].route
+    assert set(history.records[0]["routes"]) == {"idle"}
+    other, _, replay = start()
+    with replay.replay(history.records):
+        assert other.plan().new_assignments == plan.new_assignments
 
 
 def test_shift_supply_never_counts_a_vehicle_twice():

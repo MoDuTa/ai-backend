@@ -51,18 +51,32 @@ def _unique(frame: pd.DataFrame, label: str) -> pd.DataFrame:
 def _basis(drive: Path, day: date) -> tuple[str, pd.DataFrame]:
     stations = pd.read_csv(input_path(drive, STATION_SNAPSHOTS), dtype=str)
     capacities = pd.read_csv(input_path(drive, STATION_CAPACITY), dtype=str)
+    return select_basis(stations, capacities, day)
+
+
+def publication_days(stations: pd.DataFrame) -> dict[str, date]:
     # 학습셋과 동일하게 월별 마지막 공개일 다음 날부터 유효하다.
     published = stations.groupby("snapshot_month").portal_modified_date.max()
     unpublished = set(
         stations.loc[stations.portal_modified_date.isna(), "snapshot_month"]
     )
+    return {
+        month: max(
+            date.fromisoformat(value) + timedelta(days=1),
+            date.fromisoformat(f"{month}-01"),
+        )
+        for month, value in published.items()
+        if month not in unpublished and pd.notna(value)
+    }
+
+
+def select_basis(
+    stations: pd.DataFrame, capacities: pd.DataFrame, day: date
+) -> tuple[str, pd.DataFrame]:
     eligible = [
         month
-        for month, value in published.items()
-        if month not in unpublished
-        and pd.notna(value)
-        and date.fromisoformat(value) < day
-        and date.fromisoformat(f"{month}-01") <= day
+        for month, available in publication_days(stations).items()
+        if available <= day
     ]
     if not eligible:
         raise ValueError(f"{day}에 사용 가능한 서울 기준판이 없습니다.")

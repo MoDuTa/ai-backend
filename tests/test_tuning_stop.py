@@ -137,6 +137,38 @@ def test_preparation_error_is_not_a_successful_stop(search, monkeypatch):
     assert control.state.closed
 
 
+def test_retry_after_stop_before_resume_binds_study(search, tmp_path, monkeypatch):
+    from ai_backend.training.tuning_progress import TuningRuntime
+
+    runtime = TuningRuntime(tmp_path, "demo", region="seoul")
+    first = search(
+        n_trials=2, on_trial_end=lambda *_: request_stop(runtime, runtime.active())
+    )
+    assert len(first.trials) == 1
+    retry = partial(search, n_trials=2, resume=True, execution_id="resume")
+
+    def fail(*args, **kwargs):
+        key = runtime.active()
+        assert key.study_uuid is None
+        request_stop(runtime, key)
+        raise OSError(errno.EIO, "input unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tuning, "prepare_model_c_data", fail)
+        with pytest.raises(OSError, match="input unavailable"):
+            retry(attempt=1)
+        acknowledged = []
+        assert (
+            retry(attempt=2, on_stop_acknowledged=lambda: acknowledged.append(True))
+            is None
+        )
+        assert acknowledged == [True]
+    assert runtime.active() is None
+    assert len(first.trials) == 1
+    resumed = search(n_trials=2, resume=True)
+    assert [trial.number for trial in resumed.trials] == [0, 1]
+
+
 def test_six_durable_trials_then_fourteen_new_trials(search, monkeypatch):
     runtime = RuntimeStub()
     seen = []
@@ -255,7 +287,14 @@ def test_state_and_budget_agree_even_on_repaired_or_unrankable_trials():
     assert not report["ranking"]
 
 
-def test_prefect_retry_after_stop_and_tracking_failure(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("early", "prune"), [(False, False), (True, False), (False, True)])
+def test_prefect_retry_after_stop_and_tracking_failure(tmp_path, monkeypatch, early, prune):
+    from unittest.mock import Mock
+
+    prepare = Mock(wraps=tuning.prepare_model_c_data)
+    monkeypatch.setattr(tuning, "prepare_model_c_data", prepare)
+    monitor = Mock(wraps=tuning.build_monitor)
+    monkeypatch.setattr(tuning, "build_monitor", monitor)
     monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
     args = inputs(tmp_path)
     runtime = RuntimeStub(tmp_path / "runtime.sqlite3")
@@ -304,19 +343,33 @@ def test_prefect_retry_after_stop_and_tracking_failure(tmp_path, monkeypatch):
         "tracking_dir": tmp_path / "tracking",
         "operator": Operator("tester", "tester"),
     }
+    if early:
+        options["tuning_options"] = {"early_stopping": {}}
+    if prune:
+        options["tuning_options"] = {"pruning": {}}
     with prefect_test_harness(server_startup_timeout=90):
         stopped = tuning_pipeline.run_tuning_flow(*args, **options)
         assert stopped["stop_acknowledged"] and stopped["status"] == "PARTIAL"
+        assert prepare.call_count == 1
+        assert monitor.call_count == int(early or prune)
         assert seen == [0] and attempts[1] == replace(attempts[0], attempt=2)
         client = tracking_client(options["tracking_dir"])
         parent = client.get_run(stopped["mlflow_run_id"])
         assert parent.info.status == "KILLED"
         resumed = tuning_pipeline.run_tuning_flow(*args, **options, resume=True)
+    assert prepare.call_count == 2
     assert seen == [0, 1] and attempts[2].execution_id != attempts[0].execution_id
     assert resumed["mlflow_run_id"] == parent.info.run_id
     assert resumed["status"] == "COMPLETE" and not resumed.get("stop_acknowledged")
     runs = client.search_runs([parent.info.experiment_id])
     assert len(runs) == 3 and all(run.info.status == "FINISHED" for run in runs)
+    assert monitor.call_count == 2 * int(early or prune)
+    if early:
+        assert parent.data.tags["moduta.early_stopping"] == "true"
+        for run in runs:
+            if run.info.run_id != parent.info.run_id:
+                for key in ("executed_rounds_by_target", "best_rounds_by_target"):
+                    assert run.data.metrics[f"{key}/{TARGETS[0]}"] == 1
 
 
 @pytest.mark.parametrize("saved", [True, False])
