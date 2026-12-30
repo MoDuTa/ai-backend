@@ -3,6 +3,7 @@
 import json
 from copy import deepcopy
 from dataclasses import replace
+from math import inf, nextafter
 from unittest.mock import Mock
 
 import optuna
@@ -42,6 +43,42 @@ def space():
 def queue(study, rates=(0.15, 0.15, 0.15, 0.01, 0.2)):
     for rate in rates:
         study.enqueue_trial({"learning_rate": rate})
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (1.23456789, "1.23457 > 완료 3개 중앙값 1"),
+        (nextafter(1.0, inf), "1.0000000000000002 > 완료 3개 중앙값 1.0"),
+    ],
+)
+def test_pruning_display_distinguishes_close_scores(
+    tmp_path, monkeypatch, value, expected
+):
+    from ai_backend.training.tuning_monitor import TuningMonitor
+
+    root, choice, _ = inputs(tmp_path)
+    # The first three completed trials set the median. Only the fourth is worse.
+    scores = iter([1.0] * 3 + [value])
+
+    def average(self, partial):
+        return next(scores) if len(partial) == 2 else 1.0
+
+    monkeypatch.setattr(TuningMonitor, "average", average)
+    messages = []
+    study = tuning.tune_model_c(
+        root,
+        choice,
+        space(),
+        n_trials=4,
+        tuning_options=PRUNE,
+        progress=messages.append,
+    )
+    last = tuning.study_summary(study)["trials"][-1]
+    assert last["state"] == "PRUNED"
+    assert last["pruning_steps"][-1]["value"] == value
+    assert expected in pruning_description(last)
+    assert any("PRUNED" in msg and expected in msg for msg in messages)
 
 
 @pytest.mark.parametrize("early", [False, True])

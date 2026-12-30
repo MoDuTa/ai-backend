@@ -72,6 +72,15 @@ class PruningDecision:
         }
 
 
+def pruning_comparison_text(step: Mapping) -> str:
+    """Keep a strict comparison visible even when six significant digits coincide."""
+    value, threshold = step["value"], step["threshold"]
+    score, median_text = f"{value:.6g}", f"{threshold:.6g}"
+    if score == median_text:
+        score, median_text = str(value), str(threshold)
+    return f"중간 오차 {score} > 완료 {step['reference_count']}개 중앙값 {median_text}"
+
+
 def _digest(data: object) -> str:
     return sha256(
         json.dumps(

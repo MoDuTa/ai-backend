@@ -69,7 +69,11 @@ from ai_backend.training.tuning_options import (
     search_budget,
 )
 from ai_backend.training.tuning_progress import Execution, TuningProgress, TuningRuntime
-from ai_backend.training.tuning_pruning import PruningSpec, TrialPruning
+from ai_backend.training.tuning_pruning import (
+    PruningSpec,
+    TrialPruning,
+    pruning_comparison_text,
+)
 from ai_backend.training.tuning_space import TuningSpace
 from ai_backend.training.tuning_storage import (
     consumed_trials,
@@ -478,8 +482,8 @@ def tune_model_c(
                 elif trial.state == TrialState.PRUNED and trial.user_attrs.get("pruning_steps"):
                     row = trial.user_attrs["pruning_steps"][-1]
                     notify(
-                        f"Trial {trial.number} PRUNED · {row['step']}단계 중간 오차 "
-                        f"{row['value']:.6g} > 중앙값 {row['threshold']:.6g} · "
+                        f"Trial {trial.number} PRUNED · {row['step']}단계 "
+                        f"{pruning_comparison_text(row)} · "
                         f"모델 {row['skipped_targets']}개 생략"
                     )
                 elif trial.state == TrialState.COMPLETE:

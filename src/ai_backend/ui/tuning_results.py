@@ -17,6 +17,7 @@ from ai_backend.training.seoul_weight import saved_weight, weight_label
 from ai_backend.training.tuning_options import saved_tuning_options
 from ai_backend.training.tuning_origin import refit_digest
 from ai_backend.training.tuning_progress import TuningProgress, valid_stage_seconds
+from ai_backend.training.tuning_pruning import pruning_comparison_text
 from ai_backend.ui.training_settings_form import ALGORITHM_LABELS
 from ai_backend.ui.tuning_form import PRESET_LABELS
 
@@ -72,8 +73,7 @@ def pruning_description(trial: dict) -> str:
         return ""
     last = steps[-1]
     return (
-        f"{last['step']}단계 · 중간 오차 {score_text(last['value'])} > "
-        f"완료 {last['reference_count']}개 중앙값 {score_text(last['threshold'])} · "
+        f"{last['step']}단계 · {pruning_comparison_text(last)} · "
         f"모델 {last['completed_targets']}개 완료, {last['skipped_targets']}개 생략"
     )
 
