@@ -41,6 +41,6 @@
 
 ## E0-A 구현과 인수 확인
 
-[학습 입력과 화면](platform/guide.md#독립-마일리지-실행) → [관측 및 행동](models/reinforcement.md#독립-마일리지-실행-경계) → [검증 및 재판정](experiments/plan.md#독립형-구현-검증과-인수)
+[학습 입력과 화면](platform/guide.md#독립-마일리지-실행) → [관측 및 행동](models/reinforcement.md#독립-마일리지-실행-경계) → [검증 및 재판정](experiments/plan.md#독립형-구현-검증과-인수) → [v2 계약](inference/api.md#독립형-정책-v2-구현-및-연동-확인) → [판본 전환·복구](operations/runbook.md#독립형-v2-추론-서버).
 
 구현 범위는 마일리지 E0-A와 규칙 배차다. 트럭 학습 모델 T는 후속 범위다. 지역별 보고서에서 합성 입력 검증과 실제 운영 성과를 구분한다.
