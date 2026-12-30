@@ -320,3 +320,9 @@ def create_split_app(resolve, *, clock=None):
 
     app.include_router(router)
     return app
+
+
+def create_app():
+    from ai_backend.api.independent_bundle import create_resolver
+
+    return create_split_app(create_resolver(split=True))

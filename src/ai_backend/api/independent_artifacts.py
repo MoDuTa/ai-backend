@@ -70,6 +70,7 @@ class Probe(WireModel):
 
 class Release(WireModel):
     format: Literal["independent-v1", "split-v2"]
+    synthetic: bool = False
     approved: Literal[True]
     tenant_id: Identifier
     region: Literal["seoul", "daejeon"]
@@ -112,12 +113,14 @@ def _stations(read: Reader, release: Release, cutoff: datetime):
     for row in table:
         service, source = (
             row["stationId"],
-            row["stationNo"] if "stationNo" in row else row["sourceStationId"],
+            row["stationNo"]
+            if release.format == "split-v2" or "stationNo" in row
+            else row["sourceStationId"],
         )
         lat, lon = float(row["latitude"]), float(row["longitude"])
         changed = datetime.fromisoformat(row["changedAt"])
         if (
-            row["tenantId"] != release.tenant_id
+            row.get("tenantId", release.tenant_id) != release.tenant_id
             or service in stations
             or source in locations
             or not -90 <= lat <= 90

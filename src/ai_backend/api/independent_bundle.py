@@ -117,6 +117,7 @@ class BundleResolver:
         self, read: Reader, *, clock: Callable[[], datetime] | None = None, split=False
     ):
         self.split = split
+        self.synthetic = False
         self.read = read
         self.clock = clock or (lambda: datetime.now(KST))
         self.regions = {key: _Region() for key in REGIONS}
@@ -150,6 +151,8 @@ class BundleResolver:
             key = f"models/{REGIONS[tenant]}/active.json"
             try:
                 candidate = Release.model_validate_json(self.read(key, 65536))
+                if candidate.synthetic != self.synthetic:
+                    raise ValueError("시험 전용 묶음과 운영 묶음은 교환할 수 없습니다.")
                 if candidate.format != ("split-v2" if self.split else "independent-v1"):
                     raise ValueError("실행 계약과 게시 판본이 다릅니다.")
                 earlier = zone.versions.get(candidate.version)

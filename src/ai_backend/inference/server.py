@@ -169,7 +169,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--mode", choices=("v1", "v2"), default="v1")
+    parser.add_argument("--mode", choices=("v1", "v2", "split"), default="v1")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("포트는 1~65535 사이여야 합니다.")
@@ -178,7 +178,9 @@ def main() -> None:
     logger.setLevel(logging.INFO)
     if not logger.hasHandlers():
         logger.addHandler(logging.StreamHandler())
-    if args.mode == "v2":
+    if args.mode == "split":
+        from ai_backend.inference.split import create_app as factory
+    elif args.mode == "v2":
         from ai_backend.api.independent_bundle import create_app as factory
     else:
         factory = create_server

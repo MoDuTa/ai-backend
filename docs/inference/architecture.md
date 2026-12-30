@@ -418,3 +418,5 @@ uv run --locked pytest -q tests/test_prediction_api.py tests/test_full_plan.py t
 07. 트럭 T는 서버에서 근무표를 조회한다. 서울은 seoul_supply의 계절별 센터 차량·조별 인원과 교대 중복 제거, 대전은 현 학습 설정 mock-1 모의 1대(24시간)를 쓴다. activeTruckCount는 관측값으로 구분한다. split-v2의 centerMap은 서비스 센터 ID → 학습 센터 ID이며 새 센터는 규칙으로 위임한다. truck은 RULE 또는 policy/truck 아래 T 57열 판본 참조다. FULL_PLAN은 운행 현황이 없어도 가능한 truckPlan을 별도로 반환한다.
 
 08. split-v2 전용 로더는 지역별 활성 묶음과 직전 정상 묶음을 전환 후 10분 미만 유지한다. 이 프로세스에서 이전에 읽은 판본으로 복귀하면 직전 판본을 철회한다. 재시도 캐시에도 같은 제한을 적용한다. Pod 재시작 시 이전 판본 이력은 사라져 BUNDLE_MISMATCH가 가능하다. 결과 version은 개별 모델·규칙 버전이다.
+
+09. Dockerfile.split의 production은 --mode split과 S3 또는 읽기 전용 로컬 묶음을 사용한다. demo는 실행 시 서울·대전 합성 CSV·LightGBM·E0-A·규칙 배차를 메모리에 만든다. 실제 모델 성능 검증과 분리하고 운영 로더에서는 synthetic 표식을 거절한다.
