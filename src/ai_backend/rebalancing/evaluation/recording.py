@@ -553,6 +553,15 @@ def read_replay(key, region=SEOUL):
         dispatch = f"{config.get('routing_preset', config.get('preset')) or '직접 설정'} · {config['cadence']} · {dispatch}"
         if config["cadence"] == "R5":
             dispatch += " + 10분마다 긴급 점검"
+    if meta["minutes"]:
+        rounds = report.get("dispatch_rounds")
+        if rounds is None:
+            dispatch += " · 배차 회차 미기록"
+        else:
+            dispatch += (
+                f" · 정기 배차 {rounds.get('scheduled', 0):,}회"
+                f" · 긴급 후보 {rounds.get('emergency', 0):,}회"
+            )
     budget = report["mileage"].get("budget")
     budget_label = f"승인 {points:,}/{meta['budget']:,}P"
     if budget and budget.get("period") == "monthly":

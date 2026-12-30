@@ -218,6 +218,8 @@ def _verify_dispatch_pair(keys):
         assert report["shifts"]["inactive_steps"] == 54
         rounds = report["dispatch_rounds"]
         assert rounds["scheduled"] == 8
+        assert "정기 배차 8회" in replay["caption"]
+        assert f"긴급 후보 {rounds.get('emergency', 0)}회" in replay["caption"]
         assert rounds.get("keep", 0) + rounds.get("emergency", 0) == 82
         if cadence == "R4":
             assert not rounds.get("emergency")
@@ -246,6 +248,18 @@ def _dispatch_pair(drive, settings):
 def test_daily_dispatch_pair_and_replay(sample):
     keys = _dispatch_pair(sample, Settings("C", DAY, "average", 10))
     _verify_dispatch_pair(keys)
+
+
+def test_replay_does_not_infer_rounds_from_legacy_cadence(sample, monkeypatch):
+    def publish_legacy(stage, meta, report):
+        del report["dispatch_rounds"]
+        recording.publish(stage, meta, report)
+
+    monkeypatch.setattr(validation, "publish", publish_legacy)
+    key = validation.validate_day(sample, Settings("C", DAY, "average", 10))
+    caption = recording.replay(key)["caption"]
+    assert "배차 회차 미기록" in caption
+    assert "정기 배차" not in caption and "긴급 후보" not in caption
 
 
 def test_seoul_dispatch_pair_real_data():
@@ -363,6 +377,11 @@ def test_recorded_stock_order_and_offline_replay(sample, monkeypatch):
     assert len(rows) == 144 and rows[-1]["until"] == 86400
     assert [e["kind"] for e in rows[0]["events"]] == ["RETURN", "RENTAL", "RETURN"]
     restored = recording.replay(first)
+    assert "트럭 없음" in restored["caption"]
+    assert (
+        "배차 회차" not in restored["caption"]
+        and "정기 배차" not in restored["caption"]
+    )
     assert "반납 상한 100%" in restored["caption"]
     assert "자정 후 정산 0P" in restored["caption"]
     assert "거치대 초과 반납" in restored["caption"]

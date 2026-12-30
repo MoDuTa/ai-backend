@@ -625,6 +625,9 @@ def test_independent_comparison_and_replay(tmp_path, monkeypatch, region):
         assert "R06 · R5 · 120분 배차 + 10분마다 긴급 점검" in output["caption"]
         assert report["dispatch_rounds"] == item["dispatch_rounds"]
         assert item["dispatch_rounds"]["scheduled"] == (8 if region == "seoul" else 12)
+        rounds = item["dispatch_rounds"]
+        assert f"정기 배차 {rounds['scheduled']}회" in output["caption"]
+        assert f"긴급 후보 {rounds.get('emergency', 0)}회" in output["caption"]
         assert meta["scenario"] == item["policy"] and output["region"] == region
         routes = meta["signature"]["routes"]
         assert routes["cadence"] == "R5"
