@@ -1131,9 +1131,33 @@ def test_full_matrix_uses_both_validation_weeks(region):
     }
     result = _matrix_results(batch)
     assert len(rows) == 84
+    assert any(
+        (pair["base"], pair["policy"]) == ("C", "T0")
+        for pair in result["analysis"]["pairs"]
+    )
+    if region == "seoul":
+        assert result["analysis"]["min_tested_staffing"]["T0"] == 100
     assert len(result["analysis"]["pairs"]) == len(PAIRS)
     assert all(p["screen"] == "허용 범위" for p in result["analysis"]["pairs"])
     assert len(result["costs"]) == len(PAIRS) * (4 if region == "seoul" else 1)
+    if region == "seoul":
+        batch["sweep"] = "staffing"
+        original_rows = rows.copy()
+        for percent in (90, 80, 70):
+            reduced = ResourceScenario(region, percent)
+            batch["matrix"][reduced.label] = asdict(reduced)
+            for row in original_rows:
+                rows.append(
+                    dict(
+                        row,
+                        condition=reduced.label,
+                        replay_id=f"{percent}-{row['replay_id']}",
+                        distance_m=13000 if row["policy"] == "T0" else 0,
+                    )
+                )
+        staffing = _matrix_results(batch)["analysis"]["min_tested_staffing"]
+        assert staffing["T0"] == 100
+        assert staffing["T"] == 70
     rows.pop()
     with pytest.raises(ValueError, match="누락"):
         _matrix_results(batch)
