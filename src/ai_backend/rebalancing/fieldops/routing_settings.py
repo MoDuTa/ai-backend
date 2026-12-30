@@ -1,6 +1,6 @@
 """센터별 배차 조건과 OR-Tools 탐색 비교용 설정. 모의 운영 조건은 지역별로 덮어쓴다."""
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from math import asin, ceil, cos, isfinite, radians, sin, sqrt
@@ -105,6 +105,13 @@ class RoutingSettings:
                 )
             },
         )
+
+    def input_signature(self) -> dict:
+        # 구형 차량 입력에는 부분 갱신 후보 상한이 별도로 없었다.
+        routing = asdict(self)
+        if self.partial_candidate_limit is None:
+            routing.pop("partial_candidate_limit")
+        return routing
 
     def time_limit_ms(self, full: bool) -> int:
         return self.full_ms if full else self.partial_ms

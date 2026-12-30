@@ -1696,7 +1696,24 @@ engine, fleet = routed_engine(data, predictor, dispatch=dispatch)
 
 R5는 재고 0대 또는 거치율 400% 이상인 운영 지점 중 유효한 적정 재고 범위가 있고 기존 방문이 없는 곳만 검토한다. 기존 노선·복귀 차량을 보호하고 유휴 차량만 추가 배정한다. `routed_day`의 `dispatch_rounds`는 정기 배차(`scheduled`), 긴급 후보가 있는 회차(`emergency`), 기존 작업 유지(`keep`), G 중간 점검(`midpoint`)을 구분한다. 후보가 있어도 차량이나 적재 여력에 따라 신규 배정이 없을 수 있다.
 
-기존 `routing_preset` 또는 `routing_override` 단독 호출은 유지한다. 직접 설정은 `DispatchSettings(routing_override=설정, cadence="R2")`처럼 전달한다. 공통 설정과 기존 인자는 중복 지정할 수 없다. 기본 10분 배차의 입력 서명은 유지하며 변경한 주기와 후보 제한은 서명에 반영한다. [강화학습 화면](../platform/guide.md#서울대전-정책-학습과-검증-설정)에서는 등록한 프리셋과 주기를 선택한다. 화면과 엔진은 합성 데이터로 검사하며 체크포인트의 전용 설정 기록, 별도 평가 화면 연동과 서울 실자료 재검증은 후속 작업이다.
+기존 `routing_preset` 또는 `routing_override` 단독 호출은 유지한다. 직접 설정은 `DispatchSettings(routing_override=설정, cadence="R2")`처럼 전달한다. 공통 설정과 기존 인자는 중복 지정할 수 없다. 기본 10분 배차의 입력 서명은 유지하며 변경한 주기와 후보 제한은 서명에 반영한다. [강화학습 화면](../platform/guide.md#서울대전-정책-학습과-검증-설정)에서는 등록한 프리셋과 주기를 선택한다.
+
+하루 검증에서 E·F의 정기 배차는 체크포인트에서 복원한다. 기준 정책은 사용자가 같은 조건을 고른다. 5분 중간 점검은 R1에서만 허용한다. E0-A 14일 비교에서는 B·C·E0-A에 학습 당시 배차 조건을 일괄 적용한다. R5는 120분 정기 배차와 10분 긴급 점검을 따로 집계한다. 배차 주기가 바뀌어도 시민 정책은 10분마다 결정한다. 서울·대전 합성 입력 검증에 이어 [서울 하루 실자료로 R4·R5 적용과 재생](../experiments/reports/seoul-rl.md#fieldops-배차-주기와-재생-검증)을 확인했다.
+
+### 서울 14일 배차 비교와 학습 속도 측정
+
+[실행 스크립트](../../scripts/benchmark_dispatch_pair.py)는 서울 검증일 14일에 규칙 마일리지 C와 R06을 고정하고 R4·R5를 대조한다. 별도 학습일에는 강화학습 탭과 같은 경로로 E0-A를 144단계씩 학습한다. [서울 실측 결과와 적용 한계](../experiments/reports/seoul-rl.md#서울-14일-배차-비교와-e0-a-학습-속도)를 함께 확인한다.
+
+```powershell
+# $drive는 서울 자료와 config/rebalancing이 있는 팀 데이터 루트
+uv run --locked --group rl python scripts/benchmark_dispatch_pair.py --drive-root $drive --output data/dispatch-14day
+uv run --locked --group rl python scripts/benchmark_dispatch_pair.py --drive-root $drive --training R4
+uv run --locked --group rl python scripts/benchmark_dispatch_pair.py --drive-root $drive --training R5
+```
+
+- 검증일은 `--day 2025-01-13`처럼 반복 지정할 수 있다. 날짜별 두 조건이 모두 끝나면 입력 서명·공통 요청 건수·운영 지표를 로컬 JSON으로 저장한다. `counts`의 `candidate`는 긴급 점검을 생략한 R4, `baseline`은 R5다. 실패율·포기율은 두 조건에서 함께 판정할 수 있는 요청의 총건수로 계산한다.
+- 같은 자료로 중단 지점부터 이어갈 때만 `--resume`을 붙인다. 엔진과 실행 스크립트의 해시, 날짜표·예측기 판본·탐색 설정·시드를 대조한다. 스크립트 해시가 없는 이전 결과는 재사용할 수 없다. 완료한 날의 원천 파일은 다시 읽지 않으므로 자료를 교체했거나 새로 측정할 때는 빈 결과 폴더를 사용한다.
+- 학습은 서울 2025-01-07 실자료와 공휴일을 사용한다. 현재 24열 E0-A 학습은 지자체 예산 제한을 두지 않는다. 보고서의 26열 측정은 이전 판본의 결과다. 실행마다 새 체크포인트를 다시 읽어 학습일, 단계 수, 배차 조건, 손실과 활성 행동을 점검한다. 처리 속도는 수집·PPO 갱신·저장 시간을 합산해 계산한다. 준비·기준 정책 검산을 포함한 전체 시간과 표본 최대 메모리는 별도로 표시한다.
 
 ### 배차 전략 비교와 재개
 

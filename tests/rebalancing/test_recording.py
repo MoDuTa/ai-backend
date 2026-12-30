@@ -2,9 +2,11 @@
 
 import gzip
 import json
+import os
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from hashlib import sha256
+from pathlib import Path
 
 import pytest
 
@@ -21,6 +23,8 @@ from ai_backend.rebalancing.engine import Trip
 from ai_backend.rebalancing.evaluation import recording, validation
 from ai_backend.rebalancing.evaluation.scenarios import PRESETS
 from ai_backend.rebalancing.evaluation.validation import Settings
+from ai_backend.rebalancing.experiment_settings import Experiment
+from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
 from ai_backend.rebalancing.predictors import FixedDemandPredictor
 
 START = datetime(2025, 7, 2, tzinfo=KST)
@@ -89,7 +93,11 @@ def test_baseline_rejects_test_days_before_usage(
 
 @pytest.mark.parametrize(("region", "kind"), [("seoul", "F"), ("daejeon", "E")])
 @pytest.mark.parametrize("shared", [True, False])
-def test_legacy_policy_protects_test_days_before_usage(tmp_path, monkeypatch, region, kind, shared):
+def test_legacy_policy_protects_test_days_before_usage(
+    tmp_path, monkeypatch, region, kind, shared
+):
+    from ai_backend.rebalancing.fieldops.routing_settings import RoutingSettings
+
     pytest.importorskip("torch")
     pytest.importorskip("gymnasium")
     from ai_backend.rebalancing import policy_checkpoints
@@ -104,13 +112,21 @@ def test_legacy_policy_protects_test_days_before_usage(tmp_path, monkeypatch, re
     if shared:
         publish_date_split(tmp_path, split)
     area = get_region(region)
-    settings = Settings(kind, split.dates(DateRole.TEST)[0], "average", 10, region=region)
+    settings = Settings(
+        kind, split.dates(DateRole.TEST)[0], "average", 10, region=region
+    )
     checkpoint = ("legacy", 1, "checksum")
     record = {
         "sha256": {"policy.pt": checkpoint[2]},
         "spec": {
             "policy": {"policy": kind},
-            "inputs": {"days": [split.dates(DateRole.TRAIN)[0].isoformat()]},
+            "inputs": {
+                "days": {
+                    split.dates(DateRole.TRAIN)[0].isoformat(): {
+                        "routes": {"routing": RoutingSettings().input_signature()}
+                    }
+                }
+            },
             "input_version": area.input_version,
             "mapping_version": area.mapping_version,
             "predictor_version": area.inputs().average_version,
@@ -130,7 +146,151 @@ def test_legacy_policy_protects_test_days_before_usage(tmp_path, monkeypatch, re
 
     # 구판은 공유 날짜표 게시 후에도 마지막 학습일 이후의 일반 날짜를 허용한다.
     later = replace(settings, day=split.dates(DateRole.TRAIN)[1])
-    assert "date_split" not in validation._policy(tmp_path, later, checkpoint)[1]
+    version = validation._policy(tmp_path, later, checkpoint)[1]
+    assert "date_split" not in version
+    assert version["training_dispatch"]["routing_preset"] == "R02"
+    assert version["training_dispatch"]["cadence"] == "R1"
+
+
+@pytest.mark.parametrize("kind", ["E", "F"])
+def test_daily_validation_checks_effective_dispatch_before_running(
+    sample, monkeypatch, kind
+):
+    from ai_backend.rebalancing.fieldops.dispatch_checkpoint import dispatch_record
+    from ai_backend.rebalancing.policies import ForecastMileage
+
+    choice = DispatchSettings("R10", "R2")
+    routing = replace(choice.routing, speed_kmh=30, service_seconds=90)
+    routes = {"routing": routing.input_signature(), "cadence": "R2"}
+    trained = dispatch_record({"2025-01-02": {"routes": routes}}, choice)
+    experiment = Experiment(speed_kmh=30, service_seconds=90)
+    settings = Settings(kind, DAY, "average", 10, experiment=experiment)
+    execution = validation.execution_version(
+        settings.region,
+        settings.purpose,
+        validation.get_region(settings.region).inputs().average_version,
+        kind,
+    )
+    monkeypatch.setattr(
+        validation,
+        "_policy",
+        lambda *a, **kw: (
+            ForecastMileage(),
+            {"kind": kind, "training_dispatch": trained, "execution": execution},
+        ),
+    )
+    with monkeypatch.context() as guard:
+        guard.setattr(
+            validation, "run_day", lambda *a, **kw: pytest.fail("운행 조건 불일치")
+        )
+        for changed in (
+            replace(experiment, speed_kmh=20),
+            replace(experiment, service_seconds=60),
+        ):
+            with pytest.raises(ValueError, match="실제 배차 조건"):
+                validation.validate_day(sample, replace(settings, experiment=changed))
+    assert not list(recording.root().iterdir())
+    key = validation.validate_day(sample, settings)
+    assert recording.read_manifest(key)["dispatch"] == trained
+
+
+def test_midpoint_requires_ten_minute_dispatch(sample):
+    with pytest.raises(ValueError, match="5분 중간 점검"):
+        validation.validate_day(
+            sample,
+            Settings("C", DAY, "average", 5),
+            baseline_dispatch=DispatchSettings("R06", "R5"),
+        )
+
+
+def _verify_dispatch_pair(keys):
+    """같은 120분 주기여도 R4와 R5를 구분하고 배차 외의 입력은 고정한다."""
+    signatures = []
+    for cadence, key in zip(("R4", "R5"), keys, strict=True):
+        meta, report, _, replay = recording.read_replay(key)
+        assert meta["preset"] == "C" and meta["minutes"] == 120
+        assert meta["dispatch"]["routing_preset"] == "R06"
+        assert meta["dispatch"]["cadence"] == cadence
+        assert f"R06 · {cadence} · 120분 배차" in replay["caption"]
+        assert ("10분마다 긴급 점검" in replay["caption"]) == (cadence == "R5")
+        assert report["steps"] == 144 and report["balance_error"] == 0
+        assert report["shifts"]["active_steps"] == 90
+        assert report["shifts"]["inactive_steps"] == 54
+        rounds = report["dispatch_rounds"]
+        assert rounds["scheduled"] == 8
+        assert "정기 배차 8회" in replay["caption"]
+        assert f"긴급 후보 {rounds.get('emergency', 0)}회" in replay["caption"]
+        assert rounds.get("keep", 0) + rounds.get("emergency", 0) == 82
+        if cadence == "R4":
+            assert not rounds.get("emergency")
+        signature = meta["signature"]
+        routes = signature["routes"]
+        assert routes["cadence"] == cadence
+        assert routes["routing"]["candidate_limit"] == 144
+        signatures.append(
+            {
+                **signature,
+                "routes": {k: v for k, v in routes.items() if k != "cadence"},
+            }
+        )
+    assert signatures[0] == signatures[1]
+
+
+def _dispatch_pair(drive, settings):
+    return [
+        validation.validate_day(
+            drive, settings, baseline_dispatch=DispatchSettings("R06", cadence)
+        )
+        for cadence in ("R4", "R5")
+    ]
+
+
+def test_daily_dispatch_pair_and_replay(sample):
+    keys = _dispatch_pair(sample, Settings("C", DAY, "average", 10))
+    _verify_dispatch_pair(keys)
+
+
+def test_replay_does_not_infer_rounds_from_legacy_cadence(sample, monkeypatch):
+    def publish_legacy(stage, meta, report):
+        del report["dispatch_rounds"]
+        recording.publish(stage, meta, report)
+
+    monkeypatch.setattr(validation, "publish", publish_legacy)
+    key = validation.validate_day(sample, Settings("C", DAY, "average", 10))
+    caption = recording.replay(key)["caption"]
+    assert "배차 회차 미기록" in caption
+    assert "정기 배차" not in caption and "긴급 후보" not in caption
+
+
+def test_seoul_dispatch_pair_real_data():
+    """명시적으로 지정한 Drive에서 검증일만 읽고 재생 결과는 로컬에 남긴다."""
+    root = os.environ.get("MODUTA_SEOUL_DISPATCH_TEST_ROOT")
+    if not root:
+        pytest.skip(
+            "서울 실자료 검증에는 MODUTA_SEOUL_DISPATCH_TEST_ROOT가 필요합니다."
+        )
+    from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+
+    day = date(2025, 1, 13)
+    load_registered_split("seoul").require_days([day], DateRole.VALIDATION)
+    settings = Settings(
+        "C", day, "average", 10, seed=42, experiment=Experiment(lead_minutes=2)
+    )
+    keys = _dispatch_pair(Path(root).resolve(strict=True), settings)
+    _verify_dispatch_pair(keys)
+    for key in keys:
+        meta, report = recording.read_report(key)
+        assert report["lead_minutes"] == 2
+        assert report["first_rental"]["attempts"] > 0
+        if meta["dispatch"]["cadence"] == "R5":
+            assert report["dispatch_rounds"].get("emergency", 0) > 0
+        print(
+            key,
+            meta["dispatch"]["cadence"],
+            report["dispatch_rounds"],
+            report["first_rental"],
+            report["reward"]["seoul"]["distance_km"],
+        )
 
 
 def test_baseline_requires_registered_validation_days(tmp_path):
@@ -147,7 +307,9 @@ def test_baseline_requires_registered_validation_days(tmp_path):
     with pytest.raises(PeriodConflict):
         validation._policy(tmp_path, settings, None)
     valid = replace(settings, day=split.dates(DateRole.VALIDATION)[0])
-    assert validation._policy(tmp_path, valid, None)[1]["date_split"] == split.identity()
+    assert (
+        validation._policy(tmp_path, valid, None)[1]["date_split"] == split.identity()
+    )
     (folder / "manifest.json").unlink()
     with pytest.raises(FileNotFoundError):
         validation._policy(tmp_path, valid, None)
@@ -215,6 +377,11 @@ def test_recorded_stock_order_and_offline_replay(sample, monkeypatch):
     assert len(rows) == 144 and rows[-1]["until"] == 86400
     assert [e["kind"] for e in rows[0]["events"]] == ["RETURN", "RENTAL", "RETURN"]
     restored = recording.replay(first)
+    assert "트럭 없음" in restored["caption"]
+    assert (
+        "배차 회차" not in restored["caption"]
+        and "정기 배차" not in restored["caption"]
+    )
     assert "반납 상한 100%" in restored["caption"]
     assert "자정 후 정산 0P" in restored["caption"]
     assert "거치대 초과 반납" in restored["caption"]

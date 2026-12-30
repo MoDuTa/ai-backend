@@ -18,6 +18,7 @@ from ai_backend.rebalancing.experiment_settings import (
     TRUCK_EXPERIMENT,
     Experiment,
 )
+from ai_backend.rebalancing.fieldops.dispatch_checkpoint import saved_dispatch
 from ai_backend.rebalancing.fieldops.routing_settings import (
     DEFAULT_DISPATCH,
     DispatchSettings,
@@ -215,7 +216,10 @@ class SavedRun:
             and all(day.get("routes") is None for day in days.values())
         ):
             return DEFAULT_DISPATCH
-        return DispatchSettings.from_training_days(days)
+        choice = saved_dispatch(self.spec)
+        if choice is None or choice.routing_override is not None:
+            raise ValueError("학습 화면에서 복원할 수 있는 배차 프리셋이 없습니다.")
+        return choice
 
     def request(
         self, target: int, *, models_dir=Path("data/models"), device="auto"

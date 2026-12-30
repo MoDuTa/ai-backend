@@ -32,7 +32,17 @@ def _cadence_label(cadence):
 
 
 def dispatch_label(dispatch):
-    return f"배차 알고리즘 {dispatch.routing_preset} · 배차 주기 {_cadence_label(dispatch.cadence)}"
+    return f"배차 알고리즘 {dispatch.routing_preset or '직접 설정'} · 배차 주기 {_cadence_label(dispatch.cadence)}"
+
+
+def saved_dispatch_label(model):
+    from ai_backend.rebalancing.fieldops.dispatch_checkpoint import saved_dispatch
+
+    try:
+        choice = saved_dispatch(model.spec)
+        return dispatch_label(choice) if choice else "차량 엔진 미사용"
+    except (KeyError, TypeError, ValueError):
+        return "배차 설정 확인 필요"
 
 
 @cache

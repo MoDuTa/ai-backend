@@ -17,6 +17,8 @@ from ai_backend.features.publish_directory import publish_directory
 
 from .date_split import DateSplit, check_resume_dates
 from .date_split_sharing import verify_registered_split
+from .fieldops.dispatch_checkpoint import dispatch_record
+from .fieldops.routing_settings import DispatchSettings
 from .gym_env import DATE_SAMPLING, RebalancingEnv, policy_spec
 from .joint_policy import ActionSpace
 from .mileage_model import JointModel, MileageModel, StationPolicy, TruckModel
@@ -177,6 +179,7 @@ class CheckpointRun:
     date_split: DateSplit | None = None
     drive: Path | None = None
     independent: dict | None = None
+    dispatch: DispatchSettings | None = None
 
     def __post_init__(self):
         check_purpose(self.purpose)
@@ -233,6 +236,7 @@ class CheckpointRun:
             "holidays": sorted(d.isoformat() for d in env.holidays),
             "inputs": env.training_inputs(),
         }
+        spec["dispatch"] = dispatch_record(spec["inputs"]["days"], self.dispatch)
         if kind in ("E0-A", "T"):
             spec["independent"] = self.independent or {}
             spec["mapping_version"] = "regional-supply-v1"
@@ -299,6 +303,10 @@ class CheckpointRun:
         check_resume_dates(manifest["spec"], spec["date_split"], env.days)
         # +cpu와 +cu132 같은 빌드 표기만 허용한다. 코드·학습 조건·PyTorch 버전은 그대로 검증한다.
         previous = manifest["spec"].copy()
+        if previous.get("dispatch") != spec["dispatch"]:
+            raise ValueError(
+                "재개 조건이 다릅니다. 배차 알고리즘·주기·탐색 조건과 OR-Tools 버전을 확인하세요."
+            )
         if re.sub(r"\+(cpu|cu[0-9]+)$", "", previous["torch"]) == re.sub(
             r"\+(cpu|cu[0-9]+)$", "", spec["torch"]
         ):

@@ -234,6 +234,9 @@ def test_daejeon_day_validation_accepts_an_earlier_registered_day(
 ):
     from dataclasses import replace
 
+    from ai_backend.rebalancing.fieldops.dispatch_checkpoint import dispatch_record
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
+
     pytest.importorskip("torch")
     pytest.importorskip("gymnasium")
 
@@ -254,6 +257,15 @@ def test_daejeon_day_validation_accepts_an_earlier_registered_day(
     monkeypatch.setattr(date_split_sharing, "load_registered_split", lambda *_: split)
     date_split_sharing.publish_date_split(tmp_path, split)
     forecast = city.inputs().average_version
+    choice = DispatchSettings("R10", "R2")
+    training_days = {
+        str(later): {
+            "routes": {
+                "routing": choice.routing.input_signature(),
+                "cadence": "R2",
+            }
+        }
+    }
     spec = {
         "policy": {"policy": "E"},
         "input_version": city.input_version,
@@ -262,7 +274,8 @@ def test_daejeon_day_validation_accepts_an_earlier_registered_day(
         "execution": execution_version(CITY, "development", forecast, "E"),
         "code_sha256": "code",
         "date_split": split.identity(),
-        "inputs": {"days": {str(later): {}}},
+        "inputs": {"days": training_days},
+        "dispatch": dispatch_record(training_days, choice),
     }
     monkeypatch.setattr(
         policy_checkpoints,
@@ -273,8 +286,20 @@ def test_daejeon_day_validation_accepts_an_earlier_registered_day(
     result = validation.validate_day(tmp_path, day, checkpoint=("example", 2, "p"))
     meta = recording.read_manifest(result, CITY)
     assert meta["policy"]["date_split"] == split.identity()
+    assert meta["minutes"] == 30 and meta["dispatch"] == spec["dispatch"]
+    assert "R10 · R2" in recording.saved_options(CITY)[0][result]
+    assert recording.read_report(result, CITY)[1]["dispatch_rounds"]["scheduled"] == 48
+    with pytest.raises(ValueError, match="기준 정책"):
+        validation.validate_day(
+            tmp_path,
+            day,
+            checkpoint=("example", 2, "p"),
+            baseline_dispatch=DispatchSettings(),
+        )
     rule = validation.validate_day(
-        tmp_path, validation.Settings("C", DAY, "average", 10, region=CITY)
+        tmp_path,
+        validation.Settings("C", DAY, "average", 10, region=CITY),
+        baseline_dispatch=choice,
     )
     from ai_backend.rebalancing.evaluation.condition_comparison import replay_cases
 

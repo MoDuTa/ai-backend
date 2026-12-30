@@ -87,6 +87,10 @@ def _details(saved: SavedRun):
     ui.label(f"마지막 학습 장치 · {saved.device_label}").classes("subtle")
     try:
         ui.label(dispatch_label(saved.dispatch)).classes("subtle")
+        if spec.get("dispatch"):
+            ui.label(f"OR-Tools · {spec['dispatch']['ortools_version']}").classes(
+                "subtle"
+            )
     except (KeyError, ValueError, TypeError):
         ui.label("저장된 배차 설정을 확인할 수 없습니다.").classes("text-amber-900")
     ui.label(saved.budget_label).classes("subtle")
@@ -394,6 +398,7 @@ def rl_workspace(
             and saved is not None
             and (saved.policy == "E0-A" or saved.budget is not None)
             and saved.has_date_split
+            and (saved.spec.get("dispatch") or {}).get("routing_preset") is not None
         )
         if not ready:
             message = f"강화학습 환경으로 다시 실행하세요. {INSTALL}"
@@ -431,6 +436,10 @@ def rl_workspace(
                 if not saved.has_date_split:
                     ui.label(
                         "날짜표 판본이 없어 이어서 학습할 수 없습니다. 새 학습을 시작하세요."
+                    ).classes("text-orange-900 text-sm")
+                elif "dispatch" not in saved.spec:
+                    ui.label(
+                        "배차 판본을 기록하기 전의 모델입니다. 이어서 학습하려면 저장 당시 코드를 사용하세요."
                     ).classes("text-orange-900 text-sm")
                 _details(saved)
         controls()

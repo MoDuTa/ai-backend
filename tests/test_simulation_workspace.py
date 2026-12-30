@@ -249,7 +249,9 @@ def test_drive_change_during_replay(tmp_path, monkeypatch, delay_at):
     ("region", "tab", "expected"),
     [("seoul", "A~G 검증", "2025-07-11"), ("daejeon", "마일리지 검증", "2026-05-21")],
 )
-def test_default_day_is_a_registered_validation_day(tmp_path, monkeypatch, region, tab, expected):
+def test_default_day_is_a_registered_validation_day(
+    tmp_path, monkeypatch, region, tab, expected
+):
     from ai_backend.rebalancing.date_split import DateRole, load_registered_split
     from ai_backend.rebalancing.date_split_sharing import publish_date_split
     from ai_backend.rebalancing.evaluation.periods import check_baseline_validation
@@ -273,7 +275,10 @@ def test_default_day_is_a_registered_validation_day(tmp_path, monkeypatch, regio
             assert field.value == expected
             day = date.fromisoformat(field.value)
             assert day in split.dates(DateRole.VALIDATION)
-            assert check_baseline_validation(tmp_path, region, day, DEVELOPMENT) == split.identity()
+            assert (
+                check_baseline_validation(tmp_path, region, day, DEVELOPMENT)
+                == split.identity()
+            )
 
     asyncio.run(check())
 
@@ -323,6 +328,11 @@ def test_offline_validation_playback_and_preset(monkeypatch):
             selects = {item.label: item for item in user.find(kind=ui.select).elements}
             assert selects["배차 전략"].value == ["R01", "R02"]
             selects["배차 전략"].set_value(["R02", "직접 설정"])
+            selects["기본 시나리오"].set_value("C")
+            selects = {item.label: item for item in user.find(kind=ui.select).elements}
+            selects["기준 정책 배차 알고리즘"].set_value("R06")
+            selects["기준 정책 배차 주기"].set_value("R5")
+            await user.should_see("사용자 설정 (C 기반)")
             selects["기본 시나리오"].set_value("F")
             assert selects["예측기"].value == "model-c"
             assert not selects["FieldOps 배차"].enabled
