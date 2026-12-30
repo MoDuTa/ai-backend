@@ -5,7 +5,7 @@ import logging
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from threading import Lock
 from typing import Literal, Self
 
@@ -63,6 +63,25 @@ class Bundle:
     forecast: Component
     mileage: Component
     stations: StationTable | None = None
+
+
+def _next_start(
+    ready: dict[datetime, Bundle], current: datetime, at: datetime
+) -> datetime:
+    """현재 회차 재시도용 판본과 함께 보존할 두 번째 판본을 정한다."""
+    following = at + timedelta(minutes=10)
+    later = sorted(t for t in ready if t > current)
+    eligible = [t for t in later if t <= following]
+    if not eligible:
+        return later[0]  # 아직 전환 전이면 가장 이른 미래 판본을 준비한다.
+    latest = eligible[-1]
+    if following < ready[latest].release.valid_until:
+        return latest
+    # 최신 판본도 만료됐으면 고정 구판이 자동 부활하지 않도록 전환 경계를 유지한다.
+    # 둘 다 만료된 경우에만 다음 미래 판본을 미리 준비할 수 있다.
+    if following >= ready[current].release.valid_until and later[-1] > following:
+        return later[len(eligible)]
+    return latest
 
 
 class RegionalModels:
@@ -199,8 +218,8 @@ class RegionalModels:
                 effective[-1] if effective else None,
             )
             if current is not None and current not in starts[-2:]:
-                starts = [current, starts[starts.index(current) + 1]]
-                ok = False  # 나머지 미래 판본은 다음 갱신에서 다시 시도한다.
+                starts = [current, _next_start(ready, current, at)]
+                ok = False  # 일정 전체를 보관하지 못했으므로 다음 갱신에서 다시 확인한다.
             elif current is None and len(starts) > 2:
                 starts = starts[:2]
                 ok = False

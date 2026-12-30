@@ -254,3 +254,37 @@ def test_pinned_retry_survives_same_round_replacement(loader, monkeypatch):
     pinned = store.select(at)
     assert not store.refresh(lambda *_: schedule(release(1), release(2)))
     assert store.select(at) is pinned
+    assert store.select(at + STEP).release.version == "v2"
+
+
+@pytest.mark.parametrize("expires", [2, 5])
+def test_pinned_round_keeps_latest_eligible_release(loader, monkeypatch, expires):
+    at = START + STEP * 2
+    monkeypatch.setattr(releases, "current_round", lambda: at)
+    store = RegionalModels("001")
+    assert store.refresh(lambda *_: schedule(release(0)))
+    pinned = store.select(at)
+    middle = {**release(1), "validUntil": (START + STEP * expires).isoformat()}
+    store.refresh(lambda *_: schedule(middle, release(2)))
+    assert store.select(at) is pinned
+    assert store.select(at + STEP).release.version == "v2"
+    assert len(store._bundles) == 2
+
+
+@pytest.mark.parametrize("current_expires", [3, 6])
+def test_expired_replacement_never_revives_pinned_model(
+    loader, monkeypatch, current_expires
+):
+    at = START + STEP * 2
+    monkeypatch.setattr(releases, "current_round", lambda: at)
+    store = RegionalModels("001")
+    current = {**release(0), "validUntil": (START + STEP * current_expires).isoformat()}
+    assert store.refresh(lambda *_: schedule(current))
+    pinned = store.select(at)
+    expired = {**release(1), "validUntil": at.isoformat()}
+    store.refresh(lambda *_: schedule(expired, release(4)))
+    assert store.select(at) is pinned
+    with pytest.raises(ServiceUnavailable):
+        store.select(at + STEP)
+    if current_expires == 3:
+        assert store.select(at + 2 * STEP).release.version == "v4"
