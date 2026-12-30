@@ -1,5 +1,7 @@
 """이미지의 실제 앱 팩토리와 CPU 모델을 사용한 시험."""
 
+import json
+from datetime import timedelta
 from hashlib import sha256
 
 import pytest
@@ -92,8 +94,6 @@ def test_parallel_cpu_requests(monkeypatch):
 
 @pytest.mark.parametrize("kind", ["mileage", "truck"])
 def test_demo_checkpoint_dispatch_matches_training_day(kind):
-    import json
-
     from ai_backend.inference.split_demo import demo_files
     from ai_backend.rebalancing.version import check_checkpoint
 
@@ -139,8 +139,6 @@ def test_synthetic_bundle_cannot_serve_in_production():
     ],
 )
 def test_truck_release_checks_training_partner(partner, allowed):
-    import json
-
     from ai_backend.api.independent_artifacts import Release, _truck_policy
     from ai_backend.inference.split_demo import demo_files
 
@@ -161,3 +159,93 @@ def test_truck_release_checks_training_partner(partner, allowed):
     else:
         with pytest.raises(ValueError):
             load()
+
+
+def test_missing_live_neighbors_keeps_serving_previous_bundle(monkeypatch):
+    import lightgbm as lgb
+    import numpy as np
+
+    from ai_backend.api.independent_artifacts import TARGETS
+    from ai_backend.api.independent_bundle import BundleResolver
+    from ai_backend.inference.split_demo import demo_files
+
+    for tenant in ("001", "002"):
+        monkeypatch.setenv(
+            "MODUTA_AI_TOKEN_SHA256_" + tenant,
+            sha256(headers(tenant)["X-Internal-Token"].encode()).hexdigest(),
+        )
+    now = AT - timedelta(minutes=10)
+    files = demo_files("001", "seoul", AT)
+    resolver = BundleResolver(
+        lambda key, limit: files[key], clock=lambda: now, split=True
+    )
+    resolver.synthetic = True
+    previous = resolver("001")
+    assert previous.version == "demo-001"
+
+    # 실제 여섯 모델의 열과 체크섬은 정상이고 sd/both 연결만 없는 후보.
+    root = "models/seoul/forecast/c/"
+    pointer = "models/seoul/active.json"
+    candidate = json.loads(files[pointer])
+    candidate["version"] = "next"
+    manifest = json.loads(files[root + "manifest.json"])
+    columns = ["sd_rental_sum_30m"]
+    manifest.update(format="lightgbm-live-120m-v2", feature_columns=columns)
+    train = lgb.Dataset(
+        np.arange(10, dtype=float)[:, None], label=np.ones(10), feature_name=columns
+    )
+    model = lgb.train(
+        {"objective": "regression", "num_threads": 1, "verbose": -1},
+        train,
+        num_boost_round=1,
+    )
+    raw = model.model_to_string().encode()
+    for target in TARGETS:
+        name = target + ".txt"
+        files[root + name] = raw
+        manifest["sha256"][name] = sha256(raw).hexdigest()
+
+    def publish():
+        body = json.dumps(manifest).encode()
+        files[root + "manifest.json"] = body
+        candidate["forecast"]["sha256"] = sha256(body).hexdigest()
+        files[pointer] = json.dumps(candidate).encode()
+
+    publish()
+    now = AT
+    with TestClient(
+        create_split_app(resolver, clock=lambda: now), headers=headers()
+    ) as client:
+        ready = client.get("/readyz/001")
+        assert ready.status_code == 200 and ready.json()["ready"]
+        assert ready.json()["bundleVersion"] == previous.version
+        assert resolver("001") is previous
+        response = client.post(
+            "/api/v2/tenants/001/forecast", json=sample("001", "forecast")
+        )
+        assert response.status_code == 200
+        assert response.json()["bundleVersion"] == previous.version
+        assert response.json()["stations"][0]["forecast"]["available"]
+
+    # 이웃이 없는 대여소의 명시적 빈 목록은 정상이다.
+    manifest["neighbors"] = {"sd": {"both": {"101": []}}}
+    publish()
+    now += timedelta(minutes=10)
+    assert resolver("001").version == "next"
+
+
+@pytest.mark.parametrize(
+    "neighbors",
+    [
+        {"sd": {"both": {"101": ["101"]}}},
+        {"sd": {"both": {"101": ["102", "102"]}}},
+        {"sd": {"both": {"101": "102"}}},
+        {"sd": {"both": {"101": [102]}}},
+        {"sd": {"rental": {"101": ["102"]}}},
+    ],
+)
+def test_invalid_neighbor_map_rejected_before_serving(neighbors):
+    from ai_backend.inference.split_features import LiveColumns
+
+    with pytest.raises(ValueError):
+        LiveColumns("seoul", ["sd_rental_sum_30m"], neighbors, None)

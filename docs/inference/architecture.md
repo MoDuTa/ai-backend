@@ -415,7 +415,7 @@ uv run --locked pytest -q tests/test_prediction_api.py tests/test_full_plan.py t
 
 04. 분리 계약은 대여소 재고 마감 정각을 허용하고 수신 시각은 추적에만 쓴다. 센터는 마감 전에 수신해야 한다. 요청의 현 센터가 우선하고 미등록·거치대 불일치 지점은 개별 보류한다. CSV의 stationNo가 원본 번호다.
 
-05. /forecast는 매 10분 모델 C의 세 구간을 합산한다. lightgbm-live-120m-v2는 features.parquet의 회차별 정적 입력과 요청의 최근 실적을 결합한다. manifest의 neighbors는 방식 → 방향 → 원본 번호 → 이웃 번호 배열이다. T4·N-D에는 usageHistory 여섯 칸이 필요하다. 준비한 시각 외에는 지점 예측을 보류한다.
+05. /forecast는 매 10분 모델 C의 세 구간을 합산한다. lightgbm-live-120m-v2는 features.parquet의 회차별 정적 입력과 요청의 최근 실적을 결합한다. manifest의 neighbors는 방식 → 방향 → 원본 번호 → 이웃 번호 배열이다. 후보 활성화 전에 선택 열이 요구하는 방식과 방향, 연결 형식, 자기 연결 및 중복을 검사한다. 필수 연결표가 없거나 잘못되면 기존 묶음을 유지한다. 이웃이 없는 지점의 빈 배열은 허용한다. T4·N-D에는 usageHistory 여섯 칸이 필요하다. 준비한 시각 외에는 지점 예측을 보류한다.
 
 06. split-v2 묶음은 예산이 없는 E0-A 24열·정책 명세 7과 uncapped-training 기록을 검증한다. 통합 v2와 분리형은 같은 학습 모듈의 24열 입력을 사용한다. 26열 판본은 기존 v1 전용이다. 분리 호출은 원 제안만 반환하고 미산출 지점은 과거 평균 규칙 C로 대체한다. 승인·잔액 관리는 백엔드에서 수행한다.
 
