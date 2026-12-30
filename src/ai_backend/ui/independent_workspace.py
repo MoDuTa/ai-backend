@@ -439,7 +439,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                     {
                         "": "T 제외",
                         **{
-                            k: f"{k} · {r.steps:,}단계 · {'개발' if r.spec['purpose'] == 'development' else '본 실험'}"
+                            k: f"{k} · {r.steps:,}단계 · {_dispatch_label(r)} · {'개발' if r.spec['purpose'] == 'development' else '본 실험'}"
                             for k, r in trucks.items()
                         },
                     },
@@ -466,6 +466,10 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                     saved = trucks[truck.value]
                     if saved.spec["purpose"] != models[model.value].spec["purpose"]:
                         raise ValueError("E0-A와 T의 개발·본 실험 용도를 맞추세요.")
+                    if saved.dispatch != models[model.value].dispatch:
+                        raise ValueError(
+                            "E0-A와 T의 학습 배차 알고리즘·주기를 맞추세요."
+                        )
                     reference = {
                         "run_id": saved.run_id,
                         "steps": saved.steps,
@@ -638,6 +642,8 @@ def _matrix_report(batch):
     analysis = batch["analysis"]
     reference = ResourceScenario(batch["region"]).label
     ui.label("6개 정책 성능 분석 · 공식 채택 제외").classes("text-lg font-semibold")
+    if dispatch := batch.get("dispatch"):
+        ui.label(f"학습·평가 배차 {dispatch['preset']} · {dispatch['cadence']}")
     ui.label(
         f"E0-A {batch['model_id']} ({batch['model_steps']:,}단계) · T {truck['run_id']} ({truck['steps']:,}단계) · T 학습 당시 지급 {truck['training_partner']['policy']} · 시드 {batch['seed']}"
     )

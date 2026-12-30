@@ -7,6 +7,7 @@ from datetime import date
 from .contracts import PolicyInput, TruckIntervention
 from .contracts.independent import SeparateDecision, SplitPolicy
 from .date_split_sharing import verify_registered_split
+from .fieldops.routing_settings import DispatchSettings
 from .joint_policy import IndependentPolicy
 from .policies import ForecastMileage, NoMileage
 from .regions import get_region
@@ -72,6 +73,7 @@ class TruckInference:
         checksum,
         mileage=None,
         device="cpu",
+        expected_dispatch: DispatchSettings | None = None,
     ):
         from .policy_checkpoints import load_recorded_policy
 
@@ -99,6 +101,11 @@ class TruckInference:
             )
 
         check_training(spec)
+        if expected_dispatch is not None and (
+            DispatchSettings.from_training_days(spec["inputs"]["days"])
+            != expected_dispatch
+        ):
+            raise ValueError("E0-A와 T의 학습 배차 알고리즘·주기를 맞추세요.")
         truck.requires_grad_(False)
         if mileage is None:
             policy = _RuleWithTruck(truck.interventions)

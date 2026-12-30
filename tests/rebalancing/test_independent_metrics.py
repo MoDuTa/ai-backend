@@ -2,7 +2,7 @@
 
 import json
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 
 import pytest
@@ -1081,6 +1081,65 @@ def test_review_bound_to_analysis_and_registered_thresholds(
 
 
 @pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_full_matrix_uses_both_validation_weeks(region):
+    """한 날짜의 합성 표본을 복제해 14일 집계와 마지막 날 누락 차단을 검사한다."""
+    from ai_backend.rebalancing.evaluation.independent_comparison import _matrix_results
+    from ai_backend.rebalancing.evaluation.independent_metrics import (
+        MATRIX_POLICIES,
+        common_matrix,
+    )
+    from ai_backend.rebalancing.evaluation.policy_analysis import PAIRS
+    from ai_backend.rebalancing.resource_scenario import ResourceScenario
+
+    scenario = ResourceScenario(region)
+    samples = [_day(p, region=region, stock=3) for p in MATRIX_POLICIES]
+    template = list(common_matrix({scenario.label: samples}))
+    rows = []
+    for i, (day, seed) in enumerate(_expected_dates(region)):
+        for original in template:
+            row = deepcopy(original)
+            policy = row["policy"]
+            row["full"]["application_rate"] = 1
+            row.update(
+                day=day,
+                seed=seed,
+                terminal=i % 7 == 6,
+                operations_measured=True,
+                available_peak=1,
+                active_peak=1,
+                empty_minutes=0,
+                excess_minutes=0,
+                input_hash="a" * 64,
+                source_hash="b" * 64,
+                replay_id=f"{day}-{policy}",
+                model_id="truck"
+                if policy.startswith("T")
+                else "e"
+                if policy == "E0-A"
+                else None,
+            )
+            rows.append(row)
+    batch = {
+        "region": region,
+        "criteria": asdict(CRITERIA),
+        "seed": 1,
+        "matrix": {scenario.label: asdict(scenario)},
+        "sweep": "selected",
+        "model_id": "e",
+        "truck_model": {"run_id": "truck"},
+        "rows": rows,
+    }
+    result = _matrix_results(batch)
+    assert len(rows) == 84
+    assert len(result["analysis"]["pairs"]) == len(PAIRS)
+    assert all(p["screen"] == "허용 범위" for p in result["analysis"]["pairs"])
+    assert len(result["costs"]) == len(PAIRS) * (4 if region == "seoul" else 1)
+    rows.pop()
+    with pytest.raises(ValueError, match="누락"):
+        _matrix_results(batch)
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
 def test_policy_analysis_gates(region):
     from ai_backend.rebalancing.evaluation.independent_metrics import _metrics
     from ai_backend.rebalancing.evaluation.policy_analysis import _compare
@@ -1095,12 +1154,17 @@ def test_policy_analysis_gates(region):
     ]
     right = deepcopy(left)
 
-    def check():
+    def check(criteria=CRITERIA):
         return _compare(
-            _metrics(left), _metrics(right), left, right, CRITERIA, expected
+            _metrics(left), _metrics(right), left, right, criteria, expected
         )
 
     assert check()["screen"] == "허용 범위"
+    boundary = replace(CRITERIA, max_km_per_day=128.04)
+    right[0]["distance_m"] = 128040
+    assert check(boundary)["screen"] == "허용 범위"
+    right[0]["distance_m"] += 1
+    assert check(boundary)["reason"] == "일 운영량 상한"
     right[0]["rental_failures"] = 1
     right[0]["peak"]["rental_failures"] = 1
     right[0]["by_center"]["1"]["rental_failures"] = 1

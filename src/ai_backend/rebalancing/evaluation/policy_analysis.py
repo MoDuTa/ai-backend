@@ -130,7 +130,7 @@ def _compare(base, other, left, right, criteria, expected):
             issues.append("추가 이동 시간")
         if any(
             r["approved_points"] > criteria.max_points_per_day
-            or r["distance_m"] > 1000 * criteria.max_km_per_day
+            or not criteria.allows_distance(r["distance_m"])
             for r in right
         ):
             issues.append("일 운영량 상한")

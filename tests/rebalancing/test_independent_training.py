@@ -222,12 +222,16 @@ def test_truck_training_from_calendar(tmp_path, monkeypatch, region):
     pytest.importorskip("torch")
     pytest.importorskip("gymnasium")
     from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
     from ai_backend.rebalancing.policy_checkpoints import load_recorded_policy
     from ai_backend.rebalancing.regions import get_region
     from ai_backend.rebalancing.truck_partner import MileageReference
 
     monkeypatch.chdir(tmp_path)
-    req = fixture_inputs(monkeypatch, tmp_path, region)
+    req = replace(
+        fixture_inputs(monkeypatch, tmp_path, region),
+        dispatch=DispatchSettings("R10", "R1"),
+    )
     path = get_region(region).run_path
 
     def train(request):
@@ -265,6 +269,7 @@ def test_truck_training_from_calendar(tmp_path, monkeypatch, region):
     assert model.width == 57 and len(record["updates"][-1]["actions"]) == 3
     check_truck_pair(tmp_path, region, req, ref, final)
     check_matrix(tmp_path, monkeypatch, region, ref, final)
+    check_legacy_truck(record, region)
 
 
 def check_matrix(tmp_path, monkeypatch, region, ref, truck):
@@ -298,6 +303,8 @@ def check_matrix(tmp_path, monkeypatch, region, ref, truck):
         },
     )
     batch = compare.read_batch(region, key)
+    assert batch["dispatch"]["preset"] == "R10"
+    assert batch["dispatch"]["cadence"] == "R1"
     assert key in compare.list_batches(region)
     analysis = batch["analysis"]
     assert len(analysis["summary"]) == 6 * len(batch["matrix"])
@@ -323,6 +330,8 @@ def check_matrix(tmp_path, monkeypatch, region, ref, truck):
     )
     for row in batch["rows"]:
         record = read_manifest(row["replay_id"], region)
+        assert record["dispatch"] == batch["dispatch"]
+        assert record["signature"]["routes"]["routing"] == batch["dispatch"]["routing"]
         if row["policy"] == "T0":
             assert row["approved_points"] == 0 and record["policy"]["mileage"] == {
                 "policy": "B"
@@ -355,6 +364,7 @@ def check_matrix_screen(batch):
         async with user_simulation(lambda: _report(batch, open_saved)) as user:
             await user.open("/")
             await user.should_see("6개 정책 성능 분석")
+            await user.should_see("학습·평가 배차 R10 · R1")
             await user.should_see("기본 편성의 규칙 C 대비 T+E0-A")
             user.find(kind=ui.button, content="선택한 하루 지도 재생").click()
             await asyncio.sleep(0.1)
@@ -364,6 +374,8 @@ def check_matrix_screen(batch):
     assert "최대 동시 가동" in daily_csv(batch)
     assert "T+E0-A" in daily_csv(batch)
 
+
+def check_legacy_truck(record, region):
     from ai_backend.rebalancing.version import check_checkpoint
 
     record["spec"]["execution"]["mask_version"] = "truck-dispatch-v1"
@@ -378,13 +390,15 @@ def check_matrix_screen(batch):
 
 def check_truck_pair(drive, region, req, partner, saved):
     from ai_backend.rebalancing.day_cache import DayCache
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
     from ai_backend.rebalancing.independent_run import IndependentDays
     from ai_backend.rebalancing.regions import get_region
     from ai_backend.rebalancing.truck_inference import TruckInference
 
-    def load(ref):
+    def load(ref, dispatch=req.dispatch):
         return TruckInference.load(
             drive,
+            expected_dispatch=dispatch,
             region=region,
             purpose=req.purpose,
             run_id=saved.run_id,
@@ -395,13 +409,21 @@ def check_truck_pair(drive, region, req, partner, saved):
 
     with pytest.raises(ValueError, match="E0-A"):
         load(replace(partner, checksum="0" * 64))
+    with pytest.raises(ValueError, match="학습 배차"):
+        load(partner, DispatchSettings("R10", "R4"))
     rule = load(None)
     pair = load(partner)
     area = get_region(region)
     inputs = area.inputs()
     with DayCache(req.days) as store:
         prepared = IndependentDays(
-            drive, area, req.days, req.purpose, store, req.experiment
+            drive,
+            area,
+            req.days,
+            req.purpose,
+            store,
+            req.experiment,
+            dispatch=req.dispatch,
         )
         day = req.days[0]
         prepared.add(
@@ -839,6 +861,7 @@ def test_truck_sweeps_and_selector(tmp_path, monkeypatch):
     from nicegui.testing import user_simulation
 
     from ai_backend.rebalancing.evaluation import independent_comparison as compare
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
     from ai_backend.rebalancing.resource_scenario import (
         ResourceScenario,
         comparison_scenarios,
@@ -864,6 +887,7 @@ def test_truck_sweeps_and_selector(tmp_path, monkeypatch):
             run_id=p,
             policy=p,
             steps=144,
+            dispatch=DispatchSettings("R10", "R1" if p == "E0-A" else "R4"),
             spec={"purpose": "development"},
             checksum="a" * 64,
         )
@@ -896,6 +920,9 @@ def test_truck_sweeps_and_selector(tmp_path, monkeypatch):
             with user:
                 sweep.set_value("staffing")
             await user.should_see("총 336건")
+            user.find(kind=ui.button, content="14일 비교 시작").click()
+            await user.should_see("학습 배차 알고리즘·주기를 맞추세요.")
+            runs[1].dispatch = runs[0].dispatch
             user.find(kind=ui.button, content="14일 비교 시작").click()
             await user.should_see("일괄 설정 전달 완료")
 

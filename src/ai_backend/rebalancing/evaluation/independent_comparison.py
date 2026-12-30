@@ -365,7 +365,19 @@ def _case(prepared, days, seed, condition, model, meta, progress):
     return rows
 
 
-def _matrix(originals, drive, area, days, experiment, model, variants, meta, progress):
+def _matrix(
+    originals,
+    drive,
+    area,
+    days,
+    experiment,
+    model,
+    variants,
+    meta,
+    progress,
+    *,
+    dispatch,
+):
     """동일한 원본에서 편성과 수락률만 바꾸고 정책별 주간 원장은 분리한다."""
     generators = {}
     fixed = None
@@ -380,6 +392,7 @@ def _matrix(originals, drive, area, days, experiment, model, variants, meta, pro
                 meta["purpose"],
                 cache,
                 experiment,
+                dispatch=dispatch,
                 resources=scenario,
             )
             if prepared.holidays != variants["T"].holidays:
@@ -716,6 +729,7 @@ def compare_independent(
             region=region,
             purpose=purpose,
             **truck,
+            expected_dispatch=dispatch,
             mileage=MileageReference(run_id, steps, policy_sha256),
         )
         target = resources or ResourceScenario(region)
@@ -762,6 +776,7 @@ def compare_independent(
                 joint.variants(),
                 meta,
                 progress,
+                dispatch=dispatch,
             )
             batch = {
                 **meta,
