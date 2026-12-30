@@ -3,7 +3,7 @@ import json
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pyarrow.parquet as pq
 import pytest
@@ -240,10 +240,42 @@ def test_publish_uses_remote_evaluation_layout(
     }
 
 
-def test_failed_publication_does_not_expose_new_stock(tmp_path):
+@pytest.mark.parametrize("fail_features", [True, False])
+def test_publication_exposes_stock_only_after_features(tmp_path, fail_features):
     raw, team = Mock(), Mock()
     team.seoul_evaluation.return_value = Path("evaluation/seoul")
-    team.publish.side_effect = [None, OSError("upload")]
-    with pytest.raises(OSError, match="upload"):
+    daily_dir = tmp_path / "processed/daily/2025-01-01/version"
+    root = tmp_path / "evaluation/seoul"
+    stock = root / "realtime-inventory-v1/rt-1"
+    features = root / "realtime-features-v1/rf-1/2025-01"
+    daily_data = [
+        daily_dir / "observation_hourly.parquet",
+        daily_dir / "seoul_rental_10min.parquet",
+    ]
+    evaluation_data = [stock / "inventory.parquet", features / "features.parquet"]
+    feature_info = features / "manifest.json"
+    stock_info = stock / "manifest.json"
+    quality = daily_dir / "quality.json"
+    for path in [*daily_data, *evaluation_data, feature_info, stock_info, quality]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+
+    # 두 저장소의 호출을 하나의 시간순 기록으로 비교한다.
+    uploads = Mock()
+    uploads.attach_mock(raw.publish, "raw")
+    uploads.attach_mock(team.publish, "team")
+    expected = [
+        call.raw(tmp_path, daily_data),
+        call.team(tmp_path, evaluation_data),
+        call.team(tmp_path, [feature_info]),
+    ]
+    if fail_features:
+        team.publish.side_effect = [None, OSError("upload")]
+        with pytest.raises(OSError, match="upload"):
+            remote.publish_day(raw, team, tmp_path)
+    else:
         remote.publish_day(raw, team, tmp_path)
-    assert team.publish.call_count == 2 and raw.publish.call_count == 1
+        expected.extend(
+            [call.team(tmp_path, [stock_info]), call.raw(tmp_path, [quality])]
+        )
+    assert uploads.mock_calls == expected
