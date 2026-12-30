@@ -762,6 +762,13 @@ def read_report(
                     and isinstance(comparable, dict)
                     and comparable == report.get("comparison_model")
                 ):
+                    # 구판 서울 T02 평가의 가중치는 평가 manifest에만 있다.
+                    conditions = comparable.get("conditions")
+                    if isinstance(conditions, dict) and "estimated_weight" not in conditions:
+                        comparable = {
+                            **comparable,
+                            "conditions": {**conditions, **weight_metadata(saved_weight(manifest))},
+                        }
                     result["comparison_model"] = comparable
         except (OSError, AttributeError, KeyError, TypeError, ValueError):
             pass

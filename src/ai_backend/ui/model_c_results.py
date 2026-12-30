@@ -24,7 +24,7 @@ from ai_backend.training.prediction_horizons import (
     PredictionHorizon,
 )
 from ai_backend.training.run_history import HISTORY_ERRORS, list_training_failures
-from ai_backend.training.seoul_weight import weight_label
+from ai_backend.training.seoul_weight import saved_weight, weight_label
 from ai_backend.training.train_model_c import Progress
 
 EVALUATION_METRICS = {key: key.upper() for key in SELECTION_METRICS}
@@ -389,11 +389,18 @@ def tuning_improvement(
     if paired.keys() != {"default", "tuned"}:
         return None, "기본 설정 모델 한 개와 튜닝 모델 한 개를 선택하세요."
     conditions = paired["default"]["comparison_model"].get("conditions")
-    if (
-        not isinstance(conditions, dict)
-        or "datasets" not in conditions
-        or conditions != paired["tuned"]["comparison_model"].get("conditions")
-    ):
+    tuned = paired["tuned"]["comparison_model"].get("conditions")
+    if not all(isinstance(c, dict) and "datasets" in c for c in (conditions, tuned)):
+        return None, "학습·검증 데이터 버전을 확인할 수 없습니다."
+    # 초기 T02 평가본은 가중치를 평가 기록에만 저장했다. 일반 점수는 계속 비교한다.
+    try:
+        if saved_weight(conditions) != saved_weight(tuned) or saved_weight(
+            paired["default"]
+        ) != saved_weight(paired["tuned"]):
+            return None, "추정 0건 학습 가중치가 달라 튜닝 개선율을 표시하지 않습니다."
+    except ValueError:
+        return None, "추정 0건 학습 가중치를 확인할 수 없습니다."
+    if conditions != tuned:
         return (
             None,
             "알고리즘·라이브러리 버전·피처·학습 표본 또는 학습·검증 데이터 버전이 다릅니다.",
