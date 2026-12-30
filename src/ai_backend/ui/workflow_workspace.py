@@ -34,6 +34,7 @@ from ai_backend.ui.daejeon_policy import policy_picker
 from ai_backend.ui.horizon_picker import DEFAULT_UI_MINUTES, horizon_options
 from ai_backend.ui.monthly_selection import MonthlySelection
 from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob
+from ai_backend.ui.training_months import weight_slider
 from ai_backend.ui.training_settings_state import EarlyStoppingDraft, startup_value
 from ai_backend.ui.tuning_form import PRESET_LABELS, early_stopping_fields
 from ai_backend.ui.workflow_comparison import WorkflowComparison
@@ -136,6 +137,8 @@ def workflow_workspace(
                 ui.label(
                     "선택하면 미리 생성한 서울 0건 판정표 v1을 사용합니다."
                 ).classes("subtle")
+                weight_panel, weight = weight_slider("workflow")
+                weight_panel.bind_visibility_from(estimated, "value")
             prepare = ui.checkbox(
                 "누락된 10분 집계와 선택한 S-DoT 정제", value=not daejeon
             )
@@ -268,6 +271,8 @@ def workflow_workspace(
             )
             for field in (title, description, algorithm, rounds, trials, preset, startup, metric):
                 field.on_value_change(experiments.invalidate)
+            if not daejeon:
+                weight.on_value_change(experiments.invalidate)
             with ui.row().classes("w-full items-center gap-2"):
                 start_button = ui.button("워크플로우 실행", icon="play_arrow").props(
                     "unelevated no-caps"
@@ -374,6 +379,8 @@ def workflow_workspace(
         )
         if request.unified_revision and not daejeon:
             details += " · 정답 " + ("T02" if request.include_estimated_zeros else "T01")
+        if request.include_estimated_zeros:
+            details += f" · 추정 0건 학습 가중치 {request.seoul_weight:.1f}"
         if request.training_features is not None:
             details += f" · 학습 피처 {experiments.labels(request.training_features)}"
         if spec.group_id != spec.experiment_id or request.training_features is not None:
@@ -611,6 +618,7 @@ def workflow_workspace(
             tuning_options=controls().to_dict() if tune.value else None,
             selection_metric=metric.value,
             include_estimated_zeros=period.estimated,
+            seoul_weight=weight.value if not daejeon and period.estimated else 1.0,
             target_policy=period.policy,
         )
         return request, title.value or "", description.value or ""

@@ -10,11 +10,19 @@ from nicegui.testing.user_simulation import user_simulation
 from test_model_evaluation_ui import report
 
 from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
-from ai_backend.training.model_c_data import RECORDED_TARGET_BASIS, TARGETS
+from ai_backend.training.model_c_data import (
+    ESTIMATED_TARGET_BASIS,
+    RECORDED_TARGET_BASIS,
+    TARGETS,
+)
 from ai_backend.training.model_catalog import read_report
 from ai_backend.training.training_settings import resolve_training_settings
 from ai_backend.training.tuning_comparison import comparison_model
-from ai_backend.ui.model_c_results import comparison_panel, tuning_improvement
+from ai_backend.ui.model_c_results import (
+    comparable_flow_scores,
+    comparison_panel,
+    tuning_improvement,
+)
 
 
 def training_manifest():
@@ -46,10 +54,18 @@ def training_manifest():
     }
 
 
-def pair(base=2, tuned=1.5):
+def pair(base=2, tuned=1.5, *, weights=None):
     baseline, candidate = report(base, 1), report(tuned, 4)
     manifest = training_manifest()
-    for scores in (baseline, candidate):
+    for index, scores in enumerate((baseline, candidate)):
+        if weights is not None:
+            scores["target_basis"] = manifest["target_basis"] = ESTIMATED_TARGET_BASIS
+            scores["comparison_context"]["target_basis"] = ESTIMATED_TARGET_BASIS
+            manifest.pop("estimated_weight", None)
+            if weights[index] is not None:
+                scores["estimated_weight"] = manifest["estimated_weight"] = weights[
+                    index
+                ]
         scores.update(
             model_training_months=["2024-01"],
             model_validation_months=["2024-02"],
@@ -63,6 +79,28 @@ def pair(base=2, tuned=1.5):
         }
         manifest["training_settings"]["learning_rate"] = 0.07
     return baseline, candidate
+
+
+@pytest.mark.parametrize(
+    "base,tuned,comparable",
+    [(None, 1.0, True), (0.3, 0.3, True), (None, 0.3, False), (0.3, 0.8, False)],
+)
+def test_tuning_gain_requires_matching_seoul_weights(base, tuned, comparable):
+    first, second = pair(weights=(base, tuned))
+    conditions = second["comparison_model"]["conditions"]
+    assert conditions.get("estimated_weight", 1.0) == tuned
+    scores, reason = comparable_flow_scores({"a": first, "b": second}, "mae")
+    assert not reason and dict(scores) == {"a": 2, "b": 1.5}
+    for legacy in (False, True):
+        if legacy:
+            # 구판 평가는 바깥쪽에만 가중치가 있다.
+            for item in (first, second):
+                item["comparison_model"]["conditions"].pop("estimated_weight", None)
+        result, reason = tuning_improvement(first, second, "mae")
+        if comparable:
+            assert not reason and result["improvement_pct"] == 25
+        else:
+            assert result is None and "가중치" in reason
 
 
 def test_gains_select_metric_keep_negative_and_handle_zero_or_missing_baseline():
@@ -229,7 +267,9 @@ def test_open_origin_uses_exact_saved_trial_and_shared_snapshot(
     (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf8")
     model = read_model_run(folder, "로컬")
     monkeypatch.setattr(
-        model_validation, "scan_validation_sources", lambda *_, region: ([model], 0, {}, {})
+        model_validation,
+        "scan_validation_sources",
+        lambda *_, region: ([model], 0, {}, {}),
     )
     calls = []
 

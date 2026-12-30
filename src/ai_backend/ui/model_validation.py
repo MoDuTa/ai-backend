@@ -265,6 +265,10 @@ def validation_workspace(
                 ).classes("subtle")
             if item.region == DAEJEON:
                 ui.label(f"정답 정책 · {daejeon_policy.label(item.manifest.get('target_basis'))}")
+            else:
+                from ai_backend.training.seoul_weight import weight_label
+                if label := weight_label(item.manifest):
+                    ui.label(label.removeprefix(" · "))
             if item.description:
                 ui.label("실행 설명").classes("subtle")
                 ui.label(item.description).classes(
