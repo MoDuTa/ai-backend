@@ -114,6 +114,24 @@ def test_inactive_catboost_selectors_never_generate_invalid_settings():
         space.validate_trial(trial.params, space.sample(FixedTrial(trial.params)))
 
 
+@pytest.mark.parametrize("freq", [0, 1, 2])
+def test_lightgbm_replay_checks_conditional_bagging_range(freq):
+    space = build_tuning_space(
+        "lightgbm",
+        objectives=["regression"],
+        ranges={"bagging_freq": [0, 2], "bagging_fraction": [0.5, 0.9]},
+    )
+    params = {"objective": "regression", "bagging_freq": freq}
+    if freq:
+        params["bagging_fraction"] = 0.7
+    settings = resolve_training_settings("lightgbm", params)
+    if freq == 0:
+        with pytest.raises(ValueError, match="bagging_freq"):
+            space.validate_trial(params, settings)
+    else:
+        space.validate_trial(params, settings)
+
+
 def test_lightgbm_only_proposes_jointly_valid_bagging_values():
     space = build_tuning_space(
         "lightgbm",

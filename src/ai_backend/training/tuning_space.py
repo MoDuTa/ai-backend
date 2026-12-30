@@ -5,6 +5,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from types import MappingProxyType
 
+from optuna.distributions import FloatDistribution, IntDistribution
 from optuna.trial import FixedTrial, Trial
 
 from ai_backend.training.settings_schema import NumericSetting
@@ -81,15 +82,19 @@ class TuningSpace:
         """Replay only the recorded draws, including conditional and fixed settings."""
         if not isinstance(params, dict) or not params:
             raise ValueError("Trial의 탐색 파라미터가 필요합니다.")
-        # FixedTrial only warns about out-of-range numeric values.
         schema = training_schema(self.algorithm)
-        for name, interval in self.ranges.items():
+        for name in self.ranges:
             if name in params:
-                value = schema.numeric[name].validate(name, params[name])
-                if not interval.low <= value <= interval.high:
-                    raise ValueError(f"Trial의 {name} 값이 탐색 범위를 벗어났습니다.")
+                schema.numeric[name].validate(name, params[name])
         replay = FixedTrial(params)
-        if self.sample(replay) != settings or replay.params != params:
+        sampled = self.sample(replay)
+        # FixedTrial only warns when a value falls outside the conditional bounds.
+        for name, distribution in replay.distributions.items():
+            if not isinstance(distribution, (IntDistribution, FloatDistribution)):
+                continue
+            if not distribution.low <= params[name] <= distribution.high:
+                raise ValueError(f"Trial의 {name} 값이 탐색 범위를 벗어났습니다.")
+        if sampled != settings or replay.params != params:
             raise ValueError("Trial의 실제 학습 설정이 탐색 범위·고정값과 일치하지 않습니다.")
 
     def sample(self, trial: Trial | FixedTrial) -> dict:

@@ -69,7 +69,7 @@ def test_resume_checks_actual_sources_when_git_cannot_prove_identity(
     assert resumed.user_attrs["resume_code_version"] == saved
 
 
-@pytest.mark.parametrize("change", ["rounds", "fixed", "params"])
+@pytest.mark.parametrize("change", ["rounds", "fixed", "params", "conditional"])
 def test_shared_trial_must_replay_in_the_recorded_space(search, tmp_path, change):
     from hashlib import sha256
 
@@ -84,6 +84,11 @@ def test_shared_trial_must_replay_in_the_recorded_space(search, tmp_path, change
         trial["params"]["rounds"] = 1
     elif change == "fixed":
         space["fixed_settings"]["num_threads"] = 2
+    elif change == "conditional":
+        space["ranges"] = build_tuning_space(
+            "lightgbm", ranges={"bagging_freq": [0, 2], "bagging_fraction": [0.5, 0.9]}
+        ).to_dict()["ranges"]
+        trial["params"]["bagging_freq"] = 0
     else:
         trial["params"]["ignored"] = 1
 
