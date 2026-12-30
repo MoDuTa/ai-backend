@@ -103,6 +103,7 @@ from ai_backend.training.tuning_context import TuningContext
 from ai_backend.training.tuning_options import (
     PRESETS,
     add_early_stopping_arguments,
+    add_pruning_arguments,
     cli_options,
     resolve_tuning_options,
     search_budget,
@@ -503,11 +504,12 @@ def _workflow_origin(job: WorkflowRecord, request: WorkflowRequest) -> dict | No
         return None
     saved = job.read()["steps"]["tune"]
     origin = saved.get("tuning_origin")
-    active = (request.tuning_options or {}).get("early_stopping") is not None
+    controls = request.tuning_options or {}
+    active = controls.get("early_stopping") is not None
     if (
         (origin or {}).get("best_rounds_by_target") != saved.get("best_rounds_by_target")
         or active != ("best_rounds_by_target" in saved)
-        or (active and (
+        or ((active or controls.get("pruning") is not None) and (
             not origin or origin.get("tuning_options") != request.tuning_options
             or origin.get("training_settings") != saved.get("training_settings")
             or origin.get("trial_number") != saved.get("best_trial")
@@ -806,7 +808,7 @@ def validate_and_publish(
 def tune_workflow_settings(
     job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
 ) -> WorkflowRequest:
-    from ai_backend.flows.tuning_pipeline import run_tuning_flow
+    from ai_backend.flows.tuning_pipeline import NoRankedTrials, run_tuning_flow
     from ai_backend.training.tune_model_c import study_summary
 
     context = TuningContext(request.region)
@@ -894,6 +896,8 @@ def tune_workflow_settings(
             job.boundary()
             if report.get("stop_acknowledged"):
                 raise WorkflowStopped("Trial 완료 후 중지 승인")
+            if not report.get("ranking"):
+                raise NoRankedTrials(report)
             number = report["ranking"][0]["trial"]
             origin = trial_origin(report, number)
 
@@ -1219,6 +1223,7 @@ def main() -> None:
     source.add_argument("--preset", choices=PRESETS)
     parser.add_argument("--tpe-startup-trials", type=int)
     add_early_stopping_arguments(parser)
+    add_pruning_arguments(parser)
     source.add_argument(
         "--tune-space", type=Path, help="튜닝 후보 및 고정값을 담은 JSON"
     )

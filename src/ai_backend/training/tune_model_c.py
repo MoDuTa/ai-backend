@@ -62,12 +62,18 @@ from ai_backend.training.tuning_observer import TuningObserver
 from ai_backend.training.tuning_options import (
     PRESETS,
     add_early_stopping_arguments,
+    add_pruning_arguments,
     cli_options,
     resolve_tuning_options,
     saved_tuning_options,
     search_budget,
 )
 from ai_backend.training.tuning_progress import Execution, TuningProgress, TuningRuntime
+from ai_backend.training.tuning_pruning import (
+    PruningSpec,
+    TrialPruning,
+    pruning_comparison_text,
+)
 from ai_backend.training.tuning_space import TuningSpace
 from ai_backend.training.tuning_storage import (
     consumed_trials,
@@ -91,6 +97,7 @@ def _evaluate_trial(
     *,
     monitor: TuningMonitor | None = None,
     early_stopping: EarlyStoppingSpec | None = None,
+    pruning: PruningSpec | None = None,
 ) -> float:
     # Prepare and fingerprint the data outside the objective. Only fit and score per trial.
     try:
@@ -105,13 +112,25 @@ def _evaluate_trial(
             callbacks.update(
                 monitor=monitor, early_stopping=early_stopping, on_rounds=records.append
             )
+        pruning_run = None
+        if pruning is not None:
+            if monitor is None:
+                raise ValueError("Pruning에는 검증 표본이 필요합니다.")
+            pruning_run = TrialPruning(
+                trial, monitor, check_stop=data.check_stop,
+                on_monitor_seconds=data.on_monitor_seconds,
+                on_decision_seconds=observer.pruning_decision,
+            )
+            callbacks["on_model"] = pruning_run.on_model
         models = fit_model_c(
             data, algorithm=space.algorithm, settings=settings, report=observer.iteration,
             **callbacks,
         )
+        if (early_stopping is not None or pruning_run is not None) and data.check_stop:
+            data.check_stop(force=True)
+        if pruning_run is not None:
+            pruning_run.finish()
         if early_stopping is not None:
-            if data.check_stop:
-                data.check_stop(force=True)
             if len(records) != 1 or not isinstance(records[0], RoundSummary):
                 raise ValueError("전체 타깃의 반복 기록이 한 번 필요합니다.")
             summary = records[0]
@@ -293,6 +312,8 @@ def tune_model_c(
         horizon = PredictionHorizon(selection.max_minutes)
         bundle_size = horizon.model_count
         notify("탐색 계획 · " + search_budget(space, n_trials, bundle_size))
+        if options.pruning:
+            notify(f"Pruning · 최소 비교 {options.pruning.min_references}개 · 30분은 보고 전용")
         if notice := options.startup_notice(sampler, n_trials):
             notify(notice)
         schema = training_schema(space.algorithm)
@@ -380,6 +401,8 @@ def tune_model_c(
                 observer.stage("prepare")
                 data = replace(data, on_monitor_seconds=observer.monitor_score)
                 trial_options.update(monitor=monitor, early_stopping=options.early_stopping)
+                if options.pruning is not None:
+                    trial_options["pruning"] = options.pruning
 
         metadata = {
             **inputs,
@@ -456,6 +479,13 @@ def tune_model_c(
                 snapshot = study_summary(current)
                 if trial.user_attrs.get("interrupted"):
                     notify(f"Trial {trial.number} 중단 · 탐색 예산 미소비")
+                elif trial.state == TrialState.PRUNED and trial.user_attrs.get("pruning_steps"):
+                    row = trial.user_attrs["pruning_steps"][-1]
+                    notify(
+                        f"Trial {trial.number} PRUNED · {row['step']}단계 "
+                        f"{pruning_comparison_text(row)} · "
+                        f"모델 {row['skipped_targets']}개 생략"
+                    )
                 elif trial.state == TrialState.COMPLETE:
                     notify(
                         f"Trial {trial.number} 완료 · {metric.upper()} {trial.value:.6g} · 현재 최저 {current.best_value:.6g}"
@@ -554,7 +584,7 @@ def study_summary(study: optuna.Study) -> dict:
                 **t.user_attrs,
                 "number": t.number,
                 "state": states[t.number],
-                "score": t.value,
+                "score": None if states[t.number] == "PRUNED" and "pruning_steps" in t.user_attrs else t.value,
                 "duration_seconds": t.duration.total_seconds()
                 if t.duration is not None
                 else None,
@@ -602,6 +632,7 @@ def main() -> None:
     space_source.add_argument("--preset", choices=PRESETS)
     parser.add_argument("--tpe-startup-trials", type=int)
     add_early_stopping_arguments(parser)
+    add_pruning_arguments(parser)
     space_source.add_argument(
         "--space", type=Path, help="손실함수 후보, 탐색 범위 및 고정값을 담은 JSON"
     )
@@ -621,7 +652,7 @@ def main() -> None:
     except ValueError as exc:
         parser.error(str(exc))
     if (args.resume or args.show_study) and requested:
-        parser.error("프리셋과 초기 후보 수, 조기 종료는 새 Study에서만 지정하세요.")
+        parser.error("프리셋과 초기 후보 수, 조기 종료, Pruning은 새 Study에서만 지정하세요.")
     context = TuningContext(args.region)
 
     def output(report: dict) -> None:

@@ -287,8 +287,8 @@ def test_state_and_budget_agree_even_on_repaired_or_unrankable_trials():
     assert not report["ranking"]
 
 
-@pytest.mark.parametrize("early", [False, True])
-def test_prefect_retry_after_stop_and_tracking_failure(tmp_path, monkeypatch, early):
+@pytest.mark.parametrize(("early", "prune"), [(False, False), (True, False), (False, True)])
+def test_prefect_retry_after_stop_and_tracking_failure(tmp_path, monkeypatch, early, prune):
     from unittest.mock import Mock
 
     prepare = Mock(wraps=tuning.prepare_model_c_data)
@@ -345,11 +345,13 @@ def test_prefect_retry_after_stop_and_tracking_failure(tmp_path, monkeypatch, ea
     }
     if early:
         options["tuning_options"] = {"early_stopping": {}}
+    if prune:
+        options["tuning_options"] = {"pruning": {}}
     with prefect_test_harness(server_startup_timeout=90):
         stopped = tuning_pipeline.run_tuning_flow(*args, **options)
         assert stopped["stop_acknowledged"] and stopped["status"] == "PARTIAL"
         assert prepare.call_count == 1
-        assert monitor.call_count == int(early)
+        assert monitor.call_count == int(early or prune)
         assert seen == [0] and attempts[1] == replace(attempts[0], attempt=2)
         client = tracking_client(options["tracking_dir"])
         parent = client.get_run(stopped["mlflow_run_id"])
@@ -361,8 +363,8 @@ def test_prefect_retry_after_stop_and_tracking_failure(tmp_path, monkeypatch, ea
     assert resumed["status"] == "COMPLETE" and not resumed.get("stop_acknowledged")
     runs = client.search_runs([parent.info.experiment_id])
     assert len(runs) == 3 and all(run.info.status == "FINISHED" for run in runs)
+    assert monitor.call_count == 2 * int(early or prune)
     if early:
-        assert monitor.call_count == 2
         assert parent.data.tags["moduta.early_stopping"] == "true"
         for run in runs:
             if run.info.run_id != parent.info.run_id:

@@ -128,9 +128,10 @@ def test_extended_training_and_publishing(tmp_path, extended_workflow):
 
 @pytest.mark.parametrize("failure", ["timestamp", "upload"])
 @pytest.mark.parametrize("early", [False, True])
-def test_resume_after_publication_failure(extended_workflow, monkeypatch, failure, early):
+@pytest.mark.parametrize("prune", [False, True])
+def test_resume_after_publication_failure(extended_workflow, monkeypatch, failure, early, prune):
     job, req, datasets = extended_workflow
-    if early:
+    if early or prune:
         from dataclasses import replace as changed
 
         from ai_backend.flows import tuning_pipeline
@@ -141,7 +142,10 @@ def test_resume_after_publication_failure(extended_workflow, monkeypatch, failur
         )
         req = changed(
             req, rounds=None, settings=None, tuning_trials=1, tuning_space=space.to_dict(),
-            tuning_options={"early_stopping": {"min_rounds": 2, "patience": 1, "min_delta": 0.0}},
+            tuning_options={
+                "early_stopping": {"min_rounds": 2, "patience": 1, "min_delta": 0.0} if early else None,
+                "pruning": {} if prune else None,
+            },
         )
         job = create_workflow(job.path.parent, req)
         original_request = job.experiment().request
@@ -153,13 +157,17 @@ def test_resume_after_publication_failure(extended_workflow, monkeypatch, failur
         req = flow.tune_workflow_settings(job, original_request, datasets)
         pinned = job.read()["steps"]["tune"]
         assert pinned["best_trial"] == 0
-        assert set(pinned["best_rounds_by_target"].values()) == {1, 5}
+        if early:
+            assert set(pinned["best_rounds_by_target"].values()) == {1, 5}
+        else:
+            assert "best_rounds_by_target" not in pinned
         assert "monitor_metadata" not in original_request.to_record()
         monkeypatch.setattr(tuning_pipeline, "run_tuning_flow", lambda *a, **kw: pytest.fail("재탐색"))
-        job.update_step("tune", best_rounds_by_target={})
-        with pytest.raises(ValueError, match="최적 반복"):
-            flow.tune_workflow_settings(job, original_request, datasets)
-        job.update_step("tune", best_rounds_by_target=pinned["best_rounds_by_target"])
+        if early:
+            job.update_step("tune", best_rounds_by_target={})
+            with pytest.raises(ValueError, match="최적 반복"):
+                flow.tune_workflow_settings(job, original_request, datasets)
+            job.update_step("tune", best_rounds_by_target=pinned["best_rounds_by_target"])
         assert flow.tune_workflow_settings(job, original_request, datasets) == req
     folder = req.model_root / job.model_id
     path = folder / "manifest.json"

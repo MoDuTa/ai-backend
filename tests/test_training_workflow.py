@@ -910,6 +910,8 @@ def test_workflow_screen_submits_random_forest(tmp_path, monkeypatch, tune):
                     algorithm.set_value("lightgbm")
                     user.find(marker="workflow-preset").elements.pop().set_value("lightgbm-fast")
                 await user.should_see("9,000회")
+                user.find(marker="workflow-pruning").click()
+                await user.should_see(marker="workflow-pruning-min-references")
                 user.find(marker="workflow-early-stopping").click()
                 await user.should_see(marker="workflow-min_rounds")
                 with user:
@@ -938,6 +940,7 @@ def test_workflow_screen_submits_random_forest(tmp_path, monkeypatch, tune):
         assert request["tuning_trials"] == 2
         assert request["tuning_options"]["preset"] == "standard"
         assert request["tuning_options"]["early_stopping"] is None
+        assert request["tuning_options"]["pruning"] is None
         assert request["tuning_options"]["tpe_startup_trials"] == 1
         assert "max_samples" in request["tuning_space"]["ranges"]
         assert request["rounds"] == 100
