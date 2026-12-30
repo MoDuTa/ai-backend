@@ -1238,6 +1238,32 @@ def _matrix_sample_days(*, second_center=False):
     }
 
 
+def test_matrix_requires_evidence_only_for_centers_with_demand():
+    from ai_backend.rebalancing.evaluation.independent_metrics import _metrics
+    from ai_backend.rebalancing.evaluation.policy_analysis import _compare
+
+    def check(days):
+        left, right = days["C"], days["T"]
+        return _compare(
+            _metrics(left),
+            _metrics(right),
+            left,
+            right,
+            replace(CRITERIA, min_count=1000, min_coverage=0.8),
+            _expected_dates("seoul"),
+        )
+
+    assert check(_matrix_sample_days())["screen"] == "허용 범위"
+    days = _matrix_sample_days(second_center=True)
+    metrics = _metrics(days["T"])
+    assert metrics["requests"] == 1260
+    assert metrics["by_center"]["2"]["rental_original"] == 140
+    assert metrics["by_center"]["2"]["requests"] == 0
+    result = check(days)
+    assert result["screen"] == "보류"
+    assert result["reason"] == "권역 2 · 대여 공통 표본 없음"
+
+
 def test_matrix_movement_only_scores_common_requests():
     from ai_backend.rebalancing.evaluation.independent_metrics import _metrics
     from ai_backend.rebalancing.evaluation.policy_analysis import _compare

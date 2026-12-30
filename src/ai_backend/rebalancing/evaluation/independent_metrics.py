@@ -91,6 +91,7 @@ class DaySample:
     trips_hash: str
     continuing: frozenset[str] = frozenset()
     walk_tail: dict[str, float] = field(default_factory=dict)
+    original_counts: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 def _whole(value: float) -> int:
@@ -256,12 +257,13 @@ class SampleCollector:
         # 이월 재시도 포기는 현재 보상에는 있지만 당일 원요청 공통 분모 밖이다.
         retries = self._sample.retry[RENT][self.prior_retries]
         carried = int((retries == FAILED).sum())
+        original_masks = self._original_masks(terminal=settlement is not None)
         summary = self._sample.summary(
             {
                 **report,
                 "reward": {"seoul": {"abandonments": city["abandonments"] - carried}},
             },
-            original_masks=self._original_masks(terminal=settlement is not None),
+            original_masks=original_masks,
         )
         summary["carried_retry_abandonments"] = carried
         summary["carried_retry_successes"] = int((retries == SUCCESS).sum())
@@ -311,6 +313,15 @@ class SampleCollector:
             continuing = frozenset(self.engine.in_transit) | frozenset(
                 walk.trip.trip_id for walk in self.engine.walk_opening.rentals
             )
+        # 교집합을 만들기 전에 이월·재시도를 제외한 방향별 원 요청 수를 남긴다.
+        source = self._sample.source
+        originals = {center: {} for center in source.centers}
+        for direction, kind in DIRECTIONS.items():
+            counts = np.bincount(
+                source.group[kind][original_masks[kind]], minlength=len(source.centers)
+            )
+            for center, count in zip(source.centers, counts, strict=True):
+                originals[center][direction + "_original"] = int(count)
         return DaySample(
             meta,
             self._sample,
@@ -318,6 +329,7 @@ class SampleCollector:
             self.inputs["trips_sha256"],
             continuing,
             self.walk_tail if settlement is None else {},
+            originals,
         )
 
 
@@ -488,6 +500,8 @@ def _common_rows(samples, policies, movement_carry=None):
             "peak": counts({k: v[first] for k, v in days[0].peaks.items()}),
         }
         if movement_carry is not None:
+            for center, group in row["by_center"].items():
+                group.update(d.original_counts[center])
             row["common_extra_seconds"] = _common_movement(
                 d, positions[i], complete, movement_carry
             )
@@ -500,6 +514,10 @@ def _common_rows(samples, policies, movement_carry=None):
 
 def _service(rows):
     totals = {key: sum(r[key] for r in rows) for key in SERVICE}
+    if "rental_original" in rows[0]:
+        for direction in DIRECTIONS:
+            key = direction + "_original"
+            totals[key] = sum(r[key] for r in rows)
     return {
         **totals,
         "rental_rate": ratio(totals["rental_failures"], totals["rental_attempts"]),
@@ -600,6 +618,15 @@ def _validate(rows, expected, policies):
         ):
             raise ValueError("우회 시간은 음이 아닌 유한한 수여야 합니다.")
         if policies == MATRIX_POLICIES:
+            for direction in DIRECTIONS:
+                originals = [
+                    center.get(direction + "_original")
+                    for center in row["by_center"].values()
+                ]
+                if any(type(n) is not int or n < 0 for n in originals) or (
+                    sum(originals) != row["full"][direction]["original"]
+                ):
+                    raise ValueError("권역별 원 요청 수와 전체 요청 수가 다릅니다.")
             seconds = row.get("common_extra_seconds")
             if (
                 type(seconds) not in (float, int)

@@ -54,11 +54,16 @@ def _evidence(metrics, rows, criteria, expected):
         criteria.min_coverage * metrics["full"]["rental"]["original"],
     ):
         return "공통 표본 부족"
-    if (
-        metrics["common_seconds_per_request"] is None
-        or "unknown" in metrics["by_center"]
-    ):
-        return "이동 시간·권역 확인 필요"
+    if metrics["common_seconds_per_request"] is None:
+        return "공통 요청 이동 시간 확인 필요"
+    for name, group in metrics["by_center"].items():
+        if name == "unknown" and (group["rental_original"] or group["return_original"]):
+            return "원 요청 권역 확인 필요"
+        for direction, label in (("rental", "대여"), ("return", "반납")):
+            if group[direction + "_original"] and not group[direction + "_attempts"]:
+                return f"권역 {name} · {label} 공통 표본 없음"
+        if group["rental_original"] and not group["requests"]:
+            return f"권역 {name} · 대여 결말 공통 표본 없음"
     return None
 
 
