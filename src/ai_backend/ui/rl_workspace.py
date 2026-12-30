@@ -594,10 +594,14 @@ def rl_workspace(
                 else f"월 예산 {request.budget:,}P"
             )
         )
-        progress.set_value(status.collected / request.steps)
-        count.set_text(
-            f"{status.collected:,} / {request.steps:,}단계  ·  저장 {status.saved:,}단계"
-        )
+        if status.diagnostic_fraction is not None:
+            progress.set_value(status.diagnostic_fraction)
+            count.set_text(f"검산 하루 진행률 {status.diagnostic_fraction:.1%} · PPO 학습 전")
+        else:
+            progress.set_value(status.collected / request.steps)
+            count.set_text(
+                f"{status.collected:,} / {request.steps:,}단계  ·  저장 {status.saved:,}단계"
+            )
         resources.set_text(
             f"프로세스 메모리 {status.rss_bytes / 2**20:,.0f} MiB · 임시 캐시 {status.cache_bytes / 2**20:,.0f} MiB · 학습 {status.steps_per_second:.2f}단계/초"
             if status.rss_bytes

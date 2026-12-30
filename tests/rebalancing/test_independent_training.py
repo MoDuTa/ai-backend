@@ -237,6 +237,16 @@ def test_e0a_training_from_calendar(tmp_path, monkeypatch, region):
     ready = max(i for i, stage in enumerate(stages) if "자료와 권역 준비" in stage)
     assert stages[ready + 1] == "B·C 학습일 보상 검산 0/2"
     assert stages.index("B·C 학습일 보상 검산 1/2") > ready + 1
+    for policy in ("B", "C"):
+        rows = [
+            r for r in history
+            if r.get("stage", "").startswith(f"정책 {policy} 검산") and "at" in r
+        ]
+        assert [r["diagnostic_fraction"] for r in rows] == [i / 144 for i in range(144)]
+        assert rows[0]["at"] == f"{req.first} 00:00"
+        assert rows[-1]["at"] == f"{req.first} 23:50"
+        assert all("collected" not in r for r in rows)
+    assert any("탐색 완료" in stage for stage in stages)
 
 
 @pytest.mark.parametrize("region", ["daejeon", "seoul"])

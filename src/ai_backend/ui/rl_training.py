@@ -31,6 +31,7 @@ def available():
 class Status:
     request: RunRequest
     stage: str = "실행 준비"
+    diagnostic_fraction: float | None = None
     running: bool = True
     collected: int = 0
     saved: int = 0
@@ -112,6 +113,51 @@ class PolicyJob:
             self.report(stage=f"학습 실패 · {exc}", running=False)
         else:
             self.report(stage="학습 완료", running=False)
+
+
+def _watch_baseline(engine, fleet, policy, report, stop):
+    """하루 검산의 10분 구간과 센터 탐색을 관찰한다. PPO 단계에는 합산하지 않는다."""
+    from weakref import proxy
+
+    from ai_backend.rebalancing.evaluation.day import STEPS
+
+    city = proxy(engine)
+    original = engine.measure
+    centers = len(fleet.groups)
+    finished = 0
+
+    def measure(phase):
+        nonlocal finished
+        if phase == "dispatch":
+            if stop.is_set():
+                raise _Paused
+            finished = 0
+            at = city.snapshot.at
+            step = (at.hour * 60 + at.minute) // 10
+            report(
+                at=f"{at:%Y-%m-%d %H:%M}",
+                stage=f"정책 {policy} 검산 · {step + 1}/{STEPS}회차 · 배차 확인",
+                diagnostic_fraction=step / STEPS,
+            )
+        elif phase == "settlement":
+            report(stage=f"정책 {policy} 검산 · 하루 정산", diagnostic_fraction=1.0)
+        return original(phase)
+
+    def solved(case, *_):
+        nonlocal finished
+        if stop.is_set():
+            raise _Paused
+        finished += 1
+        step = (case.at.hour * 60 + case.at.minute) // 10
+        report(
+            stage=(
+                f"정책 {policy} 검산 · {step + 1}/{STEPS}회차 · "
+                f"센터 {centers}곳 중 {finished}곳 탐색 완료 · {case.center}"
+            )
+        )
+
+    engine.measure = measure
+    fleet.measure = solved
 
 
 def _inputs(drive, days, report, region, inputs, store, audit, model_c=None):
@@ -301,8 +347,16 @@ def _train(drive, request, report, stop, store, timing=None):
             check_unused(days, region.id)
             audit.policy([d.isoformat() for d in days], [request.seed])
             report(stage="학습용 원장과 공휴일 확인")
+
+            class TrainingDays(IndependentDays):
+                def engine(self, day, seed, policy=None):
+                    engine, fleet, _ = self.build(day, seed, policy)
+                    if policy in ("B", "C"):
+                        _watch_baseline(engine, fleet, policy, report, stop)
+                    return engine
+
             with measure("budget_and_calendar"):
-                prepared = IndependentDays(
+                prepared = TrainingDays(
                     drive,
                     region,
                     days,
@@ -349,7 +403,11 @@ def _train(drive, request, report, stop, store, timing=None):
             def diagnostic(done, total):
                 nonlocal before
                 timing.baseline_day(done, perf_counter() - before)
-                report(stage=f"B·C 학습일 보상 검산 {done}/{total}")
+                report(
+                    stage=f"B·C 학습일 보상 검산 {done}/{total}",
+                    diagnostic_fraction=None,
+                    at="",
+                )
                 if stop.is_set():
                     raise _Paused
                 before = perf_counter()
