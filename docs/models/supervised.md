@@ -184,11 +184,11 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root
 
 #### LightGBM 탐색용 검증 표본과 조기 종료
 
-현재는 [`fit_model_c`](../../src/ai_backend/training/train_model_c.py)의 내부 선택 기능입니다. 기본값은 꺼짐입니다. Optuna 실행, UI·CLI, Study 저장·재개, 추천 설정 복사와 최종 학습 워커에는 아직 연결하지 않았습니다.
+[LightGBM 탐색](../platform/guide.md#optuna로-모델-c-공통-설정-탐색)에서 기본·빠른 프리셋 모두 선택할 수 있으며 기본값은 꺼짐입니다. 검증 오차가 줄지 않는 타깃의 학습을 일찍 끝내는 기능입니다. Trial 전체를 탈락시키는 Pruning은 아직 사용하지 않습니다.
 
 **표본 준비**
 
-조기 종료 또는 후보 탈락 판단에 표본이 필요할 때만 `prepare_model_c_data` 안에서 [`build_monitor(data, MonitorSpec(selection_metric=metric))`](../../src/ai_backend/training/tuning_monitor.py)를 한 번 호출합니다. 실행 안의 후보들이 같은 객체를 사용합니다. `monitor.for_target(target)`은 읽기 전용 `X`와 `y`, 실제 행 수와 월별 건수, 규칙 버전과 digest를 반환합니다.
+조기 종료를 켠 탐색 실행에서만 `prepare_model_c_data`로 학습·검증 입력을 준비한 뒤 [`build_monitor(data, MonitorSpec(selection_metric=metric))`](../../src/ai_backend/training/tuning_monitor.py)를 한 번 호출합니다. 실행 안의 후보들이 같은 객체를 사용합니다. `monitor.for_target(target)`은 읽기 전용 `X`와 `y`, 실제 행 수와 월별 건수, 규칙 버전과 digest를 반환합니다.
 
 - v1은 검증 월만 시간순으로 정렬하고 타깃당 최대 4,096행을 나눕니다. 나머지는 앞 월부터 한 행씩 배정합니다. 6개월이면 683·683·683·683·682·682행입니다. 부족한 달은 유효한 행만 사용하고 남는 몫을 이월하지 않습니다.
 - 월별 `staged`에서 기간과 정답 정책으로 이미 마스킹한 결과를 읽습니다. 타깃별 유한한 정답을 먼저 고르고 대여소 번호와 예측 시각의 고정 해시, 원래 번호와 시각 순으로 제한합니다. 선택한 행에 학습 시의 열 순서와 범주 사전을 적용합니다. 미등록 범주와 결측은 그대로 결측입니다. 증빙과 정답은 피처에 넣지 않습니다. 한 타깃이라도 전체 표본이 비면 준비 단계에서 실패합니다.
@@ -203,7 +203,9 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root
 3. 상한 도달 시에도 최적 시점의 트리만 남깁니다. `on_model`과 반환 사전이 같은 Booster를 사용합니다. 분할이 없는 반복에는 트리가 추가되지 않을 수 있으므로 재학습할 반복 수는 트리 수와 구분합니다.
 4. 모든 타깃의 학습과 `on_model`이 끝나면 `on_rounds(summary)`로 `executed_rounds_by_target`과 `best_rounds_by_target`을 전달합니다. 각 타깃에서 **1 ≤ 최적 반복 ≤ 실행 반복 ≤ 설정 상한**을 확인합니다. 이 시점에는 전체 검증이 남아 있습니다. 중단된 묶음은 완료 기록을 전달하지 않습니다.
 
-[검증 표본과 점수 테스트](../../tests/test_tuning_monitor.py) · [실제 LightGBM 모델과 중지 경합 테스트](../../tests/test_lightgbm_early_stopping.py)
+예를 들어 상한 300회 중 110회를 실행하고 80회에서 오차가 가장 작았다면, 진행 기록에는 110회가 남고 최종 워커는 80회만 학습합니다. 실제 추출한 후보의 `training_settings.rounds`는 300입니다. 재학습 때는 검증 표본으로 반복 수를 다시 고르지 않습니다. 입력·피처·기간·학습 환경이 달라지면 같은 반복 수에서도 예측이 달라질 수 있습니다.
+
+[탐색·재개·재학습 통합 테스트](../../tests/test_early_stopping_integration.py) · [검증 표본과 점수 테스트](../../tests/test_tuning_monitor.py) · [실제 LightGBM 모델과 중지 경합 테스트](../../tests/test_lightgbm_early_stopping.py)
 
 ### XGBoost로 학습하기
 
