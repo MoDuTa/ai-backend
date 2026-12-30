@@ -1,4 +1,4 @@
-"""지역별 E·F 학습을 NiceGUI 이벤트 루프 밖에서 실행하고 최근 상태만 보관한다."""
+"""지역별 정책 학습을 별도 프로세스로 실행하고 대시보드에 최근 상태를 보관한다."""
 
 import logging
 from contextlib import nullcontext
@@ -16,6 +16,8 @@ from nicegui import run
 from ai_backend.rebalancing.regions import get_region
 
 from .rl_runs import RunRequest, prediction_models, read_latest
+from .rl_worker import TrainingPaused as _Paused
+from .rl_worker import run_in_process
 
 INSTALL = "uv run --locked --group rl python -m ai_backend.ui.dashboard"
 logger = logging.getLogger(__name__)
@@ -52,8 +54,8 @@ class Status:
     stopping: bool = False
 
 
-class _Paused(Exception):
-    pass
+def run_worker(drive, request, report, stop, **options):
+    run_in_process(train_region, drive, request, report, stop, **options)
 
 
 class PolicyJob:
@@ -105,12 +107,15 @@ class PolicyJob:
     def _execute(self, drive, request, queued_at=None):
         try:
             timing = {"queued_at": queued_at} if request.policy in ("E0-A", "T") else {}
-            train_region(drive, request, self.report, self._stop, **timing)
+            self.report(stage="학습 프로세스 시작")
+            run_worker(drive, request, self.report, self._stop, **timing)
         except _Paused:
-            self.report(stage="저장 후 중단", running=False)
+            status = self.status
+            stage = "저장 후 중단" if status.saved > request.completed else "학습 준비 중 중단"
+            self.report(stage=stage, running=False, diagnostic_fraction=None)
         except Exception as exc:
             logger.exception("%s 정책 학습 실패", request.region)
-            self.report(stage=f"학습 실패 · {exc}", running=False)
+            self.report(stage=f"학습 실패 · {exc}", running=False, diagnostic_fraction=None)
         else:
             self.report(stage="학습 완료", running=False)
 

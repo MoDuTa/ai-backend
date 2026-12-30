@@ -77,7 +77,7 @@ def test_job_guard_failure_and_retry(monkeypatch, tmp_path):
         report(saved=100)
         raise rl_training._Paused
 
-    monkeypatch.setattr(rl_training, "train_region", train)
+    monkeypatch.setattr(rl_training, "run_worker", train)
 
     async def check():
         async with user_simulation(lambda: ui.label("test")) as user:
@@ -188,9 +188,10 @@ def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
         )
         if not stop.wait(timeout=10):
             raise RuntimeError("중단 요청 누락")
+        report(saved=100)
         raise rl_training._Paused
 
-    monkeypatch.setattr(rl_training, "train_region", train)
+    monkeypatch.setattr(rl_training, "run_worker", train)
 
     def page():
         rl_workspace.rl_workspace(slot, lambda: tmp_path, lambda: True)
@@ -262,7 +263,7 @@ def test_start_truck_with_rule_mileage(tmp_path, monkeypatch, region):
     monkeypatch.setattr(rl_workspace, "available", lambda: True)
     slot = TrainingJob()
     publish_date_split(tmp_path, load_registered_split(region))
-    monkeypatch.setattr(rl_training, "train_region", lambda *a, **kw: None)
+    monkeypatch.setattr(rl_training, "run_worker", lambda *a, **kw: None)
 
     def page():
         rl_workspace.rl_workspace(
@@ -313,9 +314,10 @@ def test_daejeon_job_remains_stoppable_after_drive_disconnect(tmp_path, monkeypa
         report(stage="대전 자료 준비 완료", stations=20, active=17)
         if not stop.wait(timeout=15):
             raise RuntimeError("중단 요청 누락")
+        report(saved=100)
         raise rl_training._Paused
 
-    monkeypatch.setattr(rl_training, "train_region", train)
+    monkeypatch.setattr(rl_training, "run_worker", train)
 
     def page():
         refresh = rl_workspace.rl_workspace(
@@ -428,7 +430,7 @@ def test_calendar_previews_roles_and_passes_only_training_days(tmp_path, monkeyp
     def train(drive, request, report, stop):
         captured.append(request)
 
-    monkeypatch.setattr(rl_training, "train_region", train)
+    monkeypatch.setattr(rl_training, "run_worker", train)
 
     def page():
         rl_workspace.rl_workspace(
