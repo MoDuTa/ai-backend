@@ -100,6 +100,8 @@ def fixture_inputs(monkeypatch, drive, region):
 def test_seoul_dispatch_benchmark_saves_real_ppo_update(tmp_path, monkeypatch):
     from pathlib import Path
 
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
     import benchmark_dispatch_pair as pair
 
@@ -602,7 +604,7 @@ def test_independent_comparison_and_replay(tmp_path, monkeypatch, region):
             assert r["candidate_m"] == baseline["C"]["distance_m"]
             assert r["candidate_model"] is None
             assert r["service_result"] == "무지급 대비 참고"
-    check_table(batch, region)
+    check_table(batch, region, scheduled=8 if region == "seoul" else 12)
     from ai_backend.rebalancing.evaluation.replay_comparison import compare_replays
 
     pairs = {
@@ -697,6 +699,7 @@ def test_resource_comparison_replays_identical_conditions(
     batch = execute(scenario)
     assert batch["minutes"] == 30
     assert batch["dispatch"] == saved.spec["dispatch"]
+    assert batch["dispatch"]["routing_preset"] == "R10"
     assert batch["resources"] == asdict(scenario)
     assert len(batch["rows"]) == len(days) * 3
     assert all(item["response_multiplier"] == 0.5 for item in batch["costs"])
@@ -715,7 +718,8 @@ def test_resource_comparison_replays_identical_conditions(
         replace(scenario, response_multiplier=0).verify(
             replay["day"], replay["signature"]
         )
-    check_table(batch, region)
+    # R2는 30분 주기다. 서울 07~22시, 대전 모의 근무 24시간.
+    check_table(batch, region, scheduled=30 if region == "seoul" else 48)
     repeated = execute(ResourceScenario.restore(region, batch["resources"]))
     assert batch["batch_id"] != repeated["batch_id"]
     assert [r["input_hash"] for r in batch["rows"]] == [
@@ -806,7 +810,7 @@ def test_reset_discards_late_comparison_progress(monkeypatch):
     asyncio.run(check())
 
 
-def check_table(batch, region):
+def check_table(batch, region, *, scheduled):
     import asyncio
     import csv
     from io import StringIO
@@ -883,7 +887,11 @@ def check_table(batch, region):
         assert csv_row["재생 ID"] == r["replay_id"]
         assert csv_row["배차 알고리즘"] == batch["dispatch"]["routing_preset"]
         assert csv_row["배차 주기"] == batch["dispatch"]["cadence"]
-        assert int(csv_row["정기 배차 회차"]) == r["dispatch_rounds"]["scheduled"]
+        assert (
+            int(csv_row["정기 배차 회차"])
+            == r["dispatch_rounds"]["scheduled"]
+            == scheduled
+        )
         assert int(csv_row["승인(P)"]) == r["approved_points"]
         assert int(csv_row["잠재 지급(P)"]) >= r["approved_points"]
         assert (
