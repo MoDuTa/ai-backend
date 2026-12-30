@@ -748,6 +748,12 @@ Study는 전체 구간·방향의 타깃별 선택 지표(MAE·MSE·RMSE 중 하
 
 정상 정지 시 잔여가 있으면 PARTIAL, 소진하면 유효 순위 유무에 따라 COMPLETE 또는 FAILED다. 실행별 `stop_acknowledged`가 있으면 COMPLETE여도 자동 후속 작업을 시작하지 않는다. 입력·저장 실패는 별도 오류로 전파한다. 통합 워크플로우는 기존 작업별 정지 요청과 경계 검사를 사용한다.
 
+[공통 설정](../../src/ai_backend/training/tuning_options.py)은 새 Study와 워크플로우의 `request.tuning_options`에 판본 2, `preset`, `tpe_startup_trials`와 예약 필드 `early_stopping`·`pruning`·`monitor`를 저장한다. 예약 필드는 null만 허용한다. Study의 `n_trials`, `sampler`, `seed`, `timeout_seconds`, `selection_metric`, `search_space`는 기존 위치에 둔다. 실제 범위와 [실행 방법](guide.md#optuna로-모델-c-공통-설정-탐색)을 확인한다.
+
+재개할 때 지역·프로필·학습과 검증 월·데이터 판본·피처와 열 순서·정답 정책과 가중치·예측 시간·평가 방식·탐색 공간·Sampler·옵션을 대조한다. 기존 목표 증액과 명시한 시간 제한 변경을 허용하며 로컬 전용 제한은 유지한다. 새 실행의 시드는 중단 시도까지 포함해 `(seed + 전체 Trial 기록 수) % 2**32`다. 연속 실행과 후보 순서가 달라질 수 있다. 원본 `code_version`과 다르면 재개를 거절한다. 별도 허용한 커밋 조합은 없다. Git 변경이 있거나 커밋을 확인할 수 없으면 패키지의 Python·TOML 파일과 소스 트리에 있는 `pyproject.toml`·`uv.lock`의 상대 경로와 내용으로 `code_version.source_sha256`을 계산한다. 기존 Trial이 있으면 같은 Git 상태와 같은 체크섬을 요구한다. 변경되었거나 불명인 구형 판본에 체크섬이 없으면 새 Study로 시작한다. 최근 재개 판본은 로컬 `resume_code_version`에 기록한다. 실행 회차와 재시도 번호, 진행·중지 상태, Prefect·MLflow 실행 ID는 설정 비교와 공유 체크섬에 포함하지 않는다. Sampler 시드의 이력 수와 남은 Trial을 구할 때 쓰는 예산 소비 수는 구분한다.
+
+[공유 형식](../../src/ai_backend/training/study_sharing.py)의 `format_version`과 튜닝 설정 판본은 별개다. 설정 필드가 없는 Study는 v1으로 해석하고 기존 공유 형식 1과 추천 출처를 유지한다. 기존 Trial에 누락된 정답 경계나 옵션을 추가하지 않는다. 새 공유 형식 2는 정규화된 설정을 포함하고 로컬 실행·제어 정보와 자유 형식 오류는 내보내지 않는다. 탐색 공간이 있는 Study는 공유·조회와 추천 출처 생성 시 완료된 Trial의 파라미터를 다시 적용한다. 다른 파라미터에 따라 좁아진 실제 수치 범위를 검사하고, 조건부 후보와 고정값을 포함한 학습 설정이 기록과 일치하는지 확인한다. 추천 학습 JSON에는 탐색 옵션을 추가하지 않는다.
+
 현재 NopPruner를 유지한다. 부스팅 3종은 반복 콜백, RF는 트리 추가 시점을 제공하지만 타깃별 순차 학습 중에는 모든 타깃의 동일 진척도 점수가 없다. 먼저 완료된 Study 후보를 동일 검증 키에서 각 모델의 트리 진행률 25·50·75%로 재채점한다. 2·4·6개 전체 타깃의 중간 순위와 최종 상위 3개 누락률, 재고 순위, 중간 평가 비용을 포함한 순절감 시간을 확인한다. 저장 모델 재생은 탈락 위험 추정용이다. 실제 절감은 별도 시험 Study에서 같은 예산·시드로 완주 대조군과 측정한다. 도입 전 기존 Study와 구분하고 PRUNED·후보 실패·사용자 정지의 예산, 재개, MLflow 상태를 검증한다.
 
 ## 공통 학습셋 통합 검사

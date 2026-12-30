@@ -32,6 +32,7 @@ def test_prefect_retry_and_manual_resume_share_one_study_and_mlflow_parent(
         "on_progress": events.append,
         "storage_dir": storage,
         "study_name": "retry-study",
+        "tuning_options": {"preset": "lightgbm-fast", "tpe_startup_trials": 1},
         "tracking_dir": tracking,
         "operator": operator,
     }
@@ -69,12 +70,16 @@ def test_prefect_retry_and_manual_resume_share_one_study_and_mlflow_parent(
     assert attempts[-1].execution_id != attempts[0].execution_id
     assert events[-1].study_uuid == resumed["study_uuid"]
     assert seen == [0, 1, 2]
+    assert resumed["tuning_options"] == first["tuning_options"]
+    assert first["tuning_options"]["tpe_startup_trials"] == 1
+    assert first["search_space"] == space.to_dict()
     assert resumed["trials"][:2] == first["trials"]
     assert resumed["prefect_flow_run_id"] != first["prefect_flow_run_id"]
     assert resumed["mlflow_run_id"] == first["mlflow_run_id"]
     client = tracking_client(tracking)
     parent = client.get_run(resumed["mlflow_run_id"])
     assert parent.info.status == "FINISHED"
+    assert parent.data.tags["moduta.tuning_preset"] == "lightgbm-fast"
     assert parent.data.tags["moduta.study_id"] == options["study_name"]
     assert parent.data.tags["moduta.operator_id"] == operator.id
     children = client.search_runs(

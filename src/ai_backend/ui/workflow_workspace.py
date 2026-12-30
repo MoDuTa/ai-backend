@@ -29,10 +29,13 @@ from ai_backend.training.run_history import (
     redact_user_home,
 )
 from ai_backend.training.training_settings import ALGORITHM_LABELS, training_schema
+from ai_backend.training.tuning_options import resolve_tuning_options, search_budget
 from ai_backend.ui.daejeon_policy import policy_picker
 from ai_backend.ui.horizon_picker import DEFAULT_UI_MINUTES, horizon_options
 from ai_backend.ui.monthly_selection import MonthlySelection
 from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob
+from ai_backend.ui.training_settings_state import startup_value
+from ai_backend.ui.tuning_form import PRESET_LABELS
 from ai_backend.ui.workflow_comparison import WorkflowComparison
 from ai_backend.ui.workflow_experiments import ExperimentForm
 from ai_backend.ui.workflow_queue_panel import QueuePanel
@@ -204,13 +207,44 @@ def workflow_workspace(
                     .props("outlined dense")
                     .mark("workflow-trials")
                 )
-                ui.label().classes("subtle").bind_text_from(
-                    minutes,
-                    "value",
-                    lambda n: (
-                        f"Trial마다 모델 {PredictionHorizon(n).model_count}개를 학습하고 최종 설정으로 같은 수의 모델을 다시 학습합니다."
-                    ),
-                )
+                preset = ui.select(
+                    PRESET_LABELS, label="새 Study 탐색 방식", value="standard"
+                ).props("outlined dense").classes("w-full").mark("workflow-preset")
+                preset.bind_visibility_from(algorithm, "value", backward=lambda a: a == "lightgbm")
+                startup = ui.input(
+                    "TPE 초기 후보 수", placeholder="Optuna 기본값"
+                ).props("outlined dense inputmode=numeric").mark("workflow-startup")
+                budget = ui.label().classes("subtle").mark("workflow-budget")
+
+                def controls():
+                    return resolve_tuning_options(algorithm.value, {
+                        "preset": preset.value,
+                        "tpe_startup_trials": startup_value(startup.value),
+                    })
+
+                def update_budget():
+                    try:
+                        options = controls()
+                        n = int(trials.value or 0)
+                        count = PredictionHorizon(minutes.value).model_count
+                        budget.set_text(" ".join((
+                            search_budget(options.space(algorithm.value), n, count),
+                            options.startup_notice("tpe", n),
+                        )))
+                    except ValueError as exc:
+                        budget.set_text(str(exc))
+
+                def select_preset():
+                    options = resolve_tuning_options(algorithm.value, {"preset": preset.value})
+                    startup.set_value(str(options.tpe_startup_trials or ""))
+                    trials.set_value(5)
+                    update_budget()
+
+                preset.on_value_change(select_preset)
+                algorithm.on_value_change(lambda: preset.set_value("standard"))
+                for field in (algorithm, minutes, trials, startup):
+                    field.on_value_change(update_budget)
+                update_budget()
             metric = ui.select(
                 {key: key.upper() for key in SELECTION_METRICS},
                 value="mae",
@@ -221,7 +255,7 @@ def workflow_workspace(
             experiments = ExperimentForm(
                 workflow_dir, picker, tune, lambda: form(), is_current
             )
-            for field in (title, description, algorithm, rounds, trials, metric):
+            for field in (title, description, algorithm, rounds, trials, preset, startup, metric):
                 field.on_value_change(experiments.invalidate)
             with ui.row().classes("w-full items-center gap-2"):
                 start_button = ui.button("워크플로우 실행", icon="play_arrow").props(
@@ -563,6 +597,7 @@ def workflow_workspace(
             algorithm=algorithm.value,
             max_minutes=minutes.value,
             tuning_trials=int(trials.value or 0) if tune.value else None,
+            tuning_options=controls().to_dict() if tune.value else None,
             selection_metric=metric.value,
             include_estimated_zeros=period.estimated,
             target_policy=period.policy,

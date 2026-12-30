@@ -580,6 +580,7 @@ class TuningWorkspace:
             operator,
             tracking_dir,
             saved=report,
+            tuning_options=report.get("tuning_options"),
         )
 
     async def start(
@@ -593,6 +594,7 @@ class TuningWorkspace:
         tracking_dir: Path,
         *,
         saved: dict | None = None,
+        tuning_options: dict | None = None,
         training_features: tuple[str, ...] | None = None,
         expected_datasets: dict[str, str] | None = None,
     ) -> None:
@@ -639,6 +641,7 @@ class TuningWorkspace:
                 study_name=name,
                 on_progress=self.job.tuning_sink() if self.job else None,
                 n_trials=trials,
+                tuning_options=tuning_options,
                 selection_metric=metric,
                 tracking_dir=tracking_dir,
                 operator=operator,
