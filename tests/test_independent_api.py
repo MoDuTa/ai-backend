@@ -442,6 +442,44 @@ def test_server_timeout_discards_late_results(monkeypatch):
         assert first(client, body())["mileage"]["value"]["returnMileage"] == 100
 
 
+def test_readiness_rechecks_first_region_after_second_crosses_cutoff():
+    now = AT
+    seoul = runtime()
+    daejeon = runtime("002")
+    seoul.forecast.ready_at.side_effect = lambda slot: slot != AT
+
+    def resolve(tenant):
+        nonlocal now
+        if tenant == "001":
+            return seoul
+        now = AT + SLOT
+        return daejeon
+
+    app = create_independent_app(resolve, token=TOKEN, clock=lambda: now)
+    with TestClient(app, headers={"Authorization": f"Bearer {TOKEN}"}) as client:
+        result = client.get("/readyz")
+    assert result.status_code == 200
+    assert result.json()["tenants"]["001"]["ready"]
+    seoul.forecast.ready_at.assert_called_with(AT + SLOT)
+
+
+def test_readiness_stops_if_retry_also_crosses_cutoff():
+    now = AT
+    rt = runtime()
+
+    def resolve(tenant):
+        nonlocal now
+        now += SLOT
+        return rt
+
+    app = create_independent_app(resolve, token=TOKEN, clock=lambda: now)
+    with TestClient(app, headers={"Authorization": f"Bearer {TOKEN}"}) as client:
+        result = client.get("/readyz/001")
+    assert result.status_code == 503
+    assert result.json() == {"ready": False, "reason": "TIMEOUT"}
+    assert now == AT + 2 * SLOT
+
+
 def test_liveness_readiness_auth_and_tenant_containment():
     rt = runtime()
     resolve = Mock(return_value=rt)

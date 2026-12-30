@@ -9,9 +9,9 @@ from datetime import datetime
 from pathlib import Path
 from threading import Lock
 
-from .independent import KST, IndependentRuntime, create_independent_app
+from .independent import KST, IndependentRuntime, active_slot, create_independent_app
 from .independent_artifacts import Reader, Release, load_release
-from .independent_input import LEAD, REGIONS
+from .independent_input import REGIONS
 
 LOG = logging.getLogger(__name__)
 
@@ -117,8 +117,7 @@ class BundleResolver:
         self.regions = {key: _Region() for key in REGIONS}
 
     def _slot(self):
-        at = self.clock().astimezone(KST) + LEAD
-        return at.replace(minute=at.minute // 10 * 10, second=0, microsecond=0)
+        return active_slot(self.clock())
 
     def __call__(self, tenant: str) -> IndependentRuntime | None:
         zone = self.regions[tenant]

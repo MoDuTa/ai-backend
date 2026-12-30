@@ -77,15 +77,19 @@ def _load(resolve: Resolver, tenant: str):
     return runtime
 
 
-def _status(resolve: Resolver, tenant: str, now: datetime):
+def active_slot(now: datetime) -> datetime:
+    """모델 선택과 준비 상태 검사는 모두 적용 2분 전부터 다음 회차를 사용한다."""
+    at = now.astimezone(KST) + LEAD
+    return at.replace(minute=at.minute // 10 * 10, second=0, microsecond=0)
+
+
+def _status(resolve: Resolver, tenant: str, slot: datetime):
     try:
         runtime = _load(resolve, tenant)
     except HTTPException as exc:
         if exc.status_code != 503:
             raise
         return {"ready": False, "reason": "BUNDLE_UNAVAILABLE"}
-    at = now.astimezone(KST) + LEAD
-    slot = at.replace(minute=at.minute // 10 * 10, second=0, microsecond=0)
     missing = runtime.missing_at(slot)
     return {
         "ready": not missing,
@@ -138,10 +142,19 @@ def create_independent_app(
     def live():
         return {"status": "ok"}
 
+    def readiness(tenants: tuple[str, ...]):
+        # 잠금 대기나 S3 조회 중 경계를 넘으면 먼저 조회한 지역까지 함께 다시 검사한다.
+        for _ in range(2):
+            slot = active_slot(clock())
+            rows = {tenant: _status(resolve, tenant, slot) for tenant in tenants}
+            if active_slot(clock()) == slot:
+                return rows
+        # 재검사 중에도 회차가 바뀌면 서로 다른 시점의 판본을 준비 완료로 노출하지 않는다.
+        return {tenant: {"ready": False, "reason": "TIMEOUT"} for tenant in tenants}
+
     @app.get("/readyz", dependencies=private)
     def ready():
-        now = clock()
-        tenants = {tenant: _status(resolve, tenant, now) for tenant in REGIONS}
+        tenants = readiness(tuple(REGIONS))
         ok = all(row["ready"] for row in tenants.values())
         return JSONResponse(
             {"ready": ok, "tenants": tenants}, status_code=200 if ok else 503
@@ -149,7 +162,7 @@ def create_independent_app(
 
     @app.get("/readyz/{tenantId}", dependencies=private)
     def ready_tenant(tenantId: str):
-        status = _status(resolve, tenantId, clock())
+        status = readiness((tenantId,))[tenantId]
         return JSONResponse(status, status_code=200 if status["ready"] else 503)
 
     @app.post(

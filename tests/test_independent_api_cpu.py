@@ -170,6 +170,60 @@ def _request(tenant, seq, slot):
     return payload
 
 
+@pytest.mark.parametrize("path", ["/readyz", "/readyz/002"])
+def test_readiness_crossing_cutoff_matches_next_prediction(path):
+    # 서울은 두 회차 모두, 대전은 08:00만 예측할 수 있다.
+    files = _local("001", "seoul") | _files("002", "daejeon")
+    pointer = "models/daejeon/active.json"
+    files[pointer] = _dump(json.loads(files[pointer]) | {"version": "v2"})
+    now = AT - STEP
+    boundary = AT + timedelta(minutes=8)
+    waiting = Event()
+
+    def read(key, limit):
+        nonlocal now
+        if key == "models/seoul/active.json" and now > AT:
+            now = boundary + timedelta(milliseconds=50)
+        return files[key]
+
+    resolver = BundleResolver(read, clock=lambda: now)
+    assert resolver("001") is not None
+
+    def resolve(tenant):
+        waiting.set()
+        return resolver(tenant)
+
+    now = boundary - timedelta(milliseconds=50)
+    token = secrets.token_hex()
+    app = create_independent_app(resolve, token=token, clock=lambda: now)
+    with TestClient(app, headers={"Authorization": "Bearer " + token}) as client:
+        if path == "/readyz":
+            result = client.get(path)  # 서울 포인터를 읽는 도중 회차 전환
+            assert result.json()["tenants"]["001"]["ready"]
+            daejeon = result.json()["tenants"]["002"]
+        else:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with resolver.regions["002"].lock:
+                    pending = pool.submit(client.get, path)
+                    assert waiting.wait(timeout=10)
+                    now = boundary
+                result = pending.result(timeout=30)
+            daejeon = result.json()
+
+        assert result.status_code == 503
+        assert not daejeon["ready"] and daejeon["missing"] == ["forecast"]
+        assert daejeon["bundleVersion"] == "v2"
+        assert client.get(path).json() == result.json()
+        response = client.post(
+            "/api/v2/tenants/002/predict", json=_request("002", 2, AT + STEP)
+        )
+        assert response.status_code == 200, response.text
+        forecast = response.json()["stations"][0]["forecast"]
+        assert (
+            not forecast["available"] and forecast["reason"] == "FORECAST_UNAVAILABLE"
+        )
+
+
 def _post(client, tenant, seq, slot, barrier=None):
     request = _request(tenant, seq, slot)
     if barrier:
