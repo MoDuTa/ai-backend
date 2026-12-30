@@ -40,6 +40,15 @@ _REGULAR = (10, 11, 10, 13, 13, 9, 17, 12, 12, 13, 13)
 _ALL = (17, 17, 16, 21, 21, 14, 25, 20, 18, 23, 19)
 
 
+def seoul_fleet_path(root: Path, day: date, purpose: str) -> Path:
+    """기존 운영·개발용 담당표와 회고 실험용 판본이 서로를 덮지 않게 한다."""
+    default = root / SEOUL / "fleet.json"
+    scenario = default.parent / f"historical-{day.year}" / default.name
+    if purpose == "main" and scenario.is_file():
+        return scenario
+    return default
+
+
 @dataclass(frozen=True, slots=True)
 class Supply:
     owned: int

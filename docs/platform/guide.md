@@ -1147,8 +1147,10 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root
 | 입력 | 확인할 내용 |
 | --- | --- |
 | `config/rebalancing/budgets/YYYY-MM/` | 검토한 월별 배정액, 입력 출처와 해시. 14일 비교에 사용하는 각 월의 표가 필요하다. 학습만 할 때는 2단계를 건너뛴다. |
-| `config/rebalancing/seoul/fleet.json` | 서울 본 실험의 권역 정보. 최상위에 region과 versions를 둔다. 각 판본은 valid_from, valid_until, source, simulated, depots, station_centers를 가진다. [차량 입력 검사](../../src/ai_backend/rebalancing/fieldops/supply.py)에 맞춰 11개 센터의 좌표와 지점별 소속을 확인한다. 137대는 보유량이다. |
+| `config/rebalancing/seoul/historical-2025/fleet.json` | 서울 2025년 독립 본 실험의 모의 담당표. 다른 연도와 개발 실행은 기존 `seoul/fleet.json` 경로를 사용한다. [차량 입력 검사](../../src/ai_backend/rebalancing/fieldops/supply.py)에서 유효 기간, 지점 소속과 11개 거점 좌표를 확인한다. |
 | `config/rebalancing/{region}/criteria.json` | 본 실험 전에 정한 [Criteria](../../src/ai_backend/rebalancing/evaluation/p68.py). 최소 표본 수, 공통 표본·데이터·정책 적용률, 추가 이동시간·권역별 악화·일일 지급액·거리의 허용선을 지역별로 정한다. |
+
+서울 2025년 모의 권역은 `uv run --locked --group rl python -m ai_backend.rebalancing.fieldops.seoul_fleet --drive "$drive"`로 다시 계산한다. 기본 실행은 쓰지 않는다. [검산 결과](../experiments/reports/seoul-rl.md#2025년-모의-배송-권역-검산)의 해시와 일치하고 새 경로에 등록할 때만 `--publish`를 붙인다. 다른 내용이 이미 있으면 중단한다. 대전은 기존 모의 센터 1곳·차량 1대를 유지하며 서울 판본을 읽지 않는다.
 
 서울 개발 실행은 권역표가 없을 때 모의 11센터를 쓴다. 대전은 모의 센터 1곳과 초기 재고 5대·거치대 10개를 사용한다. 본 진단은 평일과 주말을 포함한 학습일 7~14일에서 B·C를 검산하고 기준을 고정한다.
 

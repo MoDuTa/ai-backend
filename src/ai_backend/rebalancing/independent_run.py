@@ -16,7 +16,7 @@ from .evaluation.independent_preflight import (
 )
 from .evaluation.p68 import Criteria
 from .fieldops.routing_settings import DEFAULT_DISPATCH, DispatchSettings
-from .fieldops.supply import FleetPlan
+from .fieldops.supply import FleetPlan, seoul_fleet_path
 from .joint_policy import IndependentPolicy
 from .policies import ForecastMileage, NoMileage
 from .regions import SEOUL
@@ -103,7 +103,7 @@ class IndependentDays:
         if raw.region != self.area.id:
             raise ValueError("입력 지역이 선택한 지역과 다릅니다.")
         if self.area.id == SEOUL:
-            path = self.root / SEOUL / "fleet.json"
+            path = seoul_fleet_path(self.root, day, self.purpose)
             params = {"supply_percent": self.supply, "delay_percent": self.delay}
             if self.resources is not None:
                 params["staffing_percent"] = self.resources.staffing_percent
