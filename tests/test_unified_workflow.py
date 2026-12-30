@@ -16,8 +16,11 @@ from ai_backend.training.train_model_c import Selection, train_model_c
 from ai_backend.training.tuning_context import TuningContext
 
 
-@pytest.mark.parametrize("choice", ["A", "C", "T02"])
-def test_unified_tune_resume(monthly, tmp_path, monkeypatch, choice):
+@pytest.mark.parametrize(
+    ("choice", "prune"),
+    [("A", False), ("C", False), ("T02", False), ("C", True), ("T02", True)],
+)
+def test_unified_tune_resume(monthly, tmp_path, monkeypatch, choice, prune):
     from test_target_bundle import seoul_plan
     from test_unified import identity_inputs
 
@@ -70,6 +73,7 @@ def test_unified_tune_resume(monthly, tmp_path, monkeypatch, choice):
         rounds=None,
         settings=None,
         tuning_trials=1,
+        tuning_options={"pruning": {}} if prune else None,
         tuning_space={
             "ranges": {"rounds": [1, 2]},
             "fixed_settings": {"num_threads": 1},
@@ -93,6 +97,13 @@ def test_unified_tune_resume(monthly, tmp_path, monkeypatch, choice):
     )
     assert policy_for(study.user_attrs) == policy_for(run.manifest) == choice
     assert policy_for(run.manifest["tuning_origin"]) == choice
+    if prune:
+        origin = run.manifest["tuning_origin"]
+        assert origin["tuning_options"]["pruning"]["min_references"] == 3
+        assert origin["monitor_metadata"] == study.user_attrs["monitor_metadata"]
+        assert origin["estimated_weight"] == study.user_attrs["estimated_weight"]
+        assert "best_rounds_by_target" not in origin
+        assert study.trials[0].user_attrs["pruning_steps"][0]["reference_count"] == 0
     if choice == "T02":
         assert study.user_attrs["estimated_weight"] == run.manifest["estimated_weight"] == 0.3
         assert run.manifest["tuning_origin"]["estimated_weight"] == 0.3
