@@ -160,6 +160,13 @@ class TuningObserver:
         # Native validation prediction stays in fit. Split out only the Python score.
         self.monitor_seconds += elapsed
 
+    def pruning_decision(self, elapsed):
+        # 보고·비교도 fit에서 한 번만 빼고, 세부 비용은 Trial에 별도로 보존한다.
+        self.monitor_score(elapsed)
+        self.trial["pruning_decision_seconds"] = (
+            self.trial.get("pruning_decision_seconds", 0.0) + elapsed
+        )
+
     def _close(self):
         now = self.clock()
         if self.phase:

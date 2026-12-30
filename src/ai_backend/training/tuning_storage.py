@@ -27,6 +27,7 @@ from ai_backend.training.tuning_options import (
     resolve_tuning_options,
     saved_tuning_options,
 )
+from ai_backend.training.tuning_pruning import make_pruner, validate_pruning_history
 
 
 def local_study_database(root: Path, name: str, *, region: str = SEOUL) -> Path:
@@ -61,7 +62,7 @@ def load_local_study(storage_dir: Path, study_name: str, *, region: str = SEOUL)
         study = optuna.load_study(study_name=study_name, storage=_storage(path))
         if artifact_region(study.user_attrs) != region:
             raise ValueError("로컬 Study와 보관 폴더의 지역이 다릅니다.")
-        saved_tuning_options(study.user_attrs)
+        study.pruner = make_pruner(saved_tuning_options(study.user_attrs).pruning)
         return study
     except KeyError as exc:
         raise FileNotFoundError(f"저장된 Study가 없습니다. {study_name}") from exc
@@ -106,7 +107,7 @@ def rank_trial_records(trials: Iterable[dict], attrs: dict) -> list[tuple[int, f
     metric = attrs["selection_metric"]
     controls = saved_tuning_options(attrs)
     targets = PredictionHorizon(attrs.get("max_minutes", 60)).targets
-    space = controls.space(attrs["algorithm"], attrs["search_space"]) if controls.early_stopping else None
+    space = controls.space(attrs["algorithm"], attrs["search_space"]) if controls.monitor else None
     records = {}
     values = {}
     for trial in trials:
@@ -120,7 +121,7 @@ def rank_trial_records(trials: Iterable[dict], attrs: dict) -> list[tuple[int, f
             or report.get("selection_metric", metric) != metric
         ):
             continue
-        trial_rounds(trial, targets, space is not None)
+        trial_rounds(trial, targets, controls.early_stopping is not None)
         if space is not None:
             space.validate_trial(trial.get("params"), trial["training_settings"])
         records[trial["number"]] = report
@@ -236,6 +237,15 @@ def _configure(study: optuna.Study, metadata: dict, resume: bool) -> None:
             raise ValueError(
                 "저장된 Study와 실행 조건이 다릅니다. " + ", ".join(changed)
             )
+        if options.pruning:
+            trials = study.get_trials(deepcopy=False)
+            states = trial_states(trials, saved)
+            validate_pruning_history(
+                saved, options.pruning,
+                [{**r.user_attrs, "number": r.number, "state": states[r.number]} for r in trials],
+                set(dict(ranked_trials(trials, states, saved))),
+                reports={r.number: r.intermediate_values for r in trials},
+            )
         if metadata["n_trials"] < saved.get("n_trials", 0):
             raise ValueError("재개 시 전체 Trial 목표를 줄일 수 없습니다.")
 
@@ -280,7 +290,7 @@ def open_tuning_study(
         metadata = {**metadata, "algorithm": algorithm, "tuning_options": resolved.to_dict()}
     options = {
         "study_name": name,
-        "pruner": optuna.pruners.NopPruner(),
+        "pruner": make_pruner(None if resume else resolved.pruning),
     }
     if not resume:
         options["sampler"] = make_sampler(metadata["sampler"], metadata["seed"], resolved)
@@ -340,6 +350,7 @@ def open_tuning_study(
                 offset = len(study.get_trials(deepcopy=False))
                 attrs = study.user_attrs
                 resolved = saved_tuning_options(attrs)
+                study.pruner = make_pruner(resolved.pruning)
                 if tuning_options is None and resolved.version == 2:
                     metadata = {
                         **metadata, "algorithm": algorithm, "tuning_options": resolved.to_dict()

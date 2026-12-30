@@ -1,12 +1,13 @@
 """LightGBM 탐색에서 같은 검증 표본과 완료 구간 수를 가진 후보만 비교한다."""
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from math import isfinite
 from statistics import median
+from time import monotonic
 from typing import Protocol
 
 import numpy as np
@@ -19,7 +20,6 @@ from optuna.trial import FrozenTrial, TrialState
 from ai_backend.training.model_c_metrics import normalize_selection_metric
 from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.tuning_control import StopCheck
-from ai_backend.training.tuning_storage import ranked_trials, trial_states
 
 
 @dataclass(frozen=True)
@@ -72,7 +72,7 @@ class PruningDecision:
         }
 
 
-def _digest(data: dict) -> str:
+def _digest(data: object) -> str:
     return sha256(
         json.dumps(
             data, sort_keys=True, allow_nan=False, separators=(",", ":")
@@ -137,6 +137,15 @@ def _context(study: optuna.Study, spec: PruningSpec, sample_id: str) -> dict:
     horizon = PredictionHorizon(attrs["max_minutes"])
     if horizon.max_minutes == 120 and not attrs.get("target_boundaries"):
         raise ValueError("120분 정답 경계 정보가 없습니다.")
+    if "tuning_options" in attrs and (
+        attrs["tuning_options"].get("pruning") != asdict(spec)
+        or sample_id != _digest(attrs.get("monitor_metadata"))
+    ):
+        raise ValueError("Study와 Pruning 설정 또는 검증 표본이 다릅니다.")
+    return _comparison(attrs, spec, sample_id, horizon)
+
+
+def _comparison(attrs, spec, sample_id, horizon):
     return {
         **asdict(spec),
         "selection_metric": normalize_selection_metric(attrs["selection_metric"]),
@@ -154,6 +163,9 @@ def _valid(value: float | None) -> bool:
 def _references(
     study: optuna.Study, number: int, context: dict, step: int
 ) -> list[float]:
+    # 저장소 → 설정 → 명세 import 순환을 피하고 공용 순위 검증을 그대로 쓴다.
+    from ai_backend.training.tuning_storage import ranked_trials, trial_states
+
     attrs = study.user_attrs
     candidates = [
         t
@@ -193,13 +205,67 @@ class SameStepMedianPruner(BasePruner):
         if step * 2 >= len(context["targets"]):
             return False
         values = _references(study, trial.number, context, step)
-        threshold = median(values) if len(values) >= self.spec.min_references else None
-        if threshold is not None and not isfinite(threshold):
-            raise ValueError("비교 중앙값이 유한하지 않습니다.")
-        decision = PruningDecision(step, value, threshold, len(values))
+        decision = _decide(self.spec, step, value, values)
         if (capture := _capture.get()) is not None:
             capture.append(decision)
         return decision.prune
+
+
+def _decide(spec, step, value, values):
+    threshold = median(values) if len(values) >= spec.min_references else None
+    if threshold is not None and not isfinite(threshold):
+        raise ValueError("비교 중앙값이 유한하지 않습니다.")
+    return PruningDecision(step, value, threshold, len(values))
+
+
+def validate_pruning_history(
+    attrs: dict,
+    spec: PruningSpec,
+    trials: list[dict],
+    ranked: set[int],
+    *,
+    reports: dict[int, dict[int, float]] | None = None,
+) -> None:
+    """재개·공유 전 공개 기록을 순서대로 대조한다. 로컬에서는 Optuna 보고값도 확인한다."""
+    horizon = PredictionHorizon(attrs["max_minutes"])
+    context = _comparison(attrs, spec, _digest(attrs["monitor_metadata"]), horizon)
+    final = len(horizon.intervals)
+    history = {step: [] for step in range(1, final)}
+    for trial in sorted(trials, key=lambda item: item["number"]):
+        if trial["state"] not in {"PRUNED", "COMPLETE"}:
+            continue
+        number = trial["number"]
+        pruned = trial["state"] == "PRUNED"
+        steps = trial.get("pruning_steps", [])
+        if (
+            _digest(trial.get("pruning_context")) != _digest(context)
+            or not isinstance(steps, list)
+            or (pruned and not 0 < len(steps) < final)
+            or (not pruned and len(steps) != final - 1)
+        ):
+            raise ValueError(
+                f"Trial {number}의 Pruning 비교 조건 또는 단계가 다릅니다."
+            )
+        if reports is not None:
+            reported = reports[number]
+            end = len(steps) if pruned else final
+            if set(reported) != set(range(1, end + 1)) or not all(
+                _valid(v) for v in reported.values()
+            ):
+                raise ValueError(f"Trial {number}의 Pruning 보고 단계가 다릅니다.")
+        for step, row in enumerate(steps, 1):
+            value = row.get("value") if isinstance(row, dict) else None
+            if type(value) not in (int, float) or not _valid(value):
+                raise ValueError(f"Trial {number}의 Pruning 점수가 올바르지 않습니다.")
+            decision = _decide(spec, step, value, history[step])
+            if (
+                decision.prune != (pruned and step == len(steps))
+                or _digest(row) != _digest(decision.record(context))
+                or (reports is not None and reports[number][step] != value)
+            ):
+                raise ValueError(f"Trial {number}의 Pruning 판정 기록이 다릅니다.")
+            if not pruned and number in ranked:
+                history[step].append(value)
 
 
 def make_pruner(spec: PruningSpec | None = None) -> BasePruner:
@@ -246,6 +312,8 @@ class TrialPruning:
         monitor: Monitor,
         *,
         check_stop: StopCheck | None = None,
+        on_monitor_seconds: Callable[[float], None] | None = None,
+        on_decision_seconds: Callable[[float], None] | None = None,
     ):
         pruner = trial.study.pruner
         if not isinstance(pruner, SameStepMedianPruner):
@@ -273,6 +341,8 @@ class TrialPruning:
         self._trial = trial
         self._monitor = monitor
         self._check_stop = check_stop
+        self._on_monitor = on_monitor_seconds
+        self._on_decision = on_decision_seconds
         self._context = context
         self._scores: dict[str, float] = {}
         self._steps: list[dict] = []
@@ -302,6 +372,7 @@ class TrialPruning:
         current = self._current()
         if set(current.intermediate_values) != set(range(1, index // 2 + 1)):
             raise ValueError("중간 점수 단계가 누락되거나 중복되었습니다.")
+        started = monotonic()
         sample = self._monitor.for_target(target)
         predictions = model.predict(sample.X, num_threads=1)
         score = float(self._monitor.score(target, predictions))
@@ -313,15 +384,22 @@ class TrialPruning:
             value = float(self._monitor.average(self._scores))
             if not _valid(value):
                 raise ValueError("누적 중간 점수가 유효하지 않습니다.")
+        if self._on_monitor:
+            self._on_monitor(monotonic() - started)
         if self._check_stop:
             self._check_stop(force=True)
         if not paired:
             return
         step = len(self._scores) // 2
-        self._trial.report(value, step=step)
-        if len(self._scores) == len(self._targets):
-            return
-        decision = _check(self._trial, step, value)
+        started = monotonic()
+        try:
+            self._trial.report(value, step=step)
+            if len(self._scores) == len(self._targets):
+                return
+            decision = _check(self._trial, step, value)
+        finally:
+            if self._on_decision:
+                self._on_decision(monotonic() - started)
         record = decision.record(self._context)
         if decision.prune:
             self._closed = True

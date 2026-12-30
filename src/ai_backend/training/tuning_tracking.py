@@ -126,6 +126,8 @@ class TuningTracking:
             "seed",
         ]
         if controls := attrs.get("tuning_options"):
+            if spec := controls.get("pruning"):
+                self.client.set_tag(parent, "moduta.pruning", spec["method"], synchronous=True)
             self.client.set_tag(
                 parent, "moduta.early_stopping",
                 str(controls.get("early_stopping") is not None).lower(), synchronous=True,
@@ -223,6 +225,18 @@ class TuningTracking:
         ):
             if value is not None:
                 scores[f"validation/{mean_metric}/{metric}"] = value
+        if (
+            not interrupted and trial.state == TrialState.PRUNED
+            and (steps := trial.user_attrs.get("pruning_steps"))
+            and steps[-1].get("reason") == "above_same_step_median"
+        ):
+            decision = steps[-1]
+            tags.append(RunTag("moduta.pruning_reason", decision["reason"]))
+            scores.update({
+                f"pruning/{key}": decision[key]
+                for key in ("step", "value", "threshold", "reference_count",
+                            "completed_targets", "skipped_targets", "total_targets")
+            })
         rounds = {}
         if not interrupted and trial.state == TrialState.COMPLETE:
             scores["validation/score"] = trial.value
