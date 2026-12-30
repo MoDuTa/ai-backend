@@ -1306,7 +1306,7 @@ engine, fleet = routed_engine(data, predictor, dispatch=dispatch)
 
 R5는 재고 0대 또는 거치율 400% 이상인 운영 지점 중 유효한 적정 재고 범위가 있고 기존 방문이 없는 곳만 검토한다. 기존 노선·복귀 차량을 보호하고 유휴 차량만 추가 배정한다. `routed_day`의 `dispatch_rounds`는 정기 배차(`scheduled`), 긴급 후보가 있는 회차(`emergency`), 기존 작업 유지(`keep`), G 중간 점검(`midpoint`)을 구분한다. 후보가 있어도 차량이나 적재 여력에 따라 신규 배정이 없을 수 있다.
 
-기존 `routing_preset` 또는 `routing_override` 단독 호출은 유지한다. 직접 설정은 `DispatchSettings(routing_override=설정, cadence="R2")`처럼 전달한다. 공통 설정과 기존 인자는 중복 지정할 수 없다. 기본 10분 배차의 입력 서명은 유지하며 변경한 주기와 후보 제한은 서명에 반영한다. [강화학습 화면](../platform/guide.md#서울대전-정책-학습과-검증-설정)에서는 등록한 프리셋과 주기를 선택한다. 화면과 엔진은 합성 데이터로 검사하며 체크포인트의 전용 설정 기록, 별도 평가 화면 연동과 서울 실자료 재검증은 후속 작업이다.
+기존 `routing_preset` 또는 `routing_override` 단독 호출은 유지한다. 직접 설정은 `DispatchSettings(routing_override=설정, cadence="R2")`처럼 전달한다. 공통 설정과 기존 인자는 중복 지정할 수 없다. 기본 10분 배차의 입력 서명은 유지하며 변경한 주기와 후보 제한은 서명에 반영한다. [강화학습 화면](../platform/guide.md#서울대전-정책-학습과-검증-설정)에서는 등록한 프리셋과 주기를 선택한다. 저장과 재개는 합성 데이터로 검사하며 별도 평가 화면 연동과 서울 실자료 재검증은 후속 작업이다.
 
 ### 배차 전략 비교와 재개
 

@@ -195,6 +195,8 @@ def test_e0a_training_from_calendar(tmp_path, monkeypatch, region):
         DispatchSettings.from_training_days({**days, "other": other})
     with pytest.raises(ValueError, match="배차 조건"):
         DispatchSettings.from_training_days({"day": {}})
+    assert saved.spec["dispatch"]["routing_preset"] == "R10"
+    assert saved.spec["dispatch"]["cadence"] == "R5"
     assert saved.spec["inputs"]["days"][str(req.first)]["routes"]["cadence"] == "R5"
     assert saved.spec["independent"]["simulated_fleet"]
     model, manifest = load_recorded_policy(req.run_id, region=region)
@@ -253,6 +255,8 @@ def test_truck_training_from_calendar(tmp_path, monkeypatch, region):
         partner.metadata() if partner else {"policy": "C"}
     )
     resume = saved.request(146, device="cpu")
+    assert saved.spec["dispatch"] == e.spec["dispatch"]
+    assert resume.dispatch == truck.dispatch
     assert resume.mileage_partner == partner
     if partner:
         train(e.request(12, device="cpu"))

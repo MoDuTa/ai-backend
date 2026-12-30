@@ -191,6 +191,7 @@ def train_region(drive, request, report, stop, *, queued_at=None):
 
 
 def _train(drive, request, report, stop, store, timing=None):
+    import ortools
     import torch
 
     from ai_backend.rebalancing.date_split import check_resume_dates
@@ -254,6 +255,12 @@ def _train(drive, request, report, stop, store, timing=None):
             raise ValueError(
                 "저장한 학습 코드와 현재 버전이 다릅니다. 새 실행을 시작하세요."
             )
+        if (saved.spec.get("dispatch") or {}).get(
+            "ortools_version"
+        ) != ortools.__version__:
+            raise ValueError(
+                "저장된 OR-Tools 버전을 확인할 수 없거나 현재 버전과 다릅니다. 저장 당시 환경을 사용하세요."
+            )
         settings = PPOSettings(**saved.spec["ppo"])
     inputs = region.inputs()
     checkpoint = CheckpointRun(
@@ -265,6 +272,7 @@ def _train(drive, request, report, stop, store, timing=None):
         purpose=request.purpose,
         date_split=split,
         drive=drive,
+        dispatch=request.dispatch,
     )
     independent = request.policy in ("E0-A", "T")
     partner = None

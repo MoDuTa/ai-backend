@@ -167,16 +167,13 @@ class VehicleFleet:
         from hashlib import sha256
 
         # 기존 10분 배차의 재개 서명은 새 선택 항목이 없던 때와 동일하게 유지한다.
-        routing = asdict(self.settings)
-        if self.settings.partial_candidate_limit is None:
-            routing.pop("partial_candidate_limit")
         return {
             **(
                 {"cadence": self.cadence.value}
                 if self.cadence != DispatchCadence.R1
                 else {}
             ),
-            "routing": routing,
+            "routing": self.settings.input_signature(),
             "schedule": self.shift_settings,
             "network_sha256": sha256(
                 repr(
