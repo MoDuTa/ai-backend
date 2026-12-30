@@ -548,7 +548,9 @@ uv run --locked python -m ai_backend.preprocessing.daejeon_stations `
 
 기존 [공공데이터포털 대전광역시 타슈정보 API](https://www.data.go.kr/data/15109253/openapi.do) 호출 조사에서 202건의 연도 필드는 2009~2015년이었습니다. 거치대 수(`dfrCo`)는 총 2,602개, 평균 약 12.88개, 중앙값 13개, 최솟값 0개, 최댓값 28개였습니다. 현재 대여 가능 재고 필드는 없었습니다.
 
-과거 키오스크 기반 설비 자료로 추정합니다. 현행 전체 대여소의 운영 규모를 대표하기 어려워 강화학습 거치대 입력에서 제외합니다. 기존 조사에서 확인한 [타슈 공식 실시간 API](https://bikeweb.tashu.or.kr/noticeDetail.do?seq=50)의 `parking_count`는 대여 가능한 자전거 수입니다. 물리적 거치대 수와 구분하며 [모의 거치대 산정](../experiments/plan.md#대전-모의-거치대-비교)에서는 재고 분포 자료로만 검토합니다.
+과거 키오스크 기반 설비 자료로 추정합니다. 현행 전체 대여소의 운영 규모를 대표하기 어려워 강화학습 거치대 입력에서 제외합니다. 기존 조사에서 확인한 [타슈 공식 실시간 API](https://bikeweb.tashu.or.kr/noticeDetail.do?seq=50)의 `parking_count`는 대여 가능한 자전거 수입니다. [DJ-E 초기 재고](../experiments/plan.md#05-1-대전-f-초기-재고-선택안)에서는 관측값으로, 기존 CAP 후보에서는 재고 분포 자료로만 사용합니다.
+
+[타슈 실시간 자료](https://bikeweb.tashu.or.kr/main.do)의 `name_cn`은 중문명 필드입니다. 이 필드에 적힌 시설 규격은 [시설 규모 추정값 R](../experiments/plan.md#05-2-3-대전-f-모의-거치대-선택)의 근거로만 사용합니다. `parking_count`와 `name_cn` 모두 공식 물리적 거치대 수를 나타내지 않습니다.
 
 ### 대전 타슈 월별 거리 이웃 (SD)
 
