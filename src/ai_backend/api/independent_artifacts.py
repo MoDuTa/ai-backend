@@ -109,7 +109,10 @@ def _stations(read: Reader, release: Release, cutoff: datetime):
     stations, locations = {}, {}
     latest_change = None
     for row in table:
-        service, source = row["stationId"], row["sourceStationId"]
+        service, source = (
+            row["stationId"],
+            row["stationNo"] if "stationNo" in row else row["sourceStationId"],
+        )
         lat, lon = float(row["latitude"]), float(row["longitude"])
         changed = datetime.fromisoformat(row["changedAt"])
         if (

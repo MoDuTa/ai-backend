@@ -97,3 +97,41 @@ def test_sequence_scoped_per_api(client):
         ).status_code
         == 409
     )
+
+
+@pytest.mark.parametrize("kind", ["forecast", "mileage", "truck"])
+def test_partial(client, kind):
+    p = payload(kind)
+    row = p["stations"][0]
+    row.update(
+        centerId="new",
+        snapshotAt="2024-02-29T07:58:00+09:00",
+        receivedAt=AT.isoformat(),
+    )
+    p["stations"].append({**row, "stationId": "unknown"})
+    if kind == "truck":
+        p["centers"][0]["centerId"] = "new"
+    rows = client.post(ROOT + kind, json=p).json()["stations"]
+    assert (
+        rows[0]["centerId"] == "new"
+        and rows[0][kind]["reason"] != "INVENTORY_UNAVAILABLE"
+    )
+    assert rows[1][kind]["reason"] == "STATION_NOT_FOUND"
+    row["capacity"] = 42
+    p.update(policySeq=2, requestId="second")
+    assert (
+        client.post(ROOT + kind, json=p).json()["stations"][0][kind]["reason"]
+        == "CAPACITY_MISMATCH"
+    )
+
+
+@pytest.mark.parametrize("ts", ["07:48:00", "07:58:01"])
+def test_inventory_boundaries(client, ts):
+    p = payload()
+    p["stations"][0]["snapshotAt"] = "2024-02-29T" + ts + "+09:00"
+    assert (
+        client.post(ROOT + "forecast", json=p).json()["stations"][0]["forecast"][
+            "reason"
+        ]
+        == "INVENTORY_UNAVAILABLE"
+    )

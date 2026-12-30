@@ -50,7 +50,7 @@ class Stations(Round):
         )
 
     def bind(self, refs):
-        return self.internal().bind(refs)
+        return self.internal().bind(refs, split=True)
 
 
 class TruckRequest(Stations):
@@ -137,6 +137,19 @@ def respond(kind, request, runtime, inputs, results):
                 None,
             ),
         )
+        if row.station_id in inputs.held:
+            policy, reason, value, plan = None, inputs.held[row.station_id], None, None
+        elif (
+            not row.operating
+            or row.normal_inventory is None
+            or not request.cutoff - SLOT < row.snapshot_at <= request.cutoff
+        ):
+            policy, reason, value, plan = (
+                None,
+                "CLOSED" if not row.operating else "INVENTORY_UNAVAILABLE",
+                None,
+                None,
+            )
         result = {
             "available": value is not None,
             "reason": reason,
