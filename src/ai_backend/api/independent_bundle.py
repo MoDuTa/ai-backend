@@ -140,10 +140,10 @@ class BundleResolver:
                         raise ValueError(
                             "후보가 현재 회차의 기존 추론 기능을 제공하지 못합니다."
                         )
-                    # 대용량 모델을 받는 사이 운영자가 포인터를 되돌렸을 수 있다.
-                    if self._slot() != slot or candidate != Release.model_validate_json(
-                        self.read(key, 65536)
-                    ):
+                    # 최종 포인터 조회 중에도 회차가 바뀔 수 있다. 읽기와 비교를 마친
+                    # 뒤 회차를 확인해야 새 회차의 제공 범위를 기존 판본과 다시 비교한다.
+                    latest = Release.model_validate_json(self.read(key, 65536))
+                    if candidate != latest or self._slot() != slot:
                         raise ValueError(
                             "검사 도중 활성 묶음 또는 회차가 바뀌었습니다."
                         )

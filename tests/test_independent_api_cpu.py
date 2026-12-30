@@ -31,7 +31,7 @@ AREAS = {"001": "seoul", "002": "daejeon"}
 PAIRS = 10
 
 
-def _local(tenant, region):
+def _local(tenant, region, *, average_slots=12):
     # 같은 서비스 번호·요청 ID를 쓰는 두 지역이다. 두 번째 회차는 08:10이다.
     files = _files(tenant, region)
     prefix = f"models/{region}"
@@ -56,11 +56,11 @@ def _local(tenant, region):
     average = prefix + "/forecast/a/average.parquet"
     files[average] = _parquet(
         {
-            "sourceStationId": ["0001"] * 12,
-            "slot": list(range(48, 60)),
-            "isoWeekday": [1] * 12,
-            "rentals": [0.1] * 12,
-            "returns": [0] * 12,
+            "sourceStationId": ["0001"] * average_slots,
+            "slot": list(range(48, 48 + average_slots)),
+            "isoWeekday": [1] * average_slots,
+            "rentals": [0.1] * average_slots,
+            "returns": [0] * average_slots,
         },
         month="2025-04",
         history_through="2025-03-31",
@@ -168,6 +168,57 @@ def _request(tenant, seq, slot):
             ],
         }
     return payload
+
+
+@pytest.mark.parametrize("tenant,region", AREAS.items())
+@pytest.mark.parametrize("missing", ["forecast", "average", None])
+def test_final_pointer_read_crosses_cutoff(tenant, region, missing):
+    # v1은 08:00과 08:10 모두 120분 과거 평균을 제공한다.
+    files = _local(tenant, region, average_slots=13)
+    pointer = f"models/{region}/active.json"
+    now = AT - STEP
+    reads = 0
+
+    def read(key, limit):
+        nonlocal now, reads
+        if key == pointer and now > AT:
+            reads += 1
+            if reads == 2:  # 후보 검증 후 최종 포인터 조회에 100ms 소요
+                now += timedelta(milliseconds=100)
+        return files[key]
+
+    resolver = BundleResolver(read, clock=lambda: now)
+    old = resolver(tenant)
+    if missing == "average":
+        # 08:10의 60분 평균은 있지만 복구용 FULL_PLAN의 마지막 칸이 없다.
+        files = _local(tenant, region, average_slots=12)
+    candidate = json.loads(files[pointer])
+    if missing == "forecast":
+        partial = _files(tenant, region)
+        files.update({k: v for k, v in partial.items() if "/forecast/c/" in k})
+        candidate["forecast"] = json.loads(partial[pointer])["forecast"]
+    files[pointer] = _dump(candidate | {"version": "v2"})
+    now = AT + timedelta(minutes=8, milliseconds=-50)
+    assert resolver(tenant) is old
+    assert reads == 2
+
+    # 새 회차에서 다시 검증한 뒤에만 전환한다. 실제 요청도 같은 판본으로 처리한다.
+    expected = "v1" if missing else "v2"
+    token = secrets.token_hex()
+    app = create_independent_app(resolver, token=token, clock=lambda: now)
+    with TestClient(app, headers={"Authorization": "Bearer " + token}) as client:
+        status = client.get(f"/readyz/{tenant}")
+        assert status.status_code == 200
+        assert status.json()["bundleVersion"] == expected
+        payload = _request(tenant, 2, AT + STEP)
+        payload["bundleVersion"] = expected
+        payload["planType"] = "FULL_PLAN"
+        del payload["centers"][0]["currentPlan"]
+        result = client.post(f"/api/v2/tenants/{tenant}/predict", json=payload)
+        assert result.status_code == 200, result.text
+        assert result.json()["bundleVersion"] == expected
+        row = result.json()["stations"][0]
+        assert row["forecast"]["available"] and row["truck"]["available"]
 
 
 @pytest.mark.parametrize("path", ["/readyz", "/readyz/002"])
