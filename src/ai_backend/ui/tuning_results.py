@@ -57,9 +57,24 @@ def search_description(summary: dict) -> str:
             f"Early Stopping · 최소 {spec.min_rounds}회 · 대기 {spec.patience}회 · "
             f"최소 개선 폭 {spec.min_delta} · 표본 최대 {options.monitor.max_rows}행/타깃"
         )
+    if options.pruning:
+        mode = "30분 보고 전용" if summary.get("max_minutes") == 30 else "동일 단계 중앙값"
+        parts.append(f"Pruning · {mode} · 최소 비교 {options.pruning.min_references}개")
     if "seed" in summary:
         parts.append(f"시드 {summary['seed']}")
     return " · ".join(parts)
+
+
+def pruning_description(trial: dict) -> str:
+    steps = trial.get("pruning_steps")
+    if trial["state"] != "PRUNED" or not steps or not steps[-1].get("pruned"):
+        return ""
+    last = steps[-1]
+    return (
+        f"{last['step']}단계 · 중간 오차 {score_text(last['value'])} > "
+        f"완료 {last['reference_count']}개 중앙값 {score_text(last['threshold'])} · "
+        f"모델 {last['completed_targets']}개 완료, {last['skipped_targets']}개 생략"
+    )
 
 
 def cumulative_rows(overall: dict) -> list[dict]:
@@ -210,6 +225,7 @@ class TuningResults:
                                 "state": "상태",
                                 "score": "검증 점수",
                                 "duration": "소요 시간",
+                                "pruning": "Pruning 탈락 근거",
                                 "error": "오류",
                             }
                         ),
@@ -498,6 +514,7 @@ class TuningResults:
                     "state": TRIAL_STATUS.get(t["state"], t["state"]),
                     "score": score_text(scores.get(number)),
                     "duration": "—" if duration is None else f"{duration:.1f}초",
+                    "pruning": pruning_description(t),
                     "error": redact_user_home(t.get("error") or ""),
                 }
             )

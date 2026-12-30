@@ -320,7 +320,8 @@ def test_v1_manifest_and_digest_are_unchanged(tmp_path):
 
 
 @pytest.mark.parametrize("early", [False, True])
-def test_cli_to_prefect_request_and_workflow_round_trip(tmp_path, monkeypatch, early):
+@pytest.mark.parametrize("pruning", [False, True])
+def test_cli_to_prefect_request_and_workflow_round_trip(tmp_path, monkeypatch, early, pruning):
     flow = Mock(return_value={})
     monkeypatch.setattr(tuning_pipeline, "tuning_workflow", flow)
     monkeypatch.setattr(
@@ -341,6 +342,7 @@ def test_cli_to_prefect_request_and_workflow_round_trip(tmp_path, monkeypatch, e
             "--selection-metric",
             "mse",
             *(["--early-stopping", "--early-stopping-patience", "7"] if early else []),
+            *(["--pruning", "--pruning-min-references", "4"] if pruning else []),
             "--no-mlflow",
         ],
     )
@@ -353,6 +355,9 @@ def test_cli_to_prefect_request_and_workflow_round_trip(tmp_path, monkeypatch, e
     if early:
         state.early.enabled = True
         state.early.values["patience"] = "7"
+    if pruning:
+        state.pruning.enabled = True
+        state.pruning.minimum = "4"
     assert request["tuning_options"] == state.tuning_options("mse")
     assert request["space"] == state.tuning_space().to_dict()
     job = create_workflow(
@@ -432,8 +437,9 @@ def test_same_revision_legacy_sqlite_resume_keeps_snapshot(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("early", [False, True])
+@pytest.mark.parametrize("pruning", [False, True])
 def test_fast_workflow_cli_records_effective_budget_and_options(
-    tmp_path, monkeypatch, capsys, early
+    tmp_path, monkeypatch, capsys, early, pruning
 ):
     from ai_backend.flows import training_pipeline
 
@@ -461,6 +467,7 @@ def test_fast_workflow_cli_records_effective_budget_and_options(
             "--tpe-startup-trials",
             "0",
             *(["--early-stopping", "--early-stopping-min-delta", "0.25"] if early else []),
+            *(["--pruning", "--pruning-min-references", "5"] if pruning else []),
             "--selection-metric",
             "rmse",
         ],
@@ -470,6 +477,9 @@ def test_fast_workflow_cli_records_effective_budget_and_options(
     request = job.experiment().request
     if early:
         assert request.tuning_options["early_stopping"]["min_delta"] == 0.25
+    if pruning:
+        assert request.tuning_options["pruning"]["min_references"] == 5
+    if early or pruning:
         assert request.tuning_options["monitor"]["selection_metric"] == "rmse"
     assert request.tuning_trials == 5
     assert request.tuning_options["tpe_startup_trials"] == 0

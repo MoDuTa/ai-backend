@@ -14,6 +14,7 @@ from ai_backend.training.training_settings import (
     training_schema,
 )
 from ai_backend.training.tuning_options import TuningOptions, resolve_tuning_options
+from ai_backend.training.tuning_pruning import PruningSpec
 from ai_backend.training.tuning_space import TuningSpace, build_tuning_space
 
 
@@ -39,6 +40,20 @@ class CopiedSettings(NamedTuple):
         ):
             return self.best_rounds_by_target
         return None
+
+
+class PruningDraft:
+    def __init__(self, spec: PruningSpec | None = None):
+        self.enabled = spec is not None
+        self.minimum = str((spec or PruningSpec()).min_references)
+
+    def options(self) -> dict:
+        if not self.enabled:
+            return {}
+        try:
+            return {"pruning": {"min_references": int(self.minimum)}}
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Pruning 최소 비교 후보 수에 정수를 입력하세요.") from exc
 
 
 class EarlyStoppingDraft:
@@ -95,6 +110,7 @@ class TrainingSettingsState:
         self._trials: dict[str, str | int] = {}
         self._presets: dict[str, str] = {}
         self.early = EarlyStoppingDraft()
+        self.pruning = PruningDraft()
         self.monitor_rows = 4096
         self.monitor_metric = "mae"
         self._startups: dict[str, str] = {}
@@ -219,7 +235,10 @@ class TrainingSettingsState:
         monitor = options.get("monitor") if isinstance(options, dict) else None
         metric = monitor.get("selection_metric", "mae") if isinstance(monitor, dict) else "mae"
         controls = resolve_tuning_options(self.algorithm, options, selection_metric=metric)
-        if self.algorithm == "lightgbm" and (options is None or "early_stopping" in options):
+        if self.algorithm == "lightgbm" and (
+            options is None or "early_stopping" in options or "pruning" in options
+        ):
+            self.pruning = PruningDraft(controls.pruning)
             self.early = EarlyStoppingDraft(controls.early_stopping)
             self.monitor_rows = controls.monitor.max_rows if controls.monitor else 4096
             self.monitor_metric = metric
@@ -239,7 +258,7 @@ class TrainingSettingsState:
         return self.controls(metric).to_dict()
 
     def controls(self, metric: str | None = None) -> TuningOptions:
-        extra = self.early.options() if self.algorithm == "lightgbm" else {}
+        extra = (self.early.options() | self.pruning.options()) if self.algorithm == "lightgbm" else {}
         if extra:
             extra["monitor"] = {"max_rows": self.monitor_rows}
         return resolve_tuning_options(

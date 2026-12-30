@@ -34,8 +34,16 @@ from ai_backend.ui.daejeon_policy import policy_picker
 from ai_backend.ui.horizon_picker import DEFAULT_UI_MINUTES, horizon_options
 from ai_backend.ui.monthly_selection import MonthlySelection
 from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob
-from ai_backend.ui.training_settings_state import EarlyStoppingDraft, startup_value
-from ai_backend.ui.tuning_form import PRESET_LABELS, early_stopping_fields
+from ai_backend.ui.training_settings_state import (
+    EarlyStoppingDraft,
+    PruningDraft,
+    startup_value,
+)
+from ai_backend.ui.tuning_form import (
+    PRESET_LABELS,
+    early_stopping_fields,
+    pruning_fields,
+)
 from ai_backend.ui.workflow_comparison import WorkflowComparison
 from ai_backend.ui.workflow_experiments import ExperimentForm
 from ai_backend.ui.workflow_queue_panel import QueuePanel
@@ -217,12 +225,13 @@ def workflow_workspace(
                 budget = ui.label().classes("subtle").mark("workflow-budget")
 
                 early = EarlyStoppingDraft()
+                pruning = PruningDraft()
 
                 def controls():
                     return resolve_tuning_options(algorithm.value, {
                         "preset": preset.value,
                         "tpe_startup_trials": startup_value(startup.value),
-                        **(early.options() if algorithm.value == "lightgbm" else {}),
+                        **(early.options() | pruning.options() if algorithm.value == "lightgbm" else {}),
                     }, selection_metric=metric.value)
 
                 def update_budget():
@@ -248,6 +257,9 @@ def workflow_workspace(
                     experiments.invalidate()
 
                 early_stopping_fields(early, "workflow", early_changed).bind_visibility_from(
+                    algorithm, "value", backward=lambda a: a == "lightgbm"
+                )
+                pruning_fields(pruning, "workflow", early_changed).bind_visibility_from(
                     algorithm, "value", backward=lambda a: a == "lightgbm"
                 )
                 preset.on_value_change(select_preset)
@@ -380,6 +392,10 @@ def workflow_workspace(
             details += f" · 그룹 {spec.group_id}"
         if request.tuning_trials is not None:
             details += f" · Optuna {request.tuning_trials} Trial"
+            if pruning := (request.tuning_options or {}).get("pruning"):
+                details += f" · Pruning 최소 비교 {pruning['min_references']}개"
+                if request.max_minutes == 30:
+                    details += " (보고 전용)"
         if prefect_runs:
             details += f" · Prefect {prefect_runs[-1]}"
         if spec.title:

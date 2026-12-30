@@ -76,6 +76,13 @@ def test_fast_preset_edits_and_budget_are_restored_per_algorithm():
             await user.open("/")
             await user.should_see("180,000회")
             assert state.tuning_options()["early_stopping"] is None
+            assert state.tuning_options()["pruning"] is None
+            user.find(marker="tuning-pruning").click()
+            await user.should_see("30분은 보고 전용")
+            with user:
+                user.find(marker="tuning-pruning-min-references").elements.pop().set_value("4")
+            assert state.tuning_options()["pruning"]["min_references"] == 4
+            assert state.tuning_options()["early_stopping"] is None
             user.find(marker="tuning-early-stopping").click()
             await user.should_see(marker="tuning-patience")
             with user:
@@ -104,6 +111,7 @@ def test_fast_preset_edits_and_budget_are_restored_per_algorithm():
             assert state.tuning_space().ranges["rounds"].high == 240
             restored = TrainingSettingsState.from_tab(state.tab_snapshot())
             assert restored.tuning_options()["early_stopping"]["patience"] == 8
+            assert restored.tuning_options()["pruning"]["min_references"] == 4
             with user:
                 user.find(marker="tuning-startup").elements.pop().set_value("-1")
             await user.should_see("0 이상의 정수")
