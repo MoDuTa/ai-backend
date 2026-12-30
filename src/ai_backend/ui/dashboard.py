@@ -691,7 +691,9 @@ def dashboard(
             selection is not None
             and selection.max_minutes == study.get("max_minutes", 60)
             and region_field.value == study["region"]
-            and settings.algorithm == study["algorithm"]
+            # A location-only summary may omit the algorithm. trial_origin validates
+            # the full candidate before the worker can reuse its settings.
+            and settings.algorithm == study.get("algorithm", settings.algorithm)
             and feature_picker.selected(settings) == (
                 tuple(study["training_features"]) if "training_features" in study else None
             )
