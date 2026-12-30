@@ -65,7 +65,7 @@ def _single(request: Request, name: str) -> str | None:
     return value
 
 
-def prediction_router() -> APIRouter:
+def prediction_router(*, split: bool = False) -> APIRouter:
     """모델을 열기 전에 자격 설정을 검사하고, JSON 파싱 전에 호출자를 확인한다."""
     hashes = _load_hashes()
 
@@ -106,11 +106,23 @@ def prediction_router() -> APIRouter:
                         hashes[tenant],
                     )
                 ):
-                    return _denied(401)
+                    return (
+                        JSONResponse({"detail": "UNAUTHORIZED"}, 401)
+                        if split
+                        else _denied(401)
+                    )
+                if split and request.path_params["tenantId"] not in hashes:
+                    return JSONResponse({"detail": "UNKNOWN_TENANT"}, 404)
                 if tenant != request.path_params["tenantId"]:
-                    return _denied(403)
+                    return (
+                        JSONResponse({"detail": "FORBIDDEN"}, 403)
+                        if split
+                        else _denied(403)
+                    )
                 trace = _single(request, TRACE)
                 if not trace:
+                    if split:
+                        return JSONResponse({"detail": "INVALID_REQUEST"}, 422)
                     error = Error(
                         requestId=None,
                         code="INVALID_REQUEST",
@@ -128,5 +140,7 @@ def prediction_router() -> APIRouter:
 
     return APIRouter(
         route_class=PredictionRoute,
-        responses={status: {"model": AccessError} for status in (401, 403)},
+        responses={}
+        if split
+        else {status: {"model": AccessError} for status in (401, 403)},
     )

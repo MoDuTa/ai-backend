@@ -4,9 +4,11 @@ from datetime import datetime
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import Field, model_validator
 
-from ai_backend.api.independent import KST, _Sequence, execute
+from ai_backend.api.independent import KST, _Sequence, execute, readiness
 from ai_backend.api.independent_input import (
     LEAD,
     REGIONS,
@@ -166,7 +168,18 @@ def create_split_app(resolve, *, clock=None):
     app = FastAPI(
         title="모두타 분리 추론", version="2.1", docs_url=None, redoc_url=None
     )
-    router = prediction_router()
+    router = prediction_router(split=True)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(_, exc):
+        code = 400 if any(e["type"] == "json_invalid" for e in exc.errors()) else 422
+        return JSONResponse({"detail": "INVALID_REQUEST"}, code)
+
+    @router.get("/readyz/{tenantId}")
+    def ready(tenantId: str):
+        result = readiness(resolve, clock, (tenantId,))[tenantId]
+        return JSONResponse(result, 200 if result["ready"] else 503)
+
     slots = {(tenant, kind): _Sequence() for tenant in REGIONS for kind in RESPONSES}
 
     @app.get("/healthz")

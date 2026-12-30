@@ -55,3 +55,45 @@ def test_boundary(client, kind):
     if kind != "truck":
         assert client.post(ROOT + kind, json=dict(p, centers=[])).status_code == 422
     assert client.post(ROOT + "predict", json=p).status_code == 404
+
+
+def test_auth_before_parse_and_readiness(client):
+    assert client.get("/readyz/001").json()["bundleVersion"] == "bundle-1"
+    assert client.get("/readyz/002").json() == {"detail": "FORBIDDEN"}
+    assert client.get("/readyz/002", headers=headers("002")).status_code == 200
+    for endpoint in ("/readyz/001", ROOT + "forecast"):
+        r = client.request(
+            "GET" if endpoint.startswith("/readyz") else "POST",
+            endpoint,
+            headers={"X-Internal-Token": "bad"},
+            content="{",
+        )
+        assert r.status_code == 401 and r.json() == {"detail": "UNAUTHORIZED"}
+    assert (
+        client.post(
+            ROOT + "truck", content="{", headers={"Content-Type": "application/json"}
+        ).status_code
+        == 400
+    )
+
+
+def test_sequence_scoped_per_api(client):
+    for kind in ("truck", "mileage", "forecast"):
+        p = payload(kind, seq=5)
+        r = client.post(ROOT + kind, json=p)
+        assert r.status_code == 200
+        assert client.post(ROOT + kind, json=p).json() == r.json()
+        assert (
+            client.post(ROOT + kind, json=payload(kind)).json()["detail"]
+            == "OUT_OF_ORDER"
+        )
+        assert (
+            client.post(ROOT + kind, json={**p, "requestId": "other"}).json()["detail"]
+            == "REQUEST_CONFLICT"
+        )
+    assert (
+        client.post(
+            ROOT + "truck", json=payload("truck", targets=True, seq=5)
+        ).status_code
+        == 409
+    )
