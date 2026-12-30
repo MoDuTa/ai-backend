@@ -186,6 +186,15 @@ def test_e0a_training_from_calendar(tmp_path, monkeypatch, region):
             6000,
         )
     assert saved.request(12).dispatch == req.dispatch
+    from ai_backend.ui.independent_workspace import _dispatch_label
+
+    assert "R10 · R5" in _dispatch_label(saved)
+    days = saved.spec["inputs"]["days"]
+    other = {"routes": {**next(iter(days.values()))["routes"], "cadence": "R2"}}
+    with pytest.raises(ValueError, match="날짜별 배차"):
+        DispatchSettings.from_training_days({**days, "other": other})
+    with pytest.raises(ValueError, match="배차 조건"):
+        DispatchSettings.from_training_days({"day": {}})
     assert saved.spec["inputs"]["days"][str(req.first)]["routes"]["cadence"] == "R5"
     assert saved.spec["independent"]["simulated_fleet"]
     model, manifest = load_recorded_policy(req.run_id, region=region)
@@ -404,6 +413,9 @@ def test_independent_comparison_and_replay(tmp_path, monkeypatch, region):
 
     monkeypatch.chdir(tmp_path)
     req = fixture_inputs(monkeypatch, tmp_path, region)
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
+
+    req = replace(req, dispatch=DispatchSettings("R06", "R5"))
     train_region(tmp_path, req, lambda **row: None, Event())
     run = get_region(region).run_path(req.run_id)
     saved = read_latest(run, region=region)
@@ -423,6 +435,8 @@ def test_independent_comparison_and_replay(tmp_path, monkeypatch, region):
     )
     assert key in compare.list_batches(region)
     batch = compare.read_batch(region, key)
+    assert batch["dispatch"]["preset"] == "R06"
+    assert batch["dispatch"]["cadence"] == "R5"
     assert len(batch["rows"]) == (
         {"seoul": 126, "daejeon": 98}[region] if extended else 6
     )
@@ -456,6 +470,10 @@ def test_independent_comparison_and_replay(tmp_path, monkeypatch, region):
         replay = item["replay_id"]
         meta, report, _, output = read_replay(replay, region)
         assert meta["scenario"] == item["policy"] and output["region"] == region
+        routes = meta["signature"]["routes"]
+        assert routes["cadence"] == "R5"
+        assert routes["routing"]["candidate_limit"] == 144
+        assert routes["routing"]["full_ms"] == 100
         assert report["mileage"]["episode_approved_points"] == item["approved_points"]
     timeline = root(region) / replay / "timeline.jsonl.gz"
     original = timeline.read_bytes()

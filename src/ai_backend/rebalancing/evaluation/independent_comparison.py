@@ -20,6 +20,7 @@ from ..date_split_sharing import verify_registered_split
 from ..day_cache import DayCache
 from ..engine.budget import KST
 from ..experiment_settings import Experiment
+from ..fieldops.routing_settings import DispatchSettings
 from ..independent_run import IndependentDays, preregistration
 from ..regions import SEOUL, get_region
 from ..resource_scenario import RESOURCE_SCHEMA, ResourceScenario
@@ -133,6 +134,13 @@ def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
         day, seed, name, model=model, carry=carry[:3] if carry else None
     )
     signature = engine.input_signature()
+    # 실제 지역별 운행 설정까지 모든 정책·날짜·민감도 조건에서 대조한다.
+    routes = signature["routes"]
+    if (
+        routes["routing"] != meta["dispatch"]["routing"]
+        or routes.get("cadence", "R1") != meta["dispatch"]["cadence"]
+    ):
+        raise ValueError("학습과 평가의 실제 배차 조건이 다릅니다.")
     collector = SampleCollector(
         engine, signature=signature, originals=carry[3] if carry else None
     )
@@ -361,6 +369,8 @@ def read_batch(region, key, *, verify=True):
                 raise ValueError("비용 CSV와 비교표가 다릅니다.")
         for row in batch["rows"]:
             record = read_manifest(row["replay_id"], region)
+            if record.get("dispatch") != batch.get("dispatch"):
+                raise ValueError("지도 기록과 비교표의 배차 조건이 다릅니다.")
             if record.get("resources") != batch.get("resources") or (
                 resources is not None
                 and (
@@ -478,6 +488,9 @@ def compare_independent(
         raise ValueError("학습과 검증의 과거 평균 판본이 다릅니다.")
     seed = spec["seed"]
     experiment = Experiment(**spec["experiment"])
+    training_days = spec["inputs"]["days"]
+    dispatch = DispatchSettings.from_training_days(training_days)
+    training_routes = next(iter(training_days.values()))["routes"]
     batch_id = uuid4().hex
     expected = [(d.isoformat(), seed) for d in days]
     meta = {
@@ -490,6 +503,11 @@ def compare_independent(
         "created": datetime.now(KST).isoformat(timespec="seconds"),
         "model_id": run_id,
         "model_steps": steps,
+        "dispatch": {
+            "preset": dispatch.routing_preset,
+            "cadence": dispatch.cadence.value,
+            "routing": training_routes["routing"],
+        },
         "policy_sha256": policy_sha256,
         "seed": seed,
         "intercept": -1.5,
@@ -543,6 +561,7 @@ def compare_independent(
                     purpose,
                     cache,
                     experiment,
+                    dispatch=dispatch,
                     supply=supply,
                     delay=delay,
                     resources=resources,

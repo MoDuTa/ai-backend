@@ -20,9 +20,7 @@ from ai_backend.rebalancing.experiment_settings import (
 )
 from ai_backend.rebalancing.fieldops.routing_settings import (
     DEFAULT_DISPATCH,
-    ROUTING_PRESETS,
     DispatchSettings,
-    RoutingSettings,
 )
 from ai_backend.rebalancing.regions import SEOUL, get_region
 from ai_backend.rebalancing.training_device import DEVICES
@@ -210,24 +208,14 @@ class SavedRun:
 
     @property
     def dispatch(self) -> DispatchSettings:
-        # 기존 실행 명세의 차량 입력에서 프리셋을 식별한다. 날짜별 입력 전체는
-        # 학습 재개 시 엔진이 다시 대조한다.
-        routes = self.spec["inputs"]["days"][self.days[0]].get("routes")
-        if routes is None:
-            return DEFAULT_DISPATCH
+        days = self.spec["inputs"]["days"]
         if (
-            not isinstance(routes, dict)
-            or not isinstance(routes.get("routing"), dict)
-            or not routes["routing"]
+            self.policy not in ("E0-A", "T")
+            and days
+            and all(day.get("routes") is None for day in days.values())
         ):
-            raise ValueError("저장된 차량 배차 조건을 확인하세요.")
-        settings = RoutingSettings(**routes["routing"])
-        for key, preset in ROUTING_PRESETS.items():
-            if preset.with_operation(settings) == settings:
-                return DispatchSettings(
-                    key, routes.get("cadence", DEFAULT_DISPATCH.cadence)
-                )
-        raise ValueError("저장된 배차 알고리즘을 현재 프리셋에서 찾을 수 없습니다.")
+            return DEFAULT_DISPATCH
+        return DispatchSettings.from_training_days(days)
 
     def request(
         self, target: int, *, models_dir=Path("data/models"), device="auto"

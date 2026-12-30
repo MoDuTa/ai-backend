@@ -239,6 +239,36 @@ class DispatchSettings:
                 object.__setattr__(self, "routing_preset", DEFAULT_ROUTING_PRESET)
             routing_settings(self.routing_preset)
 
+    @classmethod
+    def from_training_days(cls, days: dict) -> "DispatchSettings":
+        """학습일 전체에서 한 가지 배차 설정을 복원한다. R1은 주기 키를 생략한다."""
+        if not isinstance(days, dict) or not days:
+            raise ValueError("학습일의 배차 조건이 없습니다.")
+        first = None
+        for day in days.values():
+            routes = day.get("routes") if isinstance(day, dict) else None
+            if (
+                not isinstance(routes, dict)
+                or not isinstance(routes.get("routing"), dict)
+                or not routes["routing"]
+            ):
+                raise ValueError("저장된 차량 배차 조건을 확인하세요.")
+            try:
+                current = (
+                    RoutingSettings(**routes["routing"]),
+                    DispatchCadence(routes.get("cadence", "R1")),
+                )
+            except (TypeError, ValueError) as exc:
+                raise ValueError("저장된 차량 배차 조건을 확인하세요.") from exc
+            if first is not None and current != first:
+                raise ValueError("학습 날짜별 배차 조건이 서로 다릅니다.")
+            first = current
+        settings, cadence = first
+        for key, preset in ROUTING_PRESETS.items():
+            if preset.with_operation(settings) == settings:
+                return cls(key, cadence)
+        raise ValueError("저장된 배차 알고리즘을 현재 프리셋에서 찾을 수 없습니다.")
+
     @property
     def routing(self) -> RoutingSettings:
         if self.routing_override is not None:

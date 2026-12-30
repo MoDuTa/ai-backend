@@ -104,6 +104,14 @@ def _rate(rate):
     return "미산출" if rate is None else f"{rate:.2%}"
 
 
+def _dispatch_label(saved):
+    try:
+        settings = saved.dispatch
+    except (ValueError, KeyError, TypeError):
+        return "배차 조건 확인 필요"
+    return f"학습·평가 {settings.routing_preset} · {settings.cadence.value}"
+
+
 def _report(batch, open_saved):
     uid = batch["batch_id"]
     report = batch["reports"]["baseline"]
@@ -114,6 +122,10 @@ def _report(batch, open_saved):
     with ui.row().classes("items-center gap-2"):
         ui.label("비교 ID").classes("subtle")
         ui.label(uid).classes("font-mono select-all")
+    if dispatch := batch.get("dispatch"):
+        ui.label(f"학습·평가 배차 {dispatch['preset']} · {dispatch['cadence']}")
+    else:
+        ui.label("이전 비교 기록 · 학습 배차 미기록 · 평가 기본 배차 R02 · R1")
     legacy = batch["schema"] not in (BATCH_SCHEMA, RESOURCE_SCHEMA)
     if "resources" in batch:
         scenario = ResourceScenario.restore(batch["region"], batch["resources"])
@@ -382,7 +394,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                 models.update({r.run_id: r for r in runs if r.policy == "E0-A"})
                 model.set_options(
                     {
-                        k: f"{k} · {r.steps:,}단계 · {'개발' if r.spec['purpose'] == 'development' else '본 실험'}"
+                        k: f"{k} · {r.steps:,}단계 · {_dispatch_label(r)} · {'개발' if r.spec['purpose'] == 'development' else '본 실험'}"
                         for k, r in models.items()
                     },
                     value=None,
@@ -460,7 +472,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
             else "대전 2026.01.12~18 · 08.08~14"
         ).classes("text-lg font-semibold")
         ui.label(
-            "B 무지급 · C 규칙 지급 · E0-A 학습 정책을 같은 규칙 배차로 비교합니다. 일반 비교에서 민감도 검사를 선택하면 C와 E0-A를 추가로 비교합니다."
+            "B 무지급 · C 규칙 지급 · E0-A 학습 정책 모두 선택한 모델의 학습 배차 조건으로 비교합니다. 일반 비교에서 민감도 검사를 선택하면 C와 E0-A를 추가로 비교합니다."
         ).classes("subtle")
         refresh = ui.button(
             "독립 정책·결과 불러오기", on_click=lambda: action("refresh")
