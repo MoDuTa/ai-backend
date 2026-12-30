@@ -8,6 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from ai_backend.checkpoint_files import windows_access
 from ai_backend.features.data_versions import checksum, file_versions
 from ai_backend.scratch import check_space, scratch_root
 
@@ -17,14 +18,7 @@ _RETRY = {errno.EINVAL, errno.EIO, errno.ETIMEDOUT, errno.EAGAIN, errno.ECONNRES
 
 def replace_cache(staged, target):
     """Windows에서 다른 판독기가 막 닫은 캐시의 짧은 공유 잠금만 재시도한다."""
-    for attempt in range(4):
-        try:
-            staged.replace(target)
-            return
-        except PermissionError as exc:
-            if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 3:
-                raise
-            time.sleep(0.05 * 2**attempt)
+    windows_access(lambda: staged.replace(target))
 
 
 @contextmanager

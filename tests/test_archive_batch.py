@@ -9,7 +9,7 @@ from ai_backend.simulation import archive_batch as batch
 
 
 def test_windows_short_lock_and_persistent_denial(monkeypatch):
-    monkeypatch.setattr(batch.time, "sleep", lambda *_: None)
+    monkeypatch.setattr("ai_backend.checkpoint_files.sleep", lambda *_: None)
     locked = PermissionError()
     locked.winerror = 5
     staged = MagicMock()
@@ -20,7 +20,7 @@ def test_windows_short_lock_and_persistent_denial(monkeypatch):
     staged.replace.side_effect = locked
     with pytest.raises(PermissionError):
         batch.replace_cache(staged, "file")
-    assert staged.replace.call_count == 4
+    assert staged.replace.call_count == 5
 
 
 def test_disconnected_zip_resumes_checks_and_cleans(tmp_path, monkeypatch):
