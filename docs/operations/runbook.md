@@ -69,6 +69,33 @@ Python에서 `WorkflowQueue(root)`는 기본적으로 DB만 준비합니다. 조
 
 ## 자동 수집과 누락 복구
 
+### 일별 실측 재고 정제와 평가 피처 자동 생성
+
+[일별 정제 워크플로우](../../.github/workflows/prepare-realtime-daily.yml)는 기본 브랜치에서 한국 시간 오전 6시 실행을 예약합니다. 오전 4시부터 수집하는 서울 전날 대여 이력 보정본을 반영하기 위한 시각입니다. 실행일 전날을 기준으로 처리합니다. 기존 수집·복구 예약은 그대로 유지합니다. 예측과 채점은 실행하지 않습니다.
+
+1. GitHub **Settings → Secrets and variables → Actions → Variables**에 `BIKE_AI_FOLDER_ID`를 등록합니다. 공유 폴더 중 `raw`, `processed`, `models`, `regions`가 들어 있는 **bike-ai 자체**의 Drive 주소에서 마지막 폴더 ID를 사용합니다.
+2. 기존 Secret `RCLONE_CONFIG`의 `gdrive` 원격은 실시간 원본을 읽고 `MoDuTa-Realtime/processed`에 쓸 수 있어야 합니다. 같은 인증으로 학습 폴더에 접근할 수 없다면 학습용 `gdrive` 원격 설정을 Secret `BIKE_AI_RCLONE_CONFIG`에 따로 등록합니다. 이 계정에는 기준 자료·선택 모델 읽기와 두 평가 폴더 쓰기가 필요합니다. 폴더 ID만으로 OAuth 접근 범위가 확대되지는 않습니다. 토큰은 Variables나 로그에 넣지 않습니다.
+3. [기본 모델 경로](../../src/ai_backend/preprocessing/realtime_daily.py)는 12월 제한 평가에 쓴 서울·대전 120분 LightGBM 실행 폴더입니다. 변경할 때만 Variables에 `SEOUL_DAILY_MODEL`과 `DAEJEON_DAILY_MODEL`을 각각 `bike-ai` 기준의 슬래시 상대 경로로 등록합니다. 선택 모델의 학습·검증·튜닝 마지막 월보다 뒤인 날짜만 허용합니다.
+4. **Actions → 일별 실시간 재고 정제 및 검증 피처 생성 → Run workflow**에서 기본 브랜치와 완료된 날짜를 고릅니다. `dry_run`을 켜면 다운로드와 생성까지만 확인합니다. 실제 쓰기 권한 확인은 꺼서 실행한 뒤 게시 완료 로그와 양쪽 Drive 경로에서 확인합니다. 실패한 날이나 늦게 복구된 원본은 같은 날짜로 다시 실행합니다. 전날 기준 실행이므로 예약이 건너뛴 날도 날짜를 직접 지정합니다.
+
+| 위치 | 저장 내용 |
+| --- | --- |
+| `MoDuTa-Realtime/processed/daily/YYYY-MM-DD/<판본>/` | 직전 23시를 포함한 격자 실황과 수신 시각, 서울 10분 대여·반납 집계, `quality.json` |
+| `bike-ai/evaluation/seoul/` | 서울 재고와 제한 평가 입력 |
+| `bike-ai/regions/daejeon/evaluation/` | 대전 재고와 제한 평가 입력 |
+
+대여 이력은 중복 조회를 합쳐 사건 발생일로 집계합니다. 이전 날 대여분의 자정 이후 반납을 포함합니다. 개별 자전거 ID는 정제 결과에 남기지 않습니다. 집계는 사후 확인용이며, 당일 보정으로 나중에 알게 된 건수를 예측 당시의 최근 이용량으로 넣지 않습니다. 대전 건별 이력과 제공되지 않은 이용량, 연도별 기압이 없을 때의 기압 열은 결측으로 둡니다. 연도 전환 전 해당 연도의 공휴일 파일을 준비합니다.
+
+품질표에는 지역별 144회 중 관측 회차 수, 피처별 결측 건수, 격자 실황과 서울 대여 이력의 누락 시간, 집계 충돌 수 및 판본을 남깁니다. 일부 자료가 없어도 생성할 수 있으면 경고를 표시합니다. 두 지역 중 하나라도 기준판·모델·필수 실측 쌍이 없어 생성에 실패하면 새 결과를 게시하지 않습니다. 원본은 유지합니다. 파일 전송 후 내용을 대조하고 피처 명세, 실측 명세, 품질표 순으로 게시합니다. 같은 판본은 덮어쓰지 않습니다.
+
+**성능 검증 → 저장 모델 → 실시간 실측 재고 · 독립 검증 → 공유 평가셋 새로고침**에서 해당 날짜와 제한 평가 피처를 선택하고 직접 채점합니다. 하루 단위 평가이므로 종료 시각이 다음 날인 관측 쌍은 빠집니다. [채점 기준과 별도 기간 생성](../experiments/plan.md#자동-수집-실측-재고로-독립-검증)을 참고합니다.
+
+로컬 재현은 동기화된 원본 폴더와 학습 Drive를 읽고 빈 로컬 폴더에만 출력합니다.
+
+```powershell
+uv run --locked python -m ai_backend.preprocessing.realtime_daily "$env:MODUTA_REALTIME_ROOT" "$env:MODUTA_DRIVE_ROOT" "data/daily-check" --date 2026-12-29
+```
+
 ### 서울·대전 실시간 원본 수집
 
 GitHub Actions의 **실시간 재고 및 날씨 수집**에서 수동 실행할 항목을 고를 수 있습니다. 예약 실행은 기본 브랜치인 `develop`에 워크플로우가 반영된 뒤 시작합니다. 표준 라이브러리로 API를 조회하고 수집 전용 rclone 설정의 `gdrive` 원격과 지정한 폴더 ID로 업로드합니다.

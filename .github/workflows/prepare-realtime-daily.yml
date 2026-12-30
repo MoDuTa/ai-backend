@@ -1,0 +1,71 @@
+name: 일별 실시간 재고 정제 및 검증 피처 생성
+
+on:
+  schedule:
+    # 전날 대여 이력 보정이 KST 04시부터 시작된다. UTC 21시는 다음 날 KST 06시.
+    - cron: '0 21 * * *'
+  workflow_dispatch:
+    inputs:
+      date:
+        description: 처리 날짜 (KST YYYY-MM-DD, 생략하면 어제)
+        type: string
+        required: false
+      dry_run:
+        description: 정제와 피처 검사만 실행하고 게시하지 않음
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prepare-realtime-daily
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      PYTHONPATH: src
+      MODUTA_DUCKDB_THREADS: '1'
+      MODUTA_DUCKDB_MEMORY_LIMIT: 2GB
+      DRIVE_FOLDER_ID: 1TUwuhZ4oDWf6Zz3I4EB4yj-B6Hn7LucK
+      BIKE_AI_FOLDER_ID: ${{ vars.BIKE_AI_FOLDER_ID }}
+      SEOUL_DAILY_MODEL: ${{ vars.SEOUL_DAILY_MODEL }}
+      DAEJEON_DAILY_MODEL: ${{ vars.DAEJEON_DAILY_MODEL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          enable-cache: true
+      - name: 정제 환경 준비
+        run: |
+          : "${BIKE_AI_FOLDER_ID:?저장소 Variables에 bike-ai 폴더 ID를 지정하세요}"
+          if ! command -v rclone >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y rclone
+          fi
+          uv sync --locked --python 3.13 --no-dev
+      - name: 전날 원본 정제 및 제한 평가 입력 게시
+        env:
+          RAW_CONFIG: ${{ secrets.RCLONE_CONFIG }}
+          TEAM_CONFIG: ${{ secrets.BIKE_AI_RCLONE_CONFIG }}
+          DAY: ${{ inputs.date }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${RAW_CONFIG:?RCLONE_CONFIG가 필요합니다}"
+          export RCLONE_CONFIG="$RUNNER_TEMP/collector.conf"
+          export BIKE_AI_RCLONE_CONFIG="$RUNNER_TEMP/bike-ai.conf"
+          trap 'rm -f -- "$RCLONE_CONFIG" "$BIKE_AI_RCLONE_CONFIG"' EXIT
+          printf '%s\n' "$RAW_CONFIG" > "$RCLONE_CONFIG"
+          printf '%s\n' "${TEAM_CONFIG:-$RAW_CONFIG}" > "$BIKE_AI_RCLONE_CONFIG"
+          unset RAW_CONFIG TEAM_CONFIG
+          args=()
+          if [[ "$DRY_RUN" == true ]]; then args+=(--dry-run); fi
+          uv run --no-sync python -u -m ai_backend.preprocessing.daily_drive --date "$DAY" "${args[@]}"

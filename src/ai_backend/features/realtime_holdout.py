@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 
 from ai_backend.collection.rows import page_rows
 from ai_backend.core.paths import DAEJEON, SEOUL, RegionPaths
@@ -199,11 +200,17 @@ def write_inputs(db, model, start, end, files, rows, path):
     snap, n = _stations(db, model.region, start, files)
     load_holidays(db, Path(files["holidays"]))
     stage_weather(db, rows)
-    db.execute(
-        "CREATE TEMP TABLE pressure AS "
-        + pressure_sql(108 if model.region == SEOUL else 133),
-        [files["pressure"], start, end],
-    )
+    if "pressure" in files:
+        db.execute(
+            "CREATE TEMP TABLE pressure AS "
+            + pressure_sql(108 if model.region == SEOUL else 133),
+            [files["pressure"], start, end],
+        )
+    else:
+        # 새해의 ASOS 자료가 늦어져도 이후 시각이나 전년도 기압을 대신 넣지 않는다.
+        db.execute(
+            "CREATE TEMP TABLE pressure(observed_at_kst TIMESTAMP, sea_level_pressure_hpa FLOAT)"
+        )
     db.execute(
         f"""CREATE TEMP TABLE times AS SELECT ts AS prediction_at_kst, ts::DATE AS day,
                date_trunc('hour', ts)-INTERVAL '{WEATHER_LAG_MINUTES} minutes' AS observed
@@ -247,9 +254,9 @@ def write_inputs(db, model, start, end, files, rows, path):
     projection.extend(
         f'NULL::FLOAT AS "{k}"' if k in absent else f'"{k}"' for k in model.columns
     )
-    db.sql(f"SELECT {','.join(projection)} FROM ({sql})").write_parquet(
-        str(path), compression="zstd"
-    )
+    db.sql(
+        f"SELECT {','.join(projection)} FROM ({sql}) ORDER BY station_no,prediction_at_kst"
+    ).write_parquet(str(path), compression="zstd")
     counts = db.execute(
         "SELECT count(*),"
         + ",".join(f'count("{k}")' for k in model.columns)
@@ -276,6 +283,24 @@ def feature_root(drive, city):
 def feature_id(info):
     fields = {key: value for key, value in info.items() if key != "id"}
     return "rf-" + sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()[:20]
+
+
+def check_limited_features(model, path, month, info):
+    """제한 평가는 공통 학습셋의 부분집합이므로 저장 모델의 실제 입력 전부와 대조한다."""
+    if (
+        info.get("schema") != SCHEMA
+        or info.get("evaluation_kind") != "limited_retrospective"
+        or info.get("region") != model.region
+        or info.get("profile") != model.profile
+        or info.get("month") != month
+        or info.get("feature_columns") != list(model.columns)
+        or info.get("feature_groups", []) != list(model.training_features or ())
+        or feature_columns([path]) != tuple(model.columns)
+        or model.manifest.get("local_only")
+        or restricted(model.profile)
+        or any(restricted(k) for k in model.columns)
+    ):
+        raise ValueError("제한 평가의 지역·월·모델 피처 조합이 다릅니다.")
 
 
 def limited_choices(drive, model, meta):
@@ -351,7 +376,9 @@ def shared_score(drive, model, meta, path):
     return report
 
 
-def publish_features(drive, model, set_id, archives):
+def publish_features(
+    drive, model, set_id, archives, *, daily_weather=None, reference=None
+):
     if (
         model.region not in (SEOUL, DAEJEON)
         or model.manifest.get("local_only")
@@ -362,20 +389,33 @@ def publish_features(drive, model, set_id, archives):
     month = evaluation_month(model, meta)
     start = date.fromisoformat(meta["start"])
     end = date.fromisoformat(meta["end"]) + timedelta(days=1)
-    files = _inputs(drive, model.region, start.year)
+    files = _inputs(reference or drive, model.region, start.year)
+    if daily_weather is not None:
+        if archives or start + timedelta(days=1) != end:
+            raise ValueError("일별 정제 실황은 하루치 평가셋에만 연결합니다.")
+        if not files["pressure"].exists():
+            del files["pressure"]
+        files["daily_weather"] = daily_weather
     with local_job(), TemporaryDirectory(dir=scratch_root()) as tmp:
         path = Path(tmp) / "features.parquet"
         digests = verify_sources(files, model.region)
         zips = [checksum(p) for p in archives]
         print("대여소 기준판·달력·기상 결합", flush=True)
         with monthly_input_connection() as db:
+            # 같은 입력의 재실행에서 Parquet의 행 순서와 판본 ID를 유지한다.
+            db.execute("SET threads=1")
+            rows = weather_rows(archives)
+            if daily_weather is not None:
+                rows = pq.read_table(daily_weather, schema=WEATHER_SCHEMA).to_pylist()
+                if any(row["product"] != "observation" for row in rows):
+                    raise ValueError("기상 실황 자료만 사용할 수 있습니다.")
             report = write_inputs(
                 db,
                 model,
                 start,
                 end,
                 {k: str(v) for k, v in files.items()},
-                weather_rows(archives),
+                rows,
                 path,
             )
         if digests != {k: checksum(v) for k, v in files.items()} or zips != [
@@ -401,7 +441,7 @@ def publish_features(drive, model, set_id, archives):
             "elevation_product": "SRTMGL1.003",
             **report,
         }
-        model.check_features(feature_columns([path]), month, info)
+        check_limited_features(model, path, month, info)
         if (
             not report["stations"]
             or report["null_counts"].get("srtm_elevation_m") == report["rows"]

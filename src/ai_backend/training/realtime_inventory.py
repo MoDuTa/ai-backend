@@ -95,7 +95,14 @@ def list_sets(drive: Path, region: str) -> dict[str, dict]:
 
 
 def publish_inventory(
-    source: Path, drive: Path, region: str, start: date, end: date, *, progress=print
+    source: Path,
+    drive: Path,
+    region: str,
+    start: date,
+    end: date,
+    *,
+    progress=print,
+    include_midnight=False,
 ) -> dict:
     """Publish only station-level stock counts and timestamps to the evaluation folder."""
     _dates(start, end)
@@ -125,6 +132,7 @@ def publish_inventory(
         # 기준시각에 배정하므로 10분보다 오래된 재고를 이어 채우지 않는다.
         with monthly_input_connection() as db:
             db.execute("SET TimeZone = 'Asia/Seoul'")
+            db.execute("SET threads=1")
             db.execute(
                 """
                 CREATE TEMP TABLE received_stock AS
@@ -141,13 +149,14 @@ def publish_inventory(
                        time_bucket(INTERVAL '10 minutes', available_at - INTERVAL '1 microsecond')
                        AS prediction_at_kst, available_at, bike_count
                 FROM source
-                WHERE available_at >= ?::DATE AND available_at < ?::DATE
+                WHERE available_at >= ?::TIMESTAMP AND available_at < ?::DATE
                 """,
                 [
                     str(parquet),
                     region,
                     "seoul_open_data" if region == SEOUL else "tashu",
-                    start,
+                    datetime.combine(start, datetime.min.time())
+                    - timedelta(minutes=10 if include_midnight else 0),
                     end + timedelta(days=1),
                 ],
             )
@@ -156,7 +165,7 @@ def publish_inventory(
                 WITH latest AS (
                     SELECT station_no, prediction_at_kst, available_at, bike_count
                     FROM received_stock
-                    WHERE prediction_at_kst < ?::DATE
+                    WHERE prediction_at_kst >= ?::DATE AND prediction_at_kst < ?::DATE
                     QUALIFY available_at = max(available_at) OVER (
                         PARTITION BY station_no, prediction_at_kst
                     )
@@ -167,7 +176,7 @@ def publish_inventory(
                 HAVING min(bike_count) = max(bike_count)
                 ORDER BY prediction_at_kst, station_no
                 """,
-                params=[end + timedelta(days=1)],
+                params=[start, end + timedelta(days=1)],
             ).write_parquet(str(stock), compression="zstd")
             rows, slots = db.execute(
                 "SELECT count(*), count(DISTINCT prediction_at_kst) FROM read_parquet(?)",
@@ -323,7 +332,10 @@ def evaluate_realtime(
             info = read_report(manifest, preserve_io=True)
             limited = info.get("evaluation_kind") == "limited_retrospective"
             if limited or "realtime-features-v1" in features.parts:
-                from ai_backend.features.realtime_holdout import limited_choices
+                from ai_backend.features.realtime_holdout import (
+                    check_limited_features,
+                    limited_choices,
+                )
 
                 if (
                     not limited
@@ -331,7 +343,9 @@ def evaluate_realtime(
                     or str(features) not in limited_choices(drive, model, meta)
                 ):
                     raise ValueError("제한 평가 입력의 판본 또는 체크섬이 다릅니다.")
-            model.check_features(feature_columns([features]), month, info)
+                check_limited_features(model, features, month, info)
+            else:
+                model.check_features(feature_columns([features]), month, info)
             if info.get("region", SEOUL) != model.region or info.get("month") != month:
                 raise ValueError("모델과 피처의 지역·월이 일치해야 합니다.")
             private_features = work / "features.parquet"
