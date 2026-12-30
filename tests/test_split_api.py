@@ -244,3 +244,48 @@ def test_roster_and_truck_model():
     assert values[0] == "T", values
     assert values[2].plan_id == values[3]["planId"]
     assert values[2].intervention_percent in (0, 50, 100)
+
+
+def test_version_grace_and_rollback(monkeypatch):
+    pytest.importorskip("torch")
+    import json
+    from dataclasses import replace
+    from datetime import timedelta
+
+    from ai_backend.api import independent_bundle as bundles
+
+    now = AT
+    version = "a"
+
+    def read(key, limit):
+        ref = {"sha256": "1" * 64, "version": "v"}
+        return json.dumps(
+            {
+                "format": "split-v2",
+                "approved": True,
+                "version": version,
+                "region": "seoul",
+                "tenantId": "001",
+                "stations": {"sha256": "2" * 64, "day": "2024-02-28"},
+                "average": ref,
+                "mileage": ref,
+                "probe": {"at": AT.isoformat(), "stationId": "s", "expected": "none"},
+            }
+        ).encode()
+
+    monkeypatch.setattr(
+        bundles, "load_release", lambda *a, **kw: replace(runtime(), version=version)
+    )
+    monkeypatch.setattr(bundles, "_preserves_coverage", lambda *args: True)
+    resolver = bundles.BundleResolver(read, clock=lambda: now, split=True)
+    assert resolver("001").version == "a"
+    version = "b"
+    now += timedelta(minutes=10)
+    assert resolver("001").version == "b"
+    now += timedelta(minutes=9, seconds=59)
+    assert resolver.select("001", "a").version == "a"
+    now += timedelta(seconds=1)
+    assert resolver.select("001", "a").version == "b"
+    version = "a"
+    now += timedelta(minutes=10)
+    assert resolver.select("001", "b").version == "a"

@@ -125,14 +125,28 @@ def execute(request, slot, clock, resolve, invoke):
     try:
         check_time()
         digest, cached = slot.reserve(request)
-        if cached is not None:
+        # 분리 계약의 캐시도 철회·유예 만료 뒤에는 제공하지 않는다.
+        select = (
+            getattr(type(resolve), "select", None)
+            if hasattr(request, "bind_runtime")
+            else None
+        )
+        if cached is not None and not select:
             check_time()
             return cached
-        runtime = _load(resolve, tenantId)
+        runtime = _load(
+            (lambda key: select(resolve, key, request.bundle_version))
+            if select
+            else resolve,
+            tenantId,
+        )
         if runtime.version != request.bundle_version or not runtime.supports_cutoff(
             request.cutoff
         ):
             raise HTTPException(409, "BUNDLE_MISMATCH")
+        if cached is not None:
+            check_time()
+            return cached
         try:
             inputs = (
                 request.bind_runtime(runtime)

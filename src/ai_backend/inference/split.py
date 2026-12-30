@@ -240,7 +240,9 @@ def respond(kind, request, runtime, inputs, results):
             "available": value is not None,
             "reason": reason,
             "policy": policy,
-            "version": runtime.version if policy else None,
+            "version": (runtime.versions or {}).get(policy, runtime.version)
+            if policy
+            else None,
             "validFrom": request.base_time,
             "validUntil": request.base_time + SLOT,
             "value": value,

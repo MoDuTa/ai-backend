@@ -457,6 +457,17 @@ def _truck_policy(read, release):
 
 
 def load_release(read: Reader, tenant: str, release: Release, *, slot: datetime):
+    versions = {
+        "MODEL_C": release.forecast.version if release.forecast else None,
+        "E0-A": release.mileage.version,
+        "T": release.truck.version if release.truck != "RULE" else None,
+        "RULE": "fieldops-v1",
+        "C": "forecast-five-level-v4",
+    }
+    if release.format == "split-v2" and any(
+        v and len(v) > 40 for v in [release.version, *versions.values()]
+    ):
+        raise ValueError("분리 API 판본은 40자 이하여야 합니다.")
     if release.format != "split-v2" and (release.truck != "RULE" or release.center_map):
         raise ValueError("분리 계약 전용 설정입니다.")
     if len(set(release.center_map.values())) != len(release.center_map):
@@ -480,6 +491,7 @@ def load_release(read: Reader, tenant: str, release: Release, *, slot: datetime)
     return IndependentRuntime(
         region=release.region,
         version=release.version,
+        versions=versions,
         stations=stations,
         station_day=release.stations.day,
         stations_changed_at=latest_change,
