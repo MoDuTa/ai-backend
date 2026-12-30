@@ -307,6 +307,9 @@ def tune_model_c(
         if control is not None:
             stack.enter_context(_preparation_stop(control, on_stop_acknowledged, observer))
             stack.enter_context(_finalize_control(control.close))
+            # 입력 준비 오류로 닫힌 실행은 Study 연결 전에 중지가 확정될 수 있다.
+            if control.state.stop_acknowledged and control.state.study_uuid is None:
+                raise TuningStopRequested
         # A retry after a tracking error must reopen the Study to repair its runs.
         retry_sync = resume and control and control.state.stop_acknowledged
         check_stop = control.check_stop if control and not retry_sync else None

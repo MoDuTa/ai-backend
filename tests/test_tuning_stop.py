@@ -137,6 +137,38 @@ def test_preparation_error_is_not_a_successful_stop(search, monkeypatch):
     assert control.state.closed
 
 
+def test_retry_after_stop_before_resume_binds_study(search, tmp_path, monkeypatch):
+    from ai_backend.training.tuning_progress import TuningRuntime
+
+    runtime = TuningRuntime(tmp_path, "demo", region="seoul")
+    first = search(
+        n_trials=2, on_trial_end=lambda *_: request_stop(runtime, runtime.active())
+    )
+    assert len(first.trials) == 1
+    retry = partial(search, n_trials=2, resume=True, execution_id="resume")
+
+    def fail(*args, **kwargs):
+        key = runtime.active()
+        assert key.study_uuid is None
+        request_stop(runtime, key)
+        raise OSError(errno.EIO, "input unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tuning, "prepare_model_c_data", fail)
+        with pytest.raises(OSError, match="input unavailable"):
+            retry(attempt=1)
+        acknowledged = []
+        assert (
+            retry(attempt=2, on_stop_acknowledged=lambda: acknowledged.append(True))
+            is None
+        )
+        assert acknowledged == [True]
+    assert runtime.active() is None
+    assert len(first.trials) == 1
+    resumed = search(n_trials=2, resume=True)
+    assert [trial.number for trial in resumed.trials] == [0, 1]
+
+
 def test_six_durable_trials_then_fourteen_new_trials(search, monkeypatch):
     runtime = RuntimeStub()
     seen = []
