@@ -22,6 +22,7 @@ from ai_backend.training.build_targets import (
     RECORDED_TARGET_BASIS,
 )
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
+from ai_backend.training.tuning_control import StopCheck
 
 KEYS = ("station_no", "prediction_at_kst")
 TEXT_CATEGORIES = ("station_no", "model_station_id", "holiday_name")
@@ -201,7 +202,8 @@ def feature_columns(paths: list[Path]) -> tuple[str, ...]:
 
 
 def snapshot_validation_sources(
-    sources: dict[str, tuple[Path, Path]], months: tuple[str, ...], scratch: Path
+    sources: dict[str, tuple[Path, Path]], months: tuple[str, ...], scratch: Path,
+    *, check_stop: StopCheck | None = None,
 ) -> dict[str, tuple[Path, Path]]:
     """검증 지표 계산과 버전 기록에 공통으로 쓸 월별 입력을 로컬에 보관합니다."""
     check_space(
@@ -217,6 +219,8 @@ def snapshot_validation_sources(
         folder = scratch / month
         folder.mkdir()
         for path in inputs:
+            if check_stop:
+                check_stop(force=True)
             copyfile(path, folder / path.name)
         if manifest.is_file() != has_manifest or file_versions(inputs) != versions:
             raise ValueError(

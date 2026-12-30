@@ -1,0 +1,36 @@
+{
+  "algorithm": "lightgbm",
+  "objectives": [
+    "regression"
+  ],
+  "fixed_settings": {
+    "num_threads": 4
+  },
+  "ranges": {
+    "rounds": {
+      "low": 120,
+      "high": 300,
+      "log": false
+    },
+    "learning_rate": {
+      "low": 0.04,
+      "high": 0.12,
+      "log": true
+    },
+    "num_leaves": {
+      "low": 15,
+      "high": 63,
+      "log": false
+    },
+    "max_depth": {
+      "low": 4,
+      "high": 8,
+      "log": false
+    },
+    "min_data_in_leaf": {
+      "low": 20,
+      "high": 100,
+      "log": false
+    }
+  }
+}

@@ -98,6 +98,12 @@ from ai_backend.training.training_settings import (
     load_training_settings,
 )
 from ai_backend.training.tuning_context import TuningContext
+from ai_backend.training.tuning_options import (
+    PRESETS,
+    cli_options,
+    resolve_tuning_options,
+    search_budget,
+)
 from ai_backend.training.tuning_origin import origin_tags, trial_origin
 from ai_backend.training.tuning_space import tuning_space_from_config
 
@@ -500,6 +506,7 @@ def _can_share_study(origin: dict | None) -> bool:
 def train_workflow_model(
     job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
 ) -> None:
+    job.boundary()
     folder = request.model_root / job.model_id
     # 구형 요청도 현재 버전으로 학습할 수 있다. 구형 모델만 run_stage가
     # pending·failed를 running으로 바꾸기 전에 원래 기록으로 게시 여부를 검사한다.
@@ -514,6 +521,7 @@ def train_workflow_model(
 
     def work() -> tuple[bool, str]:
         if folder.exists():
+            job.boundary()
             return True, checked_model(job, request, datasets, recover_publication=True).name
         training, _ = request.months()
         drive = Path(request.drive)
@@ -780,6 +788,7 @@ def tune_workflow_settings(
 
     def explore() -> tuple[bool, str]:
         drive = Path(request.drive)
+        job.boundary()
         reused = "best_trial" in saved
         if reused:
             if saved["datasets"] != datasets:
@@ -843,16 +852,24 @@ def tune_workflow_settings(
                 training_features=request.training_features,
                 workflow_experiment=experiment_link,
                 n_trials=request.tuning_trials,
+                tuning_options=request.tuning_options,
                 selection_metric=request.selection_metric,
                 tracking_dir=Path(request.tracking),
                 operator=request.operator,
                 expected_datasets=datasets,
             )
             job.boundary()
+            if report.get("stop_acknowledged"):
+                raise WorkflowStopped("Trial 완료 후 중지 승인")
             number = report["ranking"][0]["trial"]
             origin = trial_origin(report, number)
 
         context.check(report)
+        if request.tuning_options is not None and (
+            request.tuning_options != report.get("tuning_options")
+            or request.tuning_space != report.get("search_space")
+        ):
+            raise ValueError("추천 Study와 워크플로우의 튜닝 설정이 다릅니다.")
         if request.unified_revision and target_bundle.policy_for(report) != request.monthly.selected_policy:
             raise ValueError("추천 Study와 워크플로우의 정답 정책이 다릅니다.")
         if (
@@ -864,6 +881,7 @@ def tune_workflow_settings(
             raise ValueError(
                 "추천 Study와 워크플로우의 학습 피처 또는 실험 그룹이 다릅니다."
             )
+        job.boundary()
         # Persist selection *before* Drive I/O; retrying a publish never reruns Optuna.
         job.update_step(
             "tune",
@@ -884,6 +902,7 @@ def tune_workflow_settings(
         )
 
     run_stage(job, "tune", explore)
+    job.boundary()
     selected = job.read()["steps"]["tune"]["training_settings"]
     return replace(
         request, settings=selected, rounds=selected["rounds"]
@@ -1158,7 +1177,10 @@ def main() -> None:
     parser.add_argument(
         "--tune-trials", type=int, help="최종 학습 전에 탐색할 공통 설정 수"
     )
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--preset", choices=PRESETS)
+    parser.add_argument("--tpe-startup-trials", type=int)
+    source.add_argument(
         "--tune-space", type=Path, help="튜닝 후보 및 고정값을 담은 JSON"
     )
     parser.add_argument("--max-minutes", type=int, choices=SUPPORTED_HORIZONS)
@@ -1189,6 +1211,8 @@ def main() -> None:
                         args.feature_mode,
                         args.tune_trials,
                         args.tune_space,
+                        args.preset,
+                        args.tpe_startup_trials,
                         args.run_title,
                         args.run_description,
                         args.group_id,
@@ -1238,6 +1262,7 @@ def main() -> None:
                 target_policy=args.target_policy,
                 max_minutes=args.max_minutes or 60,
                 tuning_trials=args.tune_trials,
+                tuning_options=cli_options(args.preset, args.tpe_startup_trials),
                 tuning_space=load_training_settings(args.tune_space)
                 if args.tune_space
                 else None,
@@ -1247,6 +1272,14 @@ def main() -> None:
                 if args.settings
                 else None,
             )
+            if request.tuning_trials is not None:
+                controls = resolve_tuning_options(request.algorithm, request.tuning_options)
+                space = controls.space(request.algorithm, request.tuning_space)
+                print("실험별 탐색 계획 · " + search_budget(
+                    space, request.tuning_trials, request.horizon.model_count
+                ))
+                if notice := controls.startup_notice("tpe", request.tuning_trials):
+                    print(notice)
             metadata = {
                 "title": args.run_title or "",
                 "description": args.run_description or "",

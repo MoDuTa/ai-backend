@@ -65,14 +65,16 @@ def test_resume_unranked_study_keeps_original_experiment_condition(tmp_path, mon
         del record["experiment"]
         job.path.write_text(json.dumps(record), encoding="utf-8")
     study = optuna.create_study()
-    _configure(study, {"n_trials": 2}, resume=False)
+    # Keep code identity fixed so only the experiment link varies on resume.
+    initial = {"n_trials": 2, "code_version": {"commit": "1" * 40, "dirty": False}}
+    _configure(study, initial, resume=False)
     study.tell(study.ask(), 1.0)
     monkeypatch.setattr(training_pipeline.TuningContext, "local", lambda *args: study)
     monkeypatch.setattr(training_pipeline, "run_stage", lambda job, key, action: action())
 
     def resume(*args, **kwargs):
         assert kwargs["resume"]
-        metadata = {"n_trials": 2}
+        metadata = initial.copy()
         if kwargs["workflow_experiment"] is not None:
             metadata["workflow_experiment"] = kwargs["workflow_experiment"]
         _configure(study, metadata, resume=True)
@@ -898,7 +900,13 @@ def test_workflow_screen_submits_random_forest(tmp_path, monkeypatch, tune):
                 user.find(marker="workflow-tune").click()
                 await user.should_not_see(marker="workflow-rounds")
                 with user:
+                    algorithm.set_value("lightgbm")
+                    user.find(marker="workflow-preset").elements.pop().set_value("lightgbm-fast")
+                await user.should_see("9,000회")
+                with user:
+                    algorithm.set_value("random_forest")
                     user.find(marker="workflow-trials").elements.pop().set_value(2)
+                    user.find(marker="workflow-startup").elements.pop().set_value("1")
             user.find(kind=ui.button, content="워크플로우 실행").click()
             await user.should_see("Random Forest ·", retries=50)
             for _ in range(50):
@@ -919,6 +927,8 @@ def test_workflow_screen_submits_random_forest(tmp_path, monkeypatch, tune):
     assert request["algorithm"] == "random_forest"
     if tune:
         assert request["tuning_trials"] == 2
+        assert request["tuning_options"]["preset"] == "standard"
+        assert request["tuning_options"]["tpe_startup_trials"] == 1
         assert "max_samples" in request["tuning_space"]["ranges"]
         assert request["rounds"] == 100
     else:

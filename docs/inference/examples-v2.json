@@ -1,0 +1,888 @@
+{
+  "001_full": {
+    "url": "/api/v2/tenants/001/predict",
+    "request": {
+      "tenantId": "001",
+      "requestId": "req-1",
+      "policySeq": 1,
+      "bundleVersion": "bundle-1",
+      "baseTime": "2024-02-29T08:00:00+09:00",
+      "planType": "FULL_PLAN",
+      "budget": {
+        "tenantId": "001",
+        "month": "2024-02",
+        "limit": 1000,
+        "remaining": 700,
+        "version": "ledger-1",
+        "snapshotAt": "2024-02-29T07:56:00+09:00",
+        "receivedAt": "2024-02-29T07:57:00+09:00"
+      },
+      "stations": [
+        {
+          "stationId": "service-1",
+          "centerId": "center",
+          "operating": true,
+          "snapshotAt": "2024-02-29T07:56:00+09:00",
+          "receivedAt": "2024-02-29T07:57:00+09:00",
+          "capacity": 10,
+          "normalInventory": 0,
+          "rentals": [
+            0,
+            1,
+            null
+          ],
+          "returns": [
+            0,
+            1,
+            2
+          ]
+        }
+      ],
+      "centers": [
+        {
+          "centerId": "center",
+          "operationsAvailable": true,
+          "snapshotAt": "2024-02-29T07:56:00+09:00",
+          "receivedAt": "2024-02-29T07:57:00+09:00",
+          "planVersion": 1,
+          "activeTruckCount": 1,
+          "normalLoad": 3,
+          "damagedLoad": 0,
+          "freeCapacity": 12,
+          "stations": [
+            {
+              "stationId": "service-1",
+              "pendingDeliveryQty": 3,
+              "pendingPickupQty": 0,
+              "inProgress": true,
+              "arrivalProtected": true,
+              "nextEta": "2024-02-29T08:10:00+09:00"
+            }
+          ]
+        }
+      ]
+    },
+    "response": {
+      "tenantId": "001",
+      "requestId": "req-1",
+      "policySeq": 1,
+      "planType": "FULL_PLAN",
+      "baseTime": "2024-02-29T08:00:00+09:00",
+      "cutoff": "2024-02-29T07:58:00+09:00",
+      "bundleVersion": "bundle-1",
+      "budgetVersion": "ledger-1",
+      "budgetStatus": "available",
+      "stations": [
+        {
+          "stationId": "service-1",
+          "centerId": "center",
+          "forecast": {
+            "available": true,
+            "reason": null,
+            "policy": "MODEL_C",
+            "version": "bundle-1",
+            "validFrom": "2024-02-29T08:00:00+09:00",
+            "validUntil": "2024-02-29T08:10:00+09:00",
+            "value": {
+              "30": {
+                "rental": 2.0,
+                "return": 1.0,
+                "inventory": -1.0
+              },
+              "60": {
+                "rental": 3.0,
+                "return": 3.0,
+                "inventory": 0.0
+              },
+              "120": {
+                "rental": 6.0,
+                "return": 7.0,
+                "inventory": 1.0
+              }
+            }
+          },
+          "mileage": {
+            "available": true,
+            "reason": null,
+            "policy": "E0-A",
+            "version": "bundle-1",
+            "validFrom": "2024-02-29T08:00:00+09:00",
+            "validUntil": "2024-02-29T08:10:00+09:00",
+            "value": {
+              "rentalMileage": 0,
+              "returnMileage": 100,
+              "displayRentalMileage": 0,
+              "displayReturnMileage": 100
+            }
+          },
+          "truck": {
+            "available": true,
+            "reason": null,
+            "policy": "RULE",
+            "version": "bundle-1",
+            "validFrom": "2024-02-29T08:00:00+09:00",
+            "validUntil": "2024-02-29T08:10:00+09:00",
+            "value": {
+              "planId": "plan-66f9105fdb2c5f3b7207c26220d2f58f",
+              "planFrom": "2024-02-29T08:00:00+09:00",
+              "planUntil": "2024-02-29T10:00:00+09:00",
+              "minInventory": 2,
+              "targetInventory": 5,
+              "maxInventory": 8,
+              "interventionPercent": null,
+              "truckAction": "DELIVERY",
+              "truckTargetInventory": 5
+            }
+          }
+        }
+      ]
+    }
+  },
+  "001_targets": {
+    "url": "/api/v2/tenants/001/predict",
+    "request": {
+      "tenantId": "001",
+      "requestId": "req-1",
+      "policySeq": 1,
+      "bundleVersion": "bundle-1",
+      "baseTime": "2024-02-29T08:10:00+09:00",
+      "planType": "TRUCK_TARGETS",
+      "budget": {
+        "tenantId": "001",
+        "month": "2024-02",
+        "limit": 1000,
+        "remaining": 700,
+        "version": "ledger-1",
+        "snapshotAt": "2024-02-29T08:06:00+09:00",
+        "receivedAt": "2024-02-29T08:07:00+09:00"
+      },
+      "stations": [
+        {
+          "stationId": "service-1",
+          "centerId": "center",
+          "operating": true,
+          "snapshotAt": "2024-02-29T08:06:00+09:00",
+          "receivedAt": "2024-02-29T08:07:00+09:00",
+          "capacity": 10,
+          "normalInventory": 0,
+          "rentals": [
+            0,
+            1,
+            null
+          ],
+          "returns": [
+            0,
+            1,
+            2
+          ]
+        }
+      ],
+      "centers": [
+        {
+          "centerId": "center",
+          "operationsAvailable": true,
+          "snapshotAt": "2024-02-29T08:06:00+09:00",
+          "receivedAt": "2024-02-29T08:07:00+09:00",
+          "planVersion": 1,
+          "activeTruckCount": 1,
+          "normalLoad": 3,
+          "damagedLoad": 0,
+          "freeCapacity": 12,
+          "stations": [
+            {
+              "stationId": "service-1",
+              "pendingDeliveryQty": 3,
+              "pendingPickupQty": 0,
+              "inProgress": true,
+              "arrivalProtected": true,
+              "nextEta": "2024-02-29T08:20:00+09:00"
+            }
+          ],
+          "currentPlan": {
+            "planId": "keep-this-plan",
+            "validFrom": "2024-02-29T08:00:00+09:00",
+            "validUntil": "2024-02-29T10:00:00+09:00",
+            "stations": [
+              {
+                "stationId": "service-1",
+                "minInventory": 1,
+                "targetInventory": 4,
+                "maxInventory": 7
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "response": {
+      "tenantId": "001",
+      "requestId": "req-1",
+      "policySeq": 1,
+      "planType": "TRUCK_TARGETS",
+      "baseTime": "2024-02-29T08:10:00+09:00",
+      "cutoff": "2024-02-29T08:08:00+09:00",
+      "bundleVersion": "bundle-1",
+      "budgetVersion": "ledger-1",
+      "budgetStatus": "available",
+      "stations": [
+        {
+          "stationId": "service-1",
+          "centerId": "center",
+          "forecast": {
+            "available": true,
+            "reason": null,
+            "policy": "MODEL_C",
+            "version": "bundle-1",
+            "validFrom": "2024-02-29T08:10:00+09:00",
+            "validUntil": "2024-02-29T08:20:00+09:00",
+            "value": {
+              "30": {
+                "rental": 2.0,
+                "return": 1.0,
+                "inventory": -1.0
+              },
+              "60": {
+                "rental": 3.0,
+                "return": 3.0,
+                "inventory": 0.0
+              }
+            }
+          },
+          "mileage": {
+            "available": true,
+            "reason": null,
+            "policy": "E0-A",
+            "version": "bundle-1",
+            "validFrom": "2024-02-29T08:10:00+09:00",
+            "validUntil": "2024-02-29T08:20:00+09:00",
+            "value": {
+              "rentalMileage": 0,
+              "returnMileage": 100,
+              "displayRentalMileage": 0,
+              "displayReturnMileage": 100
+            }
+          },
+          "truck": {
+            "available": true,
+            "reason": null,
+            "policy": "RULE",
+            "version": "bundle-1",
+            "validFrom": "2024-02-29T08:10:00+09:00",
+            "validUntil": "2024-02-29T08:20:00+09:00",
+            "value": {
+              "planId": "keep-this-plan",
+              "planFrom": "2024-02-29T08:00:00+09:00",
+              "planUntil": "2024-02-29T10:00:00+09:00",
+              "minInventory": 1,
+              "targetInventory": 4,
+              "maxInventory": 7,
+              "interventionPercent": null,
+              "truckAction": "DELIVERY",
+              "truckTargetInventory": 4
+            }
+          }
+        }
+      ]
+    }
+  },
+  "002_full": {
+    "url": "/api/v2/tenants/002/predict",
+    "request": {
+      "tenantId": "002",
+      "requestId": "req-1",
+      "policySeq": 1,
+      "bundleVersion": "bundle-1",
+      "baseTime": "2024-02-29T08:00:00+09:00",
+      "planType": "FULL_PLAN",
+      "budget": {
+        "tenantId": "002",
+        "month": "2024-02",
+        "limit": 1000,
+        "remaining": 700,
+        "version": "ledger-1",
+        "snapshotAt": "2024-02-29T07:56:00+09:00",
+        "receivedAt": "2024-02-29T07:57:00+09:00"
+      },
+      "stations": [
+        {
+          "stationId": "service-1",
+          "centerId": "center",
+          "operating": true,
+          "snapshotAt": "2024-02-29T07:56:00+09:00",
+          "receivedAt": "2024-02-29T07:57:00+09:00",
+          "capacity": 10,
+          "normalInventory": 0,
+          "rentals": [
+            0,
+            1,
+            null
+          ],
+          "returns": [
+            0,
+            1,
+            2
+          ]
+        }
+      ],
+      "centers": [
+        {
+          "centerId": "center",
+          "operationsAvailable": true,
+          "snapshotAt": "2024-02-29T07:56:00+09:00",
+          "receivedAt": "2024-02-29T07:57:00+09:00",
+          "planVersion": 1,
+          "activeTruckCount": 1,
+          "normalLoad": 3,
+          "damagedLoad": 0,
+          "freeCapacity": 12,
+          "stations": [
+            {
+              "stationId": "service-1",
+              "pendingDeliveryQty": 3,
+              "pendingPickupQty": 0,
+              "inProgress": true,
+              "arrivalProtected": true,
+              "nextEta": "2024-02-29T08:10:00+09:00"
+            }
+          ]
+        }
+      ]
+    },
+    "response": {
+      "tenantId": "002",
+      "requestId": "req-1",
+      "policySeq": 1,
+      "planType": "FULL_PLAN",
+      "baseTime": "2024-02-29T08:00:00+09:00",
+      "cutoff": "2024-02-29T07:58:00+09:00",
+      "bundleVersion": "bundle-1",
+      "budgetVersion": "ledger-1",
+      "budgetStatus": "available",
+      "stations": [
+        {
+          "stationId": "service-1",
+          "centerId": "center",
+          "forecast": {
+            "available": true,
+            "reason": null,
+            "policy": "MODEL_C",
+            "version": "bundle-1",
+            "validFrom": "2024-02-29T08:00:00+09:00",
+            "validUntil": "2024-02-29T08:10:00+09:00",
+            "value": {
+              "30": {
+                "rental": 2.0,
+                "return": 1.0,
+                "inventory": -1.0
+              },
+              "60": {
+                "rental": 3.0,
+                "return": 3.0,
+                "inventory": 0.0
+              },
+              "120": {
+                "rental": 6.0,
+                "return": 7.0,
+                "inventory": 1.0
+              }
+            }
+          },
+          "mileage": {
+            "available": true,
+            "reason": null,
+            "policy": "E0-A",
+            "version": "bundle-1",
+            "validFrom": "2024-02-29T08:00:00+09:00",
+            "validUntil": "2024-02-29T08:10:00+09:00",
+            "value": {
+              "rentalMileage": 0,
+              "returnMileage": 100,
+              "displayRentalMileage": 0,
+              "displayReturnMileage": 100
+            }
+          },
+          "truck": {
+            "available": true,
+            "reason": null,
+            "policy": "RULE",
+            "version": "bundle-1",
+            "validFrom": "2024-02-29T08:00:00+09:00",
+            "validUntil": "2024-02-29T08:10:00+09:00",
+            "value": {
+              "planId": "plan-40d8f816e923f6c5a648d9f4f232753a",
+              "planFrom": "2024-02-29T08:00:00+09:00",
+              "planUntil": "2024-02-29T10:00:00+09:00",
+              "minInventory": 2,
+              "targetInventory": 5,
+              "maxInventory": 8,
+              "interventionPercent": null,
+              "truckAction": "DELIVERY",
+              "truckTargetInventory": 5
+            }
+          }
+        }
+      ]
+    }
+  },
+  "002_targets": {
+    "url": "/api/v2/tenants/002/predict",
+    "request": {
+      "tenantId": "002",
+      "requestId": "req-1",
+      "policySeq": 1,
+      "bundleVersion": "bundle-1",
+      "baseTime": "2024-02-29T08:10:00+09:00",
+      "planType": "TRUCK_TARGETS",
+      "budget": {
+        "tenantId": "002",
+        "month": "2024-02",
+        "limit": 1000,
+        "remaining": 700,
+        "version": "ledger-1",
+        "snapshotAt": "2024-02-29T08:06:00+09:00",
+        "receivedAt": "2024-02-29T08:07:00+09:00"
+      },
+      "stations": [
+        {
+          "stationId": "service-1",
+          "centerId": "center",
+          "operating": true,
+          "snapshotAt": "2024-02-29T08:06:00+09:00",
+          "receivedAt": "2024-02-29T08:07:00+09:00",
+          "capacity": 10,
+          "normalInventory": 0,
+          "rentals": [
+            0,
+            1,
+            null
+          ],
+          "returns": [
+            0,
+            1,
+            2
+          ]
+        }
+      ],
+      "centers": [
+        {
+          "centerId": "center",
+          "operationsAvailable": true,
+          "snapshotAt": "2024-02-29T08:06:00+09:00",
+          "receivedAt": "2024-02-29T08:07:00+09:00",
+          "planVersion": 1,
+          "activeTruckCount": 1,
+          "normalLoad": 3,
+          "damagedLoad": 0,
+          "freeCapacity": 12,
+          "stations": [
+            {
+              "stationId": "service-1",
+              "pendingDeliveryQty": 3,
+              "pendingPickupQty": 0,
+              "inProgress": true,
+              "arrivalProtected": true,
+              "nextEta": "2024-02-29T08:20:00+09:00"
+            }
+          ],
+          "currentPlan": {
+            "planId": "keep-this-plan",
+            "validFrom": "2024-02-29T08:00:00+09:00",
+            "validUntil": "2024-02-29T10:00:00+09:00",
+            "stations": [
+              {
+                "stationId": "service-1",
+                "minInventory": 1,
+                "targetInventory": 4,
+                "maxInventory": 7
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "response": {
+      "tenantId": "002",
+      "requestId": "req-1",
+      "policySeq": 1,
+      "planType": "TRUCK_TARGETS",
+      "baseTime": "2024-02-29T08:10:00+09:00",
+      "cutoff": "2024-02-29T08:08:00+09:00",
+      "bundleVersion": "bundle-1",
+      "budgetVersion": "ledger-1",
+      "budgetStatus": "available",
+      "stations": [
+        {
+          "stationId": "service-1",
+          "centerId": "center",
+          "forecast": {
+            "available": true,
+            "reason": null,
+            "policy": "MODEL_C",
+            "version": "bundle-1",
+            "validFrom": "2024-02-29T08:10:00+09:00",
+            "validUntil": "2024-02-29T08:20:00+09:00",
+            "value": {
+              "30": {
+                "rental": 2.0,
+                "return": 1.0,
+                "inventory": -1.0
+              },
+              "60": {
+                "rental": 3.0,
+                "return": 3.0,
+                "inventory": 0.0
+              }
+            }
+          },
+          "mileage": {
+            "available": true,
+            "reason": null,
+            "policy": "E0-A",
+            "version": "bundle-1",
+            "validFrom": "2024-02-29T08:10:00+09:00",
+            "validUntil": "2024-02-29T08:20:00+09:00",
+            "value": {
+              "rentalMileage": 0,
+              "returnMileage": 100,
+              "displayRentalMileage": 0,
+              "displayReturnMileage": 100
+            }
+          },
+          "truck": {
+            "available": true,
+            "reason": null,
+            "policy": "RULE",
+            "version": "bundle-1",
+            "validFrom": "2024-02-29T08:10:00+09:00",
+            "validUntil": "2024-02-29T08:20:00+09:00",
+            "value": {
+              "planId": "keep-this-plan",
+              "planFrom": "2024-02-29T08:00:00+09:00",
+              "planUntil": "2024-02-29T10:00:00+09:00",
+              "minInventory": 1,
+              "targetInventory": 4,
+              "maxInventory": 7,
+              "interventionPercent": null,
+              "truckAction": "DELIVERY",
+              "truckTargetInventory": 4
+            }
+          }
+        }
+      ]
+    }
+  },
+  "001_missing_budget": {
+    "url": "/api/v2/tenants/001/predict",
+    "request": {
+      "tenantId": "001",
+      "requestId": "req-1",
+      "policySeq": 1,
+      "bundleVersion": "bundle-1",
+      "baseTime": "2024-02-29T08:00:00+09:00",
+      "planType": "FULL_PLAN",
+      "stations": [
+        {
+          "stationId": "service-1",
+          "centerId": "center",
+          "operating": true,
+          "snapshotAt": "2024-02-29T07:56:00+09:00",
+          "receivedAt": "2024-02-29T07:57:00+09:00",
+          "capacity": 10,
+          "normalInventory": 0,
+          "rentals": [
+            0,
+            1,
+            null
+          ],
+          "returns": [
+            0,
+            1,
+            2
+          ]
+        }
+      ],
+      "centers": [
+        {
+          "centerId": "center",
+          "operationsAvailable": true,
+          "snapshotAt": "2024-02-29T07:56:00+09:00",
+          "receivedAt": "2024-02-29T07:57:00+09:00",
+          "planVersion": 1,
+          "activeTruckCount": 1,
+          "normalLoad": 3,
+          "damagedLoad": 0,
+          "freeCapacity": 12,
+          "stations": [
+            {
+              "stationId": "service-1",
+              "pendingDeliveryQty": 3,
+              "pendingPickupQty": 0,
+              "inProgress": true,
+              "arrivalProtected": true,
+              "nextEta": "2024-02-29T08:10:00+09:00"
+            }
+          ]
+        }
+      ]
+    },
+    "response": {
+      "tenantId": "001",
+      "requestId": "req-1",
+      "policySeq": 1,
+      "planType": "FULL_PLAN",
+      "baseTime": "2024-02-29T08:00:00+09:00",
+      "cutoff": "2024-02-29T07:58:00+09:00",
+      "bundleVersion": "bundle-1",
+      "budgetVersion": null,
+      "budgetStatus": "missing",
+      "stations": [
+        {
+          "stationId": "service-1",
+          "centerId": "center",
+          "forecast": {
+            "available": true,
+            "reason": null,
+            "policy": "MODEL_C",
+            "version": "bundle-1",
+            "validFrom": "2024-02-29T08:00:00+09:00",
+            "validUntil": "2024-02-29T08:10:00+09:00",
+            "value": {
+              "30": {
+                "rental": 2.0,
+                "return": 1.0,
+                "inventory": -1.0
+              },
+              "60": {
+                "rental": 3.0,
+                "return": 3.0,
+                "inventory": 0.0
+              },
+              "120": {
+                "rental": 6.0,
+                "return": 7.0,
+                "inventory": 1.0
+              }
+            }
+          },
+          "mileage": {
+            "available": false,
+            "reason": "BUDGET_MISSING",
+            "policy": null,
+            "version": "bundle-1",
+            "validFrom": "2024-02-29T08:00:00+09:00",
+            "validUntil": "2024-02-29T08:10:00+09:00",
+            "value": null
+          },
+          "truck": {
+            "available": true,
+            "reason": null,
+            "policy": "RULE",
+            "version": "bundle-1",
+            "validFrom": "2024-02-29T08:00:00+09:00",
+            "validUntil": "2024-02-29T08:10:00+09:00",
+            "value": {
+              "planId": "plan-66f9105fdb2c5f3b7207c26220d2f58f",
+              "planFrom": "2024-02-29T08:00:00+09:00",
+              "planUntil": "2024-02-29T10:00:00+09:00",
+              "minInventory": 2,
+              "targetInventory": 5,
+              "maxInventory": 8,
+              "interventionPercent": null,
+              "truckAction": "DELIVERY",
+              "truckTargetInventory": 5
+            }
+          }
+        }
+      ]
+    }
+  },
+  "002_late_receipt": {
+    "url": "/api/v2/tenants/002/predict",
+    "request": {
+      "tenantId": "002",
+      "requestId": "req-1",
+      "policySeq": 1,
+      "bundleVersion": "bundle-1",
+      "baseTime": "2024-02-29T08:00:00+09:00",
+      "planType": "FULL_PLAN",
+      "budget": {
+        "tenantId": "002",
+        "month": "2024-02",
+        "limit": 1000,
+        "remaining": 700,
+        "version": "ledger-1",
+        "snapshotAt": "2024-02-29T07:56:00+09:00",
+        "receivedAt": "2024-02-29T07:57:00+09:00"
+      },
+      "stations": [
+        {
+          "stationId": "service-1",
+          "centerId": "center",
+          "operating": true,
+          "snapshotAt": "2024-02-29T07:56:00+09:00",
+          "receivedAt": "2024-02-29T07:57:00+09:00",
+          "capacity": 10,
+          "normalInventory": 0,
+          "rentals": [
+            0,
+            1,
+            null
+          ],
+          "returns": [
+            0,
+            1,
+            2
+          ]
+        },
+        {
+          "stationId": "service-2",
+          "centerId": "center",
+          "operating": true,
+          "snapshotAt": "2024-02-29T07:56:00+09:00",
+          "receivedAt": "2024-02-29T07:58:00+09:00",
+          "capacity": 10,
+          "normalInventory": 0,
+          "rentals": [
+            0,
+            1,
+            null
+          ],
+          "returns": [
+            0,
+            1,
+            2
+          ]
+        }
+      ],
+      "centers": [
+        {
+          "centerId": "center",
+          "operationsAvailable": true,
+          "snapshotAt": "2024-02-29T07:56:00+09:00",
+          "receivedAt": "2024-02-29T07:57:00+09:00",
+          "planVersion": 1,
+          "activeTruckCount": 1,
+          "normalLoad": 3,
+          "damagedLoad": 0,
+          "freeCapacity": 12,
+          "stations": [
+            {
+              "stationId": "service-1",
+              "pendingDeliveryQty": 3,
+              "pendingPickupQty": 0,
+              "inProgress": true,
+              "arrivalProtected": true,
+              "nextEta": "2024-02-29T08:10:00+09:00"
+            }
+          ]
+        }
+      ]
+    },
+    "response": {
+      "tenantId": "002",
+      "requestId": "req-1",
+      "policySeq": 1,
+      "planType": "FULL_PLAN",
+      "baseTime": "2024-02-29T08:00:00+09:00",
+      "cutoff": "2024-02-29T07:58:00+09:00",
+      "bundleVersion": "bundle-1",
+      "budgetVersion": "ledger-1",
+      "budgetStatus": "available",
+      "stations": [
+        {
+          "stationId": "service-2",
+          "centerId": "center",
+          "forecast": {
+            "available": false,
+            "reason": "INVENTORY_UNAVAILABLE",
+            "policy": null,
+            "version": "bundle-1",
+            "validFrom": "2024-02-29T08:00:00+09:00",
+            "validUntil": "2024-02-29T08:10:00+09:00",
+            "value": null
+          },
+          "mileage": {
+            "available": false,
+            "reason": "INVENTORY_UNAVAILABLE",
+            "policy": null,
+            "version": "bundle-1",
+            "validFrom": "2024-02-29T08:00:00+09:00",
+            "validUntil": "2024-02-29T08:10:00+09:00",
+            "value": null
+          },
+          "truck": {
+            "available": false,
+            "reason": "INVENTORY_UNAVAILABLE",
+            "policy": null,
+            "version": "bundle-1",
+            "validFrom": "2024-02-29T08:00:00+09:00",
+            "validUntil": "2024-02-29T08:10:00+09:00",
+            "value": null
+          }
+        },
+        {
+          "stationId": "service-1",
+          "centerId": "center",
+          "forecast": {
+            "available": true,
+            "reason": null,
+            "policy": "MODEL_C",
+            "version": "bundle-1",
+            "validFrom": "2024-02-29T08:00:00+09:00",
+            "validUntil": "2024-02-29T08:10:00+09:00",
+            "value": {
+              "30": {
+                "rental": 2.0,
+                "return": 1.0,
+                "inventory": -1.0
+              },
+              "60": {
+                "rental": 3.0,
+                "return": 3.0,
+                "inventory": 0.0
+              },
+              "120": {
+                "rental": 6.0,
+                "return": 7.0,
+                "inventory": 1.0
+              }
+            }
+          },
+          "mileage": {
+            "available": true,
+            "reason": null,
+            "policy": "E0-A",
+            "version": "bundle-1",
+            "validFrom": "2024-02-29T08:00:00+09:00",
+            "validUntil": "2024-02-29T08:10:00+09:00",
+            "value": {
+              "rentalMileage": 0,
+              "returnMileage": 100,
+              "displayRentalMileage": 0,
+              "displayReturnMileage": 100
+            }
+          },
+          "truck": {
+            "available": true,
+            "reason": null,
+            "policy": "RULE",
+            "version": "bundle-1",
+            "validFrom": "2024-02-29T08:00:00+09:00",
+            "validUntil": "2024-02-29T08:10:00+09:00",
+            "value": {
+              "planId": "plan-40d8f816e923f6c5a648d9f4f232753a",
+              "planFrom": "2024-02-29T08:00:00+09:00",
+              "planUntil": "2024-02-29T10:00:00+09:00",
+              "minInventory": 2,
+              "targetInventory": 5,
+              "maxInventory": 8,
+              "interventionPercent": null,
+              "truckAction": "DELIVERY",
+              "truckTargetInventory": 5
+            }
+          }
+        }
+      ]
+    }
+  }
+}

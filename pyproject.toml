@@ -84,6 +84,10 @@ rl-cuda = [
     "gymnasium>=1.1,<2",
     "torch>=2.8,<3",
 ]
+api-models = [
+    "boto3>=1.45.9",
+    "lightgbm>=4.7.0",
+]
 
 [tool.uv]
 conflicts = [[{ group = "rl" }, { group = "rl-cuda" }]]

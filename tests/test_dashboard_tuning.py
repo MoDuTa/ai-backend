@@ -121,6 +121,11 @@ def test_dashboard_resumes_only_remaining_trials_with_saved_inputs(
             await user.should_see("resume-demo", retries=100)
             user.find(marker="open-study").click()
             await user.should_see("일부 완료", retries=100)
+            await user.should_see("기본 탐색 · RANDOM · 시드 13")
+            # The draft for a different, new Study must not affect this resume.
+            with user:
+                user.find(marker="tuning-preset").elements.pop().set_value("lightgbm-fast")
+            await user.should_see("9,000회")
 
             # 새 화면은 120분, 저장된 Study는 60분이다. 시간 불일치와 파일 누락을 따로 검증한다.
             [horizon] = user.find(marker="training-horizon").elements
@@ -152,6 +157,7 @@ def test_dashboard_resumes_only_remaining_trials_with_saved_inputs(
         "study_uuid",
         "datasets",
         "sampler",
+        "tuning_options",
         "seed",
         "timeout_seconds",
         "search_space",

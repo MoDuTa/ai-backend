@@ -1,6 +1,7 @@
 """Native categorical CatBoost training and inference for Model C bundles."""
 
 import json
+import sqlite3
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +14,7 @@ from catboost import CatBoostError, CatBoostRegressor
 from ai_backend.scratch import check_space, scratch_root
 from ai_backend.training.model_c_data import identifier
 from ai_backend.training.model_c_metrics import ScoringFeatures
+from ai_backend.training.tuning_control import TuningStopRequested
 from ai_backend.training.worker_process import run_worker as _run_worker
 
 if TYPE_CHECKING:
@@ -54,6 +56,8 @@ def fit_catboost_regressor(
 ) -> CatBoostRegressor:
     if target not in data.horizon.targets:
         raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
+    if data.on_stage:
+        data.on_stage("matrix", target)
     fields = _feature_fields(data.columns, data.categorical, CATBOOST_CATEGORY_ENCODING)
 
     # DuckDB exports only observed labels for this target. CatBoost reads a
@@ -78,6 +82,8 @@ def fit_catboost_regressor(
             params=[data.train_files],
         )
         rows.write_csv(str(source), sep="\t", header=False, na_rep="nan")
+        if data.check_stop:
+            data.check_stop(force=True)
         types = [
             "Label",
             *("Categ" if c in data.categorical else "Num" for c in data.columns),
@@ -97,6 +103,8 @@ def fit_catboost_regressor(
                 _MISSING_KEY: CATBOOST_MISSING_TOKEN,
             },
         }
+        if data.check_stop:
+            request["cooperative_stop"] = True
         (folder / "request.json").write_text(json.dumps(request), encoding="utf-8")
         if on_memory:
             on_memory(
@@ -107,7 +115,30 @@ def fit_catboost_regressor(
                     "disk_free_bytes": check_space(folder),
                 }
             )
-        _run_worker(folder, target, on_iteration, on_memory)
+        pending = None
+
+        def observe(event):
+            nonlocal pending
+            if on_memory:
+                on_memory(event)
+            if pending is None and event["stage"] not in {"worker_started", "worker_exit"}:
+                try:
+                    data.check_stop(force=event["stage"] != "fit")
+                except (TuningStopRequested, OSError, RuntimeError, sqlite3.Error) as exc:
+                    # Do not throw through the worker's pipe. Drain it and join first.
+                    pending = exc
+                    try:
+                        (folder / "stop").touch()
+                    except OSError as signal_error:
+                        pending = signal_error
+
+        if data.on_stage:
+            data.on_stage("fit", target)
+        _run_worker(folder, target, on_iteration, observe if data.check_stop else on_memory)
+        if pending is not None:
+            raise pending
+        if data.check_stop:
+            data.check_stop(force=True)
         if on_memory:
             on_memory({"stage": "worker_exited"})
         return CatBoostRegressor().load_model(str(folder / "model.cbm"))

@@ -76,6 +76,8 @@ class VehicleOperations(Protocol):
 
     def pending_work(self, at: datetime) -> dict[str, PendingWork]: ...
 
+    def pending_visits(self) -> tuple[tuple[str, TruckTask], ...]: ...
+
     def dispatch_at(
         self, decision: PolicyDecision, actual: NetworkSnapshot
     ) -> Mapping[str, tuple[TruckTask, ...]]: ...
@@ -326,6 +328,9 @@ class SimulationEngine:
         # 실행 시간은 관측·행동·체크포인트 입력과 분리한다.
         self.measure: Callable = nullcontext
         self._vehicles = vehicles
+        self._visit_trace: dict[datetime, tuple[tuple[str, TruckTask], ...]] | None = (
+            None
+        )
         self._observation: PolicyInput | None = None
         self._plan: StepPlan | None = None
         self._failed = False
@@ -360,6 +365,26 @@ class SimulationEngine:
         if self._vehicles is not None:
             self._vehicles.dispatch_history = history
         return history
+
+    def track_pending_visits(self) -> dict[datetime, tuple[tuple[str, TruckTask], ...]]:
+        """평가 도구에만 마감 당시의 방문 ID·잔량을 제공한다. 정책 입력에는 포함하지 않는다."""
+        if self._visit_trace is None:
+            self._visit_trace = {}
+        return self._visit_trace
+
+    def _trace_pending(self, at: datetime) -> None:
+        if self._visit_trace is not None and self._vehicles is not None:
+            self._visit_trace[at] = self._vehicles.pending_visits()
+
+    @property
+    def input_trips(self) -> tuple[Trip, ...]:
+        """최초 이용 요청의 불변 사본이다. 재시도와 우회를 분모에 중복해서 넣지 않는다."""
+        return self._input_trips
+
+    @property
+    def settlement(self) -> DaySettlement | None:
+        """실행한 정산만 조회한다. 연속 실행의 중간 날짜를 종료하지 않는다."""
+        return self._settlement
 
     @property
     def excess_percent(self) -> int:
@@ -461,6 +486,7 @@ class SimulationEngine:
     def _capture_cutoff(self, interval: Interval, stop: datetime) -> None:
         assert self._window is not None
         self._window.capture(interval, stop)
+        self._trace_pending(stop - LEAD)
         self._cutoff_budget = (
             self.budget
             if stop.month == (stop - LEAD).month
@@ -599,6 +625,8 @@ class SimulationEngine:
         self, decision: PolicyDecision, independent: SeparateDecision | None
     ) -> StepPlan:
         plans = {}
+        if not self._window:
+            self._trace_pending(self.snapshot.at)
         if self._vehicles is not None:
             if self._window:
                 plans.update(self._vehicles.dispatch_at(decision, self.snapshot))

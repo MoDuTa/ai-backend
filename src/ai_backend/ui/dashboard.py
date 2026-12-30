@@ -810,6 +810,7 @@ def dashboard(
                 trials = settings.trial_count
                 effective = {
                     "trials": trials,
+                    "tuning_options": settings.tuning_options(),
                     "search_space": settings.tuning_space().to_dict(),
                 }
                 planned_fits.set_text(
@@ -942,6 +943,7 @@ def dashboard(
                     selection_metric.value,
                     operator,
                     tracking_dir,
+                    tuning_options=settings.tuning_options(),
                     training_features=feature_picker.selected(settings),
                     expected_datasets=feature_picker.coverage.datasets if feature_picker.coverage else None,
                 )
@@ -1269,6 +1271,7 @@ def dashboard(
                     area: TuningWorkspace(
                         tuning_dir,
                         apply_trial,
+                        job=training_job,
                         get_drive=lambda: source_root,
                         on_resume=lambda key=area: resume_current(key),
                         region=area,

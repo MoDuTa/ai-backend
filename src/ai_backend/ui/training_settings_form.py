@@ -70,6 +70,7 @@ def training_settings_form(
         try:
             if state.mode == "optuna":
                 state.tuning_space()
+                state.tuning_options()
                 _ = state.trial_count
             else:
                 state.resolved()
@@ -156,7 +157,7 @@ def training_settings_form(
         parameters.clear()
         if state.mode == "optuna":
             with parameters:
-                tuning_form(state, fields_changed)
+                tuning_form(state, fields_changed, render_parameters)
             update_validation()
             return
         with parameters:

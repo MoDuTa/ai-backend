@@ -757,6 +757,15 @@ class VehicleFleet:
         self.metrics["handling_seconds"] += self.step_handling_seconds.total()
         interval.pending = self.pending_work(self._stop)
 
+    def pending_visits(self) -> tuple[tuple[str, TruckTask], ...]:
+        """아직 미완료인 정상 자전거 작업을 방문별로 동결한다."""
+        return tuple(
+            (visit.visit_id, _task(truck, visit))
+            for truck in self.trucks.values()
+            for visit in truck.route
+            if visit.delivery or visit.pickup
+        )
+
     def pending_work(self, at: datetime) -> dict[str, PendingWork]:
         """확정된 방문만 사용한다. 다음 배차와 미래의 시민 거래는 아직 알 수 없다."""
         pending = {}
