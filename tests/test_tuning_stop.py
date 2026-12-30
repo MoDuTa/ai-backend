@@ -259,6 +259,8 @@ def test_state_and_budget_agree_even_on_repaired_or_unrankable_trials():
 def test_prefect_retry_after_stop_and_tracking_failure(tmp_path, monkeypatch, early):
     from unittest.mock import Mock
 
+    prepare = Mock(wraps=tuning.prepare_model_c_data)
+    monkeypatch.setattr(tuning, "prepare_model_c_data", prepare)
     monitor = Mock(wraps=tuning.build_monitor)
     monkeypatch.setattr(tuning, "build_monitor", monitor)
     monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
@@ -314,12 +316,14 @@ def test_prefect_retry_after_stop_and_tracking_failure(tmp_path, monkeypatch, ea
     with prefect_test_harness(server_startup_timeout=90):
         stopped = tuning_pipeline.run_tuning_flow(*args, **options)
         assert stopped["stop_acknowledged"] and stopped["status"] == "PARTIAL"
+        assert prepare.call_count == 1
         assert monitor.call_count == int(early)
         assert seen == [0] and attempts[1] == replace(attempts[0], attempt=2)
         client = tracking_client(options["tracking_dir"])
         parent = client.get_run(stopped["mlflow_run_id"])
         assert parent.info.status == "KILLED"
         resumed = tuning_pipeline.run_tuning_flow(*args, **options, resume=True)
+    assert prepare.call_count == 2
     assert seen == [0, 1] and attempts[2].execution_id != attempts[0].execution_id
     assert resumed["mlflow_run_id"] == parent.info.run_id
     assert resumed["status"] == "COMPLETE" and not resumed.get("stop_acknowledged")

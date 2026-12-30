@@ -370,7 +370,7 @@ def test_stop_acceptance_order(phase, tmp_path, monkeypatch):
     def observe(event):
         if event.stage == "matrix":
             stop("matrix")
-        if event.stage == "validate":
+        if event.stage == "validate" and event.validation_month:
             stop("validation")
 
     monkeypatch.setattr(tuning_monitor, "_sample", sampling)

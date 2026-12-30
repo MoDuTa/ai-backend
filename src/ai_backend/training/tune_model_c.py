@@ -178,6 +178,33 @@ def _preparation_stop(control, on_stop_acknowledged, observer):
             on_stop_acknowledged()
 
 
+def _tracking_inputs(saved, study_uuid, selection, groups, expected_datasets):
+    """Reopen the same stopped execution without re-staging large input files."""
+    from ai_backend.features.target_bundle import policy_for
+
+    months = saved["validation_months"]
+    if (
+        not study_uuid or study_uuid != saved["study_uuid"]
+        or sorted(set(selection.training)) != saved["training_months"]
+        or not months or selection.validation_start != months[0]
+        or selection.validation_end != months[-1]
+        or policy_for(saved) != selection.policy
+        or saved.get("training_features") != (list(groups) if groups is not None else None)
+        or (expected_datasets is not None and any(
+            expected_datasets.get(row["name"].rsplit("/", 1)[-1]) != row["sha256"]
+            for row in saved["datasets"]
+        ))
+    ):
+        raise ValueError("중지한 Study와 추적 복구 요청의 입력이 다릅니다.")
+    return {
+        key: saved[key] for key in (
+            "study_uuid", "training_months", "validation_months", "datasets",
+            "target_basis", "training_rows", "validation_rows", "local_only",
+            "training_features", "feature_columns", "target_boundaries", "monitor_metadata",
+        ) if key in saved
+    }
+
+
 @local_job()
 def tune_model_c(
     dataset_dir: Path,
@@ -285,74 +312,76 @@ def tune_model_c(
         check_stop = control.check_stop if control and not retry_sync else None
         if check_stop:
             check_stop(force=True)
-        dataset_dir, sources, training, validation = TuningContext(region).inputs(
-            dataset_dir, selection
-        )
-        data = stack.enter_context(
-            prepare_model_c_data(
-                dataset_dir,
-                selection.profile,
-                sources,
-                training,
-                validation,
-                region=region,
-                threads=space.fixed_settings[schema.thread_key],
-                progress=lambda month: notify(f"{month} 입력 준비"),
-                check_stop=check_stop,
-                expected_datasets=expected_datasets,
-                policy=selection.policy,
-                training_features=groups,
-                horizon=horizon,
-            )
-        )
-        if check_stop:
-            check_stop(force=True)
-        data = replace(data, on_stage=observer.stage)
-        for label, counts in (
-            ("학습", data.training_rows),
-            ("검증", data.validation_rows),
-        ):
-            if missing := [
-                horizon.model_labels[key] for key in horizon.targets if not counts[key]
-            ]:
-                raise ValueError(
-                    f"{label} 표본이 없어 공통 설정을 비교할 수 없습니다. {', '.join(missing)}"
-                )
-
         trial_options = {}
-        sample_metadata = {}
-        if options.monitor is not None:
-            if retry_sync:
-                # Only repair tracking for the acknowledged execution. No new Trial.
-                sample_metadata["monitor_metadata"] = saved["monitor_metadata"]
-            else:
+        if retry_sync:
+            # The acknowledged execution may only mirror its already committed Trials.
+            # No data access or model fit is needed to repair MLflow.
+            inputs = _tracking_inputs(
+                saved, control.state.study_uuid, selection, groups, expected_datasets
+            )
+        else:
+            dataset_dir, sources, training, validation = TuningContext(region).inputs(
+                dataset_dir, selection
+            )
+            data = stack.enter_context(
+                prepare_model_c_data(
+                    dataset_dir,
+                    selection.profile,
+                    sources,
+                    training,
+                    validation,
+                    region=region,
+                    threads=space.fixed_settings[schema.thread_key],
+                    progress=lambda month: notify(f"{month} 입력 준비"),
+                    check_stop=check_stop,
+                    expected_datasets=expected_datasets,
+                    policy=selection.policy,
+                    training_features=groups,
+                    horizon=horizon,
+                )
+            )
+            if check_stop:
+                check_stop(force=True)
+            data = replace(data, on_stage=observer.stage)
+            for label, counts in (
+                ("학습", data.training_rows),
+                ("검증", data.validation_rows),
+            ):
+                if missing := [
+                    horizon.model_labels[key] for key in horizon.targets if not counts[key]
+                ]:
+                    raise ValueError(
+                        f"{label} 표본이 없어 공통 설정을 비교할 수 없습니다. {', '.join(missing)}"
+                    )
+            inputs = {
+                "training_months": list(training),
+                "validation_months": list(validation),
+                "datasets": [dataset_reference(item) for item in data.inputs],
+                "target_basis": data.target_basis,
+                "training_rows": data.training_rows,
+                "validation_rows": data.validation_rows,
+            }
+            if data.local_only:
+                inputs["local_only"] = True
+            if groups is not None:
+                inputs.update(training_features=list(groups), feature_columns=list(data.columns))
+            if horizon.max_minutes == 120:
+                inputs["target_boundaries"] = data.target_boundaries
+            if options.monitor is not None:
                 observer.stage("monitor")
                 monitor = build_monitor(data, options.monitor)
-                sample_metadata["monitor_metadata"] = monitor.metadata()
+                inputs["monitor_metadata"] = monitor.metadata()
                 observer.stage("prepare")
                 data = replace(data, on_monitor_seconds=observer.monitor_score)
                 trial_options.update(monitor=monitor, early_stopping=options.early_stopping)
 
         metadata = {
-            **sample_metadata,
+            **inputs,
             **experiment_metadata(workflow_experiment),
-            **(
-                {
-                    "training_features": list(groups),
-                    "feature_columns": list(data.columns),
-                }
-                if groups is not None
-                else {}
-            ),
-            **({"local_only": True} if data.local_only else {}),
             "region": region,
             "profile": selection.profile,
             "algorithm": space.algorithm,
-            "training_months": list(training),
-            "validation_months": list(validation),
-            "datasets": [dataset_reference(item) for item in data.inputs],
-            "target_basis": data.target_basis,
-            **(policy_metadata(data.target_basis) if region == DAEJEON else {}),
+            **(policy_metadata(inputs["target_basis"]) if region == DAEJEON else {}),
             "scoring_version": FLOW_SCORING_VERSION,
             "selection_metric": metric,
             "search_space": space.to_dict(),
@@ -363,13 +392,6 @@ def tune_model_c(
             "max_minutes": horizon.max_minutes,
             "planned_trial_fits": n_trials * bundle_size,
             "final_refit_fits": bundle_size,
-            "training_rows": data.training_rows,
-            "validation_rows": data.validation_rows,
-            **(
-                {"target_boundaries": data.target_boundaries}
-                if horizon.max_minutes == 120
-                else {}
-            ),
             "algorithm_version": version(
                 "scikit-learn"
                 if space.algorithm == "random_forest"
