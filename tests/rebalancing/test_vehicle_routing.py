@@ -12,6 +12,7 @@ from ai_backend.rebalancing.contracts import (
     InventoryRange,
     Mileage,
     NetworkSnapshot,
+    PolicyDecision,
     StationAction,
     StationState,
     TruckIntervention,
@@ -33,7 +34,10 @@ from ai_backend.rebalancing.fieldops.routing import (
     Truck,
     search_parameters,
 )
-from ai_backend.rebalancing.fieldops.routing_settings import routing_settings
+from ai_backend.rebalancing.fieldops.routing_settings import (
+    DispatchSettings,
+    routing_settings,
+)
 from ai_backend.rebalancing.fieldops.vehicles import VehicleFleet
 from ai_backend.rebalancing.fieldops.workload import TruckWork
 
@@ -117,6 +121,7 @@ def test_routing_preset_solver_parameters(
     [
         {"solution_limit": 0},
         {"candidate_limit": False},
+        {"partial_candidate_limit": 0},
         {"first_solution_strategy": "unknown"},
         {"local_search_metaheuristic": "unknown"},
         {"previous_visit_penalty": -1},
@@ -125,6 +130,57 @@ def test_routing_preset_solver_parameters(
 def test_invalid_search_settings_rejected(invalid):
     with pytest.raises(ValueError):
         RoutingSettings(**invalid)
+
+
+@pytest.mark.parametrize(
+    "preset, limit, ms",
+    [
+        ("R05", 72, 100),
+        ("R06", 144, 100),
+        ("R07", 288, 100),
+        ("R08", None, 100),
+        ("R09", 144, 200),
+        ("R10", 144, 300),
+        ("R11", 288, 300),
+        ("R12", 288, 500),
+    ],
+)
+def test_extended_presets_only_expand_full_rounds(preset, limit, ms):
+    settings = DispatchSettings(preset, "R5").routing
+    assert settings == RoutingSettings(
+        candidate_limit=limit, partial_candidate_limit=36, full_ms=ms
+    )
+    assert settings.candidate_limit_for(True) == limit
+    assert settings.candidate_limit_for(False) == 36
+    assert settings.time_limit_ms(False) == 50
+
+
+@pytest.mark.parametrize("full, expected", [(True, 40), (False, 36)])
+def test_solver_applies_partial_candidate_cap_even_for_unlimited_full_round(
+    full, expected
+):
+    from ai_backend.rebalancing.fieldops.snapshot import DispatchInput
+
+    visits = [Visit(str(i), "C01", "101", pickup=1) for i in range(40)]
+    settings = routing_settings("R08")
+    case = DispatchInput(
+        "C01",
+        AT,
+        full,
+        BASE,
+        [Truck("T", "C01", BASE)],
+        {"T": ()},
+        visits,
+        {"101": BASE},
+        {},
+        (),
+        settings,
+    )
+    stats = {}
+    restored = DispatchInput.loads(case.dumps())
+    restored.plan(restored.settings, stats=stats)
+    assert stats["nodes"] == expected
+    assert stats["excluded_units"] == len(visits) - expected
 
 
 def test_routing_defaults_and_preset_isolation():
@@ -183,8 +239,59 @@ def test_routing_preset_preserves_regional_settings(city_day, region, threshold)
         service_seconds=45,
         emergency_percent=threshold,
     )
-    assert fieldops.input_signature()["routing"] == asdict(fieldops.settings)
+    legacy = asdict(fieldops.settings)
+    del legacy["partial_candidate_limit"]
+    assert fieldops.input_signature()["routing"] == legacy
+    assert "cadence" not in default.input_signature()
+    _, explicit = routed_engine(
+        data, None, experiment=experiment, dispatch=DispatchSettings("R02", "R1")
+    )
+    assert explicit.input_signature() == default.input_signature()
     assert default.input_signature() != fieldops.input_signature()
+
+
+def test_dispatch_configuration_rejects_ambiguous_or_incompatible_choices(city_day):
+    with pytest.raises(ValueError):
+        DispatchSettings("R1")
+    with pytest.raises(ValueError):
+        DispatchSettings(cadence="R01")
+    with pytest.raises(ValueError):
+        DispatchSettings("R02", routing_override=RoutingSettings())
+    config = DispatchSettings("R06", "R4")
+    for conflict in (
+        {"routing_preset": "R01"},
+        {"routing_override": RoutingSettings()},
+        {"midpoint_dispatch": True},
+    ):
+        with pytest.raises(ValueError):
+            routed_engine(city_day, None, dispatch=config, **conflict)
+    custom = RoutingSettings(full_ms=123)
+    _, legacy = routed_engine(city_day, None, routing_override=custom)
+    _, fleet = routed_engine(
+        city_day, None, dispatch=DispatchSettings(routing_override=custom)
+    )
+    assert legacy.input_signature() == fleet.input_signature()
+
+
+@pytest.mark.parametrize(
+    "region, scheduled, active", [("seoul", 8, 90), ("daejeon", 12, 144)]
+)
+def test_routed_day_uses_common_dispatch_settings(city_day, region, scheduled, active):
+    data = replace(city_day, region=region)
+    config = DispatchSettings("R06", "R4")
+    _, fleet = routed_engine(data, None, dispatch=config)
+    signature = fleet.input_signature()
+    assert signature["cadence"] == "R4"
+    assert signature["routing"]["partial_candidate_limit"] == 36
+    report = routed_day(data, None, lambda _: None, dispatch=config)
+    assert report["routing_preset"] == "R06"
+    assert report["dispatch_cadence"] == "R4"
+    assert report["settings"] == signature["routing"]
+    assert report["dispatch_rounds"] == {
+        "scheduled": scheduled,
+        "keep": active - scheduled,
+    }
+    assert not report["balance_error"]
 
 
 def test_routed_day_scores_same_failure_with_selected_weights(city_day):
@@ -331,6 +438,18 @@ def test_t02_pickup_remaining_three():
     decision = engine.plan({"101": HALF}).decision
     need = plan_work(decision, [Visit("v", "C01", "101", pickup=2)]).by_center["C01"][0]
     assert need.need.pickup == 5 and need.add_pickup == 3
+
+
+def test_invalid_goal_uses_rule_quantity_for_route_and_audit():
+    engine, fleet, truck = setup()
+    decision = PolicyDecision(engine.observe(), {})
+    invalid = TruckGoal(AT, AT, Direction.DELIVERY, 11)
+    fleet.dispatch(decision, goals={"101": invalid})
+    (check,) = fleet.dispatch_checks
+    assert check.override_reason == ("invalid_or_expired_goal", "rule")
+    assert check.goal == invalid and check.effective_target == 10
+    assert check.requested_quantity == check.assigned_quantity == 8
+    assert sum(v.delivery for v in truck.route) == 8
 
 
 def test_t03_started_work_survives_none_replay_and_stale_goal():

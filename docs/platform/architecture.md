@@ -434,6 +434,7 @@ uv run --locked python -m ai_backend.flows.training_pipeline --drive-root "$driv
 | [Gymnasium 환경](../models/reinforcement.md#gymnasium-환경) | `rebalancing/gym_env.py`, `evaluation/fleet.py` | 강화학습 의존성은 uv의 선택 그룹 `rl`에서 관리합니다. 엔진이나 기본 화면이 Gymnasium을 직접 가져오지 않도록 합니다. `uv run --locked --group rl pytest -q tests/rebalancing/test_gym_env.py`로 E/F 환경 검사, 초기화, 마스크, 144단계 종료와 조기 중단을 확인합니다. |
 | [마일리지 모델 E](../models/reinforcement.md#모델-e-학습) | `rebalancing/mileage_model.py`, `mileage_training.py` | 학습일만 표준화에 사용합니다. 서울 보상은 한 시각에 한 번 계산하고 PPO 확률비는 활성 지점별로 제한합니다. `uv run --locked --group rl pytest -q tests/rebalancing/test_mileage_training.py`로 가중치 변화, 동일 시드, 종료 경계, 마스크와 차량 위임(`intervention=None`)을 확인합니다. |
 | [공동 모델 F](../models/reinforcement.md#모델-f-학습) | `rebalancing/mileage_model.py`, `mileage_training.py`, `fieldops/workload.py` | 현재 `train_joint`는 9개 행동의 마스크를 수집·학습·추론에서 공유합니다. [신규 행동표](../models/reinforcement.md#마일리지와-트럭-공동-행동)의 15개 출력은 판본을 분리합니다. `test_mileage_training.py`로 적정 재고와 센터별 집계를, `test_vehicle_routing.py`로 긴급 작업, 이전 방문 유지와 부분 완료를 검사합니다. 정책 요청량, 신규 배정량, 성공한 상하차량을 구분하고 [RF.md](../operations/model-versions.md)에 결정사항과 미해결 문제를 갱신합니다. |
+| [독립 트럭 T](guide.md#독립-트럭-t-학습) | `rebalancing/truck_partner.py`, `truck_inference.py`, `independent_run.py`, `ui/rl_training.py` | `test_truck_policy.py`에서 근무·위임·실제 작업 보상을 검사합니다. `test_independent_training.py`에서 서울과 대전의 저장·재개 및 T와 E0-A의 독립 결정을, `test_rl_workspace.py`에서 모델 선택과 학습 시작을 확인합니다. |
 | [정책 저장과 재개](../operations/runbook.md#정책-저장과-재개) | `rebalancing/policy_checkpoints.py`, `mileage_training.py`, `gym_env.py` | 관측·행동이나 보상 규칙을 변경하면 저장 명세와 입력 검사를 함께 확인합니다. `test_policy_checkpoints.py`에서 날짜 경계 및 도중 재개, 연속 실행과의 일치, 손상·판본 변경 거부, 동일 추론을 검사합니다. `data/rebalancing_runs/`는 로컬 전용입니다. |
 | [강화학습 관리 화면](guide.md#서울-강화학습-관리) | `ui/rl_workspace.py`, `rl_training.py`, `rl_runs.py`, `training_job.py` | 학습 실행은 기존 `TrainingJob`과 공유하고 `rl` 의존성은 작업 중에만 읽습니다. `tests/test_rl_workspace.py`로 중복 실행, 적용 지점·결측률, 저장 후 중단과 재개를 확인합니다. 화면 변경은 플랫폼 설계서에, 실험과 가정은 지역별 평가 보고서에 남깁니다. |
 | [서울 A~G 검증](../experiments/plan.md#서울-ag-일괄-검증) | `rebalancing/experiments.py`, `evaluation/scenarios.py`, `supervised.py`, `comparison.py` | `tests/rebalancing/test_experiments.py`로 E·F 입력과 날짜 분리, G의 5분 중간 점검, 첫 실패와 재탐색 분리, 0분모, 일 예산과 지점 피해를 확인합니다. 정책 선정은 검증일만 사용하고 시험일은 남겨 둡니다. |
@@ -747,6 +748,18 @@ Study는 전체 구간·방향의 타깃별 선택 지표(MAE·MSE·RMSE 중 하
 요청 저장 결과가 불분명하면 클릭 당시 실행 키로 다시 읽어 접수 여부를 확인한다. UUID 결합과 Trial 경계 판정에서 SQLite 잠금이 발생하면 기존 트랜잭션을 벗어나 한 번 더 시도한다. 확인할 수 없는 상태에서는 다음 Trial을 시작하지 않는다. 입력 준비나 기록이 실패하면 최초 오류를 유지하고, 중지 제어 처리 중 추가로 발생한 오류를 함께 남긴다.
 
 정상 정지 시 잔여가 있으면 PARTIAL, 소진하면 유효 순위 유무에 따라 COMPLETE 또는 FAILED다. 실행별 `stop_acknowledged`가 있으면 COMPLETE여도 자동 후속 작업을 시작하지 않는다. 입력·저장 실패는 별도 오류로 전파한다. 통합 워크플로우는 기존 작업별 정지 요청과 경계 검사를 사용한다.
+
+[공통 설정](../../src/ai_backend/training/tuning_options.py)은 새 Study와 워크플로우의 `request.tuning_options`에 판본 2, `preset`, `tpe_startup_trials`, `early_stopping`, `monitor`, `pruning`을 저장한다. `pruning`은 null만 허용한다. LightGBM의 `early_stopping` 객체는 `min_rounds`, `patience`, `min_delta`를 담고 `monitor`는 v1·행 상한·Study 선정 지표를 고정한다. 두 필드가 null이면 표본과 반복 기록을 추가하지 않는다. Study의 `n_trials`, `sampler`, `seed`, `timeout_seconds`, `selection_metric`, `search_space`는 기존 위치에 둔다. 실제 범위와 [실행 방법](guide.md#optuna로-모델-c-공통-설정-탐색)을 확인한다.
+
+재개할 때 지역·프로필·학습과 검증 월·데이터 판본·피처와 열 순서·정답 정책과 가중치·예측 시간·평가 방식·탐색 공간·Sampler·옵션을 대조한다. 기존 목표 증액과 명시한 시간 제한 변경을 허용하며 로컬 전용 제한은 유지한다. 새 실행의 시드는 중단 시도까지 포함해 `(seed + 전체 Trial 기록 수) % 2**32`다. 연속 실행과 후보 순서가 달라질 수 있다. 원본 `code_version`과 다르면 재개를 거절한다. 별도 허용한 커밋 조합은 없다. Git 변경이 있거나 커밋을 확인할 수 없으면 패키지의 Python·TOML 파일과 소스 트리에 있는 `pyproject.toml`·`uv.lock`의 상대 경로와 내용으로 `code_version.source_sha256`을 계산한다. 기존 Trial이 있으면 같은 Git 상태와 같은 체크섬을 요구한다. 변경되었거나 불명인 구형 판본에 체크섬이 없으면 새 Study로 시작한다. 최근 재개 판본은 로컬 `resume_code_version`에 기록한다. 실행 회차와 재시도 번호, 진행·중지 상태, Prefect·MLflow 실행 ID는 설정 비교와 공유 체크섬에 포함하지 않는다. Sampler 시드의 이력 수와 남은 Trial을 구할 때 쓰는 예산 소비 수는 구분한다.
+
+[공유 형식](../../src/ai_backend/training/study_sharing.py)의 `format_version`과 튜닝 설정 판본은 별개다. 설정 필드가 없는 Study는 v1으로 해석하고 기존 공유 형식 1과 추천 출처를 유지한다. 기존 Trial에 누락된 정답 경계나 옵션을 추가하지 않는다. 새 공유 형식 2는 정규화된 설정을 포함하고 로컬 실행·제어 정보와 자유 형식 오류는 내보내지 않는다. 탐색 공간이 있는 Study는 공유·조회와 추천 출처 생성 시 완료된 Trial의 파라미터를 다시 적용한다. 다른 파라미터에 따라 좁아진 실제 수치 범위를 검사하고, 조건부 후보와 고정값을 포함한 학습 설정이 기록과 일치하는지 확인한다. 추천 학습 JSON에는 탐색 옵션을 추가하지 않는다.
+
+활성 Study의 `monitor_metadata`에는 [표본 규칙과 타깃별 건수·체크섬](../models/supervised.md#lightgbm-탐색용-검증-표본과-조기-종료)을 저장한다. 개별 Trial의 `executed_rounds_by_target`과 `best_rounds_by_target`은 추천·공유 시 전체 타깃을 검증한다. 중단된 Trial의 부분 기록은 공유하지 않는다. 표본 생성과 Python 점수 계산은 monitor에, LightGBM 내부 예측은 fit에 집계한다. MLflow 부모의 `study_config.json`과 완료 자식의 `settings.json`에서 설정과 반복 기록을 확인한다.
+
+동일 실행에서 중지 승인 후 MLflow 동기화만 재시도할 때는 저장된 Study UUID와 입력 조건을 대조하고, 월별 입력 준비·표본 생성·추가 학습을 건너뛴다. 사용자가 별도 실행으로 재개할 때는 월별 입력과 표본을 다시 확인한다.
+
+워크플로우는 공유 전에 tune 단계에 선택한 Trial·출처·최적 반복 수를 고정한다. 모델 명세에 최적 반복 수를 넣은 뒤 복구 식별값을 계산한다. 게시 재시도는 이 설정과 저장된 명세·체크섬이 일치할 때 같은 모델과 Run으로 계속한다. 조기 종료를 사용하지 않은 기존 기록에는 이 값을 추가하지 않는다.
 
 **독립 구현 범위.** 운영 탐색은 `NopPruner`를 유지한다. [쌍별 Pruning](../../src/ai_backend/training/tuning_pruning.py)은 아직 Study 생성·재개, 학습, 화면과 CLI에 연결하지 않았다. 통합 시 신규 LightGBM Study에서만 명시적으로 선택한다. Early Stopping은 타깃 하나의 반복을 줄이고, Pruning은 현재 Trial의 남은 타깃 학습을 생략한다.
 

@@ -102,7 +102,12 @@ def forecast_coverage(data, predictor, *, lead_minutes=0):
 class Preflight:
     """실패한 준비도 기록한다. 후보일을 자동 교체하거나 미검사일을 통과로 세지 않는다."""
 
-    def __init__(self, area, days, phase, purpose, run_id, *, lead_minutes=0):
+    def __init__(
+        self, area, days, phase, purpose, run_id, *, lead_minutes=0, historical=False
+    ):
+        if historical and (purpose != "main" or lead_minutes != 2):
+            raise ValueError("과거 본 실험에는 2분 선행 마감이 필요합니다.")
+        self.historical = historical
         self.published = False
         self.path = area.directory("preflight") / f"{uuid4().hex}.json"
         self.report = {
@@ -166,6 +171,7 @@ class Preflight:
             cache,
             self.report["region"],
             self.lead_minutes,
+            self.historical,
         )
 
     def inspect(self, data, **predictors):
@@ -195,7 +201,9 @@ class Preflight:
                 "적용 직전 관측은 개발 전용입니다. 본 실험은 2분 선행 관측이 필요합니다."
             )
         if self.lead_minutes:
-            missing.extend(opening_issues(row["observation"], cutoff))
+            missing.extend(
+                opening_issues(row["observation"], cutoff, historical=self.historical)
+            )
         for name, predictor in predictors.items():
             if getattr(predictor, "day", at.date()) != at.date():
                 raise PeriodConflict("예측 자료의 기준일이 다릅니다.")

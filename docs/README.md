@@ -6,7 +6,7 @@
 
 ## 서울·대전 독립형 정책을 검토할 때
 
-1. [설계 결정표와 관측 26열](models/reinforcement.md#설계-결정표)에서 마일리지 E0-A와 선택 확장인 트럭 T의 입력 경계를 확인합니다.
+1. [설계 결정표와 관측 24열](models/reinforcement.md#설계-결정표)에서 마일리지 E0-A와 선택 확장인 트럭 T의 입력 경계를 확인합니다.
 2. [시뮬레이션 조건](simulation/rebalancing.md#독립형-환경)과 [검증일](experiments/training-strategy.md#독립형-검증일)을 맞춘 뒤 [구현 순서](experiments/plan.md#커밋-순서)와 [비교·채택 기준](experiments/plan.md#독립형-정책-비교)을 확인합니다.
 3. [운영 연동 변경안](inference/api.md#독립형-정책-연동-제안)과 [배포 조건](inference/architecture.md#독립형-배포-제안)은 협의 전입니다. 현행 v1과 기존 E/F 재현 절차는 유지합니다.
 
@@ -39,6 +39,6 @@
 
 ## E0-A 구현과 인수 확인
 
-[학습 입력과 화면](platform/guide.md#독립-마일리지-실행) → [관측 및 행동](models/reinforcement.md#독립-마일리지-실행-경계) → [검증 및 재판정](experiments/plan.md#독립형-구현-검증과-인수)
+[학습 입력과 화면](platform/guide.md#독립-마일리지-실행) → [관측 및 행동](models/reinforcement.md#독립-마일리지-실행-경계) → [검증 및 재판정](experiments/plan.md#독립형-구현-검증과-인수) → [v2 계약](inference/api.md#독립형-정책-v2-구현-및-연동-확인) → [판본 전환·복구](operations/runbook.md#독립형-v2-추론-서버).
 
-구현 범위는 마일리지 E0-A와 규칙 배차다. 트럭 학습 모델 T는 후속 범위다. 지역별 보고서에서 합성 입력 검증과 실제 운영 성과를 구분한다.
+구현 범위는 마일리지 E0-A와 규칙 배차다. 독립 트럭 T는 별도 학습 후보이며 조합 평가와 운영 배포는 남아 있다. 지역별 보고서에서 합성 입력 검증과 실제 운영 성과를 구분한다.

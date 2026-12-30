@@ -5,7 +5,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from types import MappingProxyType
 
-from optuna.trial import Trial
+from optuna.distributions import FloatDistribution, IntDistribution
+from optuna.trial import FixedTrial, Trial
 
 from ai_backend.training.settings_schema import NumericSetting
 from ai_backend.training.training_settings import (
@@ -20,7 +21,7 @@ class NumericRange:
     high: int | float
     log: bool = False
 
-    def suggest(self, trial: Trial, name: str, *, low=None, high=None):
+    def suggest(self, trial: Trial | FixedTrial, name: str, *, low=None, high=None):
         lower = self.low if low is None else low
         upper = self.high if high is None else high
         if isinstance(self.low, int):
@@ -77,7 +78,26 @@ class TuningSpace:
             "choices": {key: list(value) for key, value in self.choices.items()},
         }
 
-    def sample(self, trial: Trial) -> dict:
+    def validate_trial(self, params: dict | None, settings: dict) -> None:
+        """Replay only the recorded draws, including conditional and fixed settings."""
+        if not isinstance(params, dict) or not params:
+            raise ValueError("Trial의 탐색 파라미터가 필요합니다.")
+        schema = training_schema(self.algorithm)
+        for name in self.ranges:
+            if name in params:
+                schema.numeric[name].validate(name, params[name])
+        replay = FixedTrial(params)
+        sampled = self.sample(replay)
+        # FixedTrial only warns when a value falls outside the conditional bounds.
+        for name, distribution in replay.distributions.items():
+            if not isinstance(distribution, (IntDistribution, FloatDistribution)):
+                continue
+            if not distribution.low <= params[name] <= distribution.high:
+                raise ValueError(f"Trial의 {name} 값이 탐색 범위를 벗어났습니다.")
+        if sampled != settings or replay.params != params:
+            raise ValueError("Trial의 실제 학습 설정이 탐색 범위·고정값과 일치하지 않습니다.")
+
+    def sample(self, trial: Trial | FixedTrial) -> dict:
         schema = training_schema(self.algorithm)
         selected = {
             "objective": trial.suggest_categorical("objective", self.objectives)
@@ -110,7 +130,7 @@ class TuningSpace:
             self._sample_bagging(trial, selected)
         return resolve_training_settings(self.algorithm, selected)
 
-    def _sample_bagging(self, trial: Trial, selected: dict) -> None:
+    def _sample_bagging(self, trial: Trial | FixedTrial, selected: dict) -> None:
         # LightGBM enables bagging only when BOTH frequency > 0 and fraction < 1.
         freq = self.ranges.get("bagging_freq")
         fraction = self.ranges.get("bagging_fraction")
@@ -137,6 +157,8 @@ class TuningSpace:
 
 def tuning_space_from_config(algorithm: str, config: Mapping | None) -> TuningSpace:
     """Read a saved or user-supplied search space without modifying its source."""
+    if config is not None and not isinstance(config, Mapping):
+        raise ValueError("탐색 공간은 JSON 객체여야 합니다.")
     options = dict(config or {})
     if options.pop("algorithm", algorithm) != algorithm:
         raise ValueError("탐색 공간의 알고리즘이 선택한 알고리즘과 다릅니다.")

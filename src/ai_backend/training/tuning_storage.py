@@ -4,6 +4,7 @@ import re
 import sqlite3
 from collections.abc import Iterable
 from contextlib import closing, contextmanager
+from hashlib import sha256
 from ntpath import isreserved
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,6 +19,13 @@ from ai_backend.features.regions import (
     artifact_path,
     artifact_region,
     regional_output,
+)
+from ai_backend.training.lightgbm_early_stopping import trial_rounds
+from ai_backend.training.prediction_horizons import PredictionHorizon
+from ai_backend.training.tuning_options import (
+    make_sampler,
+    resolve_tuning_options,
+    saved_tuning_options,
 )
 
 
@@ -53,6 +61,7 @@ def load_local_study(storage_dir: Path, study_name: str, *, region: str = SEOUL)
         study = optuna.load_study(study_name=study_name, storage=_storage(path))
         if artifact_region(study.user_attrs) != region:
             raise ValueError("로컬 Study와 보관 폴더의 지역이 다릅니다.")
+        saved_tuning_options(study.user_attrs)
         return study
     except KeyError as exc:
         raise FileNotFoundError(f"저장된 Study가 없습니다. {study_name}") from exc
@@ -79,11 +88,11 @@ def ranked_trials(
     """Adapt Optuna trials to the same records used by shared Study snapshots."""
     records = (
         {
+            **trial.user_attrs,
             "number": trial.number,
             "state": states[trial.number],
             "score": trial.value,
-            "training_settings": trial.user_attrs.get("training_settings"),
-            "validation": trial.user_attrs.get("validation"),
+            "params": trial.params,
         }
         for trial in trials
     )
@@ -95,6 +104,9 @@ def rank_trial_records(trials: Iterable[dict], attrs: dict) -> list[tuple[int, f
     from ai_backend.training.model_c_metrics import rank_reports
 
     metric = attrs["selection_metric"]
+    controls = saved_tuning_options(attrs)
+    targets = PredictionHorizon(attrs.get("max_minutes", 60)).targets
+    space = controls.space(attrs["algorithm"], attrs["search_space"]) if controls.early_stopping else None
     records = {}
     values = {}
     for trial in trials:
@@ -108,6 +120,9 @@ def rank_trial_records(trials: Iterable[dict], attrs: dict) -> list[tuple[int, f
             or report.get("selection_metric", metric) != metric
         ):
             continue
+        trial_rounds(trial, targets, space is not None)
+        if space is not None:
+            space.validate_trial(trial.get("params"), trial["training_settings"])
         records[trial["number"]] = report
         values[trial["number"]] = trial["score"]
     return [
@@ -125,7 +140,44 @@ def count_budgeted_trials(study: optuna.Study) -> int:
     return consumed_trials(trial_states(study.get_trials(deepcopy=False), study.user_attrs))
 
 
+def _clean_commit(version: dict) -> bool:
+    return (
+        version.get("dirty") is False
+        and isinstance(version.get("commit"), str)
+        and re.fullmatch(r"[0-9a-f]{40}", version["commit"]) is not None
+    )
+
+
+def study_code_version(version: dict) -> dict:
+    """Supplement Git metadata only when a commit cannot identify the running sources."""
+    if _clean_commit(version):
+        return version
+
+    package = Path(__file__).resolve().parents[1]
+    root = package.parent.parent if package.parent.name == "src" else package
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    paths = [
+        folder / name
+        for folder, _, names in package.walk(on_error=fail)
+        for name in names
+        if name.endswith((".py", ".toml"))
+    ]
+    if not paths:
+        raise ValueError("Study code_version을 확인할 소스가 없습니다.")
+    if root != package:
+        paths.extend(p for p in (root / "pyproject.toml", root / "uv.lock") if p.is_file())
+    digest = sha256()
+    for path in sorted(paths):
+        digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+        digest.update(sha256(path.read_bytes()).digest())
+    return {**version, "source_sha256": digest.hexdigest()}
+
+
 def _configure(study: optuna.Study, metadata: dict, resume: bool) -> None:
+    options = saved_tuning_options(metadata)
     saved = study.user_attrs
     adjustable = {"n_trials", "planned_trial_fits", "timeout_seconds", "local_only"}
     # A 정책 이름을 명시하기 전의 타슈 Study도 같은 기록 기준이면 재개할 수 있다.
@@ -135,14 +187,28 @@ def _configure(study: optuna.Study, metadata: dict, resume: bool) -> None:
         and saved.get("target_basis") == metadata.get("target_basis")
         and "target_policy" not in saved
     ):
-        adjustable.update({"target_policy", "target_policy_version"})
+        metadata = {
+            key: value for key, value in metadata.items()
+            if key not in {"target_policy", "target_policy_version"} or key in saved
+        }
     # 재개 시 로컬 제한은 추가할 수만 있다. 새 입력에 표시가 없어도 기존 제한은 유지한다.
     if saved.get("local_only"):
         metadata = {**metadata, "local_only": True}
     if resume:
+        if saved_tuning_options(saved) != options:
+            raise ValueError("저장된 Study와 tuning_options가 다릅니다. 새 Study를 만드세요.")
         saved = {"max_minutes": 60, **saved}
         # Only a study interrupted before its first trial can have partially written metadata.
         has_trials = bool(study.get_trials(deepcopy=False))
+        if has_trials:
+            original = saved.get("code_version")
+            if not isinstance(original, dict) or not (
+                _clean_commit(original)
+                or re.fullmatch(r"[0-9a-f]{64}", str(original.get("source_sha256")))
+            ):
+                raise ValueError(
+                    "기존 Trial의 code_version을 확인할 수 없습니다. 새 Study를 만드세요."
+                )
         if has_trials and "target_boundaries" not in saved:
             # 기존 Trial에 당시 저장하지 않은 근거를 소급해 붙이지 않는다.
             metadata = {
@@ -158,7 +224,12 @@ def _configure(study: optuna.Study, metadata: dict, resume: bool) -> None:
         # 선택 피처를 생략한 재개도 전체 열로 바뀌므로 역방향 차이를 검사한다.
         changed.extend(
             key
-            for key in ("training_features", "feature_columns", "workflow_experiment")
+            for key in (
+                "training_features", "feature_columns", "workflow_experiment",
+                "target_policy", "target_policy_version", "estimated_weight",
+                "zero_rule", "selected_policy", "code_version", "target_boundaries",
+                "monitor_metadata",
+            )
             if key in saved and key not in metadata
         )
         if changed:
@@ -167,6 +238,12 @@ def _configure(study: optuna.Study, metadata: dict, resume: bool) -> None:
             )
         if metadata["n_trials"] < saved.get("n_trials", 0):
             raise ValueError("재개 시 전체 Trial 목표를 줄일 수 없습니다.")
+
+        if (
+            "code_version" in metadata
+            and saved.get("resume_code_version") != metadata["code_version"]
+        ):
+            study.set_user_attr("resume_code_version", metadata["code_version"])
 
     if "study_uuid" not in saved:
         study.set_user_attr("study_uuid", uuid4().hex)
@@ -186,20 +263,27 @@ def _configure(study: optuna.Study, metadata: dict, resume: bool) -> None:
 
 @contextmanager
 def open_tuning_study(
-    storage_dir: Path | None, study_name: str | None, resume: bool, metadata: dict
+    storage_dir: Path | None, study_name: str | None, resume: bool, metadata: dict,
+    *, tuning_options: dict | None = None,
 ):
     if resume and (study_name is None or storage_dir is None):
         raise ValueError("재개 시 로컬 저장 경로와 Study ID가 필요합니다.")
     name = study_name if study_name is not None else f"study-{uuid4().hex}"
-    sampler_type = {
-        "random": optuna.samplers.RandomSampler,
-        "tpe": optuna.samplers.TPESampler,
-    }[metadata["sampler"]]
+    if tuning_options is None:
+        tuning_options = metadata.get("tuning_options")
+    algorithm = metadata.get("algorithm", "lightgbm")
+    if not resume or tuning_options is not None:
+        resolved = resolve_tuning_options(
+            algorithm, tuning_options, sampler=metadata["sampler"],
+            selection_metric=metadata.get("selection_metric", "mae"),
+        )
+        metadata = {**metadata, "algorithm": algorithm, "tuning_options": resolved.to_dict()}
     options = {
         "study_name": name,
-        "sampler": sampler_type(seed=metadata["seed"]),
         "pruner": optuna.pruners.NopPruner(),
     }
+    if not resume:
+        options["sampler"] = make_sampler(metadata["sampler"], metadata["seed"], resolved)
     if storage_dir is None:
         study = optuna.create_study(direction="minimize", **options)
         _configure(study, metadata, resume=False)
@@ -254,7 +338,17 @@ def open_tuning_study(
                 # Sampler RNG is not persisted by Optuna. Use a new, reproducible
                 # stream rather than drawing the original startup candidates again.
                 offset = len(study.get_trials(deepcopy=False))
-                study.sampler = sampler_type(seed=(metadata["seed"] + offset) % 2**32)
+                attrs = study.user_attrs
+                resolved = saved_tuning_options(attrs)
+                if tuning_options is None and resolved.version == 2:
+                    metadata = {
+                        **metadata, "algorithm": algorithm, "tuning_options": resolved.to_dict()
+                    }
+                if metadata.get("timeout_seconds") is None and "timeout_seconds" in attrs:
+                    metadata = {**metadata, "timeout_seconds": attrs["timeout_seconds"]}
+                study.sampler = make_sampler(
+                    metadata["sampler"], metadata["seed"], resolved, offset=offset
+                )
                 _configure(study, metadata, resume=True)
             yield study
         finally:

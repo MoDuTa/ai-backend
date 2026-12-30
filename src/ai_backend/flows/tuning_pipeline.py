@@ -23,6 +23,7 @@ from ai_backend.training.train_model_c import Selection
 from ai_backend.training.tune_model_c import study_summary, tune_model_c
 from ai_backend.training.tuning_context import TuningContext
 from ai_backend.training.tuning_observer import measure_tracking
+from ai_backend.training.tuning_options import resolve_tuning_options
 from ai_backend.training.tuning_progress import TuningProgress
 from ai_backend.training.tuning_space import TuningSpace, build_tuning_space
 from ai_backend.training.tuning_tracking import TuningTracking
@@ -154,10 +155,11 @@ def run_tuning_flow(
     region: str = SEOUL,
     study_name: str | None = None,
     resume: bool = False,
-    n_trials: int = 20,
-    selection_metric: str = "mae",
-    sampler: str = "tpe",
-    seed: int = 42,
+    n_trials: int | None = None,
+    selection_metric: str | None = None,
+    sampler: str | None = None,
+    seed: int | None = None,
+    tuning_options: dict | None = None,
     timeout_seconds: float | None = None,
     tracking_dir: Path | None = None,
     operator: Operator | None = None,
@@ -176,7 +178,21 @@ def run_tuning_flow(
         raise ValueError("재개할 Study 이름이 필요합니다.")
     if study_name is None:
         study_name = f"study-{uuid4().hex}"
+    if not resume:
+        sampler = sampler if sampler is not None else "tpe"
+        controls = resolve_tuning_options(
+            space.algorithm, tuning_options, sampler=sampler,
+            selection_metric=selection_metric if selection_metric is not None else "mae",
+        )
+        tuning_options = controls.to_dict()
+        if n_trials is None:
+            n_trials = controls.default_trials
+        if seed is None:
+            seed = 42
+        if selection_metric is None:
+            selection_metric = "mae"
     request = {
+        "tuning_options": tuning_options,
         "region": TuningContext(region).region,
         "dataset_dir": dataset_dir,
         "selection": selection,

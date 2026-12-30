@@ -1,7 +1,6 @@
 """Read Seoul trip endpoints and hourly inventory in local Seoul time."""
 
 import hashlib
-import os
 from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -16,6 +15,7 @@ from ai_backend.features.registry import STATION_SNAPSHOTS
 from ai_backend.preprocessing.rental_10min import csv_streams, read_chunks, source_month
 from ai_backend.preprocessing.station_transit_map import Snapshot, bike_snapshots
 from ai_backend.simulation import DAY, EPOCH, MissingTripMonth
+from ai_backend.simulation.archive_batch import replace_cache, retry_month
 from ai_backend.simulation.return_policy import PolicyTrace
 from ai_backend.storage.inputs import input_path
 
@@ -53,6 +53,10 @@ def trip_month(drive: Path, month: str, cache: Path) -> Path | None:
     output = cache / f"trips-v2-{month}-{key}.parquet"
     if output.is_file():
         return output
+    return retry_month(_write_month, paths, signature, month, cache, output)
+
+
+def _write_month(paths, signature, month, cache, output):
     schema = pa.schema(
         [(column, pa.int64()) for column in COLUMNS] + [("bike_no", pa.string())]
     )
@@ -110,7 +114,7 @@ def trip_month(drive: Path, month: str, cache: Path) -> Path | None:
             raise ValueError(
                 "읽는 동안 원본 대여 이력이 변경됐습니다. 다시 실행해 주세요."
             )
-        os.replace(staged, output)
+        replace_cache(staged, output)
     return output
 
 

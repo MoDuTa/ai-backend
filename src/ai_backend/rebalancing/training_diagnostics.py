@@ -1,4 +1,4 @@
-"""E0-A의 실행별 로컬 계측. 학습 설정·재개 판본·정책 입력에는 시간을 넣지 않는다."""
+"""독립 정책의 실행별 로컬 계측. 학습 설정·재개 판본·정책 입력에는 시간을 넣지 않는다."""
 
 import json
 import logging
@@ -70,7 +70,9 @@ class TrainingDiagnostics:
         self._collected = []
         self._rss = 0
         self.info = {
-            "version": "e0a-timings-v1",
+            "version": "truck-timings-v1"
+            if request.policy == "T"
+            else "e0a-timings-v1",
             "local_only": True,
             "run_id": request.run_id,
             "region": request.region,
@@ -226,7 +228,10 @@ class TrainingDiagnostics:
                     for key, values in self._samples.items()
                     if values
                 },
-                "evaluation_estimate": _estimates(self._samples, self.request.region),
+                # T의 수집 시간을 E0-A 14일 비교 소요 시간으로 표시하지 않는다.
+                "evaluation_estimate": _estimates(self._samples, self.request.region)
+                if self.request.policy == "E0-A"
+                else None,
             }
             self.path.parent.mkdir(parents=True, exist_ok=True)
             data = json.dumps(record, ensure_ascii=False, allow_nan=False, indent=2)
@@ -238,4 +243,4 @@ class TrainingDiagnostics:
             finally:
                 temp.unlink(missing_ok=True)
         except (OSError, RuntimeError, ValueError, TypeError):
-            _LOG.exception("E0-A 실행 계측을 기록하지 못했습니다.")
+            _LOG.exception("독립 정책 실행 계측을 기록하지 못했습니다.")

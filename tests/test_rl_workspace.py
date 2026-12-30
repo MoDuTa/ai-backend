@@ -1,6 +1,7 @@
 """서울 E/F 관리의 입력 제한, 실행 슬롯, 진행률과 체크포인트 재개를 검사한다."""
 
 import asyncio
+from copy import deepcopy
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -10,6 +11,11 @@ import pytest
 from nicegui import ui
 from nicegui.testing import user_simulation
 
+from ai_backend.rebalancing.fieldops.routing_settings import (
+    ROUTING_PRESETS,
+    DispatchSettings,
+    RoutingSettings,
+)
 from ai_backend.ui import rl_training, rl_workspace
 from ai_backend.ui.rl_runs import RunRequest, list_runs
 from ai_backend.ui.training_job import TrainingJob
@@ -28,6 +34,8 @@ def test_period_and_resume_validation():
         {"budget": -1},
         {"budget": 1.1},
         {"completed": 288},
+        {"dispatch": "R06"},
+        {"dispatch": DispatchSettings(routing_override=RoutingSettings())},
         {"last": DAY - timedelta(days=1)},
     ):
         with pytest.raises(ValueError):
@@ -127,6 +135,10 @@ def test_legacy_policy_is_viewable_but_cannot_resume(tmp_path, monkeypatch):
     monkeypatch.setattr(rl_workspace, "list_runs", lambda region: ([old, current], []))
     with pytest.raises(TypeError, match="날짜표"):
         old.request(20)
+    invalid = deepcopy(current)
+    invalid.spec["inputs"]["days"][str(DAY)]["routes"] = {}
+    with pytest.raises(ValueError, match="배차 조건"):
+        invalid.request(20)
 
     def page():
         rl_workspace.rl_workspace(TrainingJob(), lambda: tmp_path, lambda: True)
@@ -138,7 +150,9 @@ def test_legacy_policy_is_viewable_but_cannot_resume(tmp_path, monkeypatch):
             await user.should_see(warning, retries=100)
             await user.should_see("월 예산 100P")
             [button] = user.find(kind=ui.button, content="이어서 학습").elements
-            [picker] = user.find(kind=ui.select, content="로컬 실행 · 최신 저장 단계").elements
+            [picker] = user.find(
+                kind=ui.select, content="로컬 실행 · 최신 저장 단계"
+            ).elements
             assert not button.enabled
             with user:
                 picker.set_value("new")
@@ -182,6 +196,11 @@ def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
             [device] = user.find(kind=ui.select, content="학습 장치").elements
             [purpose] = user.find(kind=ui.select, content="실행 용도").elements
             [lead] = user.find(kind=ui.select, content="관측 마감").elements
+            [algorithm] = user.find(marker="rl-routing-preset").elements
+            [cadence] = user.find(marker="rl-dispatch-cadence").elements
+            assert algorithm.value == "R02" and cadence.value == "R1"
+            assert set(algorithm.options) == set(ROUTING_PRESETS)
+            assert set(cadence.options) == {"R1", "R2", "R3", "R4", "R5"}
             [response] = user.find(
                 kind=ui.select, content="시민 반응 (인지율 / 절편)"
             ).elements
@@ -196,12 +215,20 @@ def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
                 purpose.set_value("main")
                 lead.set_value(2)
                 response.set_value("R0")
+                algorithm.set_value("R06")
+                cadence.set_value("R5")
+            await user.should_see("하루 정기 배차 8회 · 전체/부분 후보 상한 144/36")
+            await user.should_see("거치율 400%")
+            await user.should_see("개입 목표는 다음 회차로 이월하지 않습니다")
             start = user.find(kind=ui.button, content="새 정책 학습")
             start.click()
             await user.should_see("70 / 100곳", retries=50)
             await user.should_see("28.0%")
             await user.should_see("-1.25")
             assert slot.policy.status.request.policy == "F"
+            assert slot.policy.status.request.dispatch == DispatchSettings("R06", "R5")
+            assert not algorithm.enabled and not cadence.enabled
+            await user.should_see("배차 알고리즘 R06 · 배차 주기 R5")
             assert slot.policy.status.request.experiment.lead_minutes == 2
             assert slot.policy.status.request.intercept is None
             assert slot.policy.status.request.purpose == "main" and not purpose.enabled
@@ -215,6 +242,53 @@ def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
                     break
                 await asyncio.sleep(0.05)
             assert slot.policy.status.stage == "저장 후 중단"
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_start_truck_with_rule_mileage(tmp_path, monkeypatch, region):
+    from ai_backend.rebalancing.date_split import load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+    from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(rl_workspace, "available", lambda: True)
+    slot = TrainingJob()
+    publish_date_split(tmp_path, load_registered_split(region))
+    monkeypatch.setattr(rl_training, "train_region", lambda *a, **kw: None)
+
+    def page():
+        rl_workspace.rl_workspace(
+            slot, lambda: tmp_path, lambda: True, get_region_id=lambda: region
+        )
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("건너뜀", retries=50)
+            [policy] = user.find(kind=ui.toggle).elements
+            with user:
+                policy.set_value("T")
+                [algorithm] = user.find(marker="rl-routing-preset").elements
+                [cadence] = user.find(marker="rl-dispatch-cadence").elements
+                algorithm.set_value("R10")
+                cadence.set_value("R2")
+            await user.should_see(
+                "하루 정기 배차 30회" if region == "seoul" else "하루 정기 배차 48회"
+            )
+            await user.should_see("개입률 0·50·100%")
+            [partner] = user.find(
+                kind=ui.select, content="T 학습 중 마일리지 정책"
+            ).elements
+            assert partner.value == "rule"
+            user.find(kind=ui.button, content="새 정책 학습").click()
+            await user.should_see("학습 완료", retries=50)
+            request = slot.policy.status.request
+            assert request.region == region and request.policy == "T"
+            assert request.experiment == TRUCK_EXPERIMENT
+            assert request.dispatch == DispatchSettings("R10", "R2")
+            assert request.mileage_partner is None and request.model_id is None
 
     asyncio.run(check())
 
@@ -303,17 +377,30 @@ def test_region_change_clears_last_policy_metrics(tmp_path, monkeypatch):
             await user.should_see("17 / 20곳")
             await user.should_see("학습 장치 · CPU")
             [device] = user.find(kind=ui.select, content="학습 장치").elements
+            [algorithm] = user.find(marker="rl-routing-preset").elements
+            [cadence] = user.find(marker="rl-dispatch-cadence").elements
             with user:
                 device.set_value("cpu")
+                algorithm.set_value("R01")
+                cadence.set_value("R3")
+            await user.should_see("최대 10초")
+            await user.should_see("하루 정기 배차 15회")
             area = "daejeon"
             await user.should_see("대전 전역", retries=40)
             await user.should_not_see("17 / 20곳")
             await user.should_see("실행 대기")
             await user.should_not_see("학습 장치 · CPU")
             assert device.value == "auto"
+            assert (algorithm.value, cadence.value) == ("R02", "R1")
+            await user.should_see("하루 정기 배차 144회")
+            await user.should_not_see("최대 10초")
+            with user:
+                algorithm.set_value("R08")
+            await user.should_see("전체 배차 후보 수에 제한이 없어")
             area = "seoul"
             await user.should_see("서울 전역", retries=40)
             assert device.value == "cpu"
+            assert (algorithm.value, cadence.value) == ("R01", "R3")
 
     asyncio.run(check())
 
@@ -470,7 +557,16 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
 
     exp = Experiment(trucks_per_center=2, speed_kmh=17, service_seconds=40, failures=7)
     request = RunRequest(
-        "trial", policy, DAY, DAY, 42, 4, budget=budget, intercept=-0.5, experiment=exp
+        "trial",
+        policy,
+        DAY,
+        DAY,
+        42,
+        4,
+        budget=budget,
+        intercept=-0.5,
+        experiment=exp,
+        dispatch=DispatchSettings("R06", "R4") if policy == "E" else DispatchSettings(),
     )
     log = []
 
@@ -487,6 +583,7 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
     assert any(row.get("device_label") == saved.device_label for row in log)
     assert saved.request(4, device="cuda").device == "cuda"
     assert saved.request(4).experiment == exp and saved.request(4).intercept == -0.5
+    assert saved.request(4).dispatch == request.dispatch
     assert saved.spec["rewards"]["failures"] == 7
     assert saved.budget == saved.request(4).budget == budget
     assert log[-2]["remaining"] == budget - budget * (DAY.day - 1) // 28

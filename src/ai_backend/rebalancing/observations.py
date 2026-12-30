@@ -1,6 +1,5 @@
 """서울 공통 정책의 10분 관측. NumPy 변환은 표준 라이브러리 전용 엔진 밖에 둔다."""
 
-from calendar import monthrange
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -82,6 +81,8 @@ CENTER_COLUMNS = (
     "time_to_full_plan",
 )
 COLUMNS = STATION_COLUMNS + CENTER_COLUMNS
+TRUCK_COLUMNS = (*COLUMNS, "rostered_trucks")
+TRUCK_WIDTH = len(TRUCK_COLUMNS)
 # Q는 log1p 후 표준화, Z는 그대로 표준화, 비트·주기는 원값 유지.
 LOG_COLUMNS = (
     "inventory",
@@ -226,8 +227,6 @@ E0A_COLUMNS = (
     "nearby_empty_count",
     "nearby_rental_30m",
     "nearby_return_30m",
-    "monthly_budget_ratio",
-    "remaining_month_ratio",
 )
 E0A_WIDTH = len(E0A_COLUMNS)
 E0A_VALID_IF = {
@@ -256,6 +255,8 @@ def state_schema(width: int):
         )
     if width == len(COLUMNS):
         return COLUMNS, TRANSFORMS, VALIDITY
+    if width == TRUCK_WIDTH:
+        return TRUCK_COLUMNS, (*TRANSFORMS, "log1p_z"), (*VALIDITY, "policy_supported")
     if width != len(MAIN_COLUMNS):
         raise ValueError("관측은 연결용 56열 또는 본 학습용 77열이어야 합니다.")
     transforms = tuple(
@@ -314,6 +315,7 @@ class CityObservation:
     city_stats: np.ndarray
     training_rows: np.ndarray | None = None
     missing_location: np.ndarray | None = None
+    truck_delegate: np.ndarray | None = None
 
     @property
     def width(self) -> int:
@@ -484,7 +486,7 @@ def encode_observation(
     """모든 지점은 한 스냅샷을 사용한다. 학습 묶음에서는 날짜 합집합을 layout으로 넘긴다."""
     state_schema(state_width)
     if state_width == E0A_WIDTH:
-        raise ValueError("E0-A는 마감 예산이 있는 독립 관측으로 변환하세요.")
+        raise ValueError("E0-A는 마일리지 전용 독립 관측으로 변환하세요.")
     snapshot = observation.snapshot
     at = snapshot.at
     layout = layout or SlotLayout.union([snapshot])
@@ -560,6 +562,40 @@ def encode_observation(
         windows,
     ):
         array.setflags(write=False)
+    if state_width == TRUCK_WIDTH:
+        if snapshot.lead_minutes != 2 or observation.rostered_trucks is None:
+            raise ValueError("T는 2분 전 관측과 센터별 근무 차량 수가 필요합니다.")
+        # 센터별 실제 적재 현황과 이 회차에 편성된 차량 수를 구분한다.
+        rows = np.zeros((n, TRUCK_WIDTH), dtype=np.float32)
+        rows[:, : len(STATION_COLUMNS)] = stations
+        rows[active, len(STATION_COLUMNS) : -1] = centers[center_index[active]]
+        roster = np.array(
+            [observation.rostered_trucks.get(k, 0) for k in layout.center_ids]
+        )
+        rows[active, -1] = roster[center_index[active]]
+        # 긴급·기배정·비근무는 기존 배차 규칙에 위임한다. 명시적 0%와 구분한다.
+        delegate = (rows[:, -1] == 0) | (not operating or not observation.dispatch_due)
+        for name in ("is_empty", "is_emergency_overflow", "has_pending_task"):
+            delegate |= rows[:, TRUCK_COLUMNS.index(name)] > 0
+        delegate.setflags(write=False)
+        rows.setflags(write=False)
+        return CityObservation(
+            at,
+            layout,
+            stations,
+            centers,
+            center_index,
+            active,
+            at_target,
+            operating,
+            recent,
+            valid,
+            windows,
+            tuple(reasons),
+            np.empty(0, dtype=np.float32),
+            training_rows=rows,
+            truck_delegate=delegate,
+        )
     stats, nearby, supply = aggregate(
         observation,
         layout.station_ids,
@@ -669,10 +705,6 @@ def encode_mileage(
         at.weekday() >= 5,
         at.date() in holidays,
     )
-    left = 1 - ((at.day - 1) * 1440 + minutes) / (
-        monthrange(at.year, at.month)[1] * 1440
-    )
-    budget = view.budget
     for i, key in enumerate(layout.station_ids):
         s = by_id.get(key)
         reason = None
@@ -686,10 +718,6 @@ def encode_mileage(
             reason = "missing_capacity"
         elif s.center_id not in centers:
             reason = "missing_mapping"
-        elif budget is None:
-            reason = "missing_budget"
-        elif not budget.limit:
-            reason = "unallocated"
         reasons.append(reason)
         if reason:
             continue
@@ -712,7 +740,6 @@ def encode_mileage(
                 rows[i, 10 + j] = 1
         rows[i, 13:18] = calendar
         rows[i, 18:24] = _neighbors(s, by_id)
-        rows[i, 24:] = (budget.remaining / budget.limit, left)
     if not np.isfinite(rows).all():
         raise ValueError("E0-A 관측에 유한하지 않은 값이 있습니다.")
     windows = valid.reshape(n, 3, 2).all(axis=2)

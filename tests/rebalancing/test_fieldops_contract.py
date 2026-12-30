@@ -22,11 +22,50 @@ from ai_backend.rebalancing.fieldops.routing import (
     feasible_prefix,
     units,
 )
+from ai_backend.rebalancing.fieldops.shifts import EMERGENCY_PERCENT
 from ai_backend.rebalancing.fieldops.vehicles import VehicleFleet
 
 FIXTURE = json.loads(
     (Path(__file__).parents[1] / "fixtures/fieldops_v2_4.json").read_bytes()
 )
+CURRENT = json.loads(
+    (Path(__file__).parents[2] / "docs/simulation/fieldops-cases.json").read_bytes()
+)
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("case", CURRENT["work_generation"], ids=lambda v: v["id"])
+def test_current_fieldops_work_generation(region, case):
+    at = datetime.fromisoformat(CURRENT["at"])
+    bounds = InventoryRange(**CURRENT["bounds"])
+    delivery = case["stock"] < bounds.target
+    pending = case["pending"]
+    visit_qty = {"delivery" if delivery else "pickup": pending}
+    visits = (
+        (Visit("old", "C", "101", **visit_qty, started=case.get("started", False)),)
+        if pending
+        else ()
+    )
+    goals = {}
+    if case["goal"] is not None:
+        goals["101"] = TruckGoal(at, at, Direction[case["goal"]], case.get("target"))
+    station = StationState("101", "C", CURRENT["racks"], case["stock"], True)
+    snapshot = NetworkSnapshot(at, (station,), (CenterState("C"),))
+    decision = PolicyDecision(
+        PolicyInput(snapshot, {}, {"101": bounds}, region=region), {}
+    )
+    (item,) = plan_work(
+        decision, visits, goals=goals, emergency_percent=EMERGENCY_PERCENT[region]
+    ).by_center["C"]
+    assert item.need.source == case["source"]
+    assert (item.need.delivery, item.need.pickup) == (
+        (case["quantity"], 0) if delivery else (0, case["quantity"])
+    )
+    assert (item.add_delivery, item.add_pickup) == (
+        (case["add"], 0) if delivery else (0, case["add"])
+    )
+    assert sum(map(units, item.retained)) == case["retain"]
+    assert item.cancelled == (("old",) if pending and not case["retain"] else ())
 
 
 @pytest.mark.parametrize("case", FIXTURE["cases"], ids=lambda v: v["id"])

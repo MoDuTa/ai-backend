@@ -1,6 +1,8 @@
 """센터별 배차 조건과 OR-Tools 탐색 비교용 설정. 모의 운영 조건은 지역별로 덮어쓴다."""
 
 from dataclasses import dataclass, replace
+from datetime import datetime
+from enum import StrEnum
 from math import asin, ceil, cos, isfinite, radians, sin, sqrt
 from types import MappingProxyType
 
@@ -35,6 +37,7 @@ class RoutingSettings:
     previous_visit_penalty: int = 500
     leg_span_cost: int = 100
     objective: str = "distance"
+    partial_candidate_limit: int | None = None  # 생략하면 전체와 같은 후보 상한
 
     def __post_init__(self):
         for n in (
@@ -47,7 +50,11 @@ class RoutingSettings:
         ):
             if type(n) is not int or n <= 0:
                 raise ValueError("분할량·작업시간·탐색 제한은 양의 정수여야 합니다.")
-        for limit in (self.candidate_limit, self.solution_limit):
+        for limit in (
+            self.candidate_limit,
+            self.partial_candidate_limit,
+            self.solution_limit,
+        ):
             if limit is not None and (type(limit) is not int or limit <= 0):
                 raise ValueError(
                     "후보 수와 해 개수 제한은 양의 정수 또는 None이어야 합니다."
@@ -101,6 +108,11 @@ class RoutingSettings:
 
     def time_limit_ms(self, full: bool) -> int:
         return self.full_ms if full else self.partial_ms
+
+    def candidate_limit_for(self, full: bool) -> int | None:
+        if not full and self.partial_candidate_limit is not None:
+            return self.partial_candidate_limit
+        return self.candidate_limit
 
     def straight_distance(self, a: Point, b: Point) -> float:
         lat, lon = map(radians, a)
@@ -158,6 +170,25 @@ ROUTING_PRESETS = MappingProxyType(
             partial_ms=100,
             solution_limit=None,
         ),
+        # 서울 후보 수·탐색 시간 비교에서 전체 갱신만 변경했다.
+        **{
+            key: replace(
+                _DEFAULT,
+                candidate_limit=limit,
+                full_ms=ms,
+                partial_candidate_limit=_DEFAULT.candidate_limit,
+            )
+            for key, limit, ms in (
+                ("R05", 72, 100),
+                ("R06", 144, 100),
+                ("R07", 288, 100),
+                ("R08", None, 100),
+                ("R09", 144, 200),
+                ("R10", 144, 300),
+                ("R11", 288, 300),
+                ("R12", 288, 500),
+            )
+        },
     }
 )
 
@@ -166,3 +197,84 @@ def routing_settings(preset: str) -> RoutingSettings:
     if not isinstance(preset, str) or preset not in ROUTING_PRESETS:
         raise ValueError(f"지원하지 않는 배차 프리셋입니다: {preset}")
     return ROUTING_PRESETS[preset]
+
+
+class DispatchCadence(StrEnum):
+    """정기 배차 시각은 자정에 맞춘다. 근무 시작 시에도 한 번 전체 배차한다."""
+
+    R1 = "R1"
+    R2 = "R2"
+    R3 = "R3"
+    R4 = "R4"
+    R5 = "R5"
+
+    @property
+    def minutes(self) -> int:
+        return {"R1": 10, "R2": 30, "R3": 60, "R4": 120, "R5": 120}[self]
+
+    def due(self, at: datetime, opening: bool) -> bool:
+        # R1에서는 기존 G의 5분 중간 점검도 처리한다.
+        return (
+            opening or self is self.R1 or (60 * at.hour + at.minute) % self.minutes == 0
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchSettings:
+    """학습과 평가에서 공유하는 배차 선택. 차량 공급·근무표는 지역 설정을 따른다."""
+
+    routing_preset: str | None = None
+    cadence: DispatchCadence = DispatchCadence.R1
+    routing_override: RoutingSettings | None = None
+
+    def __post_init__(self):
+        object.__setattr__(self, "cadence", DispatchCadence(self.cadence))
+        if self.routing_override is not None:
+            if self.routing_preset is not None or not isinstance(
+                self.routing_override, RoutingSettings
+            ):
+                raise ValueError("배차 프리셋과 직접 설정 중 하나만 지정하세요.")
+        else:
+            if self.routing_preset is None:
+                object.__setattr__(self, "routing_preset", DEFAULT_ROUTING_PRESET)
+            routing_settings(self.routing_preset)
+
+    @classmethod
+    def from_training_days(cls, days: dict) -> "DispatchSettings":
+        """학습일 전체에서 한 가지 배차 설정을 복원한다. R1은 주기 키를 생략한다."""
+        if not isinstance(days, dict) or not days:
+            raise ValueError("학습일의 배차 조건이 없습니다.")
+        first = None
+        for day in days.values():
+            routes = day.get("routes") if isinstance(day, dict) else None
+            if (
+                not isinstance(routes, dict)
+                or not isinstance(routes.get("routing"), dict)
+                or not routes["routing"]
+            ):
+                raise ValueError("저장된 차량 배차 조건을 확인하세요.")
+            try:
+                current = (
+                    RoutingSettings(**routes["routing"]),
+                    DispatchCadence(routes.get("cadence", "R1")),
+                )
+            except (TypeError, ValueError) as exc:
+                raise ValueError("저장된 차량 배차 조건을 확인하세요.") from exc
+            if first is not None and current != first:
+                raise ValueError("학습 날짜별 배차 조건이 서로 다릅니다.")
+            first = current
+        settings, cadence = first
+        for key, preset in ROUTING_PRESETS.items():
+            if preset.with_operation(settings) == settings:
+                return cls(key, cadence)
+        raise ValueError("저장된 배차 알고리즘을 현재 프리셋에서 찾을 수 없습니다.")
+
+    @property
+    def routing(self) -> RoutingSettings:
+        if self.routing_override is not None:
+            return self.routing_override
+        assert self.routing_preset is not None
+        return routing_settings(self.routing_preset)
+
+
+DEFAULT_DISPATCH = DispatchSettings()

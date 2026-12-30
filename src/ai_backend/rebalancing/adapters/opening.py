@@ -6,10 +6,11 @@ from datetime import timedelta
 from ai_backend.simulation import DAY, EPOCH, MissingTripMonth
 
 from ..engine import EventKind, Opening, PriorTrade
+from ..engine.cutoff import LEAD
 from ..regions import DAEJEON, SEOUL
 
 
-def with_opening(data, drive, cache, region, lead_minutes):
+def with_opening(data, drive, cache, region, lead_minutes, historical=False):
     if not lead_minutes or data.opening is not None:
         return data
     at = data.initial.at
@@ -25,7 +26,10 @@ def with_opening(data, drive, cache, region, lead_minutes):
             missing_history_months=tuple(sorted(missing)),
         )
 
-    return replace(data, opening=_opening(at, data.initial.by_station, rows))
+    opening = _opening(at, data.initial.by_station, rows)
+    if historical and opening.trades:
+        opening = replace(opening, replay_cutoff=at - LEAD)
+    return replace(data, opening=opening)
 
 
 def _previous_rows(drive, previous, cache, region):

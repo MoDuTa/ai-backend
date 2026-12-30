@@ -691,6 +691,12 @@ def dashboard(
             selection is not None
             and selection.max_minutes == study.get("max_minutes", 60)
             and region_field.value == study["region"]
+            # A location-only summary may omit the algorithm. trial_origin validates
+            # the full candidate before the worker can reuse its settings.
+            and settings.algorithm == study.get("algorithm", settings.algorithm)
+            and feature_picker.selected(settings) == (
+                tuple(study["training_features"]) if "training_features" in study else None
+            )
             and selection.profile == study["profile"]
             and selection.policy == policy_for(study)
             and list(selection.training) == study["training_months"]
@@ -808,8 +814,10 @@ def dashboard(
         try:
             if tuning:
                 trials = settings.trial_count
+                settings.monitor_metric = selection_metric.value
                 effective = {
                     "trials": trials,
+                    "tuning_options": settings.tuning_options(selection_metric.value),
                     "search_space": settings.tuning_space().to_dict(),
                 }
                 planned_fits.set_text(
@@ -826,6 +834,13 @@ def dashboard(
         if copied:
             preset_label.set_text(
                 f"설정 원본 · {copied.version} · 기존 검증 월 {', '.join(copied.validation_months)} 이후에 독립 테스트"
+                + (
+                    " · 타깃별 최적 반복 수 사용"
+                    if selection and copied.compatible_rounds(
+                        effective, selection, feature_picker.selected(settings), active_region
+                    )
+                    else " · 사용자 정의 학습" if copied.best_rounds_by_target else ""
+                )
             )
         restore_button.set_visibility(recommendation is not None)
         if recommendation is not None:
@@ -942,6 +957,7 @@ def dashboard(
                     selection_metric.value,
                     operator,
                     tracking_dir,
+                    tuning_options=settings.tuning_options(selection_metric.value),
                     training_features=feature_picker.selected(settings),
                     expected_datasets=feature_picker.coverage.datasets if feature_picker.coverage else None,
                 )
@@ -1047,6 +1063,10 @@ def dashboard(
             tuning_validation_months=study_months,
             copied_validation_months=copied.validation_months if copied else (),
             copied_optuna_evidence=evidence if origin is None else None,
+            best_rounds_by_target=(
+                copied.compatible_rounds(effective, selection, selected_groups, region)
+                if copied else None
+            ),
             tuning_local_only=bool(
                 (copied and copied.local_only)
                 or (recommendation and recommendation[0].get("local_only"))

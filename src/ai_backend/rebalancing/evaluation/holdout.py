@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+from ai_backend.features.publish_directory import publish_directory
 from ai_backend.preprocessing.output_lock import output_lock
 
 from ..regions import SEOUL, get_region
@@ -336,7 +337,7 @@ class Trial:
                     raise ValueError("이미 개봉한 최종 시험입니다.")
                 _check_dates(entry, self.excluded)
                 # 입력을 읽기 직전 이 한 번의 이름 변경으로 후보와 모든 날짜를 함께 소진한다.
-                stage.rename(folder)
+                publish_directory(stage, folder)
                 self._claimed = True
 
     def run(self, drive, model_c, *, datasets=None, p68_checks: Path | None = None):

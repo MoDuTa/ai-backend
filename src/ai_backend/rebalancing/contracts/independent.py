@@ -6,7 +6,7 @@ from datetime import datetime
 from types import MappingProxyType
 from typing import Protocol
 
-from .decision import CityBudget, Mileage, PolicyInput, StationAction, TruckIntervention
+from .decision import Mileage, PolicyInput, StationAction, TruckIntervention
 from .state import Usage
 
 
@@ -28,10 +28,9 @@ class MileageView:
     at: datetime
     cutoff: datetime
     stations: tuple[MileageStation, ...]
-    budget: CityBudget | None
 
     @classmethod
-    def from_input(cls, state: PolicyInput, budget: CityBudget | None):
+    def from_input(cls, state: PolicyInput):
         network = state.offer_network
         locations = network.missing_locations if network is not None else ()
         rows = tuple(
@@ -56,7 +55,6 @@ class MileageView:
             state.snapshot.at,
             state.snapshot.observation_cutoff,
             rows,
-            budget,
         )
 
 
@@ -84,6 +82,4 @@ class SeparateDecision:
 
 
 class SplitPolicy(Protocol):
-    def evaluate(
-        self, state: PolicyInput, budget: CityBudget | None
-    ) -> SeparateDecision: ...
+    def evaluate(self, state: PolicyInput) -> SeparateDecision: ...

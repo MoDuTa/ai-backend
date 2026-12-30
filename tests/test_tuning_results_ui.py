@@ -314,7 +314,16 @@ def test_incompatible_study_clears_previous_scores_and_disables_reuse(minutes):
     asyncio.run(interact())
 
 
-def test_reconnected_workspace_follows_live_target_then_persisted_validation(tmp_path):
+@pytest.mark.parametrize(
+    "sampler,options,strategy",
+    [
+        ("random", None, "기본 탐색 · RANDOM · 시드 42"),
+        ("tpe", {"preset": "lightgbm-fast"}, "LightGBM 빠른 탐색 · TPE · 초기 후보 2개 · 시드 42"),
+    ],
+)
+def test_reconnected_workspace_follows_live_target_then_persisted_validation(
+    tmp_path, sampler, options, strategy
+):
     from dataclasses import asdict, replace
 
     from ai_backend.training.tuning_progress import (
@@ -354,13 +363,15 @@ def test_reconnected_workspace_follows_live_target_then_persisted_validation(tmp
             await user.open("/")
             await user.should_see("목표 4 Trial")
             metadata = {
-                "sampler": "random",
+                "sampler": sampler,
                 "seed": 42,
                 "n_trials": 4,
                 "selection_metric": "mae",
                 "algorithm": "lightgbm",
             }
-            with open_tuning_study(tmp_path, "demo", False, metadata) as study:
+            with open_tuning_study(
+                tmp_path, "demo", False, metadata, tuning_options=options
+            ) as study:
                 key_ready = runtime.ready(key, study.user_attrs["study_uuid"])
                 fit = replace(
                     initial,
@@ -379,6 +390,7 @@ def test_reconnected_workspace_follows_live_target_then_persisted_validation(tmp
                 await views[0].poll()
                 await user.should_see("0~30분 반납 (2/2)")
                 await user.should_see("반복 9/100")
+                await user.should_see(strategy)
                 runtime.save(
                     replace(
                         fit,
@@ -1025,5 +1037,66 @@ def test_external_failure_without_retry_window(tmp_path, partial_run, age, attem
             assert not view.timer.active
             assert view.panel.status.text == "일부 완료"
             assert view.panel.apply.enabled and view.resume_button.enabled
+
+    asyncio.run(interact())
+
+
+def test_cumulative_details_use_pooled_metrics_and_leave_ranking_untouched():
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    trial = scored_trial(0)
+    validation = trial["validation"]
+    overall = validation["overall"]
+    for key in PredictionHorizon(120).targets:
+        overall.setdefault(key, {"samples": 8, "mae": 1, "rmse": 1, "mse": 1})
+    validation["monthly"] = {"2024-01": {"rental_0_120": {"rmse": 999}}}
+    overall["rental_0_120"] = {"rmse": 2, "mae": 1, "bias": -0.75}
+    overall["return_0_120"] = {"rmse": 6, "mae": 3, "bias": 0.25}
+    ranking = [{"trial": 0, "score": 1}]
+    from ai_backend.training.tuning_options import resolve_tuning_options
+
+    options = resolve_tuning_options("lightgbm", {"preset": "lightgbm-fast"})
+    report = {
+        "algorithm": "lightgbm",
+        "sampler": "tpe",
+        "seed": 42,
+        "tuning_options": options.to_dict(),
+        "search_space": options.space("lightgbm").to_dict(),
+        "study_id": "study",
+        "max_minutes": 120,
+        "selection_metric": "mae",
+        "trials": [trial],
+        "trial_counts": {"COMPLETE": 1},
+        "status": "COMPLETE",
+        "n_trials": 1,
+        "remaining_trials": 0,
+        "ranking": ranking,
+    }
+
+    def page():
+        panel = TuningResults(Mock())
+        panel.update(report)
+        assert panel.strategy.text == "LightGBM 빠른 탐색 · TPE · 초기 후보 2개 · 시드 42"
+        assert json.loads(panel.space.text) == report["search_space"]
+        assert panel.cumulative.rows == [
+            {"label": "대여", "mae": "1", "rmse": "2", "bias": "-0.75"},
+            {"label": "반납", "mae": "3", "rmse": "6", "bias": "0.25"},
+            {"label": "두 방향 평균", "mae": "2", "rmse": "4", "bias": "-0.25"},
+        ]
+        del overall["return_0_120"]["rmse"]
+        panel.update(report)
+        assert panel.cumulative.rows[-1]["rmse"] == "—"
+        assert panel.cumulative.rows[-1]["mae"] == "2"
+        del overall["rental_0_120"], overall["return_0_120"]
+        panel.update(report)
+        assert all(row["bias"] == "—" for row in panel.cumulative.rows)
+        assert panel.picker.value == 0 and panel.apply.enabled
+        assert panel.report["selection_metric"] == "mae"
+        assert panel.report["ranking"] == [{"trial": 0, "score": 1}]
+
+    async def interact():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see(marker="tuning-cumulative")
 
     asyncio.run(interact())

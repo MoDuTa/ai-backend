@@ -1,0 +1,1112 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "모두타 독립 정책 추론",
+    "version": "2.1"
+  },
+  "paths": {
+    "/healthz": {
+      "get": {
+        "summary": "Live",
+        "operationId": "live_healthz_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/readyz": {
+      "get": {
+        "summary": "Ready",
+        "operationId": "ready_readyz_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/readyz/{tenantId}": {
+      "get": {
+        "summary": "Ready Tenant",
+        "operationId": "ready_tenant_readyz__tenantId__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "tenantId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Tenantid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/tenants/{tenantId}/predict": {
+      "post": {
+        "summary": "Predict",
+        "operationId": "predict_api_v2_tenants__tenantId__predict_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "tenantId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Tenantid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IndependentRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IndependentResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "잘못된 JSON"
+          },
+          "401": {
+            "description": "인증 실패"
+          },
+          "409": {
+            "description": "순번·시각·판본 충돌"
+          },
+          "422": {
+            "description": "잘못된 입력"
+          },
+          "500": {
+            "description": "추론 오류"
+          },
+          "503": {
+            "description": "미준비 또는 시간 초과"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Band": {
+        "properties": {
+          "stationId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Stationid"
+          },
+          "minInventory": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Mininventory"
+          },
+          "targetInventory": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Targetinventory"
+          },
+          "maxInventory": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Maxinventory"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "stationId",
+          "minInventory",
+          "targetInventory",
+          "maxInventory"
+        ],
+        "title": "Band"
+      },
+      "Component_Offer_": {
+        "properties": {
+          "available": {
+            "type": "boolean",
+            "title": "Available"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "policy": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy"
+          },
+          "version": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Version"
+          },
+          "validFrom": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Validfrom"
+          },
+          "validUntil": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Validuntil"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Offer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "available",
+          "reason",
+          "policy",
+          "version",
+          "validFrom",
+          "validUntil",
+          "value"
+        ],
+        "title": "Component[Offer]"
+      },
+      "Component_Union_FullHorizons__TargetsHorizons__": {
+        "properties": {
+          "available": {
+            "type": "boolean",
+            "title": "Available"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "policy": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy"
+          },
+          "version": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Version"
+          },
+          "validFrom": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Validfrom"
+          },
+          "validUntil": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Validuntil"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FullHorizons"
+              },
+              {
+                "$ref": "#/components/schemas/TargetsHorizons"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "available",
+          "reason",
+          "policy",
+          "version",
+          "validFrom",
+          "validUntil",
+          "value"
+        ],
+        "title": "Component[Union[FullHorizons, TargetsHorizons]]"
+      },
+      "Component_Work_": {
+        "properties": {
+          "available": {
+            "type": "boolean",
+            "title": "Available"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "policy": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy"
+          },
+          "version": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Version"
+          },
+          "validFrom": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Validfrom"
+          },
+          "validUntil": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Validuntil"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Work"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "available",
+          "reason",
+          "policy",
+          "version",
+          "validFrom",
+          "validUntil",
+          "value"
+        ],
+        "title": "Component[Work]"
+      },
+      "CurrentPlan": {
+        "properties": {
+          "planId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Planid"
+          },
+          "validFrom": {
+            "type": "string",
+            "pattern": "\\+09:00$",
+            "format": "date-time",
+            "title": "Validfrom"
+          },
+          "validUntil": {
+            "type": "string",
+            "pattern": "\\+09:00$",
+            "format": "date-time",
+            "title": "Validuntil"
+          },
+          "stations": {
+            "items": {
+              "$ref": "#/components/schemas/Band"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Stations"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "planId",
+          "validFrom",
+          "validUntil",
+          "stations"
+        ],
+        "title": "CurrentPlan"
+      },
+      "Forecast": {
+        "properties": {
+          "rental": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "Rental"
+          },
+          "return": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "Return"
+          },
+          "inventory": {
+            "type": "number",
+            "title": "Inventory"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "rental",
+          "return",
+          "inventory"
+        ],
+        "title": "Forecast"
+      },
+      "FullHorizons": {
+        "properties": {
+          "30": {
+            "$ref": "#/components/schemas/Forecast"
+          },
+          "60": {
+            "$ref": "#/components/schemas/Forecast"
+          },
+          "120": {
+            "$ref": "#/components/schemas/Forecast"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "30",
+          "60",
+          "120"
+        ],
+        "title": "FullHorizons"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "IndependentRequest": {
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Requestid"
+          },
+          "tenantId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Tenantid"
+          },
+          "policySeq": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Policyseq"
+          },
+          "baseTime": {
+            "type": "string",
+            "pattern": "T[0-9]{2}:[0-5]0:00(\\.0+)?\\+09:00$",
+            "format": "date-time",
+            "title": "Basetime"
+          },
+          "bundleVersion": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Bundleversion"
+          },
+          "planType": {
+            "type": "string",
+            "enum": [
+              "FULL_PLAN",
+              "TRUCK_TARGETS"
+            ],
+            "title": "Plantype"
+          },
+          "stations": {
+            "items": {
+              "$ref": "#/components/schemas/StationRecord"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Stations"
+          },
+          "centers": {
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Operations"
+                },
+                {
+                  "$ref": "#/components/schemas/NoOperations"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Centers"
+          },
+          "budget": {
+            "description": "이전 v2 요청 호환용. 값의 형식과 관계없이 무시하므로 새 요청에서는 생략하세요.",
+            "deprecated": true
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "requestId",
+          "tenantId",
+          "policySeq",
+          "baseTime",
+          "bundleVersion",
+          "planType",
+          "stations"
+        ],
+        "title": "IndependentRequest",
+        "description": "한 회차 전체 입력. 배차 현황이 없을 때도 대여소 기준판은 독립적으로 검증한다."
+      },
+      "IndependentResponse": {
+        "properties": {
+          "tenantId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Tenantid"
+          },
+          "requestId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Requestid"
+          },
+          "policySeq": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Policyseq"
+          },
+          "planType": {
+            "type": "string",
+            "enum": [
+              "FULL_PLAN",
+              "TRUCK_TARGETS"
+            ],
+            "title": "Plantype"
+          },
+          "baseTime": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Basetime"
+          },
+          "cutoff": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Cutoff"
+          },
+          "bundleVersion": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Bundleversion"
+          },
+          "stations": {
+            "items": {
+              "$ref": "#/components/schemas/StationResult"
+            },
+            "type": "array",
+            "title": "Stations"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "tenantId",
+          "requestId",
+          "policySeq",
+          "planType",
+          "baseTime",
+          "cutoff",
+          "bundleVersion",
+          "stations"
+        ],
+        "title": "IndependentResponse"
+      },
+      "NoOperations": {
+        "properties": {
+          "centerId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Centerid"
+          },
+          "operationsAvailable": {
+            "type": "boolean",
+            "const": false,
+            "title": "Operationsavailable"
+          },
+          "currentPlan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CurrentPlan"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "centerId",
+          "operationsAvailable"
+        ],
+        "title": "NoOperations"
+      },
+      "Offer": {
+        "properties": {
+          "rentalMileage": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Rentalmileage"
+          },
+          "returnMileage": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Returnmileage"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "rentalMileage",
+          "returnMileage"
+        ],
+        "title": "Offer",
+        "description": "방향별 제안 포인트. 표시와 적립은 Mileage에서 별도로 심사한다."
+      },
+      "Operations": {
+        "properties": {
+          "centerId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Centerid"
+          },
+          "operationsAvailable": {
+            "type": "boolean",
+            "const": true,
+            "title": "Operationsavailable"
+          },
+          "snapshotAt": {
+            "type": "string",
+            "pattern": "\\+09:00$",
+            "format": "date-time",
+            "title": "Snapshotat"
+          },
+          "planVersion": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Planversion"
+          },
+          "activeTruckCount": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Activetruckcount"
+          },
+          "normalLoad": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Normalload"
+          },
+          "damagedLoad": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Damagedload"
+          },
+          "freeCapacity": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Freecapacity"
+          },
+          "stations": {
+            "items": {
+              "$ref": "#/components/schemas/PendingWork"
+            },
+            "type": "array",
+            "title": "Stations"
+          },
+          "receivedAt": {
+            "type": "string",
+            "pattern": "\\+09:00$",
+            "format": "date-time",
+            "title": "Receivedat"
+          },
+          "currentPlan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CurrentPlan"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "centerId",
+          "operationsAvailable",
+          "snapshotAt",
+          "planVersion",
+          "activeTruckCount",
+          "normalLoad",
+          "damagedLoad",
+          "freeCapacity",
+          "stations",
+          "receivedAt"
+        ],
+        "title": "Operations"
+      },
+      "PendingWork": {
+        "properties": {
+          "stationId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Stationid"
+          },
+          "pendingDeliveryQty": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Pendingdeliveryqty"
+          },
+          "pendingPickupQty": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Pendingpickupqty"
+          },
+          "inProgress": {
+            "type": "boolean",
+            "title": "Inprogress"
+          },
+          "arrivalProtected": {
+            "type": "boolean",
+            "title": "Arrivalprotected"
+          },
+          "nextEta": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "\\+09:00$",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Nexteta"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "stationId",
+          "pendingDeliveryQty",
+          "pendingPickupQty",
+          "inProgress",
+          "arrivalProtected",
+          "nextEta"
+        ],
+        "title": "PendingWork"
+      },
+      "StationRecord": {
+        "properties": {
+          "stationId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Stationid"
+          },
+          "centerId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Centerid"
+          },
+          "operating": {
+            "type": "boolean",
+            "title": "Operating"
+          },
+          "snapshotAt": {
+            "type": "string",
+            "pattern": "\\+09:00$",
+            "format": "date-time",
+            "title": "Snapshotat"
+          },
+          "capacity": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Capacity"
+          },
+          "normalInventory": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Normalinventory"
+          },
+          "rentals": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0.0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "array",
+            "maxItems": 3,
+            "minItems": 3,
+            "title": "Rentals"
+          },
+          "returns": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0.0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "array",
+            "maxItems": 3,
+            "minItems": 3,
+            "title": "Returns"
+          },
+          "receivedAt": {
+            "type": "string",
+            "pattern": "\\+09:00$",
+            "format": "date-time",
+            "title": "Receivedat"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "stationId",
+          "centerId",
+          "operating",
+          "snapshotAt",
+          "capacity",
+          "normalInventory",
+          "rentals",
+          "returns",
+          "receivedAt"
+        ],
+        "title": "StationRecord",
+        "description": "rentals와 returns는 입력 마감 직전의 누적 실적이다."
+      },
+      "StationResult": {
+        "properties": {
+          "stationId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Stationid"
+          },
+          "centerId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Centerid"
+          },
+          "forecast": {
+            "$ref": "#/components/schemas/Component_Union_FullHorizons__TargetsHorizons__"
+          },
+          "mileage": {
+            "$ref": "#/components/schemas/Component_Offer_"
+          },
+          "truck": {
+            "$ref": "#/components/schemas/Component_Work_"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "stationId",
+          "centerId",
+          "forecast",
+          "mileage",
+          "truck"
+        ],
+        "title": "StationResult"
+      },
+      "TargetsHorizons": {
+        "properties": {
+          "30": {
+            "$ref": "#/components/schemas/Forecast"
+          },
+          "60": {
+            "$ref": "#/components/schemas/Forecast"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "30",
+          "60"
+        ],
+        "title": "TargetsHorizons"
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      },
+      "Work": {
+        "properties": {
+          "planId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Planid"
+          },
+          "planFrom": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Planfrom"
+          },
+          "planUntil": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Planuntil"
+          },
+          "minInventory": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Mininventory"
+          },
+          "targetInventory": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Targetinventory"
+          },
+          "maxInventory": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Maxinventory"
+          },
+          "interventionPercent": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "enum": [
+                  0,
+                  50,
+                  100
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interventionpercent"
+          },
+          "truckAction": {
+            "type": "string",
+            "enum": [
+              "DELIVERY",
+              "PICKUP",
+              "NONE"
+            ],
+            "title": "Truckaction"
+          },
+          "truckTargetInventory": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trucktargetinventory"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "planId",
+          "planFrom",
+          "planUntil",
+          "minInventory",
+          "targetInventory",
+          "maxInventory",
+          "interventionPercent",
+          "truckAction",
+          "truckTargetInventory"
+        ],
+        "title": "Work"
+      }
+    },
+    "securitySchemes": {
+      "HTTPBearer": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    }
+  }
+}
