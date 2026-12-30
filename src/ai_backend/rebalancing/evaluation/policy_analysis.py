@@ -54,7 +54,10 @@ def _evidence(metrics, rows, criteria, expected):
         criteria.min_coverage * metrics["full"]["rental"]["original"],
     ):
         return "공통 표본 부족"
-    if metrics["seconds_per_request"] is None or "unknown" in metrics["by_center"]:
+    if (
+        metrics["common_seconds_per_request"] is None
+        or "unknown" in metrics["by_center"]
+    ):
         return "이동 시간·권역 확인 필요"
     return None
 
@@ -107,10 +110,12 @@ def _compare(base, other, left, right, criteria, expected):
     ]
     movement = None
     if (
-        base["seconds_per_request"] is not None
-        and other["seconds_per_request"] is not None
+        base["common_seconds_per_request"] is not None
+        and other["common_seconds_per_request"] is not None
     ):
-        movement = other["seconds_per_request"] - base["seconds_per_request"]
+        movement = (
+            other["common_seconds_per_request"] - base["common_seconds_per_request"]
+        )
     missing = _evidence(base, left, criteria, expected) or _evidence(
         other, right, criteria, expected
     )
@@ -193,6 +198,7 @@ def analyze(batch, reports, criteria, expected):
                             "potential_points",
                             "first_exhausted_at",
                             "seconds_per_request",
+                            "common_seconds_per_request",
                             "work_seconds",
                         )
                     },

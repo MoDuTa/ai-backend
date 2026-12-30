@@ -73,6 +73,7 @@ HEADINGS = {
 def _headings(batch):
     if "matrix" in batch:
         return HEADINGS | {
+            "common_extra_seconds": "공통 요청 추가 이동(초)",
             "available_peak": "최대 가용(대)",
             "active_peak": "최대 동시 가동(대)",
             "empty_minutes": "고갈(대여소·분)",
@@ -709,7 +710,8 @@ def _matrix_report(batch):
             "work_seconds": "작업(초)",
             "available_peak": "최대 가용",
             "active_peak": "동시 가동 최고",
-            "seconds_per_request": "추가 이동(초/건)",
+            "common_seconds_per_request": "공통 추가 이동(초/건)",
+            "seconds_per_request": "전체 추가 이동(초/건)",
             "empty_minutes": "고갈(분)",
             "excess_minutes": "과잉(분)",
             "first_exhausted_at": "잔액 0P 최초 관측",
@@ -722,9 +724,10 @@ def _matrix_report(batch):
                     k: _rate(r[k])
                     for k in ("rental_rate", "return_rate", "abandonment_rate")
                 },
-                "seconds_per_request": round(r["seconds_per_request"], 2)
-                if r["seconds_per_request"] is not None
-                else "미산출",
+                **{
+                    k: round(r[k], 2) if r[k] is not None else "미산출"
+                    for k in ("seconds_per_request", "common_seconds_per_request")
+                },
             }
             for i, r in enumerate(analysis["summary"])
         ],
@@ -788,7 +791,7 @@ def _matrix_report(batch):
                 "days": "대여 개선일",
                 "peak_rental_pp": "피크 대여(%p)",
                 "peak_return_pp": "피크 반납(%p)",
-                "extra_seconds": "추가 이동 차이(초)",
+                "extra_seconds": "공통 요청 추가 이동 차이(초/건)",
                 "approved_delta": "승인 차이(P)",
                 "km_saved": "절감(km)",
                 "work_seconds_saved": "작업 절감(초)",

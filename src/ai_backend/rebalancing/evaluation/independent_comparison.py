@@ -50,7 +50,7 @@ from .policy_analysis import PAIRS, analyze, pairs_csv
 from .preflight import Preflight
 from .recording import Recorder, checksum, encode, publish, read_manifest, root
 
-MATRIX_SCHEMA = "policy-matrix-v1"
+MATRIX_SCHEMA = "policy-matrix-v2"
 STARTS = {
     SEOUL: (date(2025, 1, 13), date(2025, 9, 4)),
     "daejeon": (date(2026, 1, 12), date(2026, 8, 8)),
@@ -416,13 +416,14 @@ def _matrix(
                 variants,
             )
         rows = []
+        movement_carry = {}
         for day in days:
             groups = {}
             evidence = {}
             for condition, stream in generators.items():
                 groups[condition], items, common = next(stream)
                 evidence[condition] = (items, common)
-            for row in common_matrix(groups):
+            for row in common_matrix(groups, movement_carry):
                 condition = row["condition"]
                 items, common = evidence[condition]
                 rows.append({**row, **items[row["policy"]], "input_hash": common})
@@ -487,6 +488,10 @@ def read_batch(region, key, *, verify=True):
     if sha256(raw).hexdigest() != (folder / "COMPLETE").read_text(encoding="ascii"):
         raise ValueError("비교표가 변경되었습니다.")
     batch = json.loads(raw)
+    if batch.get("schema") == "policy-matrix-v1":
+        raise ValueError(
+            "구판에는 공통 요청의 이동 근거가 없습니다. 여섯 정책 비교를 다시 실행하세요."
+        )
     if (
         batch["batch_id"] != key
         or batch["region"] != region

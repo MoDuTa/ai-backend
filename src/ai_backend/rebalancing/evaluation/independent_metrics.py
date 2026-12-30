@@ -1,7 +1,7 @@
 """독립형 정책 간 원 운행을 맞춘다. 개인별 ID와 배열은 하루 대조 뒤 폐기한다."""
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, time, timedelta
 from fractions import Fraction
 from math import isclose, isfinite
@@ -11,6 +11,7 @@ import numpy as np
 
 from ..date_split import DateRole, load_registered_split
 from ..engine import SimulationEngine, Trip
+from ..engine.citizens import SECONDS_PER_METER
 from .day import STEPS, ratio
 from .p68 import Criteria
 from .request_samples import (
@@ -88,6 +89,8 @@ class DaySample:
     sample: RequestSample
     peaks: dict
     trips_hash: str
+    continuing: frozenset[str] = frozenset()
+    walk_tail: dict[str, float] = field(default_factory=dict)
 
 
 def _whole(value: float) -> int:
@@ -167,6 +170,7 @@ class SampleCollector:
             if w.retry_context and w.retry_context[1]
         ]
         self._sample = RequestSample(source)
+        self.walk_tail = {}
         # 반납 재시도의 최초 시도는 전날에 있다. 오늘의 도착 사건·원 권역은 유지한다.
         self.prior_return_retries = [
             source.index[move.trip_id]
@@ -206,6 +210,16 @@ class SampleCollector:
         # 승인 시각과 원요청일이 다를 수 있다. 비용은 지급 원장의 해당일 승인으로만 집계한다.
         self.approved += sum(p.approved for p in result.payments)
         self._sample.collect(replace(result, payments=()))
+        # 자정 이후 반납 후 보행은 다음 날 ID가 사라지므로, 공통 요청용 잔여분만 보관한다.
+        if result.snapshot.at == self._sample.source.end:
+            for event in result.events:
+                if event.post_walk_m:
+                    tail = (
+                        event.post_walk_m * SECONDS_PER_METER
+                        - (result.snapshot.at - event.at).total_seconds()
+                    )
+                    if tail > 0:
+                        self.walk_tail[event.event_id] = tail
 
     def _original_masks(self, *, terminal: bool):
         """원요청은 방향별 최초 시도일에 센다. 주간 마감에는 남은 미결도 센다."""
@@ -292,7 +306,19 @@ class SampleCollector:
             ),
         }
         meta["settled"] = settlement_status(meta) == "정산 완료" if settlement else None
-        return DaySample(meta, self._sample, self.peaks, self.inputs["trips_sha256"])
+        continuing = frozenset()
+        if settlement is None:
+            continuing = frozenset(self.engine.in_transit) | frozenset(
+                walk.trip.trip_id for walk in self.engine.walk_opening.rentals
+            )
+        return DaySample(
+            meta,
+            self._sample,
+            self.peaks,
+            self.inputs["trips_sha256"],
+            continuing,
+            self.walk_tail if settlement is None else {},
+        )
 
 
 def _policies(policies):
@@ -360,7 +386,7 @@ def common_day(samples: Iterable[DaySample], *, policies=POLICIES) -> list[dict]
     return _common_rows(samples, _policies(policies))
 
 
-def common_matrix(groups):
+def common_matrix(groups, movement_carry=None):
     """조건별로 분모가 달라지지 않도록 같은 날 모든 조합의 원 요청을 한 번만 교집합한다."""
     samples = []
     keys = {}
@@ -377,12 +403,47 @@ def common_matrix(groups):
                     },
                 )
             )
-    for row in _common_rows(samples, tuple(keys)):
+    if movement_carry is None:
+        movement_carry = {}
+    for row in _common_rows(samples, tuple(keys), movement_carry):
         row["condition"], row["policy"] = keys[row["policy"]]
         yield row
 
 
-def _common_rows(samples, policies):
+def _common_movement(day, positions, complete, carry):
+    """공통 대여 결말이 있는 원 운행만 한 번 세고, 이월된 이동 시간까지 합산한다."""
+    sample = day.sample
+    key = day.meta["policy"]
+    # 이월 중인 운행만 메모리에 남긴다. None은 이미 공통 분모에 센 운행,
+    # 숫자는 최초 대여 결과가 다음 날 확정될 때까지 보류한 이동 초다.
+    previous = carry.pop(key, {})
+    following = {}
+    eligible = np.zeros(len(sample.seconds), dtype=bool)
+    eligible[positions[complete]] = True
+    total = float(sample.seconds[eligible].sum())
+    for trip_id in sorted(previous.keys() | day.continuing | day.walk_tail.keys()):
+        i = sample.source.index[trip_id]
+        pending = previous.get(trip_id, 0.0)
+        if pending is None:
+            if eligible[i]:
+                raise ValueError("이월 운행이 공통 대여 요청에 중복되었습니다.")
+            total += float(sample.seconds[i])
+        elif eligible[i]:
+            total += pending
+        elif sample.first[RENT][i] == PENDING and trip_id in day.continuing:
+            following[trip_id] = pending + float(sample.seconds[i])
+            continue
+        else:
+            continue
+        total += day.walk_tail.get(trip_id, 0.0)
+        if trip_id in day.continuing:
+            following[trip_id] = None
+    if following:
+        carry[key] = following
+    return total
+
+
+def _common_rows(samples, policies, movement_carry=None):
     days, positions, bands = _common(samples, policies)
     source, first = days[0].sample.source, positions[0]
     common = {}
@@ -426,6 +487,10 @@ def _common_rows(samples, policies):
             },
             "peak": counts({k: v[first] for k, v in days[0].peaks.items()}),
         }
+        if movement_carry is not None:
+            row["common_extra_seconds"] = _common_movement(
+                d, positions[i], complete, movement_carry
+            )
         row["excluded_requests"] = (
             d.meta["full"]["rental"]["original"] - row["requests"]
         )
@@ -446,8 +511,13 @@ def _service(rows):
 def _metrics(rows):
     centers = sorted(set().union(*(row["by_center"] for row in rows)))
     movement_requests = sum(r["full"]["movement_requests"] for r in rows)
+    service = _service(rows)
+    if "common_extra_seconds" in rows[0]:
+        service["common_seconds_per_request"] = ratio(
+            sum(r["common_extra_seconds"] for r in rows), service["requests"]
+        )
     return {
-        **_service(rows),
+        **service,
         **{key: sum(r[key] for r in rows) for key in COST},
         "potential_points": sum(r["potential_points"] for r in rows)
         if all("potential_points" in r for r in rows)
@@ -529,6 +599,14 @@ def _validate(rows, expected, policies):
             or row["full"]["extra_seconds"] < 0
         ):
             raise ValueError("우회 시간은 음이 아닌 유한한 수여야 합니다.")
+        if policies == MATRIX_POLICIES:
+            seconds = row.get("common_extra_seconds")
+            if (
+                type(seconds) not in (float, int)
+                or not isfinite(seconds)
+                or seconds < 0
+            ):
+                raise ValueError("공통 요청의 추가 이동 시간을 확인하세요.")
         daily = row["full"].get("requests")
         opening = row["full"].get("opening_only_movements")
         movements = row["full"].get("movement_requests")
