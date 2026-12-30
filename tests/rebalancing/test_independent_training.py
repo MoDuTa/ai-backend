@@ -97,6 +97,21 @@ def fixture_inputs(monkeypatch, drive, region):
     )
 
 
+def test_seoul_dispatch_benchmark_saves_real_ppo_update(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import benchmark_dispatch_pair as pair
+
+    monkeypatch.chdir(tmp_path)
+    fixture_inputs(monkeypatch, tmp_path, "seoul")
+    result = pair.run_training(tmp_path, "R4")
+    assert result["steps"] == 144
+    assert result["updates"] >= 1
+    assert result["training_steps_per_second"] > 0
+    assert 0 < result["training_seconds"] <= result["elapsed_seconds"]
+
+
 @pytest.mark.parametrize("region", ["seoul", "daejeon"])
 @pytest.mark.parametrize("training", [True, False], ids=["e0a", "limited-budget"])
 def test_independent_training_and_baselines_share_dispatch(

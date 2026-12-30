@@ -209,3 +209,82 @@ def test_steps_on_small_network(bench, tmp_path, mode, active, recent):
                 assert meter.totals["checkpoint_bytes"] > 0
     assert [station.inventory for station in city.stations] == [0, 6, 12]
     assert not list(tmp_path.iterdir())
+
+
+def test_dispatch_pair_matches_requests_and_respects_cadence(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import benchmark_dispatch_pair as pair
+
+    at = datetime(2025, 1, 13, tzinfo=timezone(timedelta(hours=9)))
+    stations = tuple(
+        StationState(str(i), None, 10, 5, True, usage_history=(Usage(0, 0),) * 6)
+        for i in range(7)
+    )
+    start = at + timedelta(hours=8)
+    data = CityDay(
+        "2024-06",
+        NetworkSnapshot(at, stations),
+        {s.station_no: (37.5, 127 + i / 100) for i, s in enumerate(stations)},
+        (Trip("first", start, start + timedelta(minutes=12), "0", "1"),),
+        (),
+        frozenset(),
+        {},
+        {},
+        0,
+        (),
+    )
+    predictor = FixedDemandPredictor(StationForecast(*[Demand(0, 0)] * 3))
+    row = pair.compare(data, predictor)
+    assert row["counts"]["rental"] == 1
+    assert row["counts"]["return"] == 1
+    for key in ("R4", "R5"):
+        assert row["results"][key]["rounds"]["scheduled"] == 8
+    assert [s.inventory for s in data.initial.stations] == [5] * 7
+    row.update(day="2025-01-13", identity={"seed": 42})
+    other = dict(
+        row,
+        day="2025-01-14",
+        counts=dict(
+            row["counts"],
+            rental=9,
+            rental_candidate=1,
+            rental_baseline=2,
+            return_baseline=1,
+            baseline_abandoned=1,
+        ),
+    )
+    total = pair.summarize([row, other])
+    assert total["R4"]["failure_rate"] == 0.1
+    assert total["R5"]["failure_rate"] == 0.2
+    assert total["R5"]["return_failure_rate"] == 0.5
+    assert total["R5"]["abandoned"] == 1
+    assert total["R4"]["abandoned"] == 0
+    with pytest.raises(ValueError, match="중복"):
+        pair.summarize([row, row])
+    with pytest.raises(ValueError, match="측정 조건"):
+        pair.summarize([row, dict(other, identity={"seed": 43})])
+
+
+def test_dispatch_pair_rejects_non_validation_day(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import benchmark_dispatch_pair as pair
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark_dispatch_pair",
+            "--drive-root",
+            str(tmp_path),
+            "--output",
+            str(tmp_path / "pairs"),
+            "--day",
+            "2025-01-07",
+        ],
+    )
+    with pytest.raises(SystemExit) as exc:
+        pair.main()
+    assert exc.value.code == 2
+    assert not (tmp_path / "pairs").exists()
