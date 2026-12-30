@@ -5,7 +5,7 @@
 > **이번 변경의 핵심**
 > Prediction은 같은 회차의 대여소 정보를 한 번 준비해 수요 예측·마일리지·트럭 API를 병렬 호출합니다. **세 요청 모두 예산 정보를 보내지 않습니다.** AI는 대여소별 포인트를 제안하고, Mileage가 시민 표시액과 최종 지급액을 결정합니다.
 
-[백엔드 연동 이슈 #105](https://github.com/MoDuTa/backend/issues/105)와 후속 협의를 토대로 작성한 [분리 API 계약](openapi-split.json)입니다. 현재 통합 `/predict`와 요청·응답 형식이 다릅니다. [통합 v2 PR #119](https://github.com/MoDuTa/ai-backend/pull/119)와 [운영 서버 PR #124](https://github.com/MoDuTa/ai-backend/pull/124)의 구현 상태와 구분합니다. JSON 예시는 대여소 한 곳으로 줄인 가상 사례입니다.
+[백엔드 연동 이슈 #105](https://github.com/MoDuTa/backend/issues/105)와 후속 협의를 토대로 작성한 [분리 API 계약](openapi-split.json)입니다. 서버를 `--mode split`으로 실행하고 Prediction도 세 경로를 사용하도록 전환한 뒤에 적용합니다. 기본 v1과 통합 v2의 `/predict`를 사용하는 환경은 [실행 모드별 계약](api.md)을 확인하세요. JSON 예시는 대여소 한 곳으로 줄인 가상 사례입니다.
 
 | 합의 상태 | 내용 |
 |---|---|

@@ -9,9 +9,10 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcon
 from typing import TYPE_CHECKING
 
 from fastapi import FastAPI
+from pydantic import TypeAdapter
 
 from ai_backend.api.main import ServiceUnavailable, create_app
-from ai_backend.api.prediction_input import PredictRequest
+from ai_backend.api.prediction_input import PredictRequest, StoredId
 
 from .auth import TENANT_REGIONS, prediction_router
 from .health import register_checks
@@ -160,6 +161,13 @@ def create_server(
         on_validated=record_response,
     )
     register_checks(app, predictors)
+    # 지정일 CLI와 응답 모델을 공유하므로 이 운영 앱의 OpenAPI에만 저장 제한을 적용한다.
+    schemas = app.openapi()["components"]["schemas"]
+    for model in ("FullResponse", "TargetsResponse"):
+        for field in ("forecastVersion", "policyVersion"):
+            schemas[model]["properties"][field].update(
+                TypeAdapter(StoredId | None).json_schema()
+            )
     return app
 
 

@@ -520,6 +520,19 @@ def test_failed_requests_log_safe_codes_not_inputs_or_unvalidated_results(caplog
         assert value not in caplog.text
 
 
+def test_version_storage_limit_is_only_in_deployed_schema():
+    deployed = create_server().openapi()["components"]["schemas"]
+    local = create_app().openapi()["components"]["schemas"]
+    for name in ("FullResponse", "TargetsResponse"):
+        for field in ("forecastVersion", "policyVersion"):
+            options = deployed[name]["properties"][field]["anyOf"]
+            assert {option["type"] for option in options} == {"string", "null"}
+            assert next(o for o in options if o["type"] == "string")["maxLength"] == 40
+            assert all(
+                "maxLength" not in o for o in local[name]["properties"][field]["anyOf"]
+            )
+
+
 def test_deployed_openapi_and_documented_examples():
     folder = Path(__file__).resolve().parents[1] / "docs" / "inference"
     spec = json.loads((folder / "openapi.json").read_bytes())

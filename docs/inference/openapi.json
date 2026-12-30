@@ -1404,9 +1404,10 @@
           "policyVersion": {
             "anyOf": [
               {
-                "type": "string",
+                "maxLength": 40,
                 "minLength": 1,
-                "pattern": "^\\S(?:.*\\S)?$"
+                "pattern": "^\\S(?:.*\\S)?$",
+                "type": "string"
               },
               {
                 "type": "null"
@@ -1417,9 +1418,10 @@
           "forecastVersion": {
             "anyOf": [
               {
-                "type": "string",
+                "maxLength": 40,
                 "minLength": 1,
-                "pattern": "^\\S(?:.*\\S)?$"
+                "pattern": "^\\S(?:.*\\S)?$",
+                "type": "string"
               },
               {
                 "type": "null"
@@ -2046,9 +2048,10 @@
           "policyVersion": {
             "anyOf": [
               {
-                "type": "string",
+                "maxLength": 40,
                 "minLength": 1,
-                "pattern": "^\\S(?:.*\\S)?$"
+                "pattern": "^\\S(?:.*\\S)?$",
+                "type": "string"
               },
               {
                 "type": "null"
@@ -2059,9 +2062,10 @@
           "forecastVersion": {
             "anyOf": [
               {
-                "type": "string",
+                "maxLength": 40,
                 "minLength": 1,
-                "pattern": "^\\S(?:.*\\S)?$"
+                "pattern": "^\\S(?:.*\\S)?$",
+                "type": "string"
               },
               {
                 "type": "null"

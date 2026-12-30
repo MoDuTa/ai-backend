@@ -2,7 +2,15 @@
 
 [문서 목차](../README.md)
 
-이 절은 기존 **v1** 계약을 설명합니다. 새 Prediction 연동은 [분리 API 명세](prediction-v2.md)를 사용합니다. [백엔드 Prediction 기능 명세](https://github.com/MoDuTa/backend/blob/2abea69d9f24ae0d4e189f7e0577ab8c5461dfea/docs/prediction/Prediction_기능명세서.md)의 D-PRD-19·25·32와 F-PRD-05·08, [API 명세](https://github.com/MoDuTa/backend/blob/2abea69d9f24ae0d4e189f7e0577ab8c5461dfea/docs/prediction/Prediction_API명세서.md), [이슈 #105 합의](https://github.com/MoDuTa/backend/issues/105#issuecomment-8134654799)를 기준으로 합니다. [기능 및 책임](../requirements/ai-service.md) · [호출과 배포 구조](architecture.md)
+이 문서는 **v1** 운영 서버용입니다. Prediction과 서버가 같은 계약을 사용하도록 배포 전에 실행 모드를 확인하세요. 모드를 생략하면 `v1`으로 시작하며 분리 경로를 호출하면 404가 반환됩니다.
+
+| 서버 실행 모드 | Prediction의 POST 경로 |
+| --- | --- |
+| `--mode v1` (기본값) | `/api/v1/tenants/{tenantId}/predict` |
+| `--mode v2` | [통합 v2](openapi-v2.json)의 `/api/v2/tenants/{tenantId}/predict` |
+| `--mode split` | 호출 측도 [분리 API 명세](prediction-v2.md)로 전환한 경우에만 `/api/v2/tenants/{tenantId}` 아래 `/forecast`, `/mileage`, `/truck`을 호출합니다. |
+
+[백엔드 Prediction 기능 명세](https://github.com/MoDuTa/backend/blob/2abea69d9f24ae0d4e189f7e0577ab8c5461dfea/docs/prediction/Prediction_기능명세서.md)의 D-PRD-19·25·32와 F-PRD-05·08, [API 명세](https://github.com/MoDuTa/backend/blob/2abea69d9f24ae0d4e189f7e0577ab8c5461dfea/docs/prediction/Prediction_API명세서.md), [이슈 #105 합의](https://github.com/MoDuTa/backend/issues/105#issuecomment-8134654799)를 기준으로 합니다. [기능 및 책임](../requirements/ai-service.md) · [호출과 배포 구조](architecture.md)
 
 ## 운영 상태 점검
 
