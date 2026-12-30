@@ -186,11 +186,11 @@ LightGBM은 입력 행의 정렬 규칙을 `training_order_version`으로 체크
 
 #### LightGBM 탐색용 검증 표본과 조기 종료
 
-[LightGBM 탐색](../platform/guide.md#optuna로-모델-c-공통-설정-탐색)에서 기본·빠른 프리셋 모두 선택할 수 있으며 기본값은 꺼짐입니다. 검증 오차가 줄지 않는 타깃의 학습을 일찍 끝내는 기능입니다. Trial 전체를 탈락시키는 Pruning은 아직 사용하지 않습니다.
+[LightGBM 탐색](../platform/guide.md#optuna로-모델-c-공통-설정-탐색)에서 기본·빠른 프리셋 모두 선택할 수 있으며 기본값은 꺼짐입니다. 검증 오차가 줄지 않는 타깃의 학습을 일찍 끝내는 기능입니다. 별도로 [쌍별 Pruning](../platform/architecture.md#optuna-예산과-pruning-결정)을 켜면 중간 점수로 남은 타깃을 학습할지 결정합니다.
 
 **표본 준비**
 
-조기 종료를 켠 탐색 실행에서만 `prepare_model_c_data`로 학습·검증 입력을 준비한 뒤 [`build_monitor(data, MonitorSpec(selection_metric=metric))`](../../src/ai_backend/training/tuning_monitor.py)를 한 번 호출합니다. 실행 안의 후보들이 같은 객체를 사용합니다. `monitor.for_target(target)`은 읽기 전용 `X`와 `y`, 실제 행 수와 월별 건수, 규칙 버전과 digest를 반환합니다.
+조기 종료나 Pruning을 켠 탐색 실행에서 `prepare_model_c_data`로 학습·검증 입력을 준비한 뒤 [`build_monitor(data, MonitorSpec(selection_metric=metric))`](../../src/ai_backend/training/tuning_monitor.py)를 한 번 호출합니다. 실행 안의 후보들이 같은 객체를 사용합니다. `monitor.for_target(target)`은 읽기 전용 `X`와 `y`, 실제 행 수와 월별 건수, 규칙 버전과 digest를 반환합니다.
 
 - v1은 검증 월만 시간순으로 정렬하고 타깃당 최대 4,096행을 나눕니다. 나머지는 앞 월부터 한 행씩 배정합니다. 6개월이면 683·683·683·683·682·682행입니다. 부족한 달은 유효한 행만 사용하고 남는 몫을 이월하지 않습니다.
 - 월별 `staged`에서 기간과 정답 정책으로 이미 마스킹한 결과를 읽습니다. 타깃별 유한한 정답을 먼저 고르고 대여소 번호와 예측 시각의 고정 해시, 원래 번호와 시각 순으로 제한합니다. 선택한 행에 학습 시의 열 순서와 범주 사전을 적용합니다. 미등록 범주와 결측은 그대로 결측입니다. 증빙과 정답은 피처에 넣지 않습니다. 한 타깃이라도 전체 표본이 비면 준비 단계에서 실패합니다.
@@ -200,9 +200,9 @@ LightGBM은 입력 행의 정렬 규칙을 `training_order_version`으로 체크
 
 `monitor.score(target, predictions)`는 길이가 표본 수와 같은 1차원 수치 배열을 받습니다. 비유한값을 거절하고 음수 예측을 0으로 제한합니다. 월을 합친 뒤 `FlowErrors`로 무가중 MAE·MSE·RMSE 중 하나를 계산합니다. `monitor.average(scores)`는 전달된 타깃 점수의 산술평균입니다. 최종 순위에는 전체 검증을 마친 `score_model_c`의 결과와 기존 `target_average`·`rank_reports`를 사용합니다.
 
-1. `monitor`만 사용하면 `on_model(target, model)`이 기존 전체 반복 모델을 받습니다. `early_stopping=EarlyStoppingSpec()`도 전달하면 [어댑터](../../src/ai_backend/training/lightgbm_adapter.py)가 표본 검증 세트를 추가하고 LightGBM 기본 지표를 끕니다. 학습 가중치는 검증에 적용하지 않습니다.
+1. Pruning만 켜면 `on_model(target, model)`이 기존 전체 반복 모델을 받습니다. `early_stopping=EarlyStoppingSpec()`도 전달하면 [어댑터](../../src/ai_backend/training/lightgbm_adapter.py)가 표본 검증 세트를 추가하고 LightGBM 기본 지표를 끕니다. 학습 가중치는 검증에 적용하지 않습니다.
 2. LightGBM이 계산한 검증 예측으로 선택 지표를 한 번 평가합니다. 반복 콜백은 즉시 중지를 확인하고 진행을 통지한 뒤 [종료 조건](../../src/ai_backend/training/lightgbm_early_stopping.py)을 판정합니다. 기본값은 첫 반복부터 엄격한 감소만 개선으로 기록하고, 최소 50회와 연속 30회 미개선을 모두 충족하면 해당 모델을 종료합니다. 동률이면 앞선 반복을 유지합니다. 상한이 더 작으면 상한에서 끝냅니다. Trial 완료 후 중지 예약은 이 판정에 개입하지 않습니다.
-3. 상한 도달 시에도 최적 시점의 트리만 남깁니다. `on_model`과 반환 사전이 같은 Booster를 사용합니다. 분할이 없는 반복에는 트리가 추가되지 않을 수 있으므로 재학습할 반복 수는 트리 수와 구분합니다.
+3. 조기 종료를 켜면 상한 도달 시에도 최적 시점의 트리만 남깁니다. `on_model`과 반환 사전이 같은 Booster를 사용합니다. 분할이 없는 반복에는 트리가 추가되지 않을 수 있으므로 재학습할 반복 수는 트리 수와 구분합니다.
 4. 모든 타깃의 학습과 `on_model`이 끝나면 `on_rounds(summary)`로 `executed_rounds_by_target`과 `best_rounds_by_target`을 전달합니다. 각 타깃에서 **1 ≤ 최적 반복 ≤ 실행 반복 ≤ 설정 상한**을 확인합니다. 이 시점에는 전체 검증이 남아 있습니다. 중단된 묶음은 완료 기록을 전달하지 않습니다.
 
 예를 들어 상한 300회 중 110회를 실행하고 80회에서 오차가 가장 작았다면, 진행 기록에는 110회가 남고 최종 워커는 80회만 학습합니다. 실제 추출한 후보의 `training_settings.rounds`는 300입니다. 재학습 때는 검증 표본으로 반복 수를 다시 고르지 않습니다. LightGBM 탐색과 최종 학습은 학습 월 순서를 유지하고 범주 인코딩 조인 후 각 월의 유효 행을 대여소 번호와 예측 기준 시각 순으로 정렬합니다. 같은 시드로 행을 샘플링할 때 같은 입력을 선택하도록 하며, 정렬 범위는 한 번에 한 달로 제한합니다. 입력·피처·기간·학습 환경이 달라지면 같은 반복 수에서도 예측이 달라질 수 있습니다.
