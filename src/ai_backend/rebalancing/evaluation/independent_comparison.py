@@ -758,7 +758,7 @@ def compare_independent(
             region=region,
             purpose=purpose,
             **truck,
-            expected_dispatch=dispatch,
+            expected_dispatch=dispatch_meta,
             mileage=MileageReference(run_id, steps, policy_sha256),
         )
         target = resources or ResourceScenario(region)

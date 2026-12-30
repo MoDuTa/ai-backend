@@ -288,7 +288,7 @@ def test_truck_training_from_calendar(tmp_path, monkeypatch, region):
     assert sum(u["terminated"] for u in final.updates) == 1
     model, record = load_recorded_policy("truck", region=region)
     assert model.width == 57 and len(record["updates"][-1]["actions"]) == 3
-    check_truck_pair(tmp_path, region, req, ref, final)
+    check_truck_pair(tmp_path, region, req, ref, final, e.spec["dispatch"])
     check_matrix(tmp_path, monkeypatch, region, ref, final)
     check_legacy_truck(record, region)
 
@@ -410,14 +410,13 @@ def check_legacy_truck(record, region):
         check_checkpoint(record, region)
 
 
-def check_truck_pair(drive, region, req, partner, saved):
+def check_truck_pair(drive, region, req, partner, saved, dispatch_meta):
     from ai_backend.rebalancing.day_cache import DayCache
-    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
     from ai_backend.rebalancing.independent_run import IndependentDays
     from ai_backend.rebalancing.regions import get_region
     from ai_backend.rebalancing.truck_inference import TruckInference
 
-    def load(ref, dispatch=req.dispatch):
+    def load(ref, dispatch=dispatch_meta):
         return TruckInference.load(
             drive,
             expected_dispatch=dispatch,
@@ -432,7 +431,11 @@ def check_truck_pair(drive, region, req, partner, saved):
     with pytest.raises(ValueError, match="E0-A"):
         load(replace(partner, checksum="0" * 64))
     with pytest.raises(ValueError, match="학습 배차"):
-        load(partner, DispatchSettings("R10", "R4"))
+        load(partner, dict(dispatch_meta, cadence="R4"))
+    for change in ({"speed_kmh": 30}, {"service_seconds": 90}):
+        altered = dict(dispatch_meta, routing=dispatch_meta["routing"] | change)
+        with pytest.raises(ValueError, match="학습 배차"):
+            load(partner, altered)
     rule = load(None)
     pair = load(partner)
     area = get_region(region)
