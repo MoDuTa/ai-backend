@@ -67,3 +67,30 @@ def test_split_cpu(monkeypatch, with_truck):
                 result = r.json()["stations"][0][kind]
                 assert result["available"] and result["policy"] == policy, result
                 assert result["version"] != r.json()["bundleVersion"]
+
+
+def test_parallel_cpu_requests(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    with demo_client(monkeypatch) as c, ThreadPoolExecutor(max_workers=6) as pool:
+        jobs = {
+            (tenant, kind): pool.submit(
+                c.post,
+                f"/api/v2/tenants/{tenant}/{kind}",
+                headers=headers(tenant),
+                json=sample(tenant, kind),
+            )
+            for tenant in ("001", "002")
+            for kind in ("forecast", "truck", "mileage")
+        }
+        for (tenant, kind), job in jobs.items():
+            r = job.result(timeout=60)
+            assert r.status_code == 200, r.text
+            assert r.json()["bundleVersion"] == "demo-" + tenant
+            assert r.json()["stations"][0][kind]["available"]
+
+
+def test_synthetic_bundle_cannot_serve_in_production():
+    resolver = demo_resolver(lambda: AT)
+    resolver.synthetic = False
+    assert resolver("001") is None

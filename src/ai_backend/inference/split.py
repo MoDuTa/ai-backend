@@ -2,6 +2,7 @@
 
 import logging
 from datetime import datetime
+from functools import cached_property
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException
@@ -38,6 +39,22 @@ from .auth import prediction_router
 from .split_truck import truck_results
 
 
+class Failure(WireModel):
+    detail: str
+
+
+class Ready(WireModel):
+    ready: bool
+    missing: list[str]
+    bundle_version: StoredId
+    truck_policy: Literal["T", "RULE"]
+
+
+class NotReady(WireModel):
+    ready: Literal[False]
+    reason: Literal["BUNDLE_UNAVAILABLE", "TIMEOUT"]
+
+
 class Stations(Round):
     bundle_version: StoredId
     stations: list[StationRecord] = Field(min_length=1)
@@ -48,9 +65,10 @@ class Stations(Round):
 
     @model_validator(mode="after")
     def validate_request(self):
-        self.internal()
+        _ = self.internal
         return self
 
+    @cached_property
     def internal(self):
         return IndependentRequest.model_validate(
             {"planType": "FULL_PLAN", **self.model_dump(mode="json", by_alias=True)}
@@ -58,7 +76,7 @@ class Stations(Round):
 
     def bind_runtime(self, runtime):
         # 응답에는 요청 ID를 유지하고 추론 스냅샷만 학습 센터 ID로 바꾼다.
-        req = self.internal()
+        req = self.internal
         mapping = runtime.center_map or {}
         ids = {r.center_id for r in [*req.stations, *req.centers]}
         if len({mapping.get(k, k) for k in ids}) != len(ids):
@@ -78,7 +96,7 @@ class Stations(Round):
         return converted.bind(runtime.stations, split=True)
 
     def bind(self, refs):
-        return self.internal().bind(refs, split=True)
+        return self.internal.bind(refs, split=True)
 
 
 class TruckRequest(Stations):
@@ -276,7 +294,18 @@ def create_split_app(resolve, *, clock=None):
         code = 400 if any(e["type"] == "json_invalid" for e in exc.errors()) else 422
         return JSONResponse({"detail": "INVALID_REQUEST"}, code)
 
-    @router.get("/readyz/{tenantId}")
+    errors = {
+        code: {"model": Failure} for code in (400, 401, 403, 404, 409, 422, 500, 503)
+    }
+
+    @router.get(
+        "/readyz/{tenantId}",
+        response_model=Ready,
+        responses={
+            **{status: errors[status] for status in (401, 403, 404, 422)},
+            503: {"model": Ready | NotReady},
+        },
+    )
     def ready(tenantId: str):
         result = readiness(resolve, clock, (tenantId,))[tenantId]
         return JSONResponse(result, 200 if result["ready"] else 503)
@@ -304,16 +333,21 @@ def create_split_app(resolve, *, clock=None):
 
     root = "/api/v2/tenants/{tenantId}"
 
-    @router.post(root + "/forecast", response_model=Reply[ForecastRow])
+    @router.post(
+        root + "/forecast", response_model=Reply[ForecastRow], responses=errors
+    )
     def forecast(tenantId: str, request: Stations):
         return run("forecast", tenantId, request)
 
-    @router.post(root + "/mileage", response_model=Reply[MileageRow])
+    @router.post(root + "/mileage", response_model=Reply[MileageRow], responses=errors)
     def mileage(tenantId: str, request: Stations):
         return run("mileage", tenantId, request)
 
     @router.post(
-        root + "/truck", response_model=TruckReply, response_model_exclude_unset=True
+        root + "/truck",
+        response_model=TruckReply,
+        responses=errors,
+        response_model_exclude_unset=True,
     )
     def truck(tenantId: str, request: TruckRequest):
         return run("truck", tenantId, request)

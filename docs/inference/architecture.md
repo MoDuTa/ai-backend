@@ -1,6 +1,6 @@
 # 추론 서버 아키텍처
 
-[문서 목차](../README.md)
+[문서 목차](../README.md) · [분리형 실행과 준비물](prediction-v2.md#시험-환경과-준비물) · [분리 API 전환 작업](#분리-api-전환-작업)
 
 [서비스 기능](../requirements/ai-service.md) · [API 명세와 요청 예시](api.md) · [장애 대응](../operations/runbook.md)
 
@@ -420,3 +420,21 @@ uv run --locked pytest -q tests/test_prediction_api.py tests/test_full_plan.py t
 08. split-v2 전용 로더는 지역별 활성 묶음과 직전 정상 묶음을 전환 후 10분 미만 유지한다. 이 프로세스에서 이전에 읽은 판본으로 복귀하면 직전 판본을 철회한다. 재시도 캐시에도 같은 제한을 적용한다. Pod 재시작 시 이전 판본 이력은 사라져 BUNDLE_MISMATCH가 가능하다. 결과 version은 개별 모델·규칙 버전이다.
 
 09. Dockerfile.split의 production은 --mode split과 S3 또는 읽기 전용 로컬 묶음을 사용한다. demo는 실행 시 서울·대전 합성 CSV·LightGBM·E0-A·규칙 배차를 메모리에 만든다. 실제 모델 성능 검증과 분리하고 운영 로더에서는 synthetic 표식을 거절한다.
+
+10. 서울·대전 병렬 요청, 장애 격리, 동일 요청 재시도, 계획 승계와 응답 재현을 [계약 테스트](../../tests/test_split_api.py)와 [합성 CPU 시험](../../tests/test_split_bundle.py)에서 확인한다. [OpenAPI](openapi-split.json)와 [응답 예시](examples-split.json)는 테스트에서 생성 앱과 대조한다.
+
+### 배포 묶음 점검
+
+- `python -m ai_backend.inference.server --mode split`으로 실행한다. 기존 v1과 통합 v2는 각각 `--mode v1`, `--mode v2`다. 분리형은 inference·rl·api-models 의존성을 설치한다.
+- `models/{region}/active.json`의 `format`은 `split-v2`다. 공통 참조 형식은 [Release](../../src/ai_backend/api/independent_artifacts.py)에 정의한다. 묶음·개별 버전은 최대 40자이고 승인된 파일은 같은 버전으로 덮어쓰지 않는다. CSV는 stationId·stationNo·centerId·capacity·latitude·longitude·changedAt이 필요하다. tenantId가 있으면 요청 지역과 대조한다.
+- `centerMap`은 예를 들어 서울에서 `{"center-001":"이수"}`, 대전에서 `{"center-002":"mock-1"}`이다. 실제 매핑과 근무표는 배포 전에 해당 지역 담당자가 확인한다. 합성 대수를 실측 대수로 해석하지 않는다.
+- T는 `models/{region}/policy/truck/{version}/manifest.json`과 `policy.pt`를 읽는다. T를 채택하지 않은 지역은 `truck: "RULE"`로 지정한다. 새 묶음에서 로드가 실패하면 이전 활성 판본을 유지한다. 운영 중 T의 개별 추론이 실패하면 규칙으로 전환한다.
+- 운영용 S3, EKS, 실모델, 실제 Prediction 저장·발행 및 복구 시간은 합성 시험과 별도로 검증한다. 실제 운영 배포와 ECR 발행은 이 작업에 포함되지 않는다.
+
+
+### 분리 API 로컬 검증 기록
+
+- 서울·대전 분리 API 전용 테스트 25건이 통과했다. 합성 CPU 시험에는 모델 C, 24열 E0-A와 독립 T를 포함했다.
+- Docker의 demo와 production 이미지를 모두 빌드했다. demo에서 두 지역의 수요·마일리지·트럭 요청 총 6건은 모두 HTTP 200으로 유효한 결과를 반환했다. 이때 트럭은 규칙 배차였다. production에서 모델 경로가 비어 있으면 두 지역 모두 준비 상태가 503이었다.
+- Windows에서 전체 테스트 3,448건 중 3,392건 통과, 52건 실패, 4건 건너뜀을 기록했다. 실패한 52건은 학습·튜닝 관련 테스트였다. PC 공용 작업 잠금 충돌, 화면 상태 대기 실패, 263자 경로의 평가 파일 확인 실패가 있었다.
+- 실패한 52건은 짧은 임시 경로와 테스트 프로세스 전용 `LOCALAPPDATA`를 지정하고 `pytest --lf --lfnf none`으로 다시 실행해 모두 통과했다. 테스트 코드와 대기 제한은 그대로 유지했다. 전체 실행과 재실행의 조건이 다르므로 개별 실패의 원인을 단정하지 않는다.

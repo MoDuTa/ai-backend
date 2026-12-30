@@ -2,7 +2,7 @@
 
 [문서 목차](../README.md)
 
-운영 연동은 **v1**을 유지합니다. [백엔드 Prediction 기능 명세](https://github.com/MoDuTa/backend/blob/2abea69d9f24ae0d4e189f7e0577ab8c5461dfea/docs/prediction/Prediction_기능명세서.md)의 D-PRD-19·25·32와 F-PRD-05·08, [API 명세](https://github.com/MoDuTa/backend/blob/2abea69d9f24ae0d4e189f7e0577ab8c5461dfea/docs/prediction/Prediction_API명세서.md), [이슈 #105 합의](https://github.com/MoDuTa/backend/issues/105#issuecomment-8134654799)를 기준으로 합니다. [기능 및 책임](../requirements/ai-service.md) · [호출과 배포 구조](architecture.md)
+이 절은 기존 **v1** 계약을 설명합니다. 새 Prediction 연동은 [분리 API 명세](prediction-v2.md)를 사용합니다. [백엔드 Prediction 기능 명세](https://github.com/MoDuTa/backend/blob/2abea69d9f24ae0d4e189f7e0577ab8c5461dfea/docs/prediction/Prediction_기능명세서.md)의 D-PRD-19·25·32와 F-PRD-05·08, [API 명세](https://github.com/MoDuTa/backend/blob/2abea69d9f24ae0d4e189f7e0577ab8c5461dfea/docs/prediction/Prediction_API명세서.md), [이슈 #105 합의](https://github.com/MoDuTa/backend/issues/105#issuecomment-8134654799)를 기준으로 합니다. [기능 및 책임](../requirements/ai-service.md) · [호출과 배포 구조](architecture.md)
 
 ## 운영 상태 점검
 

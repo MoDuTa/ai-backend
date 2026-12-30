@@ -289,3 +289,90 @@ def test_version_grace_and_rollback(monkeypatch):
     version = "a"
     now += timedelta(minutes=10)
     assert resolver.select("001", "b").version == "a"
+
+
+def test_parallel_failure_isolation(client, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from ai_backend.inference import split
+
+    started = Event()
+    release = Event()
+
+    def unavailable(*_):
+        started.set()
+        release.wait(timeout=15)
+        raise RuntimeError("do not expose")
+
+    monkeypatch.setattr(split, "forecast_results", unavailable)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        blocked = pool.submit(client.post, ROOT + "forecast", json=payload())
+        try:
+            assert started.wait(timeout=10)
+            jobs = [
+                pool.submit(
+                    client.post,
+                    ROOT.replace("001", tenant) + kind,
+                    headers=headers(tenant),
+                    json=payload(kind, tenant),
+                )
+                for tenant in ("001", "002")
+                for kind in ("mileage", "truck")
+            ]
+            for job in jobs:
+                assert job.result(timeout=10).status_code == 200
+        finally:
+            release.set()
+        response = blocked.result()
+        assert response.status_code == 500
+        assert response.json() == {"detail": "INFERENCE_ERROR"}
+    monkeypatch.undo()
+    assert client.post(ROOT + "forecast", json=payload()).status_code == 200
+
+
+def test_targets_reuse_plan(client):
+    p = payload("truck")
+    plan = client.post(ROOT + "truck", json=p).json()["stations"][0]["truckPlan"]
+    assert plan["planId"]
+    from datetime import timedelta
+
+    at = AT + timedelta(minutes=10)
+    p = payload("truck", seq=2, at=at, targets=True)
+    p["centers"][0]["currentPlan"] = {
+        "planId": plan["planId"],
+        "validFrom": plan["planFrom"],
+        "validUntil": plan["planUntil"],
+        "stations": [
+            {
+                "stationId": "service-1",
+                **{k: v for k, v in plan.items() if k.endswith("Inventory")},
+            }
+        ],
+    }
+    with TestClient(
+        create_split_app(deployed, clock=lambda: at), headers=headers()
+    ) as updated:
+        row = updated.post(ROOT + "truck", json=p).json()["stations"][0]
+        assert "truckPlan" not in row
+        assert row["truck"]["value"]["planId"] == plan["planId"]
+
+
+def test_openapi_and_examples(client):
+    import json
+    from pathlib import Path
+
+    folder = Path(__file__).resolve().parents[1] / "docs" / "inference"
+    assert client.app.openapi() == json.loads(
+        (folder / "openapi-split.json").read_text(encoding="utf8")
+    )
+    for example in json.loads(
+        (folder / "examples-split.json").read_text(encoding="utf8")
+    ):
+        response = client.post(
+            example["path"],
+            json=example["request"],
+            headers=headers(example["request"]["tenantId"]),
+        )
+        assert response.status_code == 200, response.text
+        assert response.json() == example["response"]
