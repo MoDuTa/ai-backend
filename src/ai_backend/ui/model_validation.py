@@ -334,8 +334,6 @@ def validation_workspace(
             except ValueError:
                 selection_months = ()
                 ui.label("튜닝 검증 월 기록을 확인할 수 없습니다.").classes("subtle")
-            if rounds := item.manifest.get("rounds"):
-                ui.label(f"학습 반복 · {rounds}회").classes("subtle")
             settings_panel(item, load_settings)
             training_panel(item, stored.get(saved_key(item), ("", {}))[1])
             datasets = item.manifest.get("datasets")

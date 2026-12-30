@@ -169,6 +169,8 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root
 
 실패한 시도는 모델 목록과 Drive 게시에서 제외합니다. 같은 실행 ID로 다시 시도해도 이전 파일은 남아 있으므로 디스크 여유 공간을 확인하세요. 일반 학습의 **이어서 학습** 또는 CLI의 `--resume`으로 네 알고리즘의 완료 모델을 복원할 수 있습니다. 같은 PC의 같은 모델 저장 위치에서 데이터 버전, 학습·검증 월, 예측 시간, 설정과 공유 제한 등이 일치하고 파일 크기와 SHA-256이 맞는 모델만 재사용합니다. 일치하는 모델이 없으면 처음부터 학습합니다. 중단된 모델은 첫 반복부터 시작하며 최종 `manifest.json`의 `resumed_targets`에 복원한 타깃을 기록합니다. CatBoost의 기존 자동 체크포인트도 유지합니다. Optuna 탐색 중인 후보는 중간 저장하지 않습니다.
 
+LightGBM은 입력 행의 정렬 규칙을 `training_order_version`으로 체크포인트와 최종 학습 명세, MLflow에 기록합니다. 현재 값은 `month-station-time-v1`입니다. 재개할 때 이 값이 없거나 다르면 해당 체크포인트를 건너뜁니다. 같은 버전에서 복원할 수 없는 타깃은 처음부터 학습합니다. 이미 완료된 구버전 모델은 그대로 읽을 수 있습니다.
+
 ### LightGBM 학습 설정
 
 학습 CLI와 Prefect의 새 워크플로우에 `--settings lightgbm.json`을 붙이면 파일의 설정을 네 회귀 모델에 공통 적용합니다. 생략한 값은 기본 설정을 사용합니다. 기본 손실함수는 절대오차(`regression_l1`), 반복 횟수는 120회, 시드는 42입니다. 아래 파일은 Huber 손실함수로 200회 학습하는 예입니다.
@@ -187,6 +189,31 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root
 손실함수는 `regression_l1`(절대오차), `regression`(제곱오차), `poisson`, `huber` 중에서 선택합니다. 기존 `--rounds`도 사용할 수 있습니다. 파일과 명령줄에 반복 횟수를 모두 지정하면 두 값이 같아야 합니다. 지원하는 파라미터와 범위는 [LightGBM 설정 정의](../../src/ai_backend/training/lightgbm_settings.py)에서 확인할 수 있습니다.
 
 학습 후 `manifest.json`의 `training_settings`와 MLflow의 **Parameters**에서 기본값을 포함한 적용값을 확인합니다. 사용한 LightGBM 버전도 함께 기록합니다. Prefect의 **이어 실행**은 저장한 설정을 사용합니다. 설정을 바꿔 비교하려면 새 워크플로우를 시작합니다.
+
+#### LightGBM 탐색용 검증 표본과 조기 종료
+
+[LightGBM 탐색](../platform/guide.md#optuna로-모델-c-공통-설정-탐색)에서 기본·빠른 프리셋 모두 선택할 수 있으며 기본값은 꺼짐입니다. 검증 오차가 줄지 않는 타깃의 학습을 일찍 끝내는 기능입니다. Trial 전체를 탈락시키는 Pruning은 아직 사용하지 않습니다.
+
+**표본 준비**
+
+조기 종료를 켠 탐색 실행에서만 `prepare_model_c_data`로 학습·검증 입력을 준비한 뒤 [`build_monitor(data, MonitorSpec(selection_metric=metric))`](../../src/ai_backend/training/tuning_monitor.py)를 한 번 호출합니다. 실행 안의 후보들이 같은 객체를 사용합니다. `monitor.for_target(target)`은 읽기 전용 `X`와 `y`, 실제 행 수와 월별 건수, 규칙 버전과 digest를 반환합니다.
+
+- v1은 검증 월만 시간순으로 정렬하고 타깃당 최대 4,096행을 나눕니다. 나머지는 앞 월부터 한 행씩 배정합니다. 6개월이면 683·683·683·683·682·682행입니다. 부족한 달은 유효한 행만 사용하고 남는 몫을 이월하지 않습니다.
+- 월별 `staged`에서 기간과 정답 정책으로 이미 마스킹한 결과를 읽습니다. 타깃별 유한한 정답을 먼저 고르고 대여소 번호와 예측 시각의 고정 해시, 원래 번호와 시각 순으로 제한합니다. 선택한 행에 학습 시의 열 순서와 범주 사전을 적용합니다. 미등록 범주와 결측은 그대로 결측입니다. 증빙과 정답은 피처에 넣지 않습니다. 한 타깃이라도 전체 표본이 비면 준비 단계에서 실패합니다.
+- `monitor.metadata()`에는 규칙 버전·상한·선정 지표와 타깃별 건수·월별 건수·SHA-256만 담습니다. 해시에는 규칙·상한, 지역·예측 구간·정답 기준, 열·범주 사전, 타깃·월별 건수·선정 키와 인코딩한 값·정답을 반영합니다. 원본 키와 경로는 내보내지 않습니다. 재개 시에는 이 메타데이터와 함께 기존 Study의 데이터셋 SHA, 정책 ID·버전·가중치, 기간·정답 경계를 대조해야 합니다. 표본의 마지막 시각으로 정답 경계를 추정하지 않습니다.
+
+**중간 점수와 모델 선택**
+
+`monitor.score(target, predictions)`는 길이가 표본 수와 같은 1차원 수치 배열을 받습니다. 비유한값을 거절하고 음수 예측을 0으로 제한합니다. 월을 합친 뒤 `FlowErrors`로 무가중 MAE·MSE·RMSE 중 하나를 계산합니다. `monitor.average(scores)`는 전달된 타깃 점수의 산술평균입니다. 최종 순위에는 전체 검증을 마친 `score_model_c`의 결과와 기존 `target_average`·`rank_reports`를 사용합니다.
+
+1. `monitor`만 사용하면 `on_model(target, model)`이 기존 전체 반복 모델을 받습니다. `early_stopping=EarlyStoppingSpec()`도 전달하면 [어댑터](../../src/ai_backend/training/lightgbm_adapter.py)가 표본 검증 세트를 추가하고 LightGBM 기본 지표를 끕니다. 학습 가중치는 검증에 적용하지 않습니다.
+2. LightGBM이 계산한 검증 예측으로 선택 지표를 한 번 평가합니다. 반복 콜백은 즉시 중지를 확인하고 진행을 통지한 뒤 [종료 조건](../../src/ai_backend/training/lightgbm_early_stopping.py)을 판정합니다. 기본값은 첫 반복부터 엄격한 감소만 개선으로 기록하고, 최소 50회와 연속 30회 미개선을 모두 충족하면 해당 모델을 종료합니다. 동률이면 앞선 반복을 유지합니다. 상한이 더 작으면 상한에서 끝냅니다. Trial 완료 후 중지 예약은 이 판정에 개입하지 않습니다.
+3. 상한 도달 시에도 최적 시점의 트리만 남깁니다. `on_model`과 반환 사전이 같은 Booster를 사용합니다. 분할이 없는 반복에는 트리가 추가되지 않을 수 있으므로 재학습할 반복 수는 트리 수와 구분합니다.
+4. 모든 타깃의 학습과 `on_model`이 끝나면 `on_rounds(summary)`로 `executed_rounds_by_target`과 `best_rounds_by_target`을 전달합니다. 각 타깃에서 **1 ≤ 최적 반복 ≤ 실행 반복 ≤ 설정 상한**을 확인합니다. 이 시점에는 전체 검증이 남아 있습니다. 중단된 묶음은 완료 기록을 전달하지 않습니다.
+
+예를 들어 상한 300회 중 110회를 실행하고 80회에서 오차가 가장 작았다면, 진행 기록에는 110회가 남고 최종 워커는 80회만 학습합니다. 실제 추출한 후보의 `training_settings.rounds`는 300입니다. 재학습 때는 검증 표본으로 반복 수를 다시 고르지 않습니다. LightGBM 탐색과 최종 학습은 학습 월 순서를 유지하고 범주 인코딩 조인 후 각 월의 유효 행을 대여소 번호와 예측 기준 시각 순으로 정렬합니다. 같은 시드로 행을 샘플링할 때 같은 입력을 선택하도록 하며, 정렬 범위는 한 번에 한 달로 제한합니다. 입력·피처·기간·학습 환경이 달라지면 같은 반복 수에서도 예측이 달라질 수 있습니다.
+
+[탐색·재개·재학습 통합 테스트](../../tests/test_early_stopping_integration.py) · [검증 표본과 점수 테스트](../../tests/test_tuning_monitor.py) · [실제 LightGBM 모델과 중지 경합 테스트](../../tests/test_lightgbm_early_stopping.py)
 
 ### XGBoost로 학습하기
 

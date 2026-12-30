@@ -20,6 +20,8 @@ from ai_backend.features.regions import (
     artifact_region,
     regional_output,
 )
+from ai_backend.training.lightgbm_early_stopping import trial_rounds
+from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.tuning_options import (
     make_sampler,
     resolve_tuning_options,
@@ -86,11 +88,11 @@ def ranked_trials(
     """Adapt Optuna trials to the same records used by shared Study snapshots."""
     records = (
         {
+            **trial.user_attrs,
             "number": trial.number,
             "state": states[trial.number],
             "score": trial.value,
-            "training_settings": trial.user_attrs.get("training_settings"),
-            "validation": trial.user_attrs.get("validation"),
+            "params": trial.params,
         }
         for trial in trials
     )
@@ -102,6 +104,9 @@ def rank_trial_records(trials: Iterable[dict], attrs: dict) -> list[tuple[int, f
     from ai_backend.training.model_c_metrics import rank_reports
 
     metric = attrs["selection_metric"]
+    controls = saved_tuning_options(attrs)
+    targets = PredictionHorizon(attrs.get("max_minutes", 60)).targets
+    space = controls.space(attrs["algorithm"], attrs["search_space"]) if controls.early_stopping else None
     records = {}
     values = {}
     for trial in trials:
@@ -115,6 +120,9 @@ def rank_trial_records(trials: Iterable[dict], attrs: dict) -> list[tuple[int, f
             or report.get("selection_metric", metric) != metric
         ):
             continue
+        trial_rounds(trial, targets, space is not None)
+        if space is not None:
+            space.validate_trial(trial.get("params"), trial["training_settings"])
         records[trial["number"]] = report
         values[trial["number"]] = trial["score"]
     return [
@@ -169,6 +177,7 @@ def study_code_version(version: dict) -> dict:
 
 
 def _configure(study: optuna.Study, metadata: dict, resume: bool) -> None:
+    options = saved_tuning_options(metadata)
     saved = study.user_attrs
     adjustable = {"n_trials", "planned_trial_fits", "timeout_seconds", "local_only"}
     # A 정책 이름을 명시하기 전의 타슈 Study도 같은 기록 기준이면 재개할 수 있다.
@@ -186,7 +195,7 @@ def _configure(study: optuna.Study, metadata: dict, resume: bool) -> None:
     if saved.get("local_only"):
         metadata = {**metadata, "local_only": True}
     if resume:
-        if saved_tuning_options(saved) != saved_tuning_options(metadata):
+        if saved_tuning_options(saved) != options:
             raise ValueError("저장된 Study와 tuning_options가 다릅니다. 새 Study를 만드세요.")
         saved = {"max_minutes": 60, **saved}
         # Only a study interrupted before its first trial can have partially written metadata.
@@ -219,6 +228,7 @@ def _configure(study: optuna.Study, metadata: dict, resume: bool) -> None:
                 "training_features", "feature_columns", "workflow_experiment",
                 "target_policy", "target_policy_version", "estimated_weight",
                 "zero_rule", "selected_policy", "code_version", "target_boundaries",
+                "monitor_metadata",
             )
             if key in saved and key not in metadata
         )
@@ -264,7 +274,8 @@ def open_tuning_study(
     algorithm = metadata.get("algorithm", "lightgbm")
     if not resume or tuning_options is not None:
         resolved = resolve_tuning_options(
-            algorithm, tuning_options, sampler=metadata["sampler"]
+            algorithm, tuning_options, sampler=metadata["sampler"],
+            selection_metric=metadata.get("selection_metric", "mae"),
         )
         metadata = {**metadata, "algorithm": algorithm, "tuning_options": resolved.to_dict()}
     options = {

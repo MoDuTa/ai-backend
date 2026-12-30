@@ -70,7 +70,8 @@ def test_regional_cli_resume_and_show(monthly, tmp_path, monkeypatch, capsys):
         context.check({**report, "validation_months": ["2026-01"]})
 
 
-def test_daejeon_study_resume_requires_same_groups_and_experiment(monthly, tmp_path):
+@pytest.mark.parametrize("early", [False, True])
+def test_daejeon_study_resume_requires_same_groups_and_experiment(monthly, tmp_path, early):
     space = tuning_space_from_config(
         "lightgbm", {"ranges": {"rounds": [1, 2]}, "fixed_settings": {"num_threads": 1}}
     )
@@ -88,7 +89,12 @@ def test_daejeon_study_resume_requires_same_groups_and_experiment(monthly, tmp_p
             **options,
         )
 
-    study = search(training_features=(), workflow_experiment=link)
+    study = search(
+        training_features=(), workflow_experiment=link,
+        tuning_options={"early_stopping": {}} if early else None,
+    )
+    if early:
+        assert len(study.trials[0].user_attrs["best_rounds_by_target"]) == 4
     assert study.user_attrs["training_features"] == []
     with pytest.raises(ValueError, match="training_features"):
         search(resume=True, workflow_experiment=link)

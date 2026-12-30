@@ -190,3 +190,28 @@ def test_weighted_fit_keeps_unweighted_evaluation(tmp_path, algorithm):
         )
         assert scores["overall"] == baseline["overall"]
         assert scores["overall"]["rental_0_30"]["samples"] == 48
+        if algorithm == "lightgbm":
+            from ai_backend.training.lightgbm_early_stopping import EarlyStoppingSpec
+            from ai_backend.training.tuning_monitor import MonitorSpec, build_monitor
+
+            # 조기 종료는 가중 학습을 하더라도 동일한 검증 표본을 사용한다.
+            monitor = build_monitor(data, MonitorSpec())
+            assert (
+                monitor.metadata()
+                == build_monitor(
+                    replace(data, seoul_weight=1.0), MonitorSpec()
+                ).metadata()
+            )
+            records = []
+            fit_model_c(
+                data,
+                report=lambda _: None,
+                rounds=5,
+                threads=1,
+                monitor=monitor,
+                on_rounds=records.append,
+                early_stopping=EarlyStoppingSpec(
+                    min_rounds=2, patience=1, min_delta=1e6
+                ),
+            )
+            assert set(records[0].executed_rounds_by_target.values()) == {2}

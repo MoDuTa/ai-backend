@@ -308,6 +308,9 @@ def read_model_run(folder: Path, source: str) -> ModelRun:
     files = {}
     horizon = PredictionHorizon(manifest.get("max_minutes", 60))
     targets = horizon.targets
+    from ai_backend.training.lightgbm_early_stopping import validate_model_rounds
+
+    validate_model_rounds(manifest, targets)
     if "prediction_intervals" in manifest and manifest["prediction_intervals"] != [
         list(pair) for pair in horizon.intervals
     ]:
