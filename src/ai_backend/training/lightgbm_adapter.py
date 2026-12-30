@@ -9,6 +9,9 @@ from ai_backend.training.lightgbm_early_stopping import EarlyStopping, EarlyStop
 from ai_backend.training.target_data import TargetData
 from ai_backend.training.tuning_monitor import TuningMonitor
 
+# 학습 월 순서와 월별 (station_no, prediction_at_kst) 정렬 규칙이 바뀌면 갱신한다.
+LIGHTGBM_TRAINING_ORDER_VERSION = "month-station-time-v1"
+
 
 def fit_lightgbm_regressor(
     data: TargetData,

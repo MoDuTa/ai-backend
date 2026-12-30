@@ -52,7 +52,10 @@ from ai_backend.training.evaluation_context import (
 )
 from ai_backend.training.experiment_metadata import experiment_metadata
 from ai_backend.training.feature_selection import training_groups
-from ai_backend.training.lightgbm_adapter import fit_lightgbm_regressor
+from ai_backend.training.lightgbm_adapter import (
+    LIGHTGBM_TRAINING_ORDER_VERSION,
+    fit_lightgbm_regressor,
+)
 from ai_backend.training.lightgbm_early_stopping import (
     EarlyStoppingSpec,
     RoundSummary,
@@ -733,7 +736,9 @@ def train_model_c(
         "random_forest": sklearn.__version__,
     }[algorithm]
     versions = {f"{algorithm}_version": library_version}
-    if algorithm == "random_forest":
+    if algorithm == "lightgbm":
+        versions["training_order_version"] = LIGHTGBM_TRAINING_ORDER_VERSION
+    elif algorithm == "random_forest":
         versions["skops_version"] = skops.__version__
     params = {
         "max_minutes": str(horizon.max_minutes),
