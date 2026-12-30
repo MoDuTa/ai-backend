@@ -13,6 +13,7 @@ from uuid import uuid4
 import ortools
 
 from ai_backend.features.publish_directory import publish_directory
+from ai_backend.simulation.archive_batch import archive_batch
 
 from ..date_split import DateRole
 from ..date_split_sharing import verify_registered_split
@@ -521,14 +522,15 @@ def compare_independent(
         ) as audit,
     ):
         audit.policy(spec["inputs"]["days"], [seed])
-        for day in days:
-            progress(f"{day} 입력 확인")
-            audit.begin(day)
-            record_usage([day], "validation", region)
-            forecast = inputs.load_average(drive, day)
-            data = audit.load_day(inputs, drive, day, area.directory("cache"))
-            audit.inspect(data, selected=forecast)
-            originals.add(day, data, forecast)
+        with archive_batch():
+            for day in days:
+                progress(f"{day} 입력 확인")
+                audit.begin(day)
+                record_usage([day], "validation", region)
+                forecast = inputs.load_average(drive, day)
+                data = audit.load_day(inputs, drive, day, area.directory("cache"))
+                audit.inspect(data, selected=forecast)
+                originals.add(day, data, forecast)
         baseline = None
         for condition, (supply, delay, stock) in cases.items():
             if condition != "baseline" and not stress:

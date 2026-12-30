@@ -7,6 +7,8 @@ from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 
+from ai_backend.simulation.archive_batch import archive_batch
+
 from ..date_split import DateRole
 from ..date_split_sharing import verify_registered_split
 from ..day_cache import DayCache
@@ -180,7 +182,8 @@ def main():
     parser.add_argument("--publish", action="store_true")
     args = parser.parse_args()
     split = verify_registered_split(args.drive, args.region)
-    samples = [measure_day(args.drive, args.region, day) for day in selected(split)]
+    with archive_batch():
+        samples = [measure_day(args.drive, args.region, day) for day in selected(split)]
     report = summarize(split, samples)
     print(json.dumps(report["criteria"], ensure_ascii=False))
     if args.publish:

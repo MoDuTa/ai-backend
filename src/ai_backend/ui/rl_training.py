@@ -285,6 +285,7 @@ def _train(drive, request, report, stop, store, timing=None):
                 record_usage,
             )
             from ai_backend.rebalancing.independent_run import IndependentDays
+            from ai_backend.simulation.archive_batch import archive_batch
 
             check_unused(days, region.id)
             audit.policy([d.isoformat() for d in days], [request.seed])
@@ -300,22 +301,23 @@ def _train(drive, request, report, stop, store, timing=None):
                     training=request.policy == "E0-A",
                     dispatch=request.dispatch,
                 )
-            for day in days:
-                if stop.is_set():
-                    raise _Paused
-                report(stage=f"{region.label} · {day} 자료와 권역 준비")
-                with measure("prepare_day"):
-                    audit.begin(day)
-                    record_usage([day], "training", region.id)
-                    with measure("read_files"):
-                        forecast = inputs.load_average(drive, day)
-                        data = audit.load_day(
-                            inputs, drive, day, region.directory("cache")
-                        )
-                    audit.inspect(data, selected=forecast)
-                    prepared.add(day, data, forecast)
-                timing.info["day_cache_bytes"] = store.size
-                report(cache_bytes=store.size)
+            with archive_batch():
+                for day in days:
+                    if stop.is_set():
+                        raise _Paused
+                    report(stage=f"{region.label} · {day} 자료와 권역 준비")
+                    with measure("prepare_day"):
+                        audit.begin(day)
+                        record_usage([day], "training", region.id)
+                        with measure("read_files"):
+                            forecast = inputs.load_average(drive, day)
+                            data = audit.load_day(
+                                inputs, drive, day, region.directory("cache")
+                            )
+                        audit.inspect(data, selected=forecast)
+                        prepared.add(day, data, forecast)
+                    timing.info["day_cache_bytes"] = store.size
+                    report(cache_bytes=store.size)
 
             if request.mileage_partner is not None:
                 from ai_backend.rebalancing.truck_partner import FixedMileage
