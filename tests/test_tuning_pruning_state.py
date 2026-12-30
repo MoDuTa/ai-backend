@@ -226,5 +226,8 @@ def test_mlflow_resync_keeps_single_pruned_child_without_final_metric(tmp_path):
     ]
     assert pruned.info.status == "KILLED"
     assert "moduta.interrupted" not in pruned.data.tags
+    assert pruned.data.tags["moduta.pruning_reason"] == "above_same_step_median"
+    assert pruned.data.metrics["pruning/reference_count"] == 3
+    assert pruned.data.metrics["pruning/skipped_targets"] == 4
     assert "validation/score" not in pruned.data.metrics
     assert client.get_run(parent).data.metrics["best_score"] == 10
