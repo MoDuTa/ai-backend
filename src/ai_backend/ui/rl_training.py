@@ -297,6 +297,7 @@ def _train(drive, request, report, stop, store, timing=None):
                     store,
                     request.experiment,
                     training=request.policy == "E0-A",
+                    dispatch=request.dispatch,
                 )
             for day in days:
                 if stop.is_set():
@@ -367,6 +368,7 @@ def _train(drive, request, report, stop, store, timing=None):
             forecast,
             response=CitizenResponse(seed=seed, intercept=request.intercept),
             experiment=request.experiment,
+            dispatch=request.dispatch,
             mileage_seed=seed,
             mileage_limits=limits,
         )[0]

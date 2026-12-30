@@ -18,6 +18,12 @@ from ai_backend.rebalancing.experiment_settings import (
     TRUCK_EXPERIMENT,
     Experiment,
 )
+from ai_backend.rebalancing.fieldops.routing_settings import (
+    DEFAULT_DISPATCH,
+    ROUTING_PRESETS,
+    DispatchSettings,
+    RoutingSettings,
+)
 from ai_backend.rebalancing.regions import SEOUL, get_region
 from ai_backend.rebalancing.training_device import DEVICES
 from ai_backend.rebalancing.truck_partner import MileageReference
@@ -45,6 +51,7 @@ class RunRequest:
     selected_days: tuple[date, ...] | None = None
     split_id: str | None = None
     mileage_partner: MileageReference | None = None
+    dispatch: DispatchSettings = DEFAULT_DISPATCH
 
     def __post_init__(self):
         check_purpose(self.purpose)
@@ -55,6 +62,13 @@ class RunRequest:
             raise ValueError("날짜표 내용 식별자를 확인하세요.")
         if self.device not in DEVICES:
             raise ValueError("학습 장치를 확인하세요.")
+        if (
+            not isinstance(self.dispatch, DispatchSettings)
+            or self.dispatch.routing_override is not None
+        ):
+            raise ValueError(
+                "학습 화면에서 지원하는 배차 알고리즘과 주기를 선택하세요."
+            )
         area = get_region(self.region)
         area.run_path(self.run_id)
         if self.mileage_partner is not None:
@@ -194,6 +208,27 @@ class SavedRun:
     def intercept(self):
         return self.spec["inputs"]["days"][self.days[0]].get("citizen_intercept", -1.5)
 
+    @property
+    def dispatch(self) -> DispatchSettings:
+        # 기존 실행 명세의 차량 입력에서 프리셋을 식별한다. 날짜별 입력 전체는
+        # 학습 재개 시 엔진이 다시 대조한다.
+        routes = self.spec["inputs"]["days"][self.days[0]].get("routes")
+        if routes is None:
+            return DEFAULT_DISPATCH
+        if (
+            not isinstance(routes, dict)
+            or not isinstance(routes.get("routing"), dict)
+            or not routes["routing"]
+        ):
+            raise ValueError("저장된 차량 배차 조건을 확인하세요.")
+        settings = RoutingSettings(**routes["routing"])
+        for key, preset in ROUTING_PRESETS.items():
+            if preset.with_operation(settings) == settings:
+                return DispatchSettings(
+                    key, routes.get("cadence", DEFAULT_DISPATCH.cadence)
+                )
+        raise ValueError("저장된 배차 알고리즘을 현재 프리셋에서 찾을 수 없습니다.")
+
     def request(
         self, target: int, *, models_dir=Path("data/models"), device="auto"
     ) -> RunRequest:
@@ -231,6 +266,7 @@ class SavedRun:
             split_version=split.get("version"),
             selected_days=days,
             split_id=split.get("split_id"),
+            dispatch=self.dispatch,
             mileage_partner=MileageReference.parse(self.spec["mileage_partner"])
             if self.policy == "T"
             else None,

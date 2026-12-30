@@ -148,12 +148,16 @@ def test_independent_training_and_baselines_share_dispatch(
 def test_e0a_training_from_calendar(tmp_path, monkeypatch, region):
     pytest.importorskip("torch")
     pytest.importorskip("gymnasium")
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
     from ai_backend.rebalancing.policy_checkpoints import load_recorded_policy
     from ai_backend.rebalancing.regions import get_region
     from ai_backend.rebalancing.version import check_checkpoint
 
     monkeypatch.chdir(tmp_path)
-    req = fixture_inputs(monkeypatch, tmp_path, region)
+    req = replace(
+        fixture_inputs(monkeypatch, tmp_path, region),
+        dispatch=DispatchSettings("R10", "R5"),
+    )
     for invalid in [
         {"model_id": "model-" + "a" * 64},
         {"intercept": -0.5},
@@ -181,6 +185,8 @@ def test_e0a_training_from_calendar(tmp_path, monkeypatch, region):
             600,
             6000,
         )
+    assert saved.request(12).dispatch == req.dispatch
+    assert saved.spec["inputs"]["days"][str(req.first)]["routes"]["cadence"] == "R5"
     assert saved.spec["independent"]["simulated_fleet"]
     model, manifest = load_recorded_policy(req.run_id, region=region)
     assert model.width == model.encoder[0].in_features == 24

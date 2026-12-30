@@ -9,6 +9,7 @@ from nicegui import run, ui
 from ai_backend.rebalancing.date_split import DateRole
 from ai_backend.rebalancing.engine.mileage import DEFAULT_MONTHLY_BUDGET
 from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT, Experiment
+from ai_backend.rebalancing.fieldops.routing_settings import DEFAULT_DISPATCH
 from ai_backend.rebalancing.regions import SEOUL, get_region, supported
 from ai_backend.rebalancing.truck_partner import MileageReference
 
@@ -22,6 +23,7 @@ from .experiment_settings import (
     response_field,
 )
 from .rl_calendar import LearningCalendar
+from .rl_dispatch import DispatchPanel, dispatch_label
 from .rl_runs import RunRequest, SavedRun, list_runs, prediction_models
 from .rl_training import INSTALL, available
 from .training_job import JOB_BUSY_MESSAGE
@@ -83,6 +85,10 @@ def _details(saved: SavedRun):
         f"학습률 {spec['ppo']['learning_rate']}  ·  예측기 {spec['predictor_version']}  ·  센터 {spec['mapping_version']}"
     ).classes("subtle")
     ui.label(f"마지막 학습 장치 · {saved.device_label}").classes("subtle")
+    try:
+        ui.label(dispatch_label(saved.dispatch)).classes("subtle")
+    except (KeyError, ValueError, TypeError):
+        ui.label("저장된 배차 설정을 확인할 수 없습니다.").classes("text-amber-900")
     ui.label(saved.budget_label).classes("subtle")
     if saved.policy in ("E0-A", "T"):
         info = spec["independent"]
@@ -236,7 +242,13 @@ def rl_workspace(
     def begin(resuming=False):
         region = get_region_id()
         drive = get_drive()
-        if not supported(region) or not ready or not drive or not visible():
+        if (
+            displayed_region != region
+            or not supported(region)
+            or not ready
+            or not drive
+            or not visible()
+        ):
             ui.notify(
                 "지원 지역과 공유 Drive, 강화학습 환경을 확인하세요.", type="warning"
             )
@@ -284,6 +296,7 @@ def rl_workspace(
                     if independent
                     else RESPONSE_INTERCEPT[response.value],
                     mileage_partner=reference,
+                    dispatch=dispatch.read(),
                     experiment=TRUCK_EXPERIMENT
                     if policy.value == "T"
                     else Experiment(lead_minutes=2)
@@ -330,6 +343,7 @@ def rl_workspace(
             ui.label(
                 f"이 PC에서 학습 중 · {get_region(request.region).label} · {request.policy} · {request.run_id}"
             ).classes("text-sm font-semibold break-all")
+            ui.label(dispatch_label(request.dispatch)).classes("subtle")
             if status.stopping:
                 ui.label("중단 요청을 받았습니다. 이번 갱신을 저장한 뒤 멈춥니다.")
             else:
@@ -447,6 +461,8 @@ def rl_workspace(
                     DEFAULT_MONTHLY_BUDGET,
                     "R2",
                     "auto",
+                    DEFAULT_DISPATCH.routing_preset,
+                    DEFAULT_DISPATCH.cadence.value,
                     *(panel.defaults[key] for key in panel.controls),
                 ),
             )
@@ -458,6 +474,7 @@ def rl_workspace(
             )
             for field, value in zip(fields[1:], values[1:], strict=True):
                 field.set_value(value)
+            dispatch.preview(region, policy.value)
             policy_hint.set_text(
                 "대전 비교용 E는 미지급, 대여 100·200P, 반납 100·200P 중 하나를 고르고 규칙으로 배차합니다."
                 if area.mileage_only
@@ -626,7 +643,7 @@ def rl_workspace(
                     .classes("w-full")
                 )
                 truck_hint = ui.label(
-                    "T · 57열 · 개입률 0·50·100% · 적용 2분 전 마감 · R2 · 과거 평균과 월 예산표 사용. 기본 실험은 규칙 지급 C입니다. 고정 E0-A는 같은 지역·용도·날짜표와 지점 구성이 필요하며 T 학습일 안에서 학습한 모델만 선택하세요."
+                    "T · 57열 · 개입률 0·50·100% · 적용 2분 전 마감 · 시민 반응 R2 · 과거 평균과 월 예산표 사용. 기본 실험은 규칙 지급 C입니다. 고정 E0-A는 같은 지역·용도·날짜표와 지점 구성이 필요하며 T 학습일 안에서 학습한 모델만 선택하세요."
                 ).classes("subtle")
                 assumptions = ui.label().classes("text-amber-900 font-semibold")
                 purpose = purpose_field().classes("w-full")
@@ -642,6 +659,11 @@ def rl_workspace(
                         "도시 월 예산 (P)", value=DEFAULT_MONTHLY_BUDGET, min=0, step=1
                     ).props("outlined dense")
                     response = response_field()
+                dispatch = DispatchPanel()
+                for field in (dispatch.algorithm, dispatch.cadence, policy):
+                    field.on_value_change(
+                        lambda: dispatch.preview(get_region_id(), policy.value)
+                    )
                 device = (
                     ui.select(DEVICE_OPTIONS, label="학습 장치", value="auto")
                     .props("outlined dense")
@@ -662,7 +684,7 @@ def rl_workspace(
                 with ui.column().classes("w-full") as panel_box:
                     panel = ExperimentPanel()
                 independent_hint = ui.label(
-                    "E0-A · 예산 입력 없는 24열 · 마일리지 5종 · 적용 2분 전 마감 · R2 · 공휴일 반영 · 규칙 배차와 기준선에만 과거 평균 사용. 학습은 개인·거래 한도와 지급 비용을 적용합니다. 제한 예산 검증에만 config/rebalancing/budgets의 월 예산표가 필요합니다. 서울 개발은 권역표가 없으면 11개 모의 센터를 사용합니다. 본 실험은 지역별 criteria.json과 서울 fleet.json이 필요합니다."
+                    "E0-A · 예산 입력 없는 24열 · 마일리지 5종 · 적용 2분 전 마감 · 시민 반응 R2 · 공휴일 반영 · 규칙 배차와 기준선에만 과거 평균 사용. 학습은 개인·거래 한도와 지급 비용을 적용합니다. 제한 예산 검증에만 config/rebalancing/budgets의 월 예산표가 필요합니다. 서울 개발은 권역표가 없으면 11개 모의 센터를 사용합니다. 본 실험은 지역별 criteria.json과 서울 fleet.json이 필요합니다."
                 ).classes("subtle")
                 independent_hint.set_visibility(False)
                 fields = (
@@ -673,6 +695,8 @@ def rl_workspace(
                     budget,
                     response,
                     device,
+                    dispatch.algorithm,
+                    dispatch.cadence,
                     *panel.controls.values(),
                 )
                 legacy_hint = ui.label(
