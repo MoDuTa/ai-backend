@@ -199,6 +199,7 @@ class IndependentDays:
                 criteria=criteria,
                 registration=path,
                 purpose=self.purpose,
+                historical=main,
                 progress=progress,
             )
         if (

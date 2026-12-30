@@ -275,6 +275,7 @@ def _train(drive, request, report, stop, store, timing=None):
         request.purpose,
         request.run_id,
         lead_minutes=request.experiment.lead_minutes,
+        historical=independent and request.purpose == "main",
     ) as audit:
         if not independent:
             _prepare(drive, request, report, region, inputs, store, audit)

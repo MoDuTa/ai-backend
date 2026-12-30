@@ -273,6 +273,40 @@ def test_previous_day_events_do_not_import_future_returns(region, monkeypatch):
     engine.step()
     assert engine.observe().snapshot.stations[0].recent_10m == Usage(1, 1)
 
+    # 과거 본 실험도 전날의 사건만 가져온다. 자정의 실제 재고는 환경만 사용한다.
+    from ai_backend.rebalancing.engine.cutoff import opening_issues
+
+    replay = with_opening(raw, None, None, region, 2, historical=True).opening
+    evidence = replay.evidence()
+    assert opening_issues(evidence, T - 2 * M)
+    assert not opening_issues(evidence, T - 2 * M, historical=True)
+    assert opening_issues(evidence, T - 3 * M, historical=True)
+    engine = SimulationEngine(
+        initial,
+        [],
+        lead_minutes=2,
+        opening=replay,
+        predictor=FixedDemandPredictor(ZERO),
+    )
+    assert engine.snapshot.by_station["a"].inventory == 5
+    assert engine.observe().snapshot.by_station["a"].inventory is None
+    assert not engine.observe().projections
+    assert engine.input_signature()["opening_evidence"] == evidence
+    engine.step()
+    assert engine.observation_cutoff == T + 8 * M
+    assert engine.full_plan
+    assert engine.observe().snapshot.by_station["a"].inventory == 5
+    assert engine.observe().snapshot.by_station["a"].recent_10m == Usage(1, 1)
+    for change in (
+        {"stations": (A,)},
+        {"trades": ()},
+        {"trades": (prior(-2, late=1),)},
+        {"observed_at": T},
+        {"trades": (prior(0),)},
+    ):
+        with pytest.raises(ValueError, match="과거 실험"):
+            replace(replay, **change)
+
 
 def test_model_and_saved_forecast_must_be_available_at_cutoff():
     from ai_backend.rebalancing.evaluation.periods import (
@@ -326,6 +360,10 @@ def test_absent_previous_month_is_unknown_but_damage_is_fatal(region, monkeypatc
     result = with_opening(raw, None, None, region, 2)
     assert result.opening == Opening(assumed_receipt=True)
     assert result.missing_history_months == ("2024-12",)
+    assert (
+        with_opening(raw, None, None, region, 2, historical=True).opening.replay_cutoff
+        is None
+    )
     error = ValueError("체크섬 불일치")
     with pytest.raises(ValueError, match="체크섬"):
         with_opening(raw, None, None, region, 2)

@@ -647,6 +647,10 @@ def rl_workspace(
                 ).classes("subtle")
                 assumptions = ui.label().classes("text-amber-900 font-semibold")
                 purpose = purpose_field().classes("w-full")
+                ui.label(
+                    "E0-A·T 과거 본 실험은 자정 결정을 보류하고 00:10부터 판단합니다. "
+                    "전날 거래는 발생 즉시 수신했다고 가정하며 실제 수신 지연은 검증하지 않습니다."
+                ).classes("subtle")
                 dates = LearningCalendar(get_drive, get_region_id)
                 with ui.element("div").classes("period-form"):
                     seed = ui.number("난수 시드", value=42, min=0, step=1).props(

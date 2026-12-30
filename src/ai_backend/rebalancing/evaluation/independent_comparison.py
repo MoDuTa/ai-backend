@@ -500,6 +500,7 @@ def compare_independent(
         "assumptions": area.assumptions,
         "code_sha256": code_hash(),
         "preflight_sha256": reg["sha256"],
+        **({"opening_mode": reg["opening_mode"]} if "opening_mode" in reg else {}),
     }
     if resources is not None:
         meta["resources"] = asdict(resources)
@@ -509,7 +510,15 @@ def compare_independent(
     cases = _CASES[region]
     with (
         DayCache(days) as originals,
-        Preflight(area, days, "validation", purpose, batch_id, lead_minutes=2) as audit,
+        Preflight(
+            area,
+            days,
+            "validation",
+            purpose,
+            batch_id,
+            lead_minutes=2,
+            historical="opening_mode" in reg,
+        ) as audit,
     ):
         audit.policy(spec["inputs"]["days"], [seed])
         for day in days:

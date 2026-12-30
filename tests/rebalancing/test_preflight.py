@@ -126,6 +126,56 @@ def sample():
     return CityDay("2025-03", initial, {}, (trip,), (), frozenset(), {}, {}, 0, ())
 
 
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_historical_preflight_requires_previous_transactions(
+    tmp_path, monkeypatch, region
+):
+    from types import SimpleNamespace
+
+    import pandas as pd
+
+    from ai_backend.simulation import DAY as SECONDS
+    from ai_backend.simulation import EPOCH
+
+    monkeypatch.chdir(tmp_path)
+    area = get_region(region)
+    end = (DAY - EPOCH).days * SECONDS
+    rows = pd.DataFrame(
+        {"origin": ["A"], "destination": ["A"], "start": [end - 180], "end": [end - 60]}
+    )
+    monkeypatch.setattr(
+        "ai_backend.rebalancing.adapters.opening._previous_rows", lambda *_: rows
+    )
+    inputs = SimpleNamespace(load_day=lambda *_: sample())
+    forecast = HistoricalAveragePredictor(
+        DAY, [("A", k, i, Demand(0, 0)) for i in range(144) for k in range(1, 8)]
+    )
+
+    def inspect(historical):
+        with Preflight(
+            area,
+            [DAY],
+            "training",
+            "main",
+            "trial",
+            lead_minutes=2,
+            historical=historical,
+        ) as audit:
+            audit.begin(DAY)
+            data = audit.load_day(inputs, tmp_path, DAY, tmp_path)
+            return audit.inspect(data, average=forecast)
+
+    evidence = inspect(True)["observation"]
+    assert evidence["mode"] == "historical-defer-midnight-v1"
+    assert evidence["received_at"] is evidence["observed_at"] is None
+    assert evidence["prior_trade_count"] == 2
+    with pytest.raises(InsufficientInput, match="23:58"):
+        inspect(False)
+    rows = rows.iloc[:0]
+    with pytest.raises(InsufficientInput, match="전날 거래"):
+        inspect(True)
+
+
 def test_regional_audit_preserves_failures_and_unread_dates(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     area = get_region("daejeon")
@@ -215,9 +265,14 @@ def test_legacy_batch_rejects_only_registered_test_days(tmp_path, region):
     reserved = split.dates(DateRole.TEST)
     first, last = reserved[0], reserved[-1]
     with pytest.raises(PeriodConflict, match="최종 시험일") as error:
-        check_policy_evaluation(tmp_path, region, spec, validation_days=(valid, first, last))
+        check_policy_evaluation(
+            tmp_path, region, spec, validation_days=(valid, first, last)
+        )
     assert error.value.days == (first, last)
-    assert check_policy_evaluation(tmp_path, region, spec, validation_days=(valid,)) is None
+    assert (
+        check_policy_evaluation(tmp_path, region, spec, validation_days=(valid,))
+        is None
+    )
 
 
 def test_legacy_policy_can_validate_but_cannot_reserve_final_dates(tmp_path):

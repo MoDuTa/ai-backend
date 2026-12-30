@@ -424,7 +424,7 @@ class SimulationEngine:
             # 기존 E/F 체크포인트의 입력 식별값은 유지한다.
             **(
                 {"opening_evidence": self._opening.evidence()}
-                if include_opening_evidence
+                if include_opening_evidence or self._opening.replay_cutoff is not None
                 else {}
             ),
             "opening_sha256": digest(
