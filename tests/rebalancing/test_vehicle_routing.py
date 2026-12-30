@@ -12,6 +12,7 @@ from ai_backend.rebalancing.contracts import (
     InventoryRange,
     Mileage,
     NetworkSnapshot,
+    PolicyDecision,
     StationAction,
     StationState,
     TruckIntervention,
@@ -331,6 +332,18 @@ def test_t02_pickup_remaining_three():
     decision = engine.plan({"101": HALF}).decision
     need = plan_work(decision, [Visit("v", "C01", "101", pickup=2)]).by_center["C01"][0]
     assert need.need.pickup == 5 and need.add_pickup == 3
+
+
+def test_invalid_goal_uses_rule_quantity_for_route_and_audit():
+    engine, fleet, truck = setup()
+    decision = PolicyDecision(engine.observe(), {})
+    invalid = TruckGoal(AT, AT, Direction.DELIVERY, 11)
+    fleet.dispatch(decision, goals={"101": invalid})
+    (check,) = fleet.dispatch_checks
+    assert check.override_reason == ("invalid_or_expired_goal", "rule")
+    assert check.goal == invalid and check.effective_target == 10
+    assert check.requested_quantity == check.assigned_quantity == 8
+    assert sum(v.delivery for v in truck.route) == 8
 
 
 def test_t03_started_work_survives_none_replay_and_stale_goal():

@@ -137,6 +137,8 @@ def plan_work(
     observation = decision.observation
     snapshot = observation.snapshot
     at = checked_at or snapshot.at
+    period = planning_period(at)
+    current_period = snapshot.at <= at and planning_period(snapshot.at) == period
     if goals is None:
         goals = policy_goals(decision)
     damaged = {} if damaged is None else damaged
@@ -172,9 +174,16 @@ def plan_work(
             delivery,
         ) or station.pending_pickup not in (None, pickup):
             raise ValueError(f"대여소 {key}의 관측 잔량과 미완료 방문이 다릅니다.")
+        # 2시간 계획이 바뀌거나 단축 기준이 만료된 경우 이전 값으로 신규 작업을 만들지 않는다.
+        bounds = observation.ranges.get(key) if current_period else None
+        plan = observation.range_plans.get(key)
+        if plan is not None and (
+            plan.expires_at is None or not plan.calculated_at <= at < plan.expires_at
+        ):
+            bounds = None
         need = normal_need(
             station,
-            observation.ranges.get(key),
+            bounds,
             goals.get(key),
             at,
             pending_delivery=delivery,
@@ -186,7 +195,7 @@ def plan_work(
         )
     return WorkPlan(
         at,
-        planning_period(at),
+        period,
         MappingProxyType({key: tuple(value) for key, value in centers.items()}),
         tuple(missing),
     )

@@ -347,7 +347,7 @@ class VehicleFleet:
                 )
             return self._summarize(
                 at,
-                snapshot,
+                decision.observation,
                 {},
                 {},
                 previous,
@@ -382,7 +382,7 @@ class VehicleFleet:
             statuses[center] = self.reports[-1].status
         return self._summarize(
             at,
-            snapshot,
+            decision.observation,
             (original or decision).actions,
             goals,
             previous,
@@ -392,7 +392,7 @@ class VehicleFleet:
         )
 
     def _summarize(
-        self, at, snapshot, actions, goals, previous, held_ids, by_center, statuses
+        self, at, observation, actions, goals, previous, held_ids, by_center, statuses
     ):
         result = {}
         checks = []
@@ -426,7 +426,7 @@ class VehicleFleet:
                     at,
                     center,
                     items,
-                    snapshot,
+                    observation,
                     actions,
                     goals,
                     previous,
