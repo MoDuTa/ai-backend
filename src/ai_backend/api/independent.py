@@ -134,7 +134,11 @@ def execute(request, slot, clock, resolve, invoke):
         ):
             raise HTTPException(409, "BUNDLE_MISMATCH")
         try:
-            inputs = request.bind(runtime.stations)
+            inputs = (
+                request.bind_runtime(runtime)
+                if hasattr(request, "bind_runtime")
+                else request.bind(runtime.stations)
+            )
         except (ValueError, OverflowError):
             raise HTTPException(422, "INVALID_STATION_OR_PLAN") from None
         check_time()

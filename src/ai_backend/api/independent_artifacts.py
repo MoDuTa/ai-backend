@@ -82,7 +82,8 @@ class Release(WireModel):
         default_factory=dict, max_length=4
     )
     forecast: Ref | None = None
-    truck: Literal["RULE"] = "RULE"
+    truck: Literal["RULE"] | Ref = "RULE"
+    center_map: dict[Identifier, Identifier] = Field(default_factory=dict)
 
 
 def _verified(
@@ -126,7 +127,11 @@ def _stations(read: Reader, release: Release, cutoff: datetime):
             or changed.astimezone(release.probe.at.tzinfo).date() > release.stations.day
         ):
             raise ValueError("대여소 기준판의 소속·번호·좌표·시각을 확인하세요.")
-        stations[service] = StationRef(source, row["centerId"], int(row["capacity"]))
+        stations[service] = StationRef(
+            source,
+            release.center_map.get(row["centerId"], row["centerId"]),
+            int(row["capacity"]),
+        )
         if latest_change is None or changed > latest_change:
             latest_change = changed
         locations[source] = (lat, lon)
@@ -420,7 +425,42 @@ class _Forecast:
         return output
 
 
+def _truck_policy(read, release):
+    if release.truck == "RULE":
+        return None
+    from ai_backend.inference.split_truck import truck_model, truck_spec
+
+    ref = release.truck
+    root = f"models/{release.region}/policy/truck/{ref.version}"
+    manifest = json.loads(
+        _verified(read, root + "/manifest.json", ref.sha256, 16 * MIB)
+    )
+    check_checkpoint(manifest, release.region, "main", split=True)
+    policy = manifest["spec"]["policy"]
+    layout = SlotLayout(tuple(policy["station_ids"]), tuple(policy["center_ids"]))
+    if (
+        policy != truck_spec(layout)
+        or manifest.get("local_only") is not False
+        or manifest["steps"] <= 0
+        or not any(sum(r["actions"]) > r["forced_actions"] for r in manifest["updates"])
+    ):
+        raise ValueError("트럭 정책 판본·학습 이력·게시 조건을 확인하세요.")
+    raw = _verified(read, root + "/policy.pt", manifest["sha256"]["policy.pt"], 8 * MIB)
+    with torch.device("cpu"):
+        model = truck_model(layout, _calendar(read, release))
+    _restore_policy(
+        model,
+        manifest,
+        torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True),
+    )
+    return model.eval().requires_grad_(False).interventions
+
+
 def load_release(read: Reader, tenant: str, release: Release, *, slot: datetime):
+    if release.format != "split-v2" and (release.truck != "RULE" or release.center_map):
+        raise ValueError("분리 계약 전용 설정입니다.")
+    if len(set(release.center_map.values())) != len(release.center_map):
+        raise ValueError("센터 대응은 일대일이어야 합니다.")
     if release.tenant_id != tenant or release.region != REGIONS[tenant]:
         raise ValueError("지자체와 추론 묶음이 다릅니다.")
     if release.stations.day > (slot - LEAD).date():
@@ -444,6 +484,8 @@ def load_release(read: Reader, tenant: str, release: Release, *, slot: datetime)
         station_day=release.stations.day,
         stations_changed_at=latest_change,
         mileage=_mileage(read, release, stations),
+        center_map=release.center_map,
+        truck=_truck_policy(read, release),
         calendar_years=frozenset(map(int, release.calendars)),
         offer_network=network,
         average=average,

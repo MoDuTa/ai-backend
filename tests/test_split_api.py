@@ -193,3 +193,54 @@ def test_split_policy_cpu():
             result = mileage_results(replace(rt, mileage=model), inputs)["service-1"]
         assert result[0] == ("E0-A" if width == 24 else "C")
     rt.forecast.predict.assert_not_called()
+
+
+def test_truck_plan_without_operations(client):
+    p = payload("truck")
+    p["centers"] = [{"centerId": "center", "operationsAvailable": False}]
+    r = client.post(ROOT + "truck", json=p)
+    assert r.status_code == 200, r.text
+    row = r.json()["stations"][0]
+    assert row["truckPlan"]["planUntil"].startswith("2024-02-29T10:00")
+    assert row["truck"]["reason"] == "OPERATIONS_UNAVAILABLE"
+    assert row["truck"]["value"] is None
+    p = payload("truck", targets=True, seq=2)
+    del p["centers"][0]["currentPlan"]
+    row = client.post(ROOT + "truck", json=p).json()["stations"][0]
+    assert "truckPlan" not in row and row["truck"]["reason"] == "PLAN_UNAVAILABLE"
+
+
+def test_roster_and_truck_model():
+    pytest.importorskip("torch")
+    from dataclasses import replace
+
+    from ai_backend.inference.split import TruckRequest
+    from ai_backend.inference.split_truck import roster, truck_model, truck_results
+    from ai_backend.rebalancing.fieldops.supply import seoul_supply
+    from ai_backend.rebalancing.observations import SlotLayout
+
+    shift = seoul_supply(AT.date())["이수"]
+    for hour, count in [
+        (6, 0),
+        (8, shift.morning),
+        (14, shift.morning + shift.afternoon),
+        (21, shift.afternoon),
+        (22, 0),
+    ]:
+        assert roster("seoul", AT.replace(hour=hour), {"이수"}) == {"이수": count}
+    assert roster("daejeon", AT, {"mock-1"}) == {"mock-1": 1}
+    p = payload("truck")
+    p["stations"][0]["normalInventory"] = 3
+    work = p["centers"][0]["stations"][0]
+    work.update(
+        inProgress=False, arrivalProtected=False, pendingDeliveryQty=0, nextEta=None
+    )
+    req = TruckRequest.model_validate(p)
+    model = truck_model(SlotLayout(("101",), ("이수",)), [])
+    bundle = replace(
+        runtime(), truck=model.interventions, center_map={"center": "이수"}
+    )
+    values = truck_results(req, bundle, req.bind_runtime(bundle))["service-1"]
+    assert values[0] == "T", values
+    assert values[2].plan_id == values[3]["planId"]
+    assert values[2].intervention_percent in (0, 50, 100)

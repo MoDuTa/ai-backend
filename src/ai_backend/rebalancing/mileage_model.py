@@ -17,6 +17,7 @@ from .observations import (
     E0A_WIDTH,
     MILEAGE_WIDTH,
     STATION_COLUMNS,
+    TRUCK_WIDTH,
     CityObservation,
     SlotLayout,
     encode_mileage,
@@ -104,7 +105,7 @@ class StationPolicy(nn.Module):
             nn.Linear(256, 128), nn.Tanh(), nn.Linear(128, self.space.width)
         )
         # 도시 통계는 지점 수와 무관하게 시각당 한 번 정규화한다. Actor에는 연결하지 않는다.
-        independent = self.width in (E0A_WIDTH, MILEAGE_WIDTH)
+        independent = self.width in (E0A_WIDTH, MILEAGE_WIDTH, TRUCK_WIDTH)
         city_columns = () if independent else CITY_COLUMNS
         city_masks = () if independent else CITY_MASKS
         size = len(city_columns)
@@ -216,7 +217,7 @@ class StationPolicy(nn.Module):
             if len(rows.features)
             else self.mean.new_zeros(self.width)
         )
-        if self.width in (E0A_WIDTH, MILEAGE_WIDTH):
+        if self.width in (E0A_WIDTH, MILEAGE_WIDTH, TRUCK_WIDTH):
             return torch.cat((pooled, pooled.new_tensor([bool(len(rows.features))])))
         stats = rows.city_stats
         valid = self.city_valid(stats)

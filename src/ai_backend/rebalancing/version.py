@@ -83,6 +83,23 @@ def execution_version(
             else "independent-active-v1",
             "dispatch": "regional-supply-v1",
         }
+    if kind == "T" and split:
+        if predictor.startswith("model-c:"):
+            raise ValueError("T는 배차용 과거 평균을 사용합니다.")
+        options = [0, 50, 100]
+        return {
+            **result,
+            "policy_version": "independent-truck-v1",
+            "environment_version": "independent-city-v1",
+            "observation_schema_version": "truck-57-v1",
+            "action_schema_version": "truck-intervention-v1",
+            "normalization_version": "independent-valid-v1",
+            "mask_version": "truck-dispatch-v1",
+            "reward_version": "truck-service-work-v1",
+            "dispatch": "regional-supply-v1",
+            "truck_intervention_options": options,
+            "action_table_sha256": sha256(json.dumps(options).encode()).hexdigest(),
+        }
     space = ActionSpace(kind)
     # E의 null은 규칙 배차 위임이다. F의 0%와 섞지 않는다.
     table = [
@@ -125,14 +142,28 @@ def check_checkpoint(
     if purpose is not None and purpose != spec.get("purpose"):
         raise ValueError("체크포인트 실행 용도(개발/본 실험)가 다릅니다.")
     kind = spec["policy"]["policy"]
-    if kind not in ("E", "F", "E0-A"):
+    if kind not in ("E", "F", "E0-A") and not (split and kind == "T"):
         raise ValueError("지원하지 않는 정책입니다.")
-    if kind == "E0-A":
+    if kind == "T":
+        from .truck_partner import MileageReference
+
+        MileageReference.parse(spec.get("mileage_partner"))
+        if (
+            spec["experiment"].get("approved_points") != 0
+            or spec["rewards"].get("approved_points") != 0
+        ):
+            raise ValueError("트럭 전용 보상 설정이 아닙니다.")
+    if kind in ("E0-A", "T"):
         evidence = spec.get("independent", {})
         if (
-            spec["policy"].get("version") != (7 if split else 5)
-            or len(spec["policy"].get("columns", [])) != (24 if split else 26)
-            or (split and evidence.get("budget_mode") != "uncapped-training")
+            spec["policy"].get("version") != (6 if kind == "T" else 7 if split else 5)
+            or len(spec["policy"].get("columns", []))
+            != (57 if kind == "T" else 24 if split else 26)
+            or (
+                split
+                and kind == "E0-A"
+                and evidence.get("budget_mode") != "uncapped-training"
+            )
             or any(
                 not re.fullmatch("[0-9a-f]{64}", evidence.get(key, ""))
                 for key in ("preflight_sha256", "input_sha256")

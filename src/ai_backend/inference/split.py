@@ -35,6 +35,7 @@ from ai_backend.rebalancing.observations import MILEAGE_WIDTH
 from ai_backend.rebalancing.policies import ForecastMileage
 
 from .auth import prediction_router
+from .split_truck import truck_results
 
 
 class Stations(Round):
@@ -54,6 +55,27 @@ class Stations(Round):
         return IndependentRequest.model_validate(
             {"planType": "FULL_PLAN", **self.model_dump(mode="json", by_alias=True)}
         )
+
+    def bind_runtime(self, runtime):
+        # 응답에는 요청 ID를 유지하고 추론 스냅샷만 학습 센터 ID로 바꾼다.
+        req = self.internal()
+        mapping = runtime.center_map or {}
+        ids = {r.center_id for r in [*req.stations, *req.centers]}
+        if len({mapping.get(k, k) for k in ids}) != len(ids):
+            raise ValueError("센터 매핑이 중복됩니다.")
+
+        def remap(row):
+            return row.model_copy(
+                update={"center_id": mapping.get(row.center_id, row.center_id)}
+            )
+
+        converted = req.model_copy(
+            update={
+                "stations": [remap(r) for r in req.stations],
+                "centers": [remap(r) for r in req.centers],
+            }
+        )
+        return converted.bind(runtime.stations, split=True)
 
     def bind(self, refs):
         return self.internal().bind(refs, split=True)
@@ -273,7 +295,7 @@ def create_split_app(resolve, *, clock=None):
             elif kind == "mileage":
                 results = mileage_results(runtime, inputs)
             else:
-                results = {}
+                results = truck_results(request, runtime, inputs)
             return respond(kind, request, runtime, inputs, results)
 
         return execute(req, slots[tenant, kind], clock, resolve, invoke)
