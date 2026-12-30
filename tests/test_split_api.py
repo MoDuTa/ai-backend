@@ -25,12 +25,16 @@ def deployed(tenant):
 
 
 @pytest.fixture
-def client(monkeypatch):
+def configured(monkeypatch):
     for tenant in ("001", "002"):
         monkeypatch.setenv(
             "MODUTA_AI_TOKEN_SHA256_" + tenant,
             sha256(("test-" + tenant).encode()).hexdigest(),
         )
+
+
+@pytest.fixture
+def client(configured):
     with TestClient(
         create_split_app(deployed, clock=lambda: AT), headers=headers()
     ) as c:
@@ -380,3 +384,95 @@ def test_openapi_and_examples(client):
         )
         assert response.status_code == 200, response.text
         assert response.json() == example["response"]
+
+
+@pytest.mark.parametrize("kind", ["forecast", "mileage", "truck"])
+@pytest.mark.parametrize("reason", ["STATION_NOT_FOUND", "CAPACITY_MISMATCH", None])
+def test_center_collision_only_for_participating_stations(configured, kind, reason):
+    from dataclasses import replace
+
+    from ai_backend.api.independent_input import StationRef
+
+    rt = deployed("001")
+    refs = dict(rt.stations)
+    if reason != "STATION_NOT_FOUND":
+        refs["other"] = StationRef("102", "center", 10)
+    rt = replace(rt, stations=refs, center_map={"center": "trained"})
+    p = payload(kind)
+    p["stations"].append(
+        {
+            **p["stations"][0],
+            "stationId": "other",
+            "centerId": "trained",
+            "capacity": 12 if reason == "CAPACITY_MISMATCH" else 10,
+        }
+    )
+    if kind == "truck":
+        p["centers"].append({"centerId": "trained", "operationsAvailable": False})
+    with TestClient(
+        create_split_app(lambda _: rt, clock=lambda: AT), headers=headers()
+    ) as c:
+        response = c.post(ROOT + kind, json=p)
+    if reason is None:
+        assert response.status_code == 422
+        return
+    assert response.status_code == 200, response.text
+    good, held = response.json()["stations"]
+    assert good["centerId"] == "center" and good[kind]["available"]
+    assert held[kind]["reason"] == reason and not held[kind]["available"]
+
+
+@pytest.mark.parametrize("case", ["expired", "mismatch", "matched"])
+def test_t4_isolates_bad_history_from_forecasts_and_neighbors(configured, case):
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    import numpy as np
+    import pyarrow as pa
+
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    from ai_backend.api.independent_artifacts import _Forecast
+    from ai_backend.api.independent_input import StationRef
+    from ai_backend.inference.split_features import LiveColumns
+
+    p = payload()
+    other = dict(p["stations"][0], stationId="other", rentals=[1, 1, 1])
+    if case == "expired":
+        other["snapshotAt"] = "2024-02-29T07:48:00+09:00"
+    p["stations"].append(other)
+    history = [[0, 0]] * 5 + [[2 if case == "mismatch" else 1, 0]]
+    model = _Forecast.__new__(_Forecast)
+    model.rows = {AT: {"101": 0, "102": 1}}
+    model.dynamic = LiveColumns(
+        "seoul",
+        ["recorded_slots_10m", "nd_sd_rental_sum_10m"],
+        {"sd": {"both": {"101": ["102"]}}},
+        pa.table({"usageHistory": [[[0, 0]] * 6, history]}),
+    )
+    model.data = np.zeros((2, 2))
+    model.models = [Mock() for _ in range(6)]
+    for booster in model.models:
+        booster.predict.side_effect = lambda data, **_: np.ones(len(data))
+    rt = deployed("001")
+    rt = replace(
+        rt,
+        forecast=model,
+        stations={**rt.stations, "other": StationRef("102", "center", 10)},
+    )
+    with TestClient(
+        create_split_app(lambda _: rt, clock=lambda: AT), headers=headers()
+    ) as c:
+        response = c.post(ROOT + "forecast", json=p)
+    assert response.status_code == 200, response.text
+    good, second = response.json()["stations"]
+    assert good["forecast"]["available"]
+    data = model.models[0].predict.call_args.args[0]
+    if case == "matched":
+        assert second["forecast"]["available"]
+        assert data.shape == (2, 2) and data[0, 1] == 1
+    else:
+        assert data.shape == (1, 2) and np.isnan(data[0, 1])
+        assert second["forecast"]["reason"] == (
+            "INVENTORY_UNAVAILABLE" if case == "expired" else "FORECAST_UNAVAILABLE"
+        )

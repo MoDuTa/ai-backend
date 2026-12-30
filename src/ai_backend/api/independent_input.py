@@ -129,7 +129,13 @@ class IndependentRequest(Round):
             raise ValueError("입력 마감이 허용 범위를 벗어납니다.") from exc
         return self
 
-    def bind(self, refs: Mapping[str, StationRef], *, split=False) -> Inputs:
+    def bind(
+        self,
+        refs: Mapping[str, StationRef],
+        *,
+        split=False,
+        center_map: Mapping[str, str] | None = None,
+    ) -> Inputs:
         """같은 서비스 ID라도 지역을 넘나들지 않는다. 마감 뒤 재고는 0 대신 결측이다."""
 
         def station_ref(key: str, center: str):
@@ -167,7 +173,16 @@ class IndependentRequest(Round):
         bands = {}
         plans = {}
         center_ids = {ref.center_id for ref in refs.values()}
-        centers = {row.center_id: CenterState(row.center_id) for row in self.stations}
+        # 소속은 원래 요청 번호로 검증하고, 보류 지점을 제외한 뒤 학습 번호로 변환한다.
+        mapping = center_map or {}
+        names = {key: mapping.get(key, key) for key in center_ids}
+        if len(set(names.values())) != len(names):
+            raise ValueError("센터 매핑이 중복됩니다.")
+        centers = {
+            names[row.center_id]: CenterState(names[row.center_id])
+            for row in self.stations
+            if row.station_id not in held
+        }
         for center in self.centers:
             name = center.center_id
             if not split and name not in center_ids:
@@ -179,8 +194,8 @@ class IndependentRequest(Round):
                     and self.base_time < plan.valid_until
                     and plan.valid_until == next_boundary(plan.valid_from)
                 )
-                if valid:
-                    plans[name] = plan
+                if valid and name in names:
+                    plans[names[name]] = plan
                 for band in plan.stations:
                     if split and band.station_id not in refs:
                         continue
@@ -202,9 +217,9 @@ class IndependentRequest(Round):
                 ref = station_ref(work.station_id, name)
                 if valid:
                     pending[ref.source_id] = work
-            if valid:
-                centers[name] = CenterState(
-                    name,
+            if valid and name in names:
+                centers[names[name]] = CenterState(
+                    names[name],
                     center.active_truck_count,
                     center.normal_load,
                     center.damaged_load,
@@ -230,7 +245,7 @@ class IndependentRequest(Round):
             stations.append(
                 StationState(
                     key,
-                    row.center_id,
+                    names[row.center_id],
                     row.capacity,
                     row.normal_inventory if valid else None,
                     row.operating,

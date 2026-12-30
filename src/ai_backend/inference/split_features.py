@@ -32,20 +32,19 @@ class LiveColumns:
                     raise ValueError("T4에는 마감 직전 여섯 구간 실적이 필요합니다.")
                 self.history.append(tuple(Usage(*pair) for pair in history))
 
+    def matches(self, station, index):
+        # LightGBM은 결측 입력에도 예측값을 반환하므로 불일치 행은 추론 전에 뺀다.
+        return self.history is None or self.history[index][-1] == station.recent_10m
+
     def fill(self, snapshot, keys, items, data):
         numbers, links = _relations(
             self.selected, tuple(snapshot.by_station), self.sources
         )
         history = None
         if self.history is not None:
-            history = {}
-            for key, row in snapshot.by_station.items():
-                if key not in items:
-                    history[key] = (Usage(),) * 6
-                    continue
-                history[key] = self.history[items[key]]
-                if history[key][-1] != row.recent_10m:
-                    raise ValueError("T4와 최근 10분 입력이 다릅니다.")
+            # 만료·불일치 지점의 과거 실적은 정상 이웃의 N-D 집계에도 포함하지 않는다.
+            history = dict.fromkeys(snapshot.by_station, (Usage(),) * 6)
+            history.update((key, self.history[items[key]]) for key in keys)
         values = simulated_values(
             snapshot, numbers, links, self.selected, history_by_station=history
         )

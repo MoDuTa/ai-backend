@@ -400,7 +400,10 @@ class _Forecast:
         keys = [
             s.station_no
             for s in snapshot.stations
-            if s.operating and s.inventory is not None and s.station_no in items
+            if s.operating
+            and s.inventory is not None
+            and s.station_no in items
+            and (self.dynamic is None or self.dynamic.matches(s, items[s.station_no]))
         ]
         if not keys:
             return {}

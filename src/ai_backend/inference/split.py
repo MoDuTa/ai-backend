@@ -75,25 +75,9 @@ class Stations(Round):
         )
 
     def bind_runtime(self, runtime):
-        # 응답에는 요청 ID를 유지하고 추론 스냅샷만 학습 센터 ID로 바꾼다.
-        req = self.internal
-        mapping = runtime.center_map or {}
-        ids = {r.center_id for r in [*req.stations, *req.centers]}
-        if len({mapping.get(k, k) for k in ids}) != len(ids):
-            raise ValueError("센터 매핑이 중복됩니다.")
-
-        def remap(row):
-            return row.model_copy(
-                update={"center_id": mapping.get(row.center_id, row.center_id)}
-            )
-
-        converted = req.model_copy(
-            update={
-                "stations": [remap(r) for r in req.stations],
-                "centers": [remap(r) for r in req.centers],
-            }
+        return self.internal.bind(
+            runtime.stations, split=True, center_map=runtime.center_map
         )
-        return converted.bind(runtime.stations, split=True)
 
     def bind(self, refs):
         return self.internal.bind(refs, split=True)
