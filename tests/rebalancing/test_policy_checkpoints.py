@@ -690,6 +690,7 @@ def test_restored_policy_ignores_new_station_without_removing_it_from_evaluation
 def test_checkpoint_dispatch_covers_all_days_and_guards_resume(run, monkeypatch):
     import ortools
 
+    from ai_backend.rebalancing.fieldops.dispatch_checkpoint import evaluation_dispatch
     from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
     from ai_backend.rebalancing.version import check_checkpoint
 
@@ -724,6 +725,8 @@ def test_checkpoint_dispatch_covers_all_days_and_guards_resume(run, monkeypatch)
         second.clear()
         second.update(original)
     monkeypatch.setattr(ortools, "__version__", "different")
+    with pytest.raises(ValueError, match="OR-Tools"):
+        evaluation_dispatch(spec)
     with pytest.raises(ValueError, match="OR-Tools"):
         train_mileage(environment(routed=True), steps=6, resume=True, **args)
     assert not (ROOT / "step-000000006").exists()

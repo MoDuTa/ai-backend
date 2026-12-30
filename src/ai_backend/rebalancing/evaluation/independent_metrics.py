@@ -26,7 +26,7 @@ from .request_samples import (
 )
 
 POLICIES = ("B", "C", "E0-A")
-BATCH_SCHEMA = 9
+BATCH_SCHEMA = 10
 # 실행 코드에서 검증할 항목과 별도 민감도·시민 부담 검토가 필요한 항목이다.
 SAFETY_CHECKS = (
     "registration",

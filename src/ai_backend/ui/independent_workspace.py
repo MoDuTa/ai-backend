@@ -17,10 +17,12 @@ from ai_backend.rebalancing.evaluation.independent_overlap import (
     SERVICE_RATES,
     service_reversals,
 )
+from ai_backend.rebalancing.fieldops.dispatch_checkpoint import recorded_dispatch
 from ai_backend.rebalancing.fieldops.supply import STAFFING_PERCENTS
 from ai_backend.rebalancing.regions import SEOUL
 from ai_backend.rebalancing.resource_scenario import RESOURCE_SCHEMA, ResourceScenario
 
+from .rl_dispatch import dispatch_label
 from .rl_runs import list_runs
 
 LABELS = {"B": "B · 무지급", "C": "C · 규칙 지급", "E0-A": "E0-A · 학습 정책"}
@@ -64,13 +66,21 @@ HEADINGS = {
 
 
 def _headings(batch):
+    headings = HEADINGS
+    if "routing_preset" in batch.get("dispatch", {}):
+        headings = headings | {
+            "routing_preset": "배차 알고리즘",
+            "cadence": "배차 주기",
+            "scheduled": "정기 배차 회차",
+            "emergency": "긴급 후보 회차",
+        }
     if "resources" in batch:
-        return HEADINGS | {
+        return headings | {
             "staffing_percent": "편성 유지율(%)",
             "response_multiplier": "수락 배율",
             "available_peak": "최대 가용(대)",
         }
-    return HEADINGS
+    return headings
 
 
 def daily_rows(batch):
@@ -78,6 +88,13 @@ def daily_rows(batch):
     for row in batch["rows"]:
         values = {**row["overlap"], **row, "settlement_status": settlement_status(row)}
         values.update(batch.get("resources", {}))
+        if (config := batch.get("dispatch")) and "routing_preset" in config:
+            values.update(
+                routing_preset=config["routing_preset"] or "직접 설정",
+                cadence=config["cadence"],
+                scheduled=row["dispatch_rounds"].get("scheduled", 0),
+                emergency=row["dispatch_rounds"].get("emergency", 0),
+            )
         rows.append({k: values.get(k, "미기록") for k in _headings(batch)})
     return rows
 
@@ -122,11 +139,15 @@ def _report(batch, open_saved):
     with ui.row().classes("items-center gap-2"):
         ui.label("비교 ID").classes("subtle")
         ui.label(uid).classes("font-mono select-all")
-    if dispatch := batch.get("dispatch"):
+    if (dispatch := batch.get("dispatch")) and "preset" in dispatch:
         ui.label(f"학습·평가 배차 {dispatch['preset']} · {dispatch['cadence']}")
-    else:
+    elif not dispatch:
         ui.label("이전 비교 기록 · 학습 배차 미기록 · 평가 기본 배차 R02 · R1")
-    legacy = batch["schema"] not in (BATCH_SCHEMA, RESOURCE_SCHEMA)
+    legacy = batch["schema"] not in (9, "resource-v1", BATCH_SCHEMA, RESOURCE_SCHEMA)
+    if (config := batch.get("dispatch")) and "routing_preset" in config:
+        ui.label(
+            f"{dispatch_label(recorded_dispatch(config))} · OR-Tools {config['ortools_version']}"
+        ).classes("subtle")
     if "resources" in batch:
         scenario = ResourceScenario.restore(batch["region"], batch["resources"])
         ui.label(f"운영 자원 진단 · {scenario.label} · 공식 채택 제외").classes(
@@ -437,7 +458,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                 output.clear()
                 with output:
                     _report(batch, open_saved)
-                    if "resources" in batch:
+                    if batch["schema"] == RESOURCE_SCHEMA:
                         ui.button(
                             "이 모델과 진단 설정 다시 사용",
                             on_click=lambda: reuse(batch),

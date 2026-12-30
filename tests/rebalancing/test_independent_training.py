@@ -415,13 +415,14 @@ def test_independent_comparison_and_replay(tmp_path, monkeypatch, region):
     pytest.importorskip("gymnasium")
     from ai_backend.rebalancing.evaluation import independent_comparison as compare
     from ai_backend.rebalancing.evaluation.recording import read_replay, root
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
     from ai_backend.rebalancing.regions import get_region
 
     monkeypatch.chdir(tmp_path)
-    req = fixture_inputs(monkeypatch, tmp_path, region)
-    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
-
-    req = replace(req, dispatch=DispatchSettings("R06", "R5"))
+    req = replace(
+        fixture_inputs(monkeypatch, tmp_path, region),
+        dispatch=DispatchSettings("R06", "R5"),
+    )
     train_region(tmp_path, req, lambda **row: None, Event())
     run = get_region(region).run_path(req.run_id)
     saved = read_latest(run, region=region)
@@ -441,8 +442,9 @@ def test_independent_comparison_and_replay(tmp_path, monkeypatch, region):
     )
     assert key in compare.list_batches(region)
     batch = compare.read_batch(region, key)
-    assert batch["dispatch"]["preset"] == "R06"
-    assert batch["dispatch"]["cadence"] == "R5"
+    assert batch["dispatch"] == saved.spec["dispatch"]
+    assert batch["minutes"] == 120
+    assert "R06 · R5" in compare.list_batches(region)[key]
     assert len(batch["rows"]) == (
         {"seoul": 126, "daejeon": 98}[region] if extended else 6
     )
@@ -475,12 +477,29 @@ def test_independent_comparison_and_replay(tmp_path, monkeypatch, region):
     for item in batch["rows"]:
         replay = item["replay_id"]
         meta, report, _, output = read_replay(replay, region)
+        assert meta["dispatch"] == saved.spec["dispatch"]
+        assert meta["signature"]["routes"]["cadence"] == "R5"
+        assert meta["signature"]["routes"]["routing"]["candidate_limit"] == 144
+        assert "R06 · R5 · 120분 배차 + 10분마다 긴급 점검" in output["caption"]
+        assert report["dispatch_rounds"] == item["dispatch_rounds"]
+        assert item["dispatch_rounds"]["scheduled"] == (8 if region == "seoul" else 12)
         assert meta["scenario"] == item["policy"] and output["region"] == region
         routes = meta["signature"]["routes"]
         assert routes["cadence"] == "R5"
         assert routes["routing"]["candidate_limit"] == 144
         assert routes["routing"]["full_ms"] == 100
         assert report["mileage"]["episode_approved_points"] == item["approved_points"]
+    read_original = compare.read_manifest
+
+    def different_cadence(*args):
+        record = read_original(*args)
+        record["dispatch"]["cadence"] = "R4"
+        return record
+
+    with monkeypatch.context() as changed:
+        changed.setattr(compare, "read_manifest", different_cadence)
+        with pytest.raises(ValueError, match="배차 설정"):
+            compare.read_batch(region, key)
     timeline = root(region) / replay / "timeline.jsonl.gz"
     original = timeline.read_bytes()
     timeline.write_bytes(original[:-1])
@@ -507,12 +526,16 @@ def test_resource_comparison_replays_identical_conditions(
     from ai_backend.rebalancing.evaluation import independent_comparison as compare
     from ai_backend.rebalancing.evaluation.independent_review import review_template
     from ai_backend.rebalancing.evaluation.recording import read_manifest
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
     from ai_backend.rebalancing.regions import get_region
     from ai_backend.rebalancing.resource_scenario import ResourceScenario
     from ai_backend.ui.independent_workspace import daily_rows
 
     monkeypatch.chdir(tmp_path)
-    req = fixture_inputs(monkeypatch, tmp_path, region)
+    req = replace(
+        fixture_inputs(monkeypatch, tmp_path, region),
+        dispatch=DispatchSettings("R10", "R2"),
+    )
     train_region(tmp_path, req, lambda **row: None, Event())
     saved = read_latest(get_region(region).run_path(req.run_id), region=region)
     days = compare.validation_days(region)
@@ -535,6 +558,8 @@ def test_resource_comparison_replays_identical_conditions(
         return compare.read_batch(region, key)
 
     batch = execute(scenario)
+    assert batch["minutes"] == 30
+    assert batch["dispatch"] == saved.spec["dispatch"]
     assert batch["resources"] == asdict(scenario)
     assert len(batch["rows"]) == len(days) * 3
     assert all(item["response_multiplier"] == 0.5 for item in batch["costs"])
@@ -672,6 +697,9 @@ def check_table(batch, region):
             user.find(kind=ui.button, content="비교표 열기").click()
             await user.should_see("선택한 하루 지도 재생", retries=60)
             await user.should_see(batch["batch_id"])
+            await user.should_see(
+                f"배차 알고리즘 {batch['dispatch']['routing_preset']} · 배차 주기 {batch['dispatch']['cadence']}"
+            )
             if "resources" in batch:
                 await user.should_see("공식 채택 제외")
                 user.find(
@@ -716,6 +744,9 @@ def check_table(batch, region):
     assert len(csv_rows) == len(batch["rows"])
     for csv_row, r in zip(csv_rows, batch["rows"], strict=True):
         assert csv_row["재생 ID"] == r["replay_id"]
+        assert csv_row["배차 알고리즘"] == batch["dispatch"]["routing_preset"]
+        assert csv_row["배차 주기"] == batch["dispatch"]["cadence"]
+        assert int(csv_row["정기 배차 회차"]) == r["dispatch_rounds"]["scheduled"]
         assert int(csv_row["승인(P)"]) == r["approved_points"]
         assert int(csv_row["잠재 지급(P)"]) >= r["approved_points"]
         assert (

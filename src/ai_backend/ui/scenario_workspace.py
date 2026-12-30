@@ -12,6 +12,12 @@ from ai_backend.rebalancing.engine.mileage import DEFAULT_MONTHLY_BUDGET
 from ai_backend.rebalancing.evaluation.recording import read_diagnostics, saved_options
 from ai_backend.rebalancing.evaluation.scenarios import regional_presets
 from ai_backend.rebalancing.evaluation.validation import Settings, validate_day
+from ai_backend.rebalancing.fieldops.routing_settings import (
+    DEFAULT_DISPATCH,
+    ROUTING_PRESETS,
+    DispatchCadence,
+    DispatchSettings,
+)
 from ai_backend.rebalancing.regions import get_region
 
 from . import rl_runs, rl_training
@@ -24,6 +30,7 @@ from .experiment_settings import (
 )
 from .independent_workspace import independent_workspace
 from .policy_diagnostics import show_diagnostics
+from .rl_dispatch import saved_dispatch_label
 from .routing_workspace import routing_workspace
 
 SLOTS = Lock()
@@ -51,11 +58,11 @@ def _models(models_dir, drive, region):
     return rl_runs.prediction_models(models_dir, drive, region)
 
 
-def _validate(*args):
+def _validate(*args, baseline_dispatch=None):
     if not SLOTS.acquire(blocking=False):
         raise ValueError("이미 다른 시나리오를 검증 중입니다.")
     try:
-        return validate_day(*args)
+        return validate_day(*args, baseline_dispatch=baseline_dispatch)
     finally:
         SLOTS.release()
 
@@ -69,11 +76,21 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
     busy = False
     messages = SimpleQueue()
 
+    def baseline_choice():
+        if interval.value and presets[preset.value][1] in ("none", "rule"):
+            return DispatchSettings(algorithm.value, cadence.value)
+        return None
+
     def update_label():
+        choice = baseline_choice()
+        baseline_panel.set_visibility(choice is not None)
         try:
             settings = read_settings()
+            label = settings.label
+            if choice and choice != DEFAULT_DISPATCH:
+                label = f"사용자 설정 ({settings.preset} 기반)"
             description.set_text(
-                f"{settings.label} · {area.label} 전역 · 모의 센터 {area.centers}곳 · 144회"
+                f"{label} · {area.label} 전역 · 모의 센터 {area.centers}곳 · 144회"
             )
         except (ValueError, TypeError) as exc:
             description.set_text(str(exc))
@@ -175,15 +192,18 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
                 )
                 policies.clear()
                 for r in runs:
+                    if r.policy not in ("E", "F"):
+                        continue
+                    routing = saved_dispatch_label(r)
                     policies[r.run_id] = (
-                        f"{r.run_id} · {r.steps:,}단계 · 학습 {r.budget_label} · {describe(r.experiment, r.intercept)}",
+                        f"{r.run_id} · {r.steps:,}단계 · {routing} · 학습 {r.budget_label} · {describe(r.experiment, r.intercept)}",
                         r.policy,
                         (r.run_id, r.steps, r.checksum),
                         r.spec["purpose"],
                     )
                 update_policies()
                 status.set_text(
-                    f"120분 모델 {len(paths)}개 · 정책 {len(runs)}개 · 정책 오류 {len(errors)}건"
+                    f"120분 모델 {len(paths)}개 · 정책 {len(policies)}개 · 정책 오류 {len(errors)}건"
                 )
                 return
             if not drive:
@@ -191,12 +211,20 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
             settings, chosen, checkpoint = read_inputs()
             status.set_text("검증 준비 중…")
             key = await run.io_bound(
-                _validate, drive, settings, chosen, checkpoint, messages.put
+                _validate,
+                drive,
+                settings,
+                chosen,
+                checkpoint,
+                messages.put,
+                baseline_dispatch=baseline_choice(),
             )
             if current == revision and key:
                 tick()
                 refresh_saved(key)
-                status.set_text(f"{settings.day} · {settings.label} 저장 완료")
+                status.set_text(
+                    f"{settings.day} · {settings.preset} 검증 기록 저장 완료"
+                )
         except (
             OSError,
             ValueError,
@@ -253,7 +281,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
             ).props("outline")
         if area.mileage_only:
             ui.label(
-                "B 미지급 · C 규칙 지급 · E 학습 정책은 같은 예측기와 10분 규칙 배차로 비교하세요."
+                "B 미지급 · C 규칙 지급은 E 학습 정책과 같은 예측기와 배차 조건으로 비교하세요."
             ).classes("subtle")
         ui.label(
             area.assumptions
@@ -281,12 +309,32 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
             ).classes("w-44")
             # 대전도 정책을 학습할 때 선택한 예측기를 그대로 검증에 사용한다.
             interval = ui.select(
-                {0: "사용 안 함", 10: "10분", 5: "5분"}, value=0, label="FieldOps 배차"
+                {0: "사용 안 함", 10: "정기 배차", 5: "5분 중간 점검"},
+                value=0,
+                label="FieldOps 배차",
             ).classes("w-36")
             response = response_field()
             budget = ui.number(
                 "월 예산 (P)", value=DEFAULT_MONTHLY_BUDGET, min=0, precision=0
             ).classes("w-36")
+        with ui.row().classes("w-full items-center") as baseline_panel:
+            algorithm = ui.select(
+                list(ROUTING_PRESETS),
+                value=DEFAULT_DISPATCH.routing_preset,
+                label="기준 정책 배차 알고리즘",
+            ).classes("w-52")
+            cadence = ui.select(
+                {
+                    c.value: f"{c.value} · {c.minutes}분"
+                    + (" + 긴급 점검" if c == DispatchCadence.R5 else "")
+                    for c in DispatchCadence
+                },
+                value=DEFAULT_DISPATCH.cadence.value,
+                label="기준 정책 배차 주기",
+            ).classes("w-60")
+        ui.label(
+            "정기 배차 시 E·F는 학습 당시 알고리즘과 주기를 사용합니다. 5분 중간 점검은 R1에서만 가능합니다."
+        ).classes("subtle")
         panel = ExperimentPanel()
         model = ui.select({}, label="120분 모델 C · 동적 추론").classes("w-full")
         policy = ui.select({}, label="저장 정책 · 로컬 체크포인트").classes("w-full")
@@ -321,6 +369,8 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
         seed,
         predictor,
         interval,
+        algorithm,
+        cadence,
         response,
         budget,
         *panel.controls.values(),

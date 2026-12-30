@@ -89,7 +89,11 @@ def test_baseline_rejects_test_days_before_usage(
 
 @pytest.mark.parametrize(("region", "kind"), [("seoul", "F"), ("daejeon", "E")])
 @pytest.mark.parametrize("shared", [True, False])
-def test_legacy_policy_protects_test_days_before_usage(tmp_path, monkeypatch, region, kind, shared):
+def test_legacy_policy_protects_test_days_before_usage(
+    tmp_path, monkeypatch, region, kind, shared
+):
+    from ai_backend.rebalancing.fieldops.routing_settings import RoutingSettings
+
     pytest.importorskip("torch")
     pytest.importorskip("gymnasium")
     from ai_backend.rebalancing import policy_checkpoints
@@ -104,13 +108,21 @@ def test_legacy_policy_protects_test_days_before_usage(tmp_path, monkeypatch, re
     if shared:
         publish_date_split(tmp_path, split)
     area = get_region(region)
-    settings = Settings(kind, split.dates(DateRole.TEST)[0], "average", 10, region=region)
+    settings = Settings(
+        kind, split.dates(DateRole.TEST)[0], "average", 10, region=region
+    )
     checkpoint = ("legacy", 1, "checksum")
     record = {
         "sha256": {"policy.pt": checkpoint[2]},
         "spec": {
             "policy": {"policy": kind},
-            "inputs": {"days": [split.dates(DateRole.TRAIN)[0].isoformat()]},
+            "inputs": {
+                "days": {
+                    split.dates(DateRole.TRAIN)[0].isoformat(): {
+                        "routes": {"routing": RoutingSettings().input_signature()}
+                    }
+                }
+            },
             "input_version": area.input_version,
             "mapping_version": area.mapping_version,
             "predictor_version": area.inputs().average_version,
@@ -130,7 +142,21 @@ def test_legacy_policy_protects_test_days_before_usage(tmp_path, monkeypatch, re
 
     # 구판은 공유 날짜표 게시 후에도 마지막 학습일 이후의 일반 날짜를 허용한다.
     later = replace(settings, day=split.dates(DateRole.TRAIN)[1])
-    assert "date_split" not in validation._policy(tmp_path, later, checkpoint)[1]
+    version = validation._policy(tmp_path, later, checkpoint)[1]
+    assert "date_split" not in version
+    assert version["training_dispatch"]["routing_preset"] == "R02"
+    assert version["training_dispatch"]["cadence"] == "R1"
+
+
+def test_midpoint_requires_ten_minute_dispatch(sample):
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
+
+    with pytest.raises(ValueError, match="5분 중간 점검"):
+        validation.validate_day(
+            sample,
+            Settings("C", DAY, "average", 5),
+            baseline_dispatch=DispatchSettings("R06", "R5"),
+        )
 
 
 def test_baseline_requires_registered_validation_days(tmp_path):
@@ -147,7 +173,9 @@ def test_baseline_requires_registered_validation_days(tmp_path):
     with pytest.raises(PeriodConflict):
         validation._policy(tmp_path, settings, None)
     valid = replace(settings, day=split.dates(DateRole.VALIDATION)[0])
-    assert validation._policy(tmp_path, valid, None)[1]["date_split"] == split.identity()
+    assert (
+        validation._policy(tmp_path, valid, None)[1]["date_split"] == split.identity()
+    )
     (folder / "manifest.json").unlink()
     with pytest.raises(FileNotFoundError):
         validation._policy(tmp_path, valid, None)

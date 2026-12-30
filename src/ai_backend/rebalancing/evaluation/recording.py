@@ -202,6 +202,31 @@ def read_manifest(key, region=SEOUL):
     expected = _event_version(expected, meta.get("execution"))
     if meta["execution"] != expected:
         raise ValueError("확인되지 않은 재생 판본입니다.")
+    if (
+        "dispatch" in meta
+        and "preset" in meta["dispatch"]
+        and meta.get("independent_batch")
+    ):
+        # #131은 프리셋과 실제 탐색 조건만 저장하고 정기 배차 간격은 10분으로 기록했다.
+        from ..fieldops.routing_settings import DispatchSettings
+
+        routes = meta["signature"]["routes"]
+        choice = DispatchSettings.from_training_days({meta["day"]: meta["signature"]})
+        if meta["dispatch"] != {
+            "preset": choice.routing_preset,
+            "cadence": choice.cadence.value,
+            "routing": routes["routing"],
+        }:
+            raise ValueError("이전 지도 기록의 배차 조건이 다릅니다.")
+    elif "dispatch" in meta:
+        from ..fieldops.dispatch_checkpoint import verify_dispatch
+
+        choice = verify_dispatch(meta["dispatch"], {meta["day"]: meta["signature"]})
+        if choice is None or meta["ortools"] != meta["dispatch"]["ortools_version"]:
+            raise ValueError("지도 기록의 배차 조건이 실행 설정과 다릅니다.")
+        midpoint = meta["minutes"] == 5 and not meta.get("independent_batch")
+        if choice.cadence.minutes != (10 if midpoint else meta["minutes"]):
+            raise ValueError("지도 기록의 배차 주기가 실행 설정과 다릅니다.")
     return meta
 
 
@@ -259,8 +284,11 @@ def saved_options(region=SEOUL):
                 continue
             try:
                 meta = read_manifest(entry.name, region)
+                routing = ""
+                if config := meta.get("dispatch"):
+                    routing = f" · {config.get('routing_preset', config.get('preset')) or '직접 설정'} · {config['cadence']}"
                 options[entry.name] = (
-                    f"{_purpose_label(meta)} · {meta['created']} · {meta['scenario']} · {meta['day']} · {_return_label(meta)} · 시드 {meta['seed']} · {entry.name[:8]}"
+                    f"{_purpose_label(meta)} · {meta['created']} · {meta['scenario']}{routing} · {meta['day']} · {_return_label(meta)} · 시드 {meta['seed']} · {entry.name[:8]}"
                 )
             except (ValueError, OSError, TypeError, KeyError):
                 errors += 1
@@ -517,6 +545,14 @@ def read_replay(key, region=SEOUL):
     )
     policy_label += f" · {_purpose_label(meta)}"
     dispatch = f"{meta['minutes']}분 배차" if meta["minutes"] else "트럭 없음"
+    if config := meta.get("dispatch"):
+        if "preset" in config:
+            from ..fieldops.routing_settings import DispatchCadence
+
+            dispatch = f"{DispatchCadence(config['cadence']).minutes}분 배차"
+        dispatch = f"{config.get('routing_preset', config.get('preset')) or '직접 설정'} · {config['cadence']} · {dispatch}"
+        if config["cadence"] == "R5":
+            dispatch += " + 10분마다 긴급 점검"
     budget = report["mileage"].get("budget")
     budget_label = f"승인 {points:,}/{meta['budget']:,}P"
     if budget and budget.get("period") == "monthly":

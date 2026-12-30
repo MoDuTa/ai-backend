@@ -68,21 +68,43 @@ def dispatch_record(days: dict, selected: DispatchSettings | None) -> dict | Non
 
 def saved_dispatch(spec: dict) -> DispatchSettings | None:
     """기록 조회에는 OR-Tools가 필요 없다. 형식 2만 차량 입력에서 선택값을 복원한다."""
-    effective = _effective(spec["inputs"]["days"])
+    days = spec["inputs"]["days"]
     if "dispatch" not in spec:
+        effective = _effective(days)
         return _identify(*effective) if effective else None
-    record = spec["dispatch"]
-    if effective is None and record is None:
+    return verify_dispatch(spec["dispatch"], days)
+
+
+def verify_dispatch(record: dict | None, days: dict) -> DispatchSettings | None:
+    """저장된 설정과 학습 또는 검증 환경의 실제 입력을 대조한다."""
+    effective = _effective(days)
+    if effective is None:
+        if record is not None:
+            raise ValueError("차량 엔진이 없는 학습 기록에 배차 설정이 있습니다.")
         return None
+    return recorded_dispatch(record, effective)
+
+
+def recorded_dispatch(
+    record: dict, effective: tuple[RoutingSettings, DispatchCadence] | None = None
+) -> DispatchSettings:
+    """체크포인트·비교표에서 동일한 규칙으로 프리셋과 실제 탐색 조건을 확인한다."""
     if (
-        effective is None
-        or not isinstance(record, dict)
+        not isinstance(record, dict)
         or "routing_preset" not in record
+        or not isinstance(record.get("routing"), dict)
         or not isinstance(record.get("ortools_version"), str)
         or not record["ortools_version"].strip()
     ):
-        raise ValueError("체크포인트의 차량 배차 조건을 확인하세요.")
-    settings, cadence = effective
+        raise ValueError("저장된 차량 배차 조건을 확인하세요.")
+    if effective is None:
+        try:
+            settings = RoutingSettings(**record["routing"])
+            cadence = DispatchCadence(record.get("cadence"))
+        except (ValueError, TypeError) as exc:
+            raise ValueError("저장된 차량 배차 조건을 확인하세요.") from exc
+    else:
+        settings, cadence = effective
     if (
         record.get("routing") != asdict(settings)
         or record.get("cadence") != cadence.value
@@ -95,3 +117,15 @@ def saved_dispatch(spec: dict) -> DispatchSettings | None:
     if choice.routing.with_operation(settings) != settings:
         raise ValueError("저장된 배차 프리셋과 실제 탐색 조건이 다릅니다.")
     return choice
+
+
+def evaluation_dispatch(spec: dict) -> tuple[DispatchSettings, dict]:
+    """배차 비교 전에 학습 조건을 복원하고 현재 실행할 조건과 대조한다."""
+    choice = saved_dispatch(spec)
+    if choice is None:
+        raise ValueError("학습 당시의 차량 배차 조건이 필요합니다.")
+    record = dispatch_record(spec["inputs"]["days"], choice)
+    assert record is not None
+    if "dispatch" in spec and spec["dispatch"] != record:
+        raise ValueError("학습과 검증의 배차 설정 또는 OR-Tools 버전이 다릅니다.")
+    return choice, record
