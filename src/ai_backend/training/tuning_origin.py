@@ -1,7 +1,9 @@
 """Portable provenance for a final four-model refit from one ranked Optuna trial."""
 
+import json
 import re
 from copy import deepcopy
+from hashlib import sha256
 from math import isfinite
 
 from ai_backend.features import local_data
@@ -106,6 +108,11 @@ def trial_origin(report: dict, number: int) -> dict:
         if report.get("share_digest", origin["share_digest"]) != origin["share_digest"]:
             raise ValueError("원본 Study의 공유 체크섬이 일치하지 않습니다.")
     return origin
+
+
+def refit_digest(payload: dict) -> str:
+    """Detect edits to a clipboard recommendation, including features and target policy."""
+    return sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
 def origin_tags(origin: dict) -> dict[str, str]:

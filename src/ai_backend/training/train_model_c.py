@@ -53,7 +53,11 @@ from ai_backend.training.evaluation_context import (
 from ai_backend.training.experiment_metadata import experiment_metadata
 from ai_backend.training.feature_selection import training_groups
 from ai_backend.training.lightgbm_adapter import fit_lightgbm_regressor
-from ai_backend.training.lightgbm_early_stopping import EarlyStoppingSpec, RoundSummary
+from ai_backend.training.lightgbm_early_stopping import (
+    EarlyStoppingSpec,
+    RoundSummary,
+    refit_rounds,
+)
 from ai_backend.training.lightgbm_settings import DEFAULT_ROUNDS
 from ai_backend.training.model_artifacts import ModelArtifacts, fit_identity, read_model
 from ai_backend.training.model_c_data import (
@@ -119,7 +123,11 @@ from ai_backend.training.training_settings import (
 )
 from ai_backend.training.training_telemetry import TrainingTelemetry
 from ai_backend.training.tuning_monitor import TuningMonitor
-from ai_backend.training.tuning_origin import origin_tags, tuning_validation_periods
+from ai_backend.training.tuning_origin import (
+    origin_tags,
+    refit_digest,
+    tuning_validation_periods,
+)
 from ai_backend.training.worker_process import run_worker
 from ai_backend.training.xgboost_adapter import (
     fit_xgboost_regressor,
@@ -279,7 +287,14 @@ def _fit_targets(
     engine_params = resolve_training_settings(
         algorithm, settings, rounds=rounds, threads=threads
     )
-    rounds = engine_params.pop("rounds")
+    best = None
+    if artifacts is not None:
+        best = refit_rounds(
+            algorithm, data.horizon.targets, engine_params,
+            artifacts.manifest.get("best_rounds_by_target"),
+            artifacts.manifest.get("tuning_origin"),
+        )
+    ceiling = engine_params.pop("rounds")
     fit_target = {
         "lightgbm": fit_lightgbm_regressor,
         "xgboost": fit_xgboost_regressor,
@@ -293,6 +308,7 @@ def _fit_targets(
     labels = data.horizon.model_labels
     model_count = len(labels)
     for index, (target, title) in enumerate(labels.items()):
+        rounds = best[target] if best is not None else ceiling
         if data.check_stop:
             data.check_stop(force=True)
         if boundary:
@@ -332,7 +348,7 @@ def _fit_targets(
 
         executed = 0
 
-        def fit_progress(iteration, title=title, index=index, target=target):
+        def fit_progress(iteration, title=title, index=index, target=target, rounds=rounds):
             nonlocal executed
             executed = iteration
             # The CatBoost adapter drains its worker before propagating a stop.
@@ -643,6 +659,7 @@ def train_model_c(
     workflow_experiment: dict | None = None,
     require_tracking: bool = False,
     tuning_origin: dict | None = None,
+    best_rounds_by_target: dict[str, int] | None = None,
     tuning_validation_months: tuple[str, ...] = (),
     copied_validation_months: tuple[str, ...] = (),
     copied_optuna_evidence: dict | None = None,
@@ -766,6 +783,13 @@ def train_model_c(
         training_settings = resolve_training_settings(
             algorithm, settings, rounds=rounds
         )
+        if best_rounds_by_target is not None and rounds is not None and (
+            settings is None or settings.get("rounds") != rounds
+        ):
+            raise ValueError("재학습 시 원래 반복 상한을 변경할 수 없습니다.")
+        best = refit_rounds(
+            algorithm, horizon.targets, training_settings, best_rounds_by_target, tuning_origin
+        )
         thread_key = training_schema(algorithm).thread_key
         threads = training_settings[thread_key]
         if tracking is not None:
@@ -776,6 +800,9 @@ def train_model_c(
                     params=[
                         Param(key, str(value))
                         for key, value in training_settings.items()
+                    ] + [
+                        Param(f"best_rounds_by_target/{key}", str(value))
+                        for key, value in (best or {}).items()
                     ],
                 )
         sources = output_profiles(dataset_dir, region=region).get(selection.profile, {})
@@ -954,6 +981,7 @@ def train_model_c(
                 "target_basis": data.target_basis,
                 "rounds": training_settings["rounds"],
                 "training_settings": training_settings,
+                **({"best_rounds_by_target": best} if best is not None else {}),
                 **versions,
                 "feature_columns": data.columns,
                 **selection_record,
@@ -1159,6 +1187,23 @@ def load_refit_config(
 def _parse_refit_config(payload: dict, region: str):
     if "training_settings" not in payload and "tuning_validation_months" not in payload:
         return payload, (), False, None
+    payload = payload.copy()
+    if "refit_sha256" in payload:
+        digest = payload.pop("refit_sha256")
+        if "best_rounds_by_target" not in payload or digest != refit_digest(payload):
+            raise ValueError("추천 설정이 변경되었습니다. 사용자 정의 학습에서는 최적 반복 수와 체크섬을 제외하세요.")
+    if "best_rounds_by_target" in payload:
+        best = payload.pop("best_rounds_by_target")
+        settings = payload.get("training_settings")
+        if not isinstance(best, dict) or not isinstance(settings, dict):
+            raise ValueError("추천 설정과 최적 반복 수 객체를 확인하세요.")
+        targets = next((
+            h.targets for h in map(PredictionHorizon, SUPPORTED_HORIZONS)
+            if set(h.targets) == best.keys()
+        ), None)
+        if targets is None:
+            raise ValueError("최적 반복 수의 타깃 구성이 올바르지 않습니다.")
+        refit_rounds("lightgbm", targets, settings, best)
     if payload.pop("region", SEOUL) != region:
         raise ValueError("추천 설정과 학습 지역이 다릅니다.")
     from ai_backend.features.target_bundle import policies
@@ -1243,6 +1288,7 @@ def main() -> None:
         payload = load_training_settings(args.settings) if args.settings else None
         choice = payload.get("target_choice") if payload is not None else None
         optuna_evidence = payload.get("optuna_period_evidence") if payload else None
+        best = payload.get("best_rounds_by_target") if payload else None
         settings, study_months, tuning_local_only, groups = (
             _parse_refit_config(payload, args.region)
             if payload is not None
@@ -1250,9 +1296,13 @@ def main() -> None:
         )
         if args.training_features is not None:
             requested = training_groups(args.training_features, args.region)
-            if groups is not None and requested != groups:
+            if (groups is not None or best is not None) and requested != groups:
                 raise ValueError("추천 설정과 선택한 학습 피처가 다릅니다.")
             groups = requested
+        if best is not None:
+            refit_rounds(args.algorithm, PredictionHorizon(args.max_minutes).targets, settings, best)
+            if args.target_policy is not None and args.target_policy != choice:
+                raise ValueError("최적 반복 수와 선택한 정답 정책이 다릅니다.")
         if choice is not None:
             if args.target_policy is not None and args.target_policy != choice:
                 raise ValueError("추천 설정과 선택한 정답 정책이 다릅니다.")
@@ -1274,6 +1324,7 @@ def main() -> None:
             settings=settings,
             tuning_validation_months=study_months,
             copied_optuna_evidence=optuna_evidence,
+            best_rounds_by_target=best,
             training_features=groups,
             tuning_local_only=tuning_local_only,
             progress=lambda event: print(event.message, flush=True),

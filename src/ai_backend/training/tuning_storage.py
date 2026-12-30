@@ -177,7 +177,7 @@ def study_code_version(version: dict) -> dict:
 
 
 def _configure(study: optuna.Study, metadata: dict, resume: bool) -> None:
-    saved_tuning_options(metadata)
+    options = saved_tuning_options(metadata)
     saved = study.user_attrs
     adjustable = {"n_trials", "planned_trial_fits", "timeout_seconds", "local_only"}
     # A 정책 이름을 명시하기 전의 타슈 Study도 같은 기록 기준이면 재개할 수 있다.
@@ -195,7 +195,7 @@ def _configure(study: optuna.Study, metadata: dict, resume: bool) -> None:
     if saved.get("local_only"):
         metadata = {**metadata, "local_only": True}
     if resume:
-        if saved_tuning_options(saved) != saved_tuning_options(metadata):
+        if saved_tuning_options(saved) != options:
             raise ValueError("저장된 Study와 tuning_options가 다릅니다. 새 Study를 만드세요.")
         saved = {"max_minutes": 60, **saved}
         # Only a study interrupted before its first trial can have partially written metadata.
