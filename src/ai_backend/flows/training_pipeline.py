@@ -73,6 +73,7 @@ from ai_backend.training.evaluate_model_c import (
 )
 from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
 from ai_backend.training.inventory_benchmarks import METHODS
+from ai_backend.training.lightgbm_early_stopping import refit_rounds
 from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.model_c_data import manifest_target_basis
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
@@ -466,8 +467,10 @@ def checked_model(
         )
     else:
         settings_match = request.algorithm == "lightgbm" and request.settings is None
+    origin = _workflow_origin(job, request)
     if (
         not settings_match
+        or run.manifest.get("best_rounds_by_target") != (origin or {}).get("best_rounds_by_target")
         or request.selection_metric != run.manifest.get("selection_metric", "mae")
         or run.manifest.get("max_minutes", 60) != request.max_minutes
         or run.profile != request.profile
@@ -482,7 +485,7 @@ def checked_model(
         or run.manifest.get("run_id") != job.model_id
         or run.manifest.get("rounds") != request.rounds
         or actual != expected
-        or run.manifest.get("tuning_origin") != _workflow_origin(job, request)
+        or run.manifest.get("tuning_origin") != origin
     ):
         raise ValueError("저장 모델의 요청 설정 또는 데이터 버전이 일치하지 않습니다.")
     _verify_model_checksums(run)
@@ -495,7 +498,25 @@ def checked_model(
 def _workflow_origin(job: WorkflowRecord, request: WorkflowRequest) -> dict | None:
     if request.tuning_trials is None:
         return None
-    return job.read()["steps"]["tune"].get("tuning_origin")
+    saved = job.read()["steps"]["tune"]
+    origin = saved.get("tuning_origin")
+    active = (request.tuning_options or {}).get("early_stopping") is not None
+    if (
+        (origin or {}).get("best_rounds_by_target") != saved.get("best_rounds_by_target")
+        or active != ("best_rounds_by_target" in saved)
+        or (active and (
+            not origin or origin.get("tuning_options") != request.tuning_options
+            or origin.get("training_settings") != saved.get("training_settings")
+            or origin.get("trial_number") != saved.get("best_trial")
+        ))
+    ):
+        raise ValueError("워크플로우의 추천 Trial과 최적 반복 수를 확인하세요.")
+    if active:
+        refit_rounds(
+            request.algorithm, request.horizon.targets, saved["training_settings"],
+            saved["best_rounds_by_target"], origin,
+        )
+    return origin
 
 
 def _can_share_study(origin: dict | None) -> bool:
@@ -617,6 +638,11 @@ def validate_and_publish(
             export["params"].get(key) != str(value) for key, value in settings.items()
         ):
             raise ValueError("MLflow와 저장 모델의 학습 설정이 일치하지 않습니다.")
+        if any(
+            export["params"].get(f"best_rounds_by_target/{target}") != str(n)
+            for target, n in run.manifest.get("best_rounds_by_target", {}).items()
+        ):
+            raise ValueError("MLflow와 저장 모델의 최적 반복 수가 다릅니다.")
         if "max_minutes" in run.manifest and (
             export["params"].get("max_minutes") != str(request.max_minutes)
             or export["params"].get("model_count") != str(request.horizon.model_count)
@@ -797,7 +823,7 @@ def tune_workflow_settings(
                     "이미 선택한 Trial과 월별 데이터 버전이 다릅니다. 새 워크플로우로 실행하세요."
                 )
             number = saved["best_trial"]
-            pinned = saved.get("tuning_origin")
+            pinned = _workflow_origin(job, request)
             if pinned is None and (request.model_root / job.model_id).is_dir():
                 # A pre-provenance bundle can finish its original interrupted publish.
                 return True, f"{study_name} · Trial {number} 기존 모델 게시 재개"
@@ -818,6 +844,7 @@ def tune_workflow_settings(
                 or origin["study_id"] != saved["study_id"]
                 or origin["score"] != saved["score"]
                 or origin["training_settings"] != saved["training_settings"]
+                or origin.get("best_rounds_by_target") != saved.get("best_rounds_by_target")
             ):
                 raise ValueError("선택해 둔 원본 Study·Trial이 변경되었습니다.")
         else:
@@ -893,6 +920,8 @@ def tune_workflow_settings(
             score=origin["score"],
             training_settings=origin["training_settings"],
             tuning_origin=origin,
+            **({"best_rounds_by_target": origin["best_rounds_by_target"]}
+               if "best_rounds_by_target" in origin else {}),
         )
         job.boundary()
         if _can_share_study(origin) and not report.get("share_digest"):
