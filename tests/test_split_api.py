@@ -254,6 +254,56 @@ def test_roster_and_truck_model():
     assert values[2].intervention_percent in (0, 50, 100)
 
 
+@pytest.mark.parametrize("tenant,center", [("001", "이수"), ("002", "mock-1")])
+def test_new_center_only_delegates_its_own_stations(tenant, center):
+    pytest.importorskip("torch")
+    from dataclasses import replace
+
+    from ai_backend.api.independent_input import StationRef
+    from ai_backend.inference.split import TruckRequest
+    from ai_backend.inference.split_truck import truck_model, truck_results
+    from ai_backend.rebalancing.observations import SlotLayout
+
+    bundle = runtime(tenant)
+    source = bundle.stations["service-1"].source_id
+    other = "102" if tenant == "001" else "ST0004"
+    model = truck_model(SlotLayout((source, other), (center,)), [])
+    bundle = replace(
+        bundle,
+        truck=model.interventions,
+        center_map={"center": center},
+        stations={**bundle.stations, "service-2": StationRef(other, center, 10)},
+    )
+    p = payload("truck", tenant)
+    station = p["stations"][0]
+    station["normalInventory"] = 3
+    operations = p["centers"][0]
+    work = operations["stations"][0]
+    work.update(
+        inProgress=False, arrivalProtected=False, pendingDeliveryQty=0, nextEta=None
+    )
+
+    def run():
+        req = TruckRequest.model_validate(p)
+        return truck_results(req, bundle, req.bind_runtime(bundle))
+
+    original = run()["service-1"]
+    assert original[0] == "T"
+    # 학습에 있던 지점의 소속만 신규 센터로 바뀌어도 기존 센터는 T를 유지한다.
+    p["stations"].append(dict(station, stationId="service-2", centerId="new"))
+    p["centers"].append(
+        dict(operations, centerId="new", stations=[dict(work, stationId="service-2")])
+    )
+    forecasts = bundle.average.predict.return_value
+    forecasts[other] = forecasts[source]
+    mixed = run()
+    assert mixed["service-1"] == original
+    policy, reason, result, plan = mixed["service-2"]
+    assert (policy, reason) == ("RULE", "TRUCK_FALLBACK")
+    assert result.intervention_percent is None
+    assert result.plan_id == plan["planId"]
+
+
 def test_version_grace_and_rollback(monkeypatch):
     pytest.importorskip("torch")
     import json
