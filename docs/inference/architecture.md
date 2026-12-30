@@ -404,3 +404,5 @@ uv run --locked pytest -q tests/test_prediction_api.py tests/test_full_plan.py t
 ## 분리 API 전환 작업
 
 01. 공통 서버 실행기에서 `--mode v1`과 `--mode v2`로 기존 계약을 각각 실행한다. v2의 판본 로딩, 준비 검사와 요청 실행을 분리 API에서도 재사용하도록 분리했다. 두 기존 계약의 인증 방식은 유지한다.
+
+02. 세 POST의 요청·응답과 독립 실행 경계를 정의했다. 예산은 입력하지 않고 센터·계획은 트럭 요청에만 받는다. 모델 연결 전에는 결과를 보류한다.

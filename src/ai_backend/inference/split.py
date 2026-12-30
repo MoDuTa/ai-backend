@@ -1,0 +1,202 @@
+"""Prediction의 독립 호출 계약. 외부 입력은 요청한 기능에 필요한 필드로 제한한다."""
+
+from datetime import datetime
+from typing import Literal
+
+from fastapi import FastAPI, HTTPException
+from pydantic import Field, model_validator
+
+from ai_backend.api.independent import KST, _Sequence, execute
+from ai_backend.api.independent_input import (
+    LEAD,
+    REGIONS,
+    SLOT,
+    IndependentRequest,
+    NoOperations,
+    Operations,
+    StationRecord,
+)
+from ai_backend.api.independent_runtime import Work
+from ai_backend.api.prediction_input import (
+    Count,
+    Identifier,
+    Round,
+    StoredId,
+    WireModel,
+)
+from ai_backend.api.prediction_output import FullHorizons
+
+from .auth import prediction_router
+
+
+class Stations(Round):
+    bundle_version: StoredId
+    stations: list[StationRecord] = Field(min_length=1)
+
+    @property
+    def cutoff(self):
+        return self.base_time - LEAD
+
+    @model_validator(mode="after")
+    def validate_request(self):
+        self.internal()
+        return self
+
+    def internal(self):
+        return IndependentRequest.model_validate(
+            {"planType": "FULL_PLAN", **self.model_dump(mode="json", by_alias=True)}
+        )
+
+    def bind(self, refs):
+        return self.internal().bind(refs)
+
+
+class TruckRequest(Stations):
+    plan_type: Literal["FULL_PLAN", "TRUCK_TARGETS"]
+    centers: list[Operations | NoOperations]
+
+
+class Result[T](WireModel):
+    available: bool
+    reason: str | None
+    policy: str | None
+    version: StoredId | None
+    valid_from: datetime
+    valid_until: datetime
+    value: T | None
+
+
+class Proposal(WireModel):
+    rental_mileage: Literal[0, 100, 200]
+    return_mileage: Literal[0, 100, 200]
+
+
+class Plan(WireModel):
+    plan_id: StoredId
+    plan_from: datetime
+    plan_until: datetime
+    min_inventory: Count
+    target_inventory: Count
+    max_inventory: Count
+
+
+class Row(WireModel):
+    station_id: Identifier
+    center_id: Identifier
+
+
+class ForecastRow(Row):
+    forecast: Result[FullHorizons]
+
+
+class MileageRow(Row):
+    mileage: Result[Proposal]
+
+
+class TruckRow(Row):
+    truck: Result[Work]
+    truck_plan: Plan | None = None
+
+
+class Reply[T](WireModel):
+    tenant_id: Identifier
+    request_id: Identifier
+    policy_seq: Count
+    base_time: datetime
+    cutoff: datetime
+    bundle_version: StoredId
+    stations: list[T]
+
+
+class TruckReply(Reply[TruckRow]):
+    plan_type: Literal["FULL_PLAN", "TRUCK_TARGETS"]
+
+
+RESPONSES = {
+    "forecast": Reply[ForecastRow],
+    "mileage": Reply[MileageRow],
+    "truck": TruckReply,
+}
+
+
+def respond(kind, request, runtime, inputs, results):
+    rows = []
+    for row in request.stations:
+        policy, reason, value, plan = results.get(
+            row.station_id,
+            (
+                None,
+                {
+                    "forecast": "MODEL_UNAVAILABLE",
+                    "mileage": "NO_MILEAGE_POLICY",
+                    "truck": "RANGE_UNAVAILABLE",
+                }[kind],
+                None,
+                None,
+            ),
+        )
+        result = {
+            "available": value is not None,
+            "reason": reason,
+            "policy": policy,
+            "version": runtime.version if policy else None,
+            "validFrom": request.base_time,
+            "validUntil": request.base_time + SLOT,
+            "value": value,
+        }
+        item = {"stationId": row.station_id, "centerId": row.center_id, kind: result}
+        if kind == "truck" and request.plan_type == "FULL_PLAN":
+            item["truckPlan"] = plan
+        rows.append(item)
+    extra = {"planType": request.plan_type} if kind == "truck" else {}
+    return RESPONSES[kind](
+        tenantId=request.tenant_id,
+        requestId=request.request_id,
+        policySeq=request.policy_seq,
+        baseTime=request.base_time,
+        cutoff=request.cutoff,
+        bundleVersion=runtime.version,
+        stations=rows,
+        **extra,
+    )
+
+
+def create_split_app(resolve, *, clock=None):
+    clock = clock or (lambda: datetime.now(KST))
+    app = FastAPI(
+        title="모두타 분리 추론", version="2.1", docs_url=None, redoc_url=None
+    )
+    router = prediction_router()
+    slots = {(tenant, kind): _Sequence() for tenant in REGIONS for kind in RESPONSES}
+
+    @app.get("/healthz")
+    def live():
+        return {"status": "ok"}
+
+    def run(kind, tenant, req):
+        if tenant != req.tenant_id:
+            raise HTTPException(422, "WRONG_TENANT")
+
+        def invoke(request, runtime, inputs):
+            return respond(kind, request, runtime, inputs, {})
+
+        return execute(req, slots[tenant, kind], clock, resolve, invoke)
+
+    root = "/api/v2/tenants/{tenantId}"
+
+    @router.post(root + "/forecast", response_model=Reply[ForecastRow])
+    def forecast(tenantId: str, request: Stations):
+        return run("forecast", tenantId, request)
+
+    @router.post(root + "/mileage", response_model=Reply[MileageRow])
+    def mileage(tenantId: str, request: Stations):
+        return run("mileage", tenantId, request)
+
+    @router.post(
+        root + "/truck", response_model=TruckReply, response_model_exclude_unset=True
+    )
+    def truck(tenantId: str, request: TruckRequest):
+        return run("truck", tenantId, request)
+
+    app.include_router(router)
+    return app
