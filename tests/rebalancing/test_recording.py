@@ -152,6 +152,48 @@ def test_legacy_policy_protects_test_days_before_usage(
     assert version["training_dispatch"]["cadence"] == "R1"
 
 
+@pytest.mark.parametrize("kind", ["E", "F"])
+def test_daily_validation_checks_effective_dispatch_before_running(
+    sample, monkeypatch, kind
+):
+    from ai_backend.rebalancing.fieldops.dispatch_checkpoint import dispatch_record
+    from ai_backend.rebalancing.policies import ForecastMileage
+
+    choice = DispatchSettings("R10", "R2")
+    routing = replace(choice.routing, speed_kmh=30, service_seconds=90)
+    routes = {"routing": routing.input_signature(), "cadence": "R2"}
+    trained = dispatch_record({"2025-01-02": {"routes": routes}}, choice)
+    experiment = Experiment(speed_kmh=30, service_seconds=90)
+    settings = Settings(kind, DAY, "average", 10, experiment=experiment)
+    execution = validation.execution_version(
+        settings.region,
+        settings.purpose,
+        validation.get_region(settings.region).inputs().average_version,
+        kind,
+    )
+    monkeypatch.setattr(
+        validation,
+        "_policy",
+        lambda *a, **kw: (
+            ForecastMileage(),
+            {"kind": kind, "training_dispatch": trained, "execution": execution},
+        ),
+    )
+    with monkeypatch.context() as guard:
+        guard.setattr(
+            validation, "run_day", lambda *a, **kw: pytest.fail("운행 조건 불일치")
+        )
+        for changed in (
+            replace(experiment, speed_kmh=20),
+            replace(experiment, service_seconds=60),
+        ):
+            with pytest.raises(ValueError, match="실제 배차 조건"):
+                validation.validate_day(sample, replace(settings, experiment=changed))
+    assert not list(recording.root().iterdir())
+    key = validation.validate_day(sample, settings)
+    assert recording.read_manifest(key)["dispatch"] == trained
+
+
 def test_midpoint_requires_ten_minute_dispatch(sample):
     with pytest.raises(ValueError, match="5분 중간 점검"):
         validation.validate_day(

@@ -309,6 +309,13 @@ def validate_day(
             meta["dispatch"] = dispatch_record(
                 {day.isoformat(): meta["signature"]}, dispatch
             )
+            if (
+                "training_dispatch" in version
+                and meta["dispatch"] != version["training_dispatch"]
+            ):
+                raise ValueError(
+                    "학습과 검증의 실제 배차 조건이 다릅니다. 차량 속도와 대당 상하차 시간을 확인하세요."
+                )
         stage = Path(tmp) / "recording"
         stage.mkdir()
         with gzip.open(
