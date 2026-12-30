@@ -130,7 +130,13 @@ def test_legacy_policy_is_viewable_but_cannot_resume(tmp_path, monkeypatch):
     }
     updates = [{"steps": 10, "policy_loss": 1, "value_loss": 1}]
     old = SavedRun("old", 10, spec, updates, "b" * 64, 1.0)
-    current = replace(old, run_id="new", spec={**spec, "date_split": split.identity()})
+    from ai_backend.rebalancing.fieldops.dispatch_checkpoint import dispatch_record
+
+    current_spec = {**deepcopy(spec), "date_split": split.identity()}
+    days = current_spec["inputs"]["days"]
+    days[str(DAY)]["routes"] = {"routing": RoutingSettings().input_signature()}
+    current_spec["dispatch"] = dispatch_record(days, DispatchSettings())
+    current = replace(old, run_id="new", spec=current_spec)
     monkeypatch.setattr(rl_workspace, "available", lambda: True)
     monkeypatch.setattr(rl_workspace, "list_runs", lambda region: ([old, current], []))
     with pytest.raises(TypeError, match="날짜표"):
@@ -584,6 +590,31 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
     assert saved.request(4, device="cuda").device == "cuda"
     assert saved.request(4).experiment == exp and saved.request(4).intercept == -0.5
     assert saved.request(4).dispatch == request.dispatch
+    dispatch = saved.spec["dispatch"]
+    assert dispatch["routing_preset"] == request.dispatch.routing_preset
+    assert dispatch["cadence"] == request.dispatch.cadence.value
+    assert dispatch["routing"]["speed_kmh"] == 17
+    assert dispatch["routing"]["service_seconds"] == 40
+    assert dispatch["ortools_version"]
+    with monkeypatch.context() as changed:
+        import ortools
+
+        changed.setattr(ortools, "__version__", "different")
+        with pytest.raises(ValueError, match="OR-Tools"):
+            rl_training.train_region(
+                tmp_path, saved.request(4), lambda **kw: None, stop
+            )
+    for other in (
+        replace(request.dispatch, routing_preset="R03"),
+        replace(request.dispatch, cadence="R5"),
+    ):
+        with pytest.raises(ValueError, match="저장 단계"):
+            rl_training.train_region(
+                tmp_path,
+                replace(saved.request(4), dispatch=other),
+                lambda **kw: None,
+                stop,
+            )
     assert saved.spec["rewards"]["failures"] == 7
     assert saved.budget == saved.request(4).budget == budget
     assert log[-2]["remaining"] == budget - budget * (DAY.day - 1) // 28
@@ -617,5 +648,22 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
     (root / ".pending-x").mkdir()
     [latest], errors = list_runs()
     assert latest.steps == 4 and len(latest.updates) == 2 and not errors
+    assert latest.spec["dispatch"] == dispatch
+    # 이전 형식은 실제 차량 입력을 읽어 표시하고 새 체크포인트로 덮어쓰지 않는다.
+    import json
+    from hashlib import sha256
+
+    from ai_backend.rebalancing.policy_checkpoints import load_recorded_policy
+
+    folder = root / "step-000000004"
+    record = json.loads((folder / "manifest.json").read_bytes())
+    record["schema"] = 2
+    del record["spec"]["dispatch"]
+    data = json.dumps(record).encode()
+    (folder / "manifest.json").write_bytes(data)
+    (folder / "COMPLETE").write_text(sha256(data).hexdigest(), encoding="ascii")
+    [legacy], errors = list_runs()
+    assert not errors and legacy.dispatch == request.dispatch
+    assert load_recorded_policy("trial")[1]["schema"] == 2
     (root / "step-000000004/manifest.json").write_bytes(b"broken")
     assert list_runs()[0] == [] and "체크섬" in list_runs()[1][0]

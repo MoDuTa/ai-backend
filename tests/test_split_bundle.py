@@ -90,6 +90,26 @@ def test_parallel_cpu_requests(monkeypatch):
             assert r.json()["stations"][0][kind]["available"]
 
 
+@pytest.mark.parametrize("kind", ["mileage", "truck"])
+def test_demo_checkpoint_dispatch_matches_training_day(kind):
+    import json
+
+    from ai_backend.inference.split_demo import demo_files
+    from ai_backend.rebalancing.version import check_checkpoint
+
+    files = demo_files("001", "seoul", AT, with_truck=True)
+    key = "mileage/e" if kind == "mileage" else "truck/t"
+    record = json.loads(files[f"models/seoul/policy/{key}/manifest.json"])
+    assert record["schema"] == 3
+    check_checkpoint(record, "seoul", "main")
+    spec = record["spec"]
+    assert spec["dispatch"]["ortools_version"] == "synthetic"
+    day = next(iter(spec["inputs"]["days"].values()))
+    day["routes"]["routing"]["service_seconds"] += 1
+    with pytest.raises(ValueError, match="배차"):
+        check_checkpoint(record, "seoul", "main")
+
+
 def test_synthetic_bundle_cannot_serve_in_production():
     resolver = demo_resolver(lambda: AT)
     resolver.synthetic = False

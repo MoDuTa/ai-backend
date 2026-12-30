@@ -5,7 +5,7 @@ import re
 from hashlib import sha256
 from pathlib import Path
 
-CHECKPOINT_SCHEMA = 2
+CHECKPOINT_SCHEMA = 3
 DEVELOPMENT = "development"
 PURPOSES = (DEVELOPMENT, "main")
 
@@ -128,7 +128,10 @@ def execution_version(region: str, purpose: str, predictor: str, kind: str) -> d
 
 def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> None:
     """목록 조회는 두 용도를 표시하되 자동 로드 경로에서는 호출자가 용도를 지정한다."""
-    if type(record.get("schema")) is not int or record["schema"] != CHECKPOINT_SCHEMA:
+    if type(record.get("schema")) is not int or record["schema"] not in (
+        2,
+        CHECKPOINT_SCHEMA,
+    ):
         raise ValueError("지원하지 않는 체크포인트 판본입니다. 새 학습을 시작하세요.")
     spec = record["spec"]
     if spec.get("region") != region:
@@ -203,6 +206,14 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
         for day in days.values()
     ):
         raise ValueError("구판 T 실행 판본은 모든 학습일이 R1 배차여야 합니다.")
+    if record["schema"] == CHECKPOINT_SCHEMA:
+        from .fieldops.dispatch_checkpoint import saved_dispatch
+
+        if "dispatch" not in spec:
+            raise ValueError("체크포인트의 배차 설정이 누락되었습니다.")
+        saved_dispatch(spec)
+    elif "dispatch" in spec:
+        raise ValueError("체크포인트 판본과 배차 설정이 일치하지 않습니다.")
     for day in days.values():
         model = day.get("forecast_model")
         if (model is not None or predictor.startswith("model-c:")) and (

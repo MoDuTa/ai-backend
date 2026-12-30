@@ -1055,7 +1055,7 @@ def test_review_cannot_override_adverse_service_reversal(region):
     pending = approved()
     assert pending["verdict"] == "보류"
     assert pending["unsettled"][0]["condition"] != "baseline"
-    for schema in (1, 2, 3, 4, 5, 6, 7):
+    for schema in (1, 2, 3, 4, 5, 6, 7, 8):
         with pytest.raises(ValueError, match="조회 전용"):
             review.review_template(dict(batch, schema=schema))
 

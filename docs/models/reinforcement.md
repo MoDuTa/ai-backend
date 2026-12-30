@@ -820,7 +820,8 @@ F의 출력 폭은 15개로 유지하고 각 제약의 교집합에서 선택한
 
 ## 실행 판본과 복원 조건
 
-- [실행 판본](../../src/ai_backend/rebalancing/version.py)은 체크포인트 형식 2의 `spec.execution`에 지역·용도·정책·예측기 및 관측·행동·마스크·보상·정규화·환경 판본을 기록한다. 모델 C는 예측 설정과 타깃별 파일을 포함하는 모델 ID의 해시를 쓴다. 과거 평균은 계산 판본을 해시하고 일자별 프로필 해시는 입력에 따로 남긴다.
+- [실행 판본](../../src/ai_backend/rebalancing/version.py)은 체크포인트 형식 2·3의 `spec.execution`에 지역·용도·정책·예측기 및 관측·행동·마스크·보상·정규화·환경 판본을 기록한다. 모델 C는 예측 설정과 타깃별 파일을 포함하는 모델 ID의 해시를 쓴다. 과거 평균은 계산 판본을 해시하고 일자별 프로필 해시는 입력에 따로 남긴다.
+- 형식 3은 [배차 설정](../../src/ai_backend/rebalancing/fieldops/dispatch_checkpoint.py)을 `spec.dispatch`에 기록한다. 프리셋 ID, 주기, 실제 적용한 탐색·운행 설정과 OR-Tools 버전을 저장한다. 모든 날짜의 배차 조건을 대조하며 차량 위치·근무표는 날짜별 입력으로 관리한다. 차량 엔진이 없는 모의 환경은 `dispatch=null`, 프리셋 외 직접 설정은 `routing_preset=null`이다. [기존 모델 조회와 재개 조건](../platform/guide.md#서울대전-정책-학습과-검증-설정)을 따른다.
 - [행동 번호표](../../src/ai_backend/rebalancing/joint_policy.py)는 실제 해독과 체크섬 계산에서 공유한다. 환경 개편 02의 구현은 E 3개·F 9개다. 후속 설계의 E 5개·F 15개와 행동 번호를 섞지 않는다. E의 차량 위임은 `null`, F의 미개입은 0%다. 열 순서, 번호 의미, 보상식이나 마스크 규칙을 바꿀 때는 해당 판본과 회귀 검사를 같이 갱신한다.
 - [복원](../../src/ai_backend/rebalancing/policy_checkpoints.py) 시 미확인 판본과 용도 불일치를 가중치 로딩 전에 거부한다. 학습 재개는 코드·날짜별 입력·훈련 설정과 저장한 도중 상태까지 대조한다. 추론은 훈련 날짜와 다른 날짜를 허용하고 복구용 옵티마이저와 난수 파일은 읽지 않는다. 로컬 서울 API의 기본 용도는 개발이다.
 - [하루 검증](../../src/ai_backend/rebalancing/evaluation/validation.py)은 학습에 쓴 예측기를 맞춘다. [재생](../../src/ai_backend/rebalancing/evaluation/recording.py) 형식 1은 기존 사건과 지급 결과만 복원한다. 구판 체크포인트로 새 행동을 생성하거나 개발·본 실험 결과를 혼합 비교하지 않는다. 기존 파일은 변환하지 않는다.

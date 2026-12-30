@@ -80,6 +80,8 @@ def test_resume_rejects_a_different_or_missing_split_identity(
 
 
 def test_resume_request_preserves_a_gap_for_the_validation_week():
+    from ai_backend.rebalancing.fieldops.routing_settings import RoutingSettings
+
     first, last = date(2025, 2, 3), date(2025, 2, 11)
     split = load_registered_split("seoul")
     spec = {
@@ -92,7 +94,11 @@ def test_resume_request_preserves_a_gap_for_the_validation_week():
         "inputs": {
             "max_steps": 144,
             "days": {
-                str(day): {"limits": {"city_monthly": 0}} for day in (first, last)
+                str(day): {
+                    "limits": {"city_monthly": 0},
+                    "routes": {"routing": RoutingSettings().input_signature()},
+                }
+                for day in (first, last)
             },
         },
     }

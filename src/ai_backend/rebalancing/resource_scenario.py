@@ -8,7 +8,7 @@ from ai_backend.features.regions import DAEJEON, SEOUL
 from .engine.citizens import RESPONSE_MULTIPLIERS
 from .fieldops.supply import STAFFING_PERCENTS, seoul_supply
 
-RESOURCE_SCHEMA = "resource-v1"
+RESOURCE_SCHEMA = "resource-v2"
 
 
 @dataclass(frozen=True, slots=True)

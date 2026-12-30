@@ -687,6 +687,51 @@ def test_restored_policy_ignores_new_station_without_removing_it_from_evaluation
         )
 
 
+def test_checkpoint_dispatch_covers_all_days_and_guards_resume(run, monkeypatch):
+    import ortools
+
+    from ai_backend.rebalancing.fieldops.dispatch_checkpoint import evaluation_dispatch
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
+    from ai_backend.rebalancing.version import check_checkpoint
+
+    with pytest.raises(ValueError, match="선택한 배차"):
+        replace(run, dispatch=DispatchSettings("R06", "R5")).prepare(
+            environment(routed=True), SETTINGS, 17, False
+        )
+    args = {"settings": SETTINGS, "checkpoint": run}
+    train_mileage(environment(routed=True), steps=3, **args)
+    path = ROOT / "step-000000003" / "manifest.json"
+    record = json.loads(path.read_bytes())
+    assert record["schema"] == 3
+    spec = record["spec"]
+    custom = spec.pop("dispatch")
+    assert custom["routing_preset"] is None and custom["cadence"] == "R1"
+    assert custom["routing"]["full_ms"] == 1500
+    with pytest.raises(ValueError, match="배차 설정"):
+        check_checkpoint(record, "seoul")
+    spec["dispatch"] = dict(custom, routing_preset="R02")
+    with pytest.raises(ValueError, match="배차 프리셋"):
+        check_checkpoint(record, "seoul")
+    spec["dispatch"] = custom
+    second = spec["inputs"]["days"][str(DAY + timedelta(days=1))]["routes"]
+    for change in (
+        {"cadence": "R2"},
+        {"routing": dict(second["routing"], full_ms=200)},
+    ):
+        original = second.copy()
+        second.update(change)
+        with pytest.raises(ValueError, match="차량 배차 조건"):
+            check_checkpoint(record, "seoul")
+        second.clear()
+        second.update(original)
+    monkeypatch.setattr(ortools, "__version__", "different")
+    with pytest.raises(ValueError, match="OR-Tools"):
+        evaluation_dispatch(spec)
+    with pytest.raises(ValueError, match="OR-Tools"):
+        train_mileage(environment(routed=True), steps=6, resume=True, **args)
+    assert not (ROOT / "step-000000006").exists()
+
+
 def test_checkpoint_replays_saved_vehicle_decisions_even_if_solver_times_out(
     run, monkeypatch
 ):

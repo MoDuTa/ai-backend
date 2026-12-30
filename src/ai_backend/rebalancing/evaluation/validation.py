@@ -12,6 +12,16 @@ import ortools
 from ..engine import CitizenResponse
 from ..engine.mileage import DEFAULT_MONTHLY_BUDGET, experiment_limits
 from ..experiment_settings import DEFAULT_EXPERIMENT, Experiment
+from ..fieldops.dispatch_checkpoint import (
+    dispatch_record,
+    evaluation_dispatch,
+    recorded_dispatch,
+)
+from ..fieldops.routing_settings import (
+    DEFAULT_DISPATCH,
+    DispatchCadence,
+    DispatchSettings,
+)
 from ..policies import ForecastMileage, NoMileage
 from ..regions import SEOUL, get_region
 from ..version import DEVELOPMENT, check_purpose, code_hash, execution_version
@@ -50,9 +60,9 @@ class Settings:
         if self.preset not in presets or self.predictor not in ("average", "model-c"):
             raise ValueError("기본 시나리오와 예측기를 확인하세요.")
         if area.mileage_only and self.minutes != presets[self.preset][2]:
-            raise ValueError("대전은 시나리오별 고정 배차 주기를 사용합니다.")
+            raise ValueError("대전은 시나리오별 배차 사용 여부를 유지합니다.")
         if self.minutes not in (0, 5, 10) or self.preset == "F" and self.minutes != 10:
-            raise ValueError("공동 정책 F는 10분 배차가 필요합니다.")
+            raise ValueError("공동 정책 F는 저장된 정기 배차 설정이 필요합니다.")
         if type(self.seed) is not int or not 0 <= self.seed < 2**32:
             raise ValueError("시드는 0~4,294,967,295 사이의 정수여야 합니다.")
         CitizenResponse(self.seed, self.intercept)
@@ -121,7 +131,11 @@ def _policy(drive, settings, checkpoint, *, routing=False):
     date_split = check_policy_evaluation(
         drive, settings.region, spec, validation_days=(settings.day,)
     )
+    dispatch = {}
+    if not routing and settings.minutes:
+        _, dispatch["training_dispatch"] = evaluation_dispatch(spec)
     return model, {
+        **dispatch,
         "kind": kind,
         "execution": spec["execution"],
         "run_id": run_id,
@@ -142,9 +156,16 @@ def validate_day(
     progress=print,
     *,
     routing_trial=None,
+    baseline_dispatch: DispatchSettings | None = None,
 ):
     """model은 목록에서 확인한 (폴더, 모델 식별자), checkpoint는 (ID, 단계, 체크섬)이다."""
     area = get_region(settings.region)
+    if baseline_dispatch is not None and (
+        routing_trial is not None
+        or not settings.minutes
+        or settings.preset_config[1] not in ("none", "rule")
+    ):
+        raise ValueError("규칙 배차 설정은 트럭을 사용하는 기준 정책에만 지정하세요.")
     inputs = area.inputs()
     base = root(area.id)
     base.mkdir(parents=True, exist_ok=True)
@@ -167,6 +188,21 @@ def validate_day(
         policy, version = _policy(
             drive, settings, checkpoint, routing=routing_trial is not None
         )
+        dispatch = None
+        minutes = settings.minutes
+        label = settings.label
+        if minutes and routing_trial is None:
+            dispatch = (
+                recorded_dispatch(version["training_dispatch"])
+                if "training_dispatch" in version
+                else baseline_dispatch or DEFAULT_DISPATCH
+            )
+            if minutes == 5 and dispatch.cadence != DispatchCadence.R1:
+                raise ValueError("5분 중간 점검은 R1에서만 가능합니다.")
+            if minutes == 10:
+                minutes = dispatch.cadence.minutes
+            if dispatch != DEFAULT_DISPATCH:
+                label = f"사용자 설정 ({settings.preset} 기반)"
         trained = version.get("predictor_version", "")
         if (
             trained
@@ -230,6 +266,7 @@ def validate_day(
             CitizenResponse(settings.seed, settings.intercept),
             experiment_limits(settings.budget),
             settings.experiment,
+            dispatch=dispatch,
             routing_override=routing_trial.settings
             if routing_trial is not None
             else None,
@@ -238,7 +275,8 @@ def validate_day(
             **asdict(settings),
             "day": day.isoformat(),
             "id": key,
-            "scenario": settings.label,
+            "scenario": label,
+            "minutes": minutes,
             "created": datetime.now(timezone(timedelta(hours=9))).isoformat(
                 timespec="seconds"
             ),
@@ -267,6 +305,17 @@ def validate_day(
         if routing_trial is not None:
             # 배차 실험은 같은 검증 가드를 통과하지만 표준 정책 평가·재생 목록에 게시하지 않는다.
             return routing_trial.run(meta, data, engine, fleet, settings, progress)
+        if dispatch is not None:
+            meta["dispatch"] = dispatch_record(
+                {day.isoformat(): meta["signature"]}, dispatch
+            )
+            if (
+                "training_dispatch" in version
+                and meta["dispatch"] != version["training_dispatch"]
+            ):
+                raise ValueError(
+                    "학습과 검증의 실제 배차 조건이 다릅니다. 차량 속도와 대당 상하차 시간을 확인하세요."
+                )
         stage = Path(tmp) / "recording"
         stage.mkdir()
         with gzip.open(
@@ -292,7 +341,9 @@ def validate_day(
             )
         report["requests"] = requests.summary(report)
         report["policy_diagnostics"] = diagnostics.report()
-        report["scenario"] = settings.label
+        report["scenario"] = label
+        if fleet:
+            report["dispatch_rounds"] = dict(fleet.dispatch_rounds)
         report["shifts"] = fleet.shift_report() if fleet else None
         report["issues"] = {
             k: v for k, v in data.issues.items() if k != "missing_center"

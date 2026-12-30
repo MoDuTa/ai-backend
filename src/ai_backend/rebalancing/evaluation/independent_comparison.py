@@ -22,7 +22,11 @@ from ..date_split_sharing import verify_registered_split
 from ..day_cache import DayCache
 from ..engine.budget import KST
 from ..experiment_settings import Experiment
-from ..fieldops.routing_settings import DispatchSettings
+from ..fieldops.dispatch_checkpoint import (
+    dispatch_record,
+    evaluation_dispatch,
+    recorded_dispatch,
+)
 from ..independent_run import IndependentDays, preregistration
 from ..regions import SEOUL, get_region
 from ..resource_scenario import RESOURCE_SCHEMA, ResourceScenario, comparison_scenarios
@@ -50,7 +54,10 @@ from .policy_analysis import PAIRS, analyze, pairs_csv
 from .preflight import Preflight
 from .recording import Recorder, checksum, encode, publish, read_manifest, root
 
-MATRIX_SCHEMA = "policy-matrix-v2"
+MATRIX_SCHEMA = "policy-matrix-v3"
+_LEGACY_MATRIX = "policy-matrix-v2"
+_WITH_DISPATCH = (BATCH_SCHEMA, RESOURCE_SCHEMA, MATRIX_SCHEMA)
+_WITH_PRESET = (9, "resource-v1", _LEGACY_MATRIX)
 STARTS = {
     SEOUL: (date(2025, 1, 13), date(2025, 9, 4)),
     "daejeon": (date(2026, 1, 12), date(2026, 8, 8)),
@@ -145,13 +152,11 @@ def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
         day, seed, name, model=model, carry=carry[:3] if carry else None
     )
     signature = engine.input_signature()
-    # 실제 지역별 운행 설정까지 모든 정책·날짜·민감도 조건에서 대조한다.
-    routes = signature["routes"]
     if (
-        routes["routing"] != meta["dispatch"]["routing"]
-        or routes.get("cadence", "R1") != meta["dispatch"]["cadence"]
+        dispatch_record({day.isoformat(): signature}, prepared.dispatch)
+        != meta["dispatch"]
     ):
-        raise ValueError("학습과 평가의 실제 배차 조건이 다릅니다.")
+        raise ValueError(f"{day} {name}의 실제 배차 조건이 학습 기록과 다릅니다.")
     collector = SampleCollector(
         engine, signature=signature, originals=carry[3] if carry else None
     )
@@ -228,7 +233,10 @@ def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
                 weights=prepared.experiment.weights,
             )
         report.update(
-            scenario=name, shifts=fleet.shift_report(), overlap=overlap.summary()
+            scenario=name,
+            shifts=fleet.shift_report(),
+            overlap=overlap.summary(),
+            dispatch_rounds=dict(fleet.dispatch_rounds),
         )
         operations = {}
         if "truck_model" in meta:
@@ -260,6 +268,7 @@ def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
         if carry and initial != engine.budget.limit - carry[0].city_spent:
             raise ValueError("전날 마감 잔액과 오늘 시작 잔액이 다릅니다.")
         sample = collector.finish(report, day=day.isoformat(), seed=seed, policy=name)
+        meta["dispatch_rounds"] = report["dispatch_rounds"]
         publish(stage, meta, report)
     next_carry = None
     if not terminal:
@@ -276,6 +285,7 @@ def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
             **operations,
             "overlap": report["overlap"],
             **_budget_evidence(report),
+            "dispatch_rounds": report["dispatch_rounds"],
         },
     )
 
@@ -498,17 +508,25 @@ def read_batch(region, key, *, verify=True):
         batch["batch_id"] != key
         or batch["region"] != region
         or batch["schema"]
-        not in (1, 2, 3, 4, 5, 6, 7, 8, BATCH_SCHEMA, RESOURCE_SCHEMA, MATRIX_SCHEMA)
+        not in (1, 2, 3, 4, 5, 6, 7, 8, *_WITH_PRESET, *_WITH_DISPATCH)
     ):
         raise ValueError("비교표 지역·ID·판본이 다릅니다.")
-    if (batch["schema"] == RESOURCE_SCHEMA) != ("resources" in batch):
+    if (batch["schema"] in ("resource-v1", RESOURCE_SCHEMA)) != ("resources" in batch):
         raise ValueError("운영 자원 진단 판본과 설정이 일치하지 않습니다.")
+    if batch["schema"] in _WITH_DISPATCH:
+        dispatch = recorded_dispatch(batch.get("dispatch"))
+        if batch["minutes"] != dispatch.cadence.minutes:
+            raise ValueError("비교표의 배차 주기가 저장된 설정과 다릅니다.")
+    elif "dispatch" in batch and (
+        batch["schema"] not in _WITH_PRESET or "preset" not in batch["dispatch"]
+    ):
+        raise ValueError("구판 비교표에 새 배차 설정이 섞였습니다.")
     resources = (
         ResourceScenario.restore(region, batch["resources"])
         if "resources" in batch
         else None
     )
-    matrix = batch["schema"] == MATRIX_SCHEMA
+    matrix = batch["schema"] in (_LEGACY_MATRIX, MATRIX_SCHEMA)
     if matrix != ("matrix" in batch) or matrix != ("truck_model" in batch):
         raise ValueError("정책 비교 판본과 모델 설정이 다릅니다.")
     if verify:
@@ -528,8 +546,14 @@ def read_batch(region, key, *, verify=True):
                 raise ValueError("비용 CSV와 비교표가 다릅니다.")
         for row in batch["rows"]:
             record = read_manifest(row["replay_id"], region)
-            if record.get("dispatch") != batch.get("dispatch"):
-                raise ValueError("지도 기록과 비교표의 배차 조건이 다릅니다.")
+            if record.get("dispatch") != batch.get("dispatch") or (
+                batch["schema"] in _WITH_DISPATCH
+                and (
+                    not isinstance(row.get("dispatch_rounds"), dict)
+                    or row["dispatch_rounds"] != record.get("dispatch_rounds")
+                )
+            ):
+                raise ValueError("지도 기록과 비교표의 배차 설정이 다릅니다.")
             settings = batch.get("resources")
             if matrix:
                 if row["policy"].startswith("T"):
@@ -584,7 +608,7 @@ def read_batch(region, key, *, verify=True):
                 != record["files"]["timeline.jsonl.gz"]
             ):
                 raise ValueError("지도 기록과 비교표의 조건이 다릅니다.")
-            if matrix or batch["schema"] == BATCH_SCHEMA:
+            if matrix or batch["schema"] in (9, BATCH_SCHEMA):
                 report = json.loads((replay_dir / "report.json").read_bytes())
                 if matrix and any(
                     row[k] != report["operations"][k]
@@ -610,6 +634,10 @@ def list_batches(region):
                 labels[path.name] = (
                     f"{batch['created']} · {batch['model_id']} · {len(batch['rows'])}건"
                 )
+                if settings := batch.get("dispatch"):
+                    labels[path.name] += (
+                        f" · {settings.get('routing_preset', settings.get('preset')) or '직접 설정'} · {settings['cadence']}"
+                    )
                 if "truck_model" in batch:
                     labels[path.name] += (
                         f" · 6개 정책 · T {batch['truck_model']['run_id']}"
@@ -662,6 +690,7 @@ def compare_independent(
         or record["sha256"]["policy.pt"] != policy_sha256
     ):
         raise ValueError("선택한 E0-A 모델과 체크포인트가 다릅니다.")
+    dispatch, dispatch_meta = evaluation_dispatch(spec)
     split = verify_registered_split(drive, region, spec["date_split"]["version"])
     if split.identity() != spec["date_split"]:
         raise ValueError("학습 날짜표가 변경되었습니다.")
@@ -689,9 +718,6 @@ def compare_independent(
         raise ValueError("학습과 검증의 과거 평균 판본이 다릅니다.")
     seed = spec["seed"]
     experiment = Experiment(**spec["experiment"])
-    training_days = spec["inputs"]["days"]
-    dispatch = DispatchSettings.from_training_days(training_days)
-    training_routes = next(iter(training_days.values()))["routes"]
     batch_id = uuid4().hex
     expected = [(d.isoformat(), seed) for d in days]
     meta = {
@@ -704,16 +730,12 @@ def compare_independent(
         "created": datetime.now(KST).isoformat(timespec="seconds"),
         "model_id": run_id,
         "model_steps": steps,
-        "dispatch": {
-            "preset": dispatch.routing_preset,
-            "cadence": dispatch.cadence.value,
-            "routing": training_routes["routing"],
-        },
         "policy_sha256": policy_sha256,
         "seed": seed,
         "intercept": -1.5,
         "experiment": asdict(experiment),
-        "minutes": 10,
+        "minutes": dispatch.cadence.minutes,
+        "dispatch": dispatch_meta,
         "forecast": {"version": inputs.average_version},
         "input_version": area.input_version,
         "mapping_version": "regional-supply-v1",
@@ -736,7 +758,7 @@ def compare_independent(
             region=region,
             purpose=purpose,
             **truck,
-            expected_dispatch=dispatch,
+            expected_dispatch=dispatch_meta,
             mileage=MileageReference(run_id, steps, policy_sha256),
         )
         target = resources or ResourceScenario(region)
@@ -809,10 +831,10 @@ def compare_independent(
                     purpose,
                     cache,
                     experiment,
-                    dispatch=dispatch,
                     supply=supply,
                     delay=delay,
                     resources=resources,
+                    dispatch=dispatch,
                 )
                 if set(spec["holidays"]) != {d.isoformat() for d in prepared.holidays}:
                     raise ValueError("공휴일 판본이 달라졌습니다.")

@@ -501,11 +501,23 @@ def test_loaded_mileage_actor_matches_original(tmp_path, mileage):
 
 @pytest.mark.parametrize(
     "problem",
-    ["local", "development", "order", "scale", "hash", "complete", "weights", "region"],
+    [
+        "local",
+        "development",
+        "order",
+        "scale",
+        "hash",
+        "complete",
+        "weights",
+        "region",
+        "schema",
+    ],
 )
 def test_reject_mileage(tmp_path, mileage, problem):
     folder, record = mileage
     match problem:
+        case "schema":
+            record["schema"] = 3
         case "local":
             record["local_only"] = True
         case "development":

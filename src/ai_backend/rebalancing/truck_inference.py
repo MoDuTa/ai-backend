@@ -7,7 +7,7 @@ from datetime import date
 from .contracts import PolicyInput, TruckIntervention
 from .contracts.independent import SeparateDecision, SplitPolicy
 from .date_split_sharing import verify_registered_split
-from .fieldops.routing_settings import DispatchSettings
+from .fieldops.dispatch_checkpoint import evaluation_dispatch
 from .joint_policy import IndependentPolicy
 from .policies import ForecastMileage, NoMileage
 from .regions import get_region
@@ -73,7 +73,7 @@ class TruckInference:
         checksum,
         mileage=None,
         device="cpu",
-        expected_dispatch: DispatchSettings | None = None,
+        expected_dispatch: dict | None = None,
     ):
         from .policy_checkpoints import load_recorded_policy
 
@@ -101,11 +101,17 @@ class TruckInference:
             )
 
         check_training(spec)
-        if expected_dispatch is not None and (
-            DispatchSettings.from_training_days(spec["inputs"]["days"])
-            != expected_dispatch
-        ):
-            raise ValueError("E0-A와 T의 학습 배차 알고리즘·주기를 맞추세요.")
+        # 같은 프리셋도 실제 차량 속도와 대당 상하차 시간은 다를 수 있다.
+        _, truck_dispatch = evaluation_dispatch(spec)
+
+        def check_dispatch(record):
+            if truck_dispatch != record:
+                raise ValueError(
+                    "E0-A와 T의 학습 배차 조건을 맞추세요. 알고리즘·주기·차량 속도·대당 상하차 시간을 확인하세요."
+                )
+
+        if expected_dispatch is not None:
+            check_dispatch(expected_dispatch)
         truck.requires_grad_(False)
         if mileage is None:
             policy = _RuleWithTruck(truck.interventions)
@@ -128,6 +134,7 @@ class TruckInference:
                 or set(model.layout.center_ids) != set(truck.layout.center_ids)
             ):
                 raise ValueError("E0-A 가중치·지점·센터·공휴일을 확인하세요.")
+            check_dispatch(evaluation_dispatch(other["spec"])[1])
             model.requires_grad_(False)
             policy = IndependentPolicy(model.offers, truck.interventions)
         return cls(

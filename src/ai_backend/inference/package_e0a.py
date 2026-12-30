@@ -5,7 +5,10 @@ from datetime import date
 from pathlib import Path
 
 from ai_backend.rebalancing.observations import SlotLayout
-from ai_backend.rebalancing.version import CHECKPOINT_SCHEMA, execution_version
+from ai_backend.rebalancing.version import execution_version
+
+# v1의 26열 정책은 학습기의 최신 체크포인트 판본과 독립적으로 유지한다.
+V1_CHECKPOINT_SCHEMA = 2
 
 
 def policy_schema(stations: list[str], centers: list[str]) -> dict:
@@ -90,7 +93,7 @@ def inference_spec(record: dict) -> dict:
     policy = spec["policy"]
     if (
         type(record["schema"]) is not int
-        or record["schema"] != CHECKPOINT_SCHEMA
+        or record["schema"] != V1_CHECKPOINT_SCHEMA
         or type(record["steps"]) is not int
         or record["steps"] <= 0
         or spec["purpose"] != "main"

@@ -2,6 +2,7 @@
 
 import io
 import json
+from dataclasses import asdict
 from datetime import datetime, timedelta
 from hashlib import sha256
 
@@ -17,6 +18,7 @@ from ai_backend.api.independent_bundle import BundleResolver
 from ai_backend.api.independent_input import REGIONS
 from ai_backend.inference.split import create_split_app
 from ai_backend.inference.split_truck import truck_model, truck_spec
+from ai_backend.rebalancing.fieldops.routing_settings import DEFAULT_DISPATCH
 from ai_backend.rebalancing.gym_env import policy_spec
 from ai_backend.rebalancing.joint_policy import ActionSpace
 from ai_backend.rebalancing.mileage_model import MileageModel
@@ -97,6 +99,12 @@ def demo_files(tenant, region, at, *, with_truck=False):
     raw = io.BytesIO()
     torch.save(model.state_dict(), raw)
     weights = put(root + "/policy/mileage/e/policy.pt", raw.getvalue())
+    # 추론 이미지에는 OR-Tools가 없다. 합성 학습일의 배차 입력과 기록만 구성한다.
+    dispatch = DEFAULT_DISPATCH
+    routes = {
+        "routing": dispatch.routing.input_signature(),
+        "cadence": dispatch.cadence.value,
+    }
     manifest = {
         "schema": CHECKPOINT_SCHEMA,
         "local_only": False,
@@ -115,7 +123,13 @@ def demo_files(tenant, region, at, *, with_truck=False):
             "predictor_version": "historical",
             "experiment": {"lead_minutes": 2},
             "execution": execution_version(region, "main", "historical", "E0-A"),
-            "inputs": {"days": {"2025-01-02": {}}},
+            "inputs": {"days": {"2025-01-02": {"routes": routes}}},
+            "dispatch": {
+                "routing_preset": dispatch.routing_preset,
+                "cadence": dispatch.cadence.value,
+                "routing": asdict(dispatch.routing),
+                "ortools_version": "synthetic",
+            },
         },
         "normalization": _stats(model),
         "sha256": {"policy.pt": weights},
