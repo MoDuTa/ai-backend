@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from ai_backend.core.paths import RegionPaths
 from ai_backend.features.realtime_holdout import _inputs
 from ai_backend.preprocessing.realtime_daily import (
     DAY,
@@ -23,8 +24,8 @@ class Drive:
     config: Path
     folder_id: str
 
-    def run(self, *args):
-        subprocess.run(
+    def run(self, *args, capture=False):
+        return subprocess.run(
             [
                 "rclone",
                 *map(str, args),
@@ -40,7 +41,37 @@ class Drive:
                 "8",
             ],
             check=True,
+            stdout=subprocess.PIPE if capture else None,
+            encoding="utf8" if capture else None,
         )
+
+    def seoul_evaluation(self) -> Path:
+        """원격 폴더의 존재 여부만 재현해 대시보드와 같은 우선순위를 적용한다."""
+        candidates = (
+            "evaluation/seoul",
+            "regions/seoul/evaluation",
+            "regions/seoul/processed",
+        )
+        folders = ("evaluation", "regions", "regions/seoul", *candidates)
+        filters = [arg for name in folders for arg in ("--filter", f"+ /{name}/")]
+        listing = self.run(
+            "lsf",
+            "gdrive:",
+            "--dirs-only",
+            "--recursive",
+            "--max-depth",
+            "3",
+            *filters,
+            "--filter",
+            "- **",
+            capture=True,
+        ).stdout.splitlines()
+        with TemporaryDirectory() as temp:
+            layout = Path(temp)
+            for name in candidates:
+                if f"{name}/" in listing:
+                    (layout / name).mkdir(parents=True)
+            return RegionPaths(layout).evaluation.relative_to(layout)
 
     def fetch(self, folder, patterns):
         # 경로를 직접 지정하고 다른 원본·모델·로컬 전용 고도는 가져오지 않는다.
@@ -80,7 +111,10 @@ def source_patterns(day):
 
 
 def reference_patterns(reference, day, models):
-    patterns = set()
+    # 다운로드 전에는 어느 달력 경로가 원격에 있는지 알 수 없다.
+    patterns = {
+        f"{base}/calendar/holiday/{day.year}.json" for base in ("raw", "common")
+    }
     for city in MODELS:
         root = model_folder(city, models[city])
         files = _inputs(reference, city, day.year)
@@ -96,6 +130,12 @@ def reference_patterns(reference, day, models):
 
 def publish_day(raw_drive, team_drive, output):
     """피처의 게시가 확인된 뒤에만 대시보드 목록에 실측 평가셋을 노출한다."""
+    # 빈 작업 폴더에 생성된 서울 묶음만 옮긴다. 원격 기존 파일은 이동하지 않는다.
+    staged = RegionPaths(output).evaluation
+    destination = output / team_drive.seoul_evaluation()
+    if staged != destination and staged.is_dir():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        staged.rename(destination)
     daily = sorted((output / "processed/daily").glob("*/*/*.parquet"))
     raw_drive.publish(output, daily)
     team_drive.publish(

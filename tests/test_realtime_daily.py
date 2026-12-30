@@ -1,6 +1,7 @@
 import gzip
 import json
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -169,8 +170,6 @@ def test_daily_both_regions_midnight_and_repeat(tmp_path, monkeypatch):
         data = pq.read_table(next(iter(paths)))
         assert data.column("temperature_c").to_pylist()[:2] == [None, -1]
         with pytest.raises(ValueError, match="조합"):
-            from pathlib import Path
-
             path = Path(next(iter(paths)))
             info = json.loads(path.with_name("manifest.json").read_text())
             model.columns = model.columns[::-1]
@@ -192,8 +191,58 @@ def test_day_selection_and_download_filters():
     assert not any("forecast" in p for p in patterns)
 
 
+@pytest.mark.parametrize("base", ["raw", "common"])
+def test_remote_calendar_candidates(tmp_path, base):
+    patterns = remote.reference_patterns(tmp_path, DAY, daily.MODELS)
+    key = f"{base}/calendar/holiday/2025.json"
+    assert key in patterns
+    holiday = tmp_path / key
+    holiday.parent.mkdir(parents=True)
+    holiday.write_text("{}")
+    for city in daily.MODELS:
+        assert rt._inputs(tmp_path, city, DAY.year)["holidays"] == holiday
+
+
+@pytest.mark.parametrize(
+    "listing, expected",
+    [
+        ("", "evaluation/seoul"),
+        ("regions/seoul/processed/\n", "regions/seoul/evaluation"),
+        ("regions/seoul/evaluation/\n", "regions/seoul/evaluation"),
+        ("regions/seoul/evaluation/\nevaluation/seoul/\n", "evaluation/seoul"),
+    ],
+)
+def test_publish_uses_remote_evaluation_layout(
+    tmp_path, monkeypatch, listing, expected
+):
+    team = remote.Drive(tmp_path / "config", "team")
+    monkeypatch.setattr(
+        remote.Drive, "run", Mock(return_value=SimpleNamespace(stdout=listing))
+    )
+    publish = Mock()
+    monkeypatch.setattr(remote.Drive, "publish", publish)
+    files = [
+        "realtime-inventory-v1/rt-1/inventory.parquet",
+        "realtime-features-v1/rf-1/2025-01/features.parquet",
+        "realtime-features-v1/rf-1/2025-01/manifest.json",
+        "realtime-inventory-v1/rt-1/manifest.json",
+    ]
+    for root in ("evaluation/seoul", "regions/daejeon/evaluation"):
+        for name in files:
+            path = tmp_path / root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+    remote.publish_day(Mock(), team, tmp_path)
+    assert {path for call in publish.call_args_list for path in call.args[1]} == {
+        tmp_path / root / name
+        for root in (expected, "regions/daejeon/evaluation")
+        for name in files
+    }
+
+
 def test_failed_publication_does_not_expose_new_stock(tmp_path):
     raw, team = Mock(), Mock()
+    team.seoul_evaluation.return_value = Path("evaluation/seoul")
     team.publish.side_effect = [None, OSError("upload")]
     with pytest.raises(OSError, match="upload"):
         remote.publish_day(raw, team, tmp_path)

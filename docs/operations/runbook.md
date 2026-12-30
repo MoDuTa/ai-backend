@@ -81,7 +81,7 @@ Python에서 `WorkflowQueue(root)`는 기본적으로 DB만 준비합니다. 조
 | 위치 | 저장 내용 |
 | --- | --- |
 | `MoDuTa-Realtime/processed/daily/YYYY-MM-DD/<판본>/` | 직전 23시를 포함한 격자 실황과 수신 시각, 서울 10분 대여·반납 집계, `quality.json` |
-| `bike-ai/evaluation/seoul/` | 서울 재고와 제한 평가 입력 |
+| `bike-ai/evaluation/seoul/` 또는 `bike-ai/regions/seoul/evaluation/` | 서울 재고와 제한 평가 입력. 기존 `evaluation/seoul`을 우선하고, 없으면 서울 지역의 평가 또는 정제 폴더가 있는 경우 지역 경로로 게시합니다. |
 | `bike-ai/regions/daejeon/evaluation/` | 대전 재고와 제한 평가 입력 |
 
 대여 이력은 중복 조회를 합쳐 사건 발생일로 집계합니다. 이전 날 대여분의 자정 이후 반납을 포함합니다. 개별 자전거 ID는 정제 결과에 남기지 않습니다. 집계는 사후 확인용이며, 당일 보정으로 나중에 알게 된 건수를 예측 당시의 최근 이용량으로 넣지 않습니다. 대전 건별 이력과 제공되지 않은 이용량, 연도별 기압이 없을 때의 기압 열은 결측으로 둡니다. 연도 전환 전 해당 연도의 공휴일 파일을 준비합니다.
