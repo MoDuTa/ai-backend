@@ -8,7 +8,7 @@
 
 1. [설계 결정표와 관측 26열](models/reinforcement.md#설계-결정표)에서 마일리지 E0-A와 선택 확장인 트럭 T의 입력 경계를 확인합니다.
 2. [시뮬레이션 조건](simulation/rebalancing.md#독립형-환경)과 [검증일](experiments/training-strategy.md#독립형-검증일)을 맞춘 뒤 [구현 순서](experiments/plan.md#커밋-순서)와 [비교·채택 기준](experiments/plan.md#독립형-정책-비교)을 확인합니다.
-3. [운영 연동 변경안](inference/api.md#독립형-정책-연동-제안)과 [배포 조건](inference/architecture.md#독립형-배포-제안)은 협의 전입니다. 현행 v1과 기존 E/F 재현 절차는 유지합니다.
+3. 백엔드 연동은 [수요 예측·마일리지·트럭 분리 API 협의안](inference/prediction-v2.md)을 먼저 확인합니다. 이전 26열 설계에서 예산 입력을 제외한 24열 E0-A를 기준으로 합니다. 현행 v1과 기존 E/F 재현 절차는 유지합니다.
 
 ## 무엇을 어디에 기록할까
 
