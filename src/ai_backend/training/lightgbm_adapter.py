@@ -23,7 +23,7 @@ def fit_lightgbm_regressor(
 ) -> lgb.Booster:
     if early_stopping is not None and monitor is None:
         raise ValueError("조기 종료에는 검증 표본이 필요합니다.")
-    with data.weighted_matrix(target) as (matrix, labels, weights):
+    with data.weighted_matrix(target, stable_order=True) as (matrix, labels, weights):
         # Dataset 생성은 지연될 수 있으므로 구성 비용까지 fit으로 측정한다.
         training = lgb.Dataset(
             matrix,

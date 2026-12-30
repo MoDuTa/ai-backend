@@ -178,6 +178,7 @@ def test_recommended_clipboard_cli_refits_actual_workers(tmp_path, monkeypatch):
     import sys
     from dataclasses import replace
 
+    import duckdb
     import numpy as np
     from nicegui import ui
     from nicegui.testing.user_simulation import user_simulation
@@ -188,8 +189,32 @@ def test_recommended_clipboard_cli_refits_actual_workers(tmp_path, monkeypatch):
     from ai_backend.ui.training_settings_state import TrainingSettingsState
     from ai_backend.ui.tuning_results import TuningResults
 
-    datasets, selection, space = inputs(tmp_path)
+    datasets, selection, _ = inputs(tmp_path)
     selection = replace(selection, max_minutes=30)
+    # 월별 조인과 범주 인코딩이 여러 행 그룹에서 병렬로 실행되는 조건을 재현한다.
+    folder = datasets / selection.profile / "2024-01"
+    with duckdb.connect(config={"threads": 4}) as db:
+        for name in ("features", "targets"):
+            path = folder / f"{name}.parquet"
+            db.execute(
+                """CREATE OR REPLACE TEMP TABLE expanded AS
+                   SELECT * EXCLUDE (i) REPLACE ((station_no::INT + 2*i)::VARCHAR AS station_no)
+                   FROM read_parquet(?) CROSS JOIN range(1440) copies(i)
+                   WHERE prediction_at_kst < '2024-01-03'""",
+                [str(path)],
+            )
+            db.table("expanded").write_parquet(str(path), row_group_size=32768)
+    space = build_tuning_space(
+        "lightgbm",
+        objectives=["regression"],
+        fixed_settings={
+            "rounds": 5,
+            "num_threads": 4,
+            "bagging_fraction": 0.6,
+            "bagging_freq": 1,
+        },
+        ranges={},
+    )
     fit = tuning.fit_model_c
     samples = {}
 
@@ -232,6 +257,10 @@ def test_recommended_clipboard_cli_refits_actual_workers(tmp_path, monkeypatch):
     ):
         with pytest.raises(ValueError):
             training._parse_refit_config({**payload, **patch}, "seoul")
+    unsigned = payload.copy()
+    del unsigned["refit_sha256"]
+    with pytest.raises(ValueError, match="체크섬"):
+        training._parse_refit_config(unsigned, "seoul")
     config = tmp_path / "best.json"
     config.write_text(copied.call_args.args[0], encoding="utf-8")
     models = tmp_path / "models"

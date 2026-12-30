@@ -1,7 +1,7 @@
 """단일 타깃 학습 입력. 검증 데이터나 MLflow 세션은 워커에 전달하지 않는다."""
 
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Generator, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from tempfile import TemporaryFile
 
@@ -43,17 +43,29 @@ class TargetData:
             return ""
         return ", x.weight_" + target.split("_", 1)[1]
 
-    def training_batches(self, target: str) -> pa.RecordBatchReader:
+    def training_batches(
+        self, target: str, *, ordered_file: str | None = None
+    ) -> pa.RecordBatchReader:
         """Stream encoded features and observed labels for one regression target."""
         if target not in self.horizon.targets:
             raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
         fields, joins = self.encoded_projection
+        order = " ORDER BY x.station_no, x.prediction_at_kst" if ordered_file else ""
         rows = self.db.sql(
-            f"SELECT {fields}, x.target_{target}{self.weight_sql(target)} FROM read_parquet(?) x {joins} "
-            f"WHERE x.target_{target} IS NOT NULL",
-            params=[self.train_files],
+            f"SELECT {fields}, x.target_{target}{self.weight_sql(target)} "
+            f"FROM read_parquet(?) x {joins} WHERE x.target_{target} IS NOT NULL{order}",
+            params=[[ordered_file] if ordered_file else self.train_files],
         )
         return rows.to_arrow_reader(feature_batch_rows(len(self.columns), BATCH_ROWS))
+
+    def _ordered_batches(self, target: str) -> Generator[pa.RecordBatch]:
+        # 병렬 조인의 출력 순서는 일정하지 않다. 학습 월 순서를 유지하고 조인 후
+        # 월별 고유 키로 정렬해 같은 행 번호의 표본을 재현한다.
+        for path in self.train_files:
+            if self.check_stop:
+                self.check_stop()
+            with self.training_batches(target, ordered_file=path) as batches:
+                yield from batches
 
     @contextmanager
     def training_matrix(
@@ -68,7 +80,7 @@ class TargetData:
 
     @contextmanager
     def weighted_matrix(
-        self, target: str, *, label_dtype: type = np.float32
+        self, target: str, *, label_dtype: type = np.float32, stable_order: bool = False
     ) -> Iterator[tuple[np.memmap, np.memmap, np.memmap | None]]:
         """Stage one target on disk, using the same category codes as validation."""
         if self.on_stage:
@@ -103,7 +115,12 @@ class TargetData:
                 else None
             )
             offset = 0
-            with self.training_batches(target) as batches:
+            reader = (
+                closing(self._ordered_batches(target))
+                if stable_order
+                else self.training_batches(target)
+            )
+            with reader as batches:
                 for batch in batches:
                     if self.check_stop:
                         self.check_stop()

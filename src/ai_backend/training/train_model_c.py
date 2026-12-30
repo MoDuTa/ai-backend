@@ -1185,11 +1185,13 @@ def load_refit_config(
 
 
 def _parse_refit_config(payload: dict, region: str):
-    if "training_settings" not in payload and "tuning_validation_months" not in payload:
+    if not payload.keys() & {
+        "training_settings", "tuning_validation_months", "best_rounds_by_target", "refit_sha256"
+    }:
         return payload, (), False, None
     payload = payload.copy()
-    if "refit_sha256" in payload:
-        digest = payload.pop("refit_sha256")
+    if "refit_sha256" in payload or "best_rounds_by_target" in payload:
+        digest = payload.pop("refit_sha256", None)
         if "best_rounds_by_target" not in payload or digest != refit_digest(payload):
             raise ValueError("추천 설정이 변경되었습니다. 사용자 정의 학습에서는 최적 반복 수와 체크섬을 제외하세요.")
     if "best_rounds_by_target" in payload:

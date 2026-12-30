@@ -16,6 +16,41 @@ from ai_backend.training.target_data import TargetData
 from ai_backend.training.xgboost_adapter import _TrainingBatches
 
 
+def test_ordered_matrix_keeps_months_labels_and_weights_aligned(tmp_path, monkeypatch):
+    monkeypatch.setenv("MODUTA_SCRATCH_DIR", str(tmp_path / "scratch"))
+    files = []
+    for month in (1, 2):
+        path = tmp_path / f"{month}.parquet"
+        values = [month * 10 + i for i in (3, 2, 1, 0)]
+        pq.write_table(
+            pa.table(
+                {
+                    "station_no": ["ST2", "ST1", "ST1", "ST1"],
+                    "prediction_at_kst": [1, 3, 2, 1],
+                    "v": values,
+                    "target_rental_0_30": [*values[:3], None],
+                    "weight_0_30": [0.5, 1.0, 0.25, None],
+                }
+            ),
+            path,
+        )
+        files.append(str(path))
+    with duckdb.connect(config={"threads": 4}) as db:
+        data = TargetData(
+            db=db,
+            columns=("v",),
+            train_files=files,
+            training_rows={"rental_0_30": 6},
+            target_basis=WEIGHTED,
+            encoding={},
+            categorical=[],
+        )
+        with data.weighted_matrix("rental_0_30", stable_order=True) as (x, y, weights):
+            np.testing.assert_array_equal(x[:, 0], [11, 12, 13, 21, 22, 23])
+            np.testing.assert_array_equal(y, x[:, 0])
+            np.testing.assert_array_equal(weights, [0.25, 1.0, 0.5] * 2)
+
+
 def test_xgboost_reset_only_opens_queries_for_consumed_passes(tmp_path, monkeypatch):
     monkeypatch.setattr("ai_backend.training.xgboost_adapter.BATCH_ROWS", 1)
     path = tmp_path / "train.parquet"
