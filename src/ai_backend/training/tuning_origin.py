@@ -9,6 +9,7 @@ from ai_backend.training.experiment_metadata import study_inputs
 from ai_backend.training.model_c_data import parse_months
 from ai_backend.training.model_c_metrics import target_average
 from ai_backend.training.prediction_horizons import PredictionHorizon
+from ai_backend.training.tuning_options import saved_tuning_options
 
 # These are the same Study and Trial identifiers used for the tuning runs in MLflow.
 STUDY_ID = "moduta.study_id"
@@ -66,8 +67,19 @@ def trial_origin(report: dict, number: int) -> dict:
             )
         }
         origin.update(study_inputs(report))
+        options = saved_tuning_options(report)
+        if options.version == 2:
+            origin["tuning_options"] = options.to_dict()
+        # Complete snapshots validate all trials when computing their digest below.
+        if report.get("status") != "COMPLETE" and (
+            options.version == 2 or "search_space" in report
+        ):
+            space = options.space(report["algorithm"], report["search_space"])
+            space.validate_trial(trial.get("params"), trial["training_settings"])
         if "max_minutes" in report:
             origin["max_minutes"] = report["max_minutes"]
+        if "target_boundaries" in report:
+            origin["target_boundaries"] = deepcopy(report["target_boundaries"])
         origin.update(
             trial_number=number,
             score=score,

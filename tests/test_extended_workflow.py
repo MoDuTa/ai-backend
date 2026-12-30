@@ -1,13 +1,26 @@
 """기본 60분 폴더와 분리된 장기 예측의 생성·탐색·학습·게시 계약."""
 
+import json
+from datetime import datetime
 from pathlib import Path
 
+import pytest
+from mlflow import MlflowClient
+from test_model_c_period_evidence import fit_copy_in_process
 from test_training_workflow import write_workflow_inputs
 
 from ai_backend.flows import training_pipeline as flow
 from ai_backend.flows.workflow_state import WorkflowRequest, create_workflow
+from ai_backend.training import train_model_c as model_training
 from ai_backend.training.model_catalog import read_model_run
-from ai_backend.training.run_history import read_run_export
+from ai_backend.training.period_evidence import KST
+from ai_backend.training.run_history import (
+    FAILURE_STAGE_TAG,
+    FAILURE_SUMMARY_TAG,
+    read_run_export,
+    tracking_client,
+    write_run_export,
+)
 from ai_backend.training.study_sharing import publish_study, read_shared_study
 from ai_backend.training.train_model_c import Selection
 from ai_backend.training.tune_model_c import study_summary, tune_model_c
@@ -15,7 +28,8 @@ from ai_backend.training.tuning_origin import trial_origin
 from ai_backend.training.tuning_space import build_tuning_space
 
 
-def test_extended_training_and_publishing(tmp_path, monkeypatch):
+@pytest.fixture
+def extended_workflow(tmp_path, monkeypatch):
     monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
     drive = tmp_path / "drive"
     write_workflow_inputs(drive)
@@ -48,6 +62,12 @@ def test_extended_training_and_publishing(tmp_path, monkeypatch):
             / month
             / "targets.parquet"
         ).is_file()
+    return job, req, datasets
+
+
+def test_extended_training_and_publishing(tmp_path, extended_workflow):
+    job, req, datasets = extended_workflow
+    drive = Path(req.drive)
     study = tune_model_c(
         req.dataset_root,
         Selection(req.profile, req.training, req.start, req.end, 120),
@@ -91,13 +111,89 @@ def test_extended_training_and_publishing(tmp_path, monkeypatch):
     }
 
 
+@pytest.mark.parametrize("failure", ["timestamp", "upload"])
+def test_resume_after_publication_failure(extended_workflow, monkeypatch, failure):
+    job, req, datasets = extended_workflow
+    folder = req.model_root / job.model_id
+    path = folder / "manifest.json"
+    drive = Path(req.drive)
+    monkeypatch.setattr(model_training, "_fit_in_worker", fit_copy_in_process)
+    replace = Path.replace
+    upload = MlflowClient.log_artifact
+
+    def deny_replace(source, target):
+        if target == path:
+            raise PermissionError("게시 시각 쓰기 실패")
+        return replace(source, target)
+
+    def deny_upload(client, run_id, local_path, *args, **kwargs):
+        if Path(local_path) == path:
+            raise PermissionError("최종 명세 업로드 실패")
+        return upload(client, run_id, local_path, *args, **kwargs)
+
+    with monkeypatch.context() as blocked:
+        if failure == "timestamp":
+            blocked.setattr(Path, "replace", deny_replace)
+        else:
+            blocked.setattr(MlflowClient, "log_artifact", deny_upload)
+        with pytest.raises(PermissionError, match="실패"):
+            flow.train_workflow_model.fn(job, req, datasets)
+        assert job.read()["steps"]["train"]["status"] == "failed"
+        assert not (folder / "run.json").exists()
+        manifest = json.loads(path.read_bytes())
+        stamp = manifest["period_evidence"].get("artifact_available_at")
+        assert (stamp is None) == (failure == "timestamp")
+        run_id = manifest["mlflow_run_id"]
+        client = tracking_client(Path(req.tracking))
+        assert client.get_run(run_id).info.status == "FAILED"
+        if failure == "upload":
+            # 구판은 실제 실행 실패 후에도 먼저 내보낸 FINISHED 사본이 남았다.
+            client.set_terminated(run_id, status="FINISHED")
+            write_run_export(client, run_id, folder / "run.json")
+            client.set_terminated(run_id, status="FAILED")
+            client.set_tag(run_id, FAILURE_STAGE_TAG, "tracking")
+        with pytest.raises(ValueError, match="게시"):
+            flow.validate_and_publish.fn(job, req, datasets)
+        monkeypatch.setattr(flow, "train_model_c", lambda *a, **kw: pytest.fail("재학습"))
+        with pytest.raises(PermissionError, match="실패"):
+            flow.train_workflow_model.fn(job, req, datasets)
+        assert job.read()["steps"]["train"]["status"] == "failed"
+        assert client.get_run(run_id).info.status == "FAILED"
+        assert not (folder / "run.json").exists()
+        assert not (drive / "models").exists()
+
+    # 같은 실행이라도 다른 명세를 덮어쓰지 않는다.
+    original = path.read_bytes()
+    path.write_text(json.dumps({**manifest, "run_title": "다른 판본"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="게시 명세"):
+        flow.train_workflow_model.fn(job, req, datasets)
+    assert client.get_run(run_id).info.status == "FAILED"
+    path.write_bytes(original)
+    resumed = datetime.now(KST)
+    flow.train_workflow_model.fn(job, req, datasets)
+    assert job.read()["steps"]["train"]["status"] == "reused"
+    final = json.loads(path.read_bytes())
+    assert final["period_evidence"]["artifact_available_at"]
+    if stamp:
+        assert final["period_evidence"]["artifact_available_at"] == stamp
+    else:
+        assert datetime.fromisoformat(final["period_evidence"]["artifact_available_at"]) >= resumed
+    actual = client.get_run(run_id)
+    assert actual.info.status == "FINISHED"
+    assert FAILURE_STAGE_TAG not in actual.data.tags
+    assert FAILURE_SUMMARY_TAG not in actual.data.tags
+    assert len(client.get_metric_history(run_id, "duration_seconds")) == 1
+    assert Path(client.download_artifacts(run_id, "manifest.json")).read_bytes() == path.read_bytes()
+    shared = Path(flow.validate_and_publish.fn(job, req, datasets))
+    assert read_run_export(shared)["info"]["status"] == "FINISHED"
+    assert read_run_export(shared)["info"]["run_id"] == run_id
+    assert read_model_run(shared, "공유 Drive").manifest["period_evidence"] == final["period_evidence"]
+
+
 def test_interrupted_six_model_bundle_resumes_then_scores_independent_month(
     tmp_path, monkeypatch
 ):
     """실제 워커를 중단한 뒤 새 실행에서 완료 모델만 복구하고 다음 달을 평가한다."""
-    from datetime import datetime
-
-    import pytest
     from test_prediction_horizons import make_month
 
     from ai_backend.training.evaluate_model_c import evaluate_saved_model

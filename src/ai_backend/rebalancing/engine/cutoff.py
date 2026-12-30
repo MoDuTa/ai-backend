@@ -34,6 +34,34 @@ class Opening:
     centers: tuple[CenterState, ...] = ()
     assumed_receipt: bool = False
 
+    def evidence(self) -> dict:
+        """첫 관측의 수신 근거만 남긴다. 재고 0대도 관측한 지점이다."""
+        return {
+            "assumed_receipt": self.assumed_receipt,
+            "first_stock_count": sum(s.inventory is not None for s in self.stations),
+            "observed_at": self.observed_at.isoformat() if self.observed_at else None,
+            "received_at": self.received_at.isoformat() if self.received_at else None,
+        }
+
+
+def opening_issues(evidence: dict, cutoff: datetime) -> list[str]:
+    """실행 전 검사와 저장된 판정표에 같은 첫 관측 조건을 적용한다."""
+    issues = []
+    if evidence.get("assumed_receipt") is not False:
+        issues.append("전날 거래 수신 시각 미확인")
+    count = evidence.get("first_stock_count")
+    if type(count) is not int or count <= 0:
+        issues.append("전날 23:58 재고 미확인")
+    for field in ("observed_at", "received_at"):
+        try:
+            timestamp = datetime.fromisoformat(evidence.get(field))
+        except (TypeError, ValueError):
+            timestamp = None
+        if timestamp != cutoff:
+            issues.append("전날 23:58 관측·수신 시각 미확인")
+            break
+    return issues
+
 
 class CutoffWindow:
     """[이전 마감, T) 꼬리와 [T, 다음 마감) 성공 실적을 합쳐 한 칸씩 전진한다."""

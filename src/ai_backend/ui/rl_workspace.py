@@ -1,12 +1,14 @@
 """지역별 정책 학습과 로컬 체크포인트 조회. 지도 재생과 독립적으로 동작한다."""
 
-from datetime import date, datetime
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
 from nicegui import run, ui
 
+from ai_backend.rebalancing.date_split import DateRole
 from ai_backend.rebalancing.engine.mileage import DEFAULT_MONTHLY_BUDGET
+from ai_backend.rebalancing.experiment_settings import Experiment
 from ai_backend.rebalancing.regions import SEOUL, get_region, supported
 
 from .experiment_settings import (
@@ -18,11 +20,16 @@ from .experiment_settings import (
     purpose_field,
     response_field,
 )
+from .rl_calendar import LearningCalendar
 from .rl_runs import RunRequest, SavedRun, list_runs, prediction_models
 from .rl_training import INSTALL, available
 from .training_job import JOB_BUSY_MESSAGE
 
-POLICIES = {"E": "E · 마일리지", "F": "F · 마일리지 + 트럭 개입률"}
+POLICIES = {
+    "E0-A": "E0-A · 독립 마일리지",
+    "E": "E · 마일리지",
+    "F": "F · 마일리지 + 트럭 개입률",
+}
 DEVICE_OPTIONS = {"auto": "자동 감지", "cpu": "CPU", "cuda": "GPU (NVIDIA CUDA)"}
 
 
@@ -75,7 +82,16 @@ def _details(saved: SavedRun):
     ).classes("subtle")
     ui.label(f"마지막 학습 장치 · {saved.device_label}").classes("subtle")
     ui.label(saved.budget_label).classes("subtle")
-    ui.label(describe(saved.experiment, saved.intercept)).classes("subtle")
+    if saved.policy == "E0-A":
+        info = spec["independent"]
+        ui.label(
+            "2분 전 마감 · R2 · 규칙 배차 · "
+            + ("모의 권역" if info["simulated_fleet"] else "서울 권역표")
+            + " · 기준선 "
+            + info["preflight_sha256"][:12]
+        ).classes("subtle")
+    else:
+        ui.label(describe(saved.experiment, saved.intercept)).classes("subtle")
     ui.label(
         "감점 · " + " · ".join(f"{LABELS[k]} {v:g}" for k, v in spec["rewards"].items())
     ).classes("subtle")
@@ -99,6 +115,14 @@ def _details(saved: SavedRun):
             ("정책 SHA-256", saved.checksum),
         ):
             ui.label(f"{key} · {value}").classes("text-xs break-all")
+        if saved.has_date_split:
+            split = spec["date_split"]
+            ui.label(
+                f"날짜표 {split['version']} · 실제 학습일 {len(saved.days):,}일"
+            ).classes("text-xs")
+            ui.label(f"날짜표 SHA-256 · {split['split_id']}").classes(
+                "text-xs break-all"
+            )
 
 
 def rl_workspace(
@@ -122,10 +146,17 @@ def rl_workspace(
         status = job.status
         return status if status and status.request.region == get_region_id() else None
 
+    async def model_scope():
+        # 첫 타이머보다 먼저 누른 조회도 지역 초기화로 결과가 사라지지 않게 한다.
+        drive, region = get_drive(), get_region_id()
+        if displayed_region != region and supported(region):
+            await refresh()
+        return drive, region, revision
+
     async def show_exclusions():
         from .rl_compatibility import excluded_models
 
-        drive, region, current = get_drive(), get_region_id(), revision
+        drive, region, current = await model_scope()
         if not drive:
             ui.notify("공유 Drive를 먼저 연결하세요.", type="warning")
             return
@@ -134,27 +165,37 @@ def rl_workspace(
         inspect_exclusions.disable()
         exclusions.clear()
         try:
-            reasons, skipped = await run.io_bound(excluded_models, models_dir, drive, region)
+            reasons, skipped = await run.io_bound(
+                excluded_models, models_dir, drive, region
+            )
         except (OSError, ValueError, TypeError) as exc:
             ui.notify(str(exc), type="warning")
             return
         finally:
             if not inspect_exclusions.is_deleted:
                 inspect_exclusions.enable()
-        if (exclusions.is_deleted or current != revision or region != get_region_id()
-                or drive != get_drive()):
+        if (
+            exclusions.is_deleted
+            or current != revision
+            or region != get_region_id()
+            or drive != get_drive()
+        ):
             return
         exclusions.clear()
         with exclusions:
-            ui.label(f"제외된 모델 {len(reasons)}개 · 읽기 실패 {skipped}개").classes("font-medium")
+            ui.label(f"제외된 모델 {len(reasons)}개 · 읽기 실패 {skipped}개").classes(
+                "font-medium"
+            )
             if skipped:
-                ui.label("읽기 실패한 모델은 파일과 실행 명세를 확인하세요.").classes("subtle")
+                ui.label("읽기 실패한 모델은 파일과 실행 명세를 확인하세요.").classes(
+                    "subtle"
+                )
             for name, reason in reasons:
                 ui.label(name).classes("text-sm font-medium break-all")
                 ui.label(reason).classes("subtle break-all")
 
     async def load_predictors():
-        drive, region, current = get_drive(), get_region_id(), revision
+        drive, region, current = await model_scope()
         if not drive:
             ui.notify("공유 Drive를 먼저 연결하세요.", type="warning")
             return
@@ -192,23 +233,36 @@ def rl_workspace(
                 )
             else:
                 run_id = f"{region}-{policy.value}-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
-                if not predictor.value:
+                independent = policy.value == "E0-A"
+                if not independent and not predictor.value:
                     raise ValueError("예측기를 선택하세요.")
+                split, rows = dates.selection()
                 request = RunRequest(
                     run_id,
                     policy.value,
-                    date.fromisoformat(first.value or ""),
-                    date.fromisoformat(last.value or ""),
+                    rows[0].day,
+                    rows[-1].day,
                     _integer(seed.value),
                     _integer(steps.value),
                     region=region,
-                    budget=_integer(budget.value),
-                    model_id=None if predictor.value == "average" else predictor.value,
+                    budget=0 if independent else _integer(budget.value),
+                    model_id=None
+                    if independent or predictor.value == "average"
+                    else predictor.value,
                     models_dir=models_dir,
-                    intercept=RESPONSE_INTERCEPT[response.value],
-                    experiment=panel.read(),
+                    intercept=-1.5
+                    if independent
+                    else RESPONSE_INTERCEPT[response.value],
+                    experiment=Experiment(lead_minutes=2)
+                    if independent
+                    else panel.read(),
                     device=device.value,
                     purpose=purpose.value,
+                    split_version=split.version,
+                    selected_days=tuple(
+                        row.day for row in rows if row.role == DateRole.TRAIN
+                    ),
+                    split_id=split.identity()["split_id"],
                 )
         except (ValueError, TypeError) as exc:
             ui.notify(str(exc), type="warning")
@@ -264,11 +318,32 @@ def rl_workspace(
         )
         for field in fields:
             field.set_enabled(not running)
-        predictor.set_enabled(not running)
-        load_models.set_enabled(not running)
-        start.set_enabled(enabled)
+        independent = policy.value == "E0-A"
+        for elem in (
+            budget,
+            response,
+            predictor,
+            load_models,
+            inspect_exclusions,
+            exclusions,
+            panel_box,
+            forecast_hint,
+            policy_hint,
+            model_hint,
+            legacy_hint,
+        ):
+            elem.set_visibility(not independent)
+        independent_hint.set_visibility(independent)
+        for elem in (predictor, load_models):
+            elem.set_enabled(not running and not independent)
+        dates.set_enabled(not running)
+        start.set_enabled(enabled and dates.can_train)
+        saved = runs.get(picker.value)
         resume.set_enabled(
-            enabled and picker.value in runs and runs[picker.value].budget is not None
+            enabled
+            and saved is not None
+            and saved.budget is not None
+            and saved.has_date_split
         )
         if not ready:
             message = f"강화학습 환경으로 다시 실행하세요. {INSTALL}"
@@ -280,7 +355,11 @@ def rl_workspace(
             message = (
                 JOB_BUSY_MESSAGE
                 if slot.occupied
-                else "시작일과 종료일을 포함한 날짜 중 하루씩 추출합니다. 긴 기간은 준비 시간과 메모리가 늘어납니다."
+                else (
+                    "선택한 월에서 학습일만 사용합니다."
+                    if dates.can_train
+                    else "공유 날짜표에서 학습일이 있는 월을 선택하세요."
+                )
             )
         hint.set_text(message)
 
@@ -299,6 +378,10 @@ def rl_workspace(
                 goal = status.request.steps
             target.set_value(goal)
             with detail:
+                if not saved.has_date_split:
+                    ui.label(
+                        "날짜표 판본이 없어 이어서 학습할 수 없습니다. 새 학습을 시작하세요."
+                    ).classes("text-orange-900 text-sm")
                 _details(saved)
         controls()
 
@@ -308,6 +391,8 @@ def rl_workspace(
         current = revision
         region = get_region_id()
         if not supported(region):
+            await dates.refresh()
+            controls()
             return
         area = get_region(region)
         if displayed_region != region:
@@ -316,14 +401,11 @@ def rl_workspace(
             displayed_region = region
             exclusions.clear()
             predictor.set_options({"average": "과거 평균"}, value="average")
-            day = "2026-05-04" if area.mileage_only else "2025-02-12"
             values = drafts.get(
                 region,
                 (
                     "E",
                     "development",
-                    day,
-                    day,
                     42,
                     288,
                     DEFAULT_MONTHLY_BUDGET,
@@ -333,7 +415,10 @@ def rl_workspace(
                 ),
             )
             policy.set_options(
-                {"E": POLICIES["E"]} if area.mileage_only else POLICIES, value=values[0]
+                {k: POLICIES[k] for k in ("E", "E0-A")}
+                if area.mileage_only
+                else POLICIES,
+                value=values[0],
             )
             for field, value in zip(fields[1:], values[1:], strict=True):
                 field.set_value(value)
@@ -363,6 +448,7 @@ def rl_workspace(
             for field in (active, missing, reward, mean):
                 field.set_text("—")
         badge.set_text(f"{area.label} 전역")
+        await dates.refresh()
         try:
             result = await run.io_bound(list_runs, region)
             if result is None:
@@ -397,9 +483,10 @@ def rl_workspace(
         nonlocal last_status, last_saved
         if not visible():
             return
-        if displayed_region is not None and displayed_region != get_region_id():
+        if displayed_region != get_region_id():
             await refresh()
             return
+        await dates.refresh()
         status = local_status()
         if status is None or status is last_status:
             controls()
@@ -414,7 +501,12 @@ def rl_workspace(
             else f"선택한 장치 · {DEVICE_OPTIONS[request.device]}"
         )
         caption.set_text(
-            f"{POLICIES[request.policy]}  ·  {request.first} ~ {request.last}  ·  시드 {request.seed}  ·  월 예산 {request.budget:,}P"
+            f"{POLICIES[request.policy]}  ·  {request.first} ~ {request.last}  ·  학습 {len(request.days):,}일  ·  시드 {request.seed}  ·  "
+            + (
+                "월 예산표"
+                if request.policy == "E0-A"
+                else f"월 예산 {request.budget:,}P"
+            )
         )
         progress.set_value(status.collected / request.steps)
         count.set_text(
@@ -466,13 +558,8 @@ def rl_workspace(
                 policy_hint = ui.label().classes("subtle")
                 assumptions = ui.label().classes("text-amber-900 font-semibold")
                 purpose = purpose_field().classes("w-full")
+                dates = LearningCalendar(get_drive, get_region_id)
                 with ui.element("div").classes("period-form"):
-                    first = ui.input("학습 시작일", value="2025-02-12").props(
-                        "type=date outlined dense"
-                    )
-                    last = ui.input("학습 종료일", value="2025-02-12").props(
-                        "type=date outlined dense"
-                    )
                     seed = ui.number("난수 시드", value=42, min=0, step=1).props(
                         "outlined dense"
                     )
@@ -500,12 +587,15 @@ def rl_workspace(
                         "uv run --locked --group rl-cuda python -m ai_backend.ui.dashboard",
                         language="powershell",
                     ).classes("w-full")
-                panel = ExperimentPanel()
+                with ui.column().classes("w-full") as panel_box:
+                    panel = ExperimentPanel()
+                independent_hint = ui.label(
+                    "E0-A · 26열 · 마일리지 5종 · 적용 2분 전 마감 · R2 · 공휴일 반영 · 규칙 배차와 기준선에만 과거 평균 사용. config/rebalancing/budgets의 월 예산표가 필요합니다. 서울 개발은 권역표가 없으면 11개 모의 센터를 사용합니다. 본 실험은 지역별 criteria.json과 서울 fleet.json이 필요합니다."
+                ).classes("subtle")
+                independent_hint.set_visibility(False)
                 fields = (
                     policy,
                     purpose,
-                    first,
-                    last,
                     seed,
                     steps,
                     budget,
@@ -513,7 +603,7 @@ def rl_workspace(
                     device,
                     *panel.controls.values(),
                 )
-                ui.label(
+                legacy_hint = ui.label(
                     "모든 센터가 월 예산을 공유합니다. 기본 900,000P는 실험값이며 경과일에 비례해 기초 집행액을 가정합니다. "
                     "잔액은 AI에 제공하지 않고 반납 후 대여부터 심사합니다."
                 ).classes("subtle")
@@ -528,15 +618,22 @@ def rl_workspace(
                 load_models = ui.button(
                     "120분 모델 C 불러오기", on_click=load_predictors
                 ).props("outline")
-                ui.label(
+                model_hint = ui.label(
                     "월별 고정·외부 자료를 읽고 최근 실적과 이웃 이용량은 모의 거래로 갱신합니다. "
                     "모델 선정 이후 날짜를 선택하세요. 시작 시 월별 자료와 관측 마감을 검사합니다."
                 ).classes("subtle")
-                inspect_exclusions = ui.button(
-                    "제외 사유 확인", icon="info_outline", on_click=show_exclusions
-                ).props("flat dense no-caps").mark("rl-exclusions")
-                exclusions = ui.column().classes("w-full gap-1 max-h-64 overflow-y-auto")
+                inspect_exclusions = (
+                    ui.button(
+                        "제외 사유 확인", icon="info_outline", on_click=show_exclusions
+                    )
+                    .props("flat dense no-caps")
+                    .mark("rl-exclusions")
+                )
+                exclusions = ui.column().classes(
+                    "w-full gap-1 max-h-64 overflow-y-auto"
+                )
                 forecast_hint = ui.label().classes("subtle")
+                policy.on_value_change(lambda: controls())
                 start = ui.button(
                     "새 정책 학습", icon="play_arrow", on_click=lambda: begin()
                 ).props("unelevated no-caps")
@@ -600,6 +697,7 @@ def rl_workspace(
             shown_attempt = None
             job_panel = ui.column().classes("w-full gap-2")
             job_panel.set_visibility(False)
+    dates.on_change = controls
     controls()
     ui.timer(0.6, sync)
     return refresh

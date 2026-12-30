@@ -208,15 +208,22 @@ def test_unavailable_operations_and_stale_ranges_are_not_zero_trucks():
     ).inactive_reason == ("missing_range", None)
 
 
-def test_overflow_threshold_and_signed_forecast_are_not_clipped():
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_overflow_threshold_and_signed_forecast_are_not_clipped(region):
     raw = observe(
         replace(CITY, stations=(replace(A, inventory=50), replace(B, inventory=20)))
     )
-    rows = encode_observation(raw).joined()
+    rows = encode_observation(replace(raw, region=region)).joined()
     assert rows[:, 4].tolist() == [2.5, 1]
-    assert rows[:, 8].tolist() == [1, 0]
+    assert rows[:, 8].tolist() == [0, 0]
+    edge = observe(
+        replace(CITY, stations=(replace(A, inventory=79), replace(B, inventory=80)))
+    )
+    assert encode_observation(replace(edge, region=region)).joined()[:, 8].tolist() == [
+        0,
+        1,
+    ]
     assert rows[0, 30] == pytest.approx(27 / 20)
-    assert encode_observation(replace(raw, region="daejeon")).joined()[1, 8] == 1
 
 
 def test_masks_and_decoding_separate_explicit_none_from_delegation():

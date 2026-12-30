@@ -4,7 +4,9 @@
 
 10분 간격의 기준 시각마다 대여소별 수요를 예측합니다. 현재 재고를 알면 **30분·60분·120분 뒤**의 재고도 추정할 수 있습니다. 시뮬레이션에서는 같은 날의 이용 요청에 서로 다른 정책을 적용해 대여·반납 실패가 얼마나 줄고 마일리지와 차량 운행 비용이 얼마나 드는지 비교합니다.
 
-[기술 문서 목차](docs/README.md) · [빠른 시작](#빠른-시작) · [서울 학습](docs/platform/guide.md#서울-따릉이-첫-실행) · [대전 학습](docs/platform/guide.md#대전-타슈-첫-실행) · [재배치 실험](docs/simulation/rebalancing.md) · [API 계약](docs/inference/api.md)
+[기술 문서 목차](docs/README.md) · [빠른 시작](#빠른-시작) · [서울 학습](docs/platform/guide.md#서울-따릉이-첫-실행) · [대전 학습](docs/platform/guide.md#대전-타슈-첫-실행) · [재배치 실험](docs/simulation/rebalancing.md) · [OR-Tools 배차 비교와 재개](docs/simulation/rebalancing.md#배차-전략-비교와-재개) · [API 계약](docs/inference/api.md)
+
+**다음 정책 실험**은 [서울·대전 E0-A](docs/models/reinforcement.md#설계-결정표)입니다. 같은 차량과 배차 규칙에서 마일리지 지급 방식을 바꿔 시민의 이용 실패와 운영 부담을 비교합니다. [트럭 T 추가 검증](docs/experiments/plan.md#독립형-정책-비교)은 선택 단계입니다. [E0-A 학습과 14일 비교](docs/platform/guide.md#독립-마일리지-실행)는 두 지역에서 합성 입력으로 검증했습니다. 실자료 평가와 운영 승인은 남아 있습니다. 트럭 T는 아직 학습할 수 없습니다.
 
 ## 작동 방식
 

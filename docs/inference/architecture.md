@@ -17,7 +17,16 @@ Prediction이 같은 지자체의 대여소와 센터 현황을 묶어 10분마�
 | 연동 검토본 | 2026-12-24 API 예시는 `feat/rl-environment-simulator`의 `99c6252e` 기준입니다. 차량 현황 적용 시각과 정책 입력 변환에 차이가 있어 실제 서버 버전으로 재검증해야 합니다. |
 | 운영 목표 | EKS의 `ai` 네임스페이스와 내부 Service `ai-inference.ai:8000`을 사용합니다. 호출자 인증, 소속 지역 검증, 대전 실추론과 실시간 피처 생성은 배포 검증 대상으로 남깁니다. |
 
-**모델 공급 제안** · 서울과 대전의 예측 모델을 `models/seoul/{version}/`, `models/daejeon/{version}/`로 분리합니다. 정책은 `models/mileage/{version}/` 안에서 적용 지역을 명시합니다. 실제 S3 경로와 권한은 인프라 담당자 확인 후 고정합니다. 배포할 때는 [버전 이력](../operations/model-versions.md)에서 입력 명세와 예측 모델, 정책 모델, 이미지의 조합을 확인합니다.
+## 독립형 배포 제안
+
+NiceGUI·학습 Worker는 로컬에 두고 FastAPI CPU 추론 이미지만 ECR에 발행하는 안이다. [기본 앱](../../src/ai_backend/api/main.py)의 형식 응답이나 [서울 지정일 앱](../../src/ai_backend/api/seoul.py)의 F 실행은 두 지역 독립형의 준비 완료를 증명하지 않는다.
+
+1. S3 후보 경로는 `models/{region}/forecast/{version}/`, `models/{region}/policy/mileage/{version}/`, `models/{region}/policy/truck/{version}/`다. `models/{region}/active.json`에서 호환되는 묶음을 가리킨다. 기본 차량 전략은 규칙이며 T 파일은 선택 사항이다. 경로와 읽기 권한은 인프라와 확정한다.
+2. 대여소 기준판은 `stations/{tenantId}/{YYYY-MM-DD}.csv`에 최초 및 변경 시 전체본을 올리는 안이다. `stationId,sourceStationId,centerId,changedAt`과 좌표·운영·거치대 출처를 합의한다. 당일 변경도 객체 판본을 보존한다. ID는 문자열로 유지하고 타 지역의 같은 번호와 섞지 않는다. 예측 입력·정규화는 지역·생성 시각·해시로 연결한다.
+3. 로딩과 교체는 [버전 관리](../operations/model-versions.md#독립형-정책-버전-제안)를 따른다. 지역별로 기존 정상 묶음을 유지한 채 후보를 검사한다. 서버는 운영 원장을 변경하지 않는다. 호출 인증과 S3 읽기 권한을 분리한다.
+4. 1월 6일 목표는 기본 기동·내부 통신이다. 코드 동결 전 두 지역의 실모델 로딩과 부분 장애를 검증한다. AWS 통합 시험에서 동시 요청 시 최대 메모리와 응답시간, 시간 초과·재시도, 잘못된 지역과 이전 판본 복구를 확인한다. 세부 일정은 [인계 목표일](../experiments/plan.md#인계-목표일)에 둔다.
+
+이하 기존 v1의 지정일 실행은 회귀 검증용으로 유지한다.
 
 ## 지정일 추론과 두 계획 유형
 

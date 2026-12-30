@@ -162,6 +162,78 @@ def test_period_failure_before_loading_and_team_exclusions(tmp_path, monkeypatch
     }
 
 
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_registered_validation_can_precede_a_later_training_day(tmp_path, region):
+    from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+    from ai_backend.rebalancing.evaluation.periods import check_policy_evaluation
+
+    split = load_registered_split(region)
+    publish_date_split(tmp_path, split)
+    training = split.dates(DateRole.TRAIN)
+    validation = split.dates(DateRole.VALIDATION)
+    test = split.dates(DateRole.TEST)
+    days = (validation[0], validation[-1])
+    assert days[0].month != days[-1].month and days[0] < training[-1] < test[0]
+    spec = {"inputs": {"days": [str(training[-1])]}, "date_split": split.identity()}
+    assert (
+        check_policy_evaluation(
+            tmp_path, region, spec, validation_days=days, test_days=test[:1]
+        )
+        == split.identity()
+    )
+
+    audit = Preflight(get_region(region), days, "validation", "main", "dispersed")
+    audit.policy(spec["inputs"]["days"], [42])
+    with pytest.raises(PeriodConflict, match="겹칩니다"):
+        audit.policy([str(days[0])], [42])
+    with pytest.raises(PeriodConflict, match="겹칩니다"):
+        check_policy_evaluation(tmp_path, region, spec, validation_days=(training[-1],))
+    with pytest.raises(ValueError, match="검증에 사용할 수 없습니다"):
+        check_policy_evaluation(tmp_path, region, spec, validation_days=test[:1])
+    with pytest.raises(PeriodConflict, match="최종 시험일은 모든 학습일과 검증일 이후"):
+        check_policy_evaluation(
+            tmp_path, region, spec, validation_days=days, test_days=days[:1]
+        )
+    with pytest.raises(PeriodConflict, match="판본 또는 내용"):
+        check_policy_evaluation(
+            tmp_path,
+            region,
+            {**spec, "date_split": {**split.identity(), "split_id": "other"}},
+            validation_days=days,
+        )
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_legacy_batch_rejects_only_registered_test_days(tmp_path, region):
+    from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+    from ai_backend.rebalancing.evaluation.periods import check_policy_evaluation
+
+    split = load_registered_split(region)
+    spec = {"inputs": {"days": [split.dates(DateRole.TRAIN)[0].isoformat()]}}
+    valid = split.dates(DateRole.VALIDATION)[0]
+    reserved = split.dates(DateRole.TEST)
+    first, last = reserved[0], reserved[-1]
+    with pytest.raises(PeriodConflict, match="최종 시험일") as error:
+        check_policy_evaluation(tmp_path, region, spec, validation_days=(valid, first, last))
+    assert error.value.days == (first, last)
+    assert check_policy_evaluation(tmp_path, region, spec, validation_days=(valid,)) is None
+
+
+def test_legacy_policy_can_validate_but_cannot_reserve_final_dates(tmp_path):
+    from ai_backend.rebalancing.evaluation.periods import check_policy_evaluation
+
+    spec = {"inputs": {"days": ["2025-02-01"]}}
+    days = (DAY - timedelta(days=1),)
+    assert (
+        check_policy_evaluation(tmp_path, "seoul", spec, validation_days=days) is None
+    )
+    with pytest.raises(PeriodConflict, match="등록된 날짜표"):
+        check_policy_evaluation(
+            tmp_path, "seoul", spec, validation_days=days, test_days=(DAY,)
+        )
+
+
 def evidence_model():
     return {
         "training_months": ["2025-01"],
@@ -260,3 +332,38 @@ def test_daejeon_profile_columns_require_cutoff(column):
         feature_period(
             {"rental_profile": {"end_exclusive": "2025-04-02"}}, DAY, [column]
         )
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("issue", ["overlap", "reserved", "legacy"])
+def test_calendar_conflict_audits_only_invalid_days(
+    tmp_path, monkeypatch, region, issue
+):
+    from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+    from ai_backend.rebalancing.evaluation.periods import check_policy_evaluation
+
+    monkeypatch.chdir(tmp_path)
+    split = load_registered_split(region)
+    publish_date_split(tmp_path, split)
+    first, *_, last = split.dates(DateRole.VALIDATION)
+    training = next(d for d in split.dates(DateRole.TRAIN) if first < d < last)
+    spec = {"inputs": {"days": [str(training)]}}
+    if issue != "legacy":
+        spec["date_split"] = split.identity()
+    invalid = {
+        "overlap": training,
+        "reserved": split.dates(DateRole.TEST)[0],
+        "legacy": first,
+    }[issue]
+    days = (invalid, last)
+    audit = Preflight(get_region(region), days, "validation", "main", "calendar")
+    with pytest.raises(PeriodConflict), audit:
+        check_policy_evaluation(tmp_path, region, spec, validation_days=days)
+
+    report = json.loads(audit.path.read_bytes())
+    assert report["failure"]["status"] == "conflict"
+    assert {d for month in report["dates"].values() for d in month["excluded"]} == {
+        str(invalid)
+    }
+    assert report["dates"][last.strftime("%Y-%m")]["pending"] == [str(last)]

@@ -1,7 +1,7 @@
 """같은 날짜·수요의 누적 지표와 미사용 시험의 단일 실행을 검사한다."""
 
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 
@@ -84,12 +84,32 @@ def candidate(tmp_path, monkeypatch, monthly_inputs):
     key = "a" * 32
     folder = holdout.batches() / key
     folder.mkdir(parents=True)
+    from ai_backend.rebalancing import date_split_sharing
+    from ai_backend.rebalancing.date_split import DateRole, DateSplit, SplitDay
+
+    # 실제 시험일을 사용하지 않고 2월 학습, 3월 검증, 4월 시험을 등록한다.
+    first, last = date(2025, 2, 1), date(2025, 4, 3)
+    roles = {2: DateRole.TRAIN, 3: DateRole.VALIDATION, 4: DateRole.TEST}
+    days = (first + timedelta(days=i) for i in range((last - first).days + 1))
+    split = DateSplit(
+        "seoul",
+        "v001",
+        first,
+        last,
+        tuple(SplitDay(day, roles[day.month]) for day in days),
+    )
+    monkeypatch.setattr(date_split_sharing, "load_registered_split", lambda *_: split)
+    date_split_sharing.publish_date_split(tmp_path, split)
     training = [f"2025-02-{d:02}" for d in range(1, 15)]
     pair = {
         k: {
             "run_id": k,
             "steps": 1440,
-            "spec": {"inputs": {"days": training}, "purpose": "main"},
+            "spec": {
+                "inputs": {"days": training.copy()},
+                "purpose": "main",
+                "date_split": split.identity(),
+            },
         }
         for k in "EF"
     }
@@ -103,6 +123,7 @@ def candidate(tmp_path, monkeypatch, monthly_inputs):
         "by_citizen_seed": {"42": {}},
         "monthly_budget": 30000,
         "policies": {"7": pair},
+        "date_split": split.identity(),
         "model_c": {
             "training_months": ["2025-01"],
             "validation_months": ["2025-02"],
@@ -269,6 +290,29 @@ def test_reused_date_and_tuning_period_block_before_claim(candidate):
     (path / "manifest.json").write_bytes(raw)
     (path / "COMPLETE").write_text(sha256(raw).hexdigest())
     with pytest.raises(ValueError, match="이미 사용"):
+        holdout.Trial(save())
+    assert not holdout._claims().exists()
+
+
+@pytest.mark.parametrize("missing", ["legacy", "summary", "E", "F"])
+def test_final_requires_calendar_in_summary_and_both_policies(candidate, missing):
+    entry, save = candidate
+    if missing in ("legacy", "summary"):
+        del entry["date_split"]
+    for policy in ("E", "F"):
+        if missing in ("legacy", policy):
+            del entry["policies"]["7"][policy]["spec"]["date_split"]
+    with pytest.raises(ValueError, match="동일한 날짜표"):
+        holdout.Trial(save())
+    assert not holdout._claims().exists()
+
+
+def test_final_trial_is_after_every_policy_training_day(candidate):
+    entry, save = candidate
+    # F의 학습일 한 날이 검증과 겹치지는 않지만 예약 시험일보다 늦다.
+    entry["policies"]["7"]["F"]["spec"]["inputs"]["days"][-1] = "2025-04-04"
+    assert entry["policies"]["7"]["E"]["spec"]["inputs"]["days"][-1] == "2025-02-14"
+    with pytest.raises(ValueError, match="최종 시험일은 모든 학습일과 검증일 이후"):
         holdout.Trial(save())
     assert not holdout._claims().exists()
 

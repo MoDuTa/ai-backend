@@ -61,6 +61,98 @@ def sample(tmp_path, monkeypatch):
     return tmp_path
 
 
+@pytest.mark.parametrize(
+    ("region", "preset", "predictor"),
+    [("seoul", "D", "model-c"), ("daejeon", "C", "average"), ("seoul", "B", "average")],
+)
+@pytest.mark.parametrize("shared", [True, False])
+def test_baseline_rejects_test_days_before_usage(
+    tmp_path, monkeypatch, region, preset, predictor, shared
+):
+    from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+    from ai_backend.rebalancing.evaluation import holdout
+    from ai_backend.rebalancing.evaluation.periods import PeriodConflict
+
+    monkeypatch.chdir(tmp_path)
+    split = load_registered_split(region)
+    day = split.dates(DateRole.TEST)[0]
+    if shared:
+        publish_date_split(tmp_path, split)
+    settings = Settings(preset, day, predictor, 10, region=region)
+    with pytest.raises(PeriodConflict, match=str(day)) as error:
+        validation.validate_day(tmp_path, settings)
+    assert error.value.days == (day,)
+    assert not holdout._usage(holdout._claims(region))
+    assert not list(recording.root(region).iterdir())
+
+
+@pytest.mark.parametrize(("region", "kind"), [("seoul", "F"), ("daejeon", "E")])
+@pytest.mark.parametrize("shared", [True, False])
+def test_legacy_policy_protects_test_days_before_usage(tmp_path, monkeypatch, region, kind, shared):
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    from ai_backend.rebalancing import policy_checkpoints
+    from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+    from ai_backend.rebalancing.evaluation import holdout
+    from ai_backend.rebalancing.evaluation.periods import PeriodConflict
+    from ai_backend.rebalancing.regions import get_region
+
+    monkeypatch.chdir(tmp_path)
+    split = load_registered_split(region)
+    if shared:
+        publish_date_split(tmp_path, split)
+    area = get_region(region)
+    settings = Settings(kind, split.dates(DateRole.TEST)[0], "average", 10, region=region)
+    checkpoint = ("legacy", 1, "checksum")
+    record = {
+        "sha256": {"policy.pt": checkpoint[2]},
+        "spec": {
+            "policy": {"policy": kind},
+            "inputs": {"days": [split.dates(DateRole.TRAIN)[0].isoformat()]},
+            "input_version": area.input_version,
+            "mapping_version": area.mapping_version,
+            "predictor_version": area.inputs().average_version,
+            "experiment": {"lead_minutes": settings.experiment.lead_minutes},
+            "execution": {},
+            "code_sha256": "legacy",
+        },
+    }
+    monkeypatch.setattr(
+        policy_checkpoints, "load_recorded_policy", lambda *a, **kw: (object(), record)
+    )
+    with pytest.raises(PeriodConflict, match=str(settings.day)) as error:
+        validation.validate_day(tmp_path, settings, checkpoint=checkpoint)
+    assert error.value.days == (settings.day,)
+    assert not holdout._usage(holdout._claims(region))
+    assert not list(recording.root(region).iterdir())
+
+    # 구판은 공유 날짜표 게시 후에도 마지막 학습일 이후의 일반 날짜를 허용한다.
+    later = replace(settings, day=split.dates(DateRole.TRAIN)[1])
+    assert "date_split" not in validation._policy(tmp_path, later, checkpoint)[1]
+
+
+def test_baseline_requires_registered_validation_days(tmp_path):
+    from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+    from ai_backend.rebalancing.evaluation.periods import PeriodConflict
+
+    split = load_registered_split("seoul")
+    settings = Settings("D", split.dates(DateRole.TRAIN)[0], "average", 10)
+    assert "date_split" not in validation._policy(tmp_path, settings, None)[1]
+    with pytest.raises(FileNotFoundError):
+        validation._policy(tmp_path, replace(settings, purpose="main"), None)
+    folder = publish_date_split(tmp_path, split)
+    with pytest.raises(PeriodConflict):
+        validation._policy(tmp_path, settings, None)
+    valid = replace(settings, day=split.dates(DateRole.VALIDATION)[0])
+    assert validation._policy(tmp_path, valid, None)[1]["date_split"] == split.identity()
+    (folder / "manifest.json").unlink()
+    with pytest.raises(FileNotFoundError):
+        validation._policy(tmp_path, valid, None)
+
+
 def test_p68_reads_only_intact_d_validation_reports(sample, monkeypatch):
     from ai_backend.rebalancing import regions
     from ai_backend.rebalancing.evaluation import p68, supervised
@@ -222,12 +314,15 @@ def test_previous_policy_observation_is_replay_only(sample):
         )
 
 
-def test_versioned_replay_and_legacy_events_stay_separate(sample, monkeypatch):
+def test_versioned_replay_and_legacy_events_stay_separate(
+    sample, monkeypatch, validation_calendar
+):
     from ai_backend.rebalancing.engine import Opening
     from ai_backend.rebalancing.evaluation.replay_comparison import compare_replays
     from ai_backend.rebalancing.experiment_settings import Experiment
 
     settings = Settings("A", DAY, "average", 0)
+    validation_calendar("seoul", DAY)
     key = validation.validate_day(sample, settings)
     with pytest.raises(ValueError, match="개발 전용"):
         validation.validate_day(sample, replace(settings, purpose="main"))
@@ -340,6 +435,59 @@ def test_presets_policy_and_model_guards(sample):
     with pytest.raises(ValueError, match="120분"):
         validation.validate_day(sample, Settings("D", DAY, "model-c", 10))
     assert not list(recording.root().iterdir())
+
+
+def test_routing_comparison_shares_guard_and_does_not_publish(sample):
+    from ai_backend.rebalancing.evaluation.routing_day import RoutingTrial, run_trial
+    from ai_backend.rebalancing.fieldops.routing_settings import routing_settings
+
+    cfg = Settings("C", DAY, "average", 10)
+    a, b = (
+        run_trial(sample, cfg, RoutingTrial(routing_settings(k)))
+        for k in ("R02", "R03")
+    )
+    assert a["signature"] == b["signature"]
+    assert a["config"]["full_ms"] != b["config"]["full_ms"]
+    assert a["balance_error"] == 0 and a["requests"]["rental"]["original"] == 1
+    assert recording.saved_options("seoul")[0] == {}
+    with pytest.raises(ValueError, match="10분"):
+        run_trial(
+            sample, replace(cfg, minutes=0), RoutingTrial(routing_settings("R02"))
+        )
+
+
+def test_routing_job_resume_and_period_guard(sample):
+    from threading import Event
+
+    from ai_backend.rebalancing.evaluation.routing_comparison import (
+        Comparison,
+        compare,
+        read_result,
+        saved_runs,
+    )
+    from ai_backend.rebalancing.fieldops.routing_settings import routing_settings
+
+    cfg = Settings("C", DAY, "average", 10)
+    job = Comparison(
+        cfg, DAY, {key: routing_settings(key) for key in ("R02", "R03")}, samples=0
+    )
+    assert job.count == 2 and job.search_budget() > 0
+    with pytest.raises(ValueError, match="시험일"):
+        replace(job, end=DAY.replace(month=11))
+    stop = Event()
+
+    def cancel_second(msg):
+        if "R03" in msg:
+            stop.set()
+
+    result = compare(sample, job, stop=stop, progress=cancel_second)
+    key = result["id"]
+    assert key in saved_runs("seoul") and not saved_runs("daejeon")
+    assert len(result["rows"]) == 1
+    with pytest.raises(ValueError, match="조건"):
+        compare(sample, replace(job, repeats=2), resume=key)
+    compare(sample, job, resume=key)
+    assert [r["strategy"] for r in read_result("seoul", key)["rows"]] == ["R02", "R03"]
 
 
 def test_prior_execution_blocks_only_its_used_day(sample, monkeypatch):

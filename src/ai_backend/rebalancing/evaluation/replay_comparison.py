@@ -71,11 +71,8 @@ def _costs(report):
     }
 
 
-def compare_replays(left, right, region=SEOUL):
-    if left == right:
-        raise ValueError("서로 다른 두 기록을 선택하세요.")
-    a, b = read_replay(left, region), read_replay(right, region)
-    first, second = a[0], b[0]
+def check_replay_inputs(first, second, region=SEOUL, *, strict=False):
+    """일별 집계와 지도 비교가 같은 실행 조건 판정을 사용한다."""
     if first.get("schema") != second.get("schema") or first.get(
         "purpose"
     ) != second.get("purpose"):
@@ -87,9 +84,20 @@ def compare_replays(left, right, region=SEOUL):
     }
     if len(versions) > 1:
         raise ValueError("정책의 관측 판본이 다릅니다.")
-    if first.get("execution", {}).get("environment_version") != second.get(
-        "execution", {}
-    ).get("environment_version"):
+    independent = bool(
+        first.get("independent_batch") or second.get("independent_batch")
+    )
+    if independent and (
+        not first.get("block_input_hash")
+        or any(
+            first.get(k) != second.get(k)
+            for k in ("independent_batch", "condition", "block_input_hash")
+        )
+    ):
+        raise ValueError("같은 독립형 비교 실행·조건·날짜의 기록만 선택하세요.")
+    if not independent and first.get("execution", {}).get(
+        "environment_version"
+    ) != second.get("execution", {}).get("environment_version"):
         raise ValueError("정책의 환경·행동 판본이 다릅니다.")
     # 구판은 당시 저장한 계수를 그대로 비교한다. 새 보상식으로 보충하지 않는다.
     if first.get("experiment", {}) != second.get("experiment", {}):
@@ -122,7 +130,16 @@ def compare_replays(left, right, region=SEOUL):
         "limits",
         "ledger_sha256",
     )
-    if a[2] != b[2] or any(sig1[k] != sig2[k] for k in fields):
+    if (
+        independent
+        and first.get("previous_hash")
+        and first.get("previous_hash") == second.get("previous_hash")
+    ):
+        # 주중에는 전날 승인과 미결 운행이 달라진다. 주 시작 원장과 당일 고정 입력의 해시는 앞에서 검사했다.
+        fields = tuple(
+            k for k in fields if k not in ("carry_in_sha256", "ledger_sha256")
+        )
+    if any(sig1[k] != sig2[k] for k in fields):
         raise ValueError("대여소·초기 재고·수요 또는 지급 조건이 다릅니다.")
     if (
         first["minutes"]
@@ -138,13 +155,33 @@ def compare_replays(left, right, region=SEOUL):
         warnings.append("계산 코드 판본이 다름")
     if first["forecast"] != second["forecast"]:
         warnings.append("예측기가 다름")
-    if any(m["scenario"] != m["preset"] for m in (first, second)):
+    if strict:
+        if warnings:
+            raise ValueError(" · ".join(warnings))
+        if first["minutes"] != second["minutes"]:
+            raise ValueError("배차 주기가 다릅니다.")
+    if independent:
+        warnings.append(
+            "독립형 검증입니다. 지도는 전체 시도, 정책 판정은 공통 요청으로 집계합니다."
+        )
+    elif any(m["scenario"] != m["preset"] for m in (first, second)):
         warnings.append("사용자 설정 포함")
     if {first["preset"], second["preset"]} == {"E", "F"} and any(
         first["policy"][k] != second["policy"][k]
         for k in ("training_days", "steps", "code_sha256")
     ):
         warnings.append("정책 학습 조건이 다름")
+    return warnings
+
+
+def compare_replays(left, right, region=SEOUL):
+    if left == right:
+        raise ValueError("서로 다른 두 기록을 선택하세요.")
+    a, b = read_replay(left, region), read_replay(right, region)
+    first, second = a[0], b[0]
+    warnings = check_replay_inputs(first, second, region)
+    if a[2] != b[2]:
+        raise ValueError("대여소·초기 재고·수요 또는 지급 조건이 다릅니다.")
     if any(r["steps"] != 144 or r["balance_error"] for _, r, _, _ in (a, b)):
         raise ValueError("완주 또는 자전거 수량 보존을 확인할 수 없습니다.")
     return {

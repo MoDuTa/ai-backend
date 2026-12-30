@@ -1,5 +1,7 @@
 import asyncio
 import json
+from datetime import date
+from types import SimpleNamespace
 
 import pytest
 from nicegui import ui
@@ -7,6 +9,88 @@ from nicegui.testing import user_simulation
 
 from ai_backend.ui import simulation_workspace as workspace
 from ai_backend.ui.regional_map import regional_map
+
+
+@pytest.mark.parametrize(
+    ("region", "rule", "learned"), [("seoul", "D", "F"), ("daejeon", "C", "E")]
+)
+def test_condition_panel_shows_date_and_request_sample_counts(
+    region, rule, learned, monkeypatch, tmp_path
+):
+    from ai_backend.rebalancing.evaluation import condition_comparison
+    from ai_backend.ui import policy_condition_results as results
+
+    monkeypatch.setattr(results, "replay_options", lambda _: {"a": rule, "b": learned})
+    monkeypatch.setattr(
+        results,
+        "replay_cases",
+        lambda *_: (
+            [
+                {
+                    "date": "2025-03-01",
+                    "baseline": {"rental": 10, "rental_failed": 2},
+                    "candidate": {"rental": 8, "rental_failed": 1},
+                }
+            ],
+            [],
+        ),
+    )
+    monkeypatch.setattr(
+        condition_comparison,
+        "day_conditions",
+        lambda drive, region, days: {day: ("holiday", "wet") for day in days},
+    )
+
+    monkeypatch.chdir(tmp_path)
+    drive = tmp_path / "A"
+
+    def page():
+        enter, _, reset = workspace.simulation_workspace(lambda: drive)
+        enter(region)
+
+        def switch_drive():
+            nonlocal drive
+            drive = tmp_path / "B"
+            reset()
+            enter(region)
+
+        ui.button("Drive 변경", on_click=switch_drive)
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            [mode] = user.find(kind=ui.toggle).elements
+            with user:
+                mode.set_value("비교·판정")
+            await user.should_see("조건별 정책 비교")
+            [records] = user.find(
+                kind=ui.select, content=f"{rule}·{learned} 하루 기록"
+            ).elements
+            with user:
+                records.set_value(["a", "b"])
+            user.find(kind=ui.button, content="조건별 비교").click()
+            await user.should_see(
+                "하루 첫 시도 표본을 정책별로 집계했습니다.", retries=30
+            )
+            [table] = user.find(kind=ui.table).elements
+            row = next(item for item in table.rows if item["label"] == "공휴일")
+            assert (row["days"], row["pairs"]) == (1, 1)
+            assert row["baseline"] == "2 / 10 (20.00%)"
+            assert row["candidate"] == "1 / 8 (12.50%)"
+            assert row["difference"] == "-7.50%p"
+            empty = next(item for item in table.rows if item["label"] == "일반 평일")
+            assert empty["pairs"] == 0 and empty["points"] == empty["distance"] == "—"
+
+            user.find(kind=ui.button, content="Drive 변경").click()
+            await user.should_not_see("하루 첫 시도 표본을 정책별로 집계했습니다.")
+            assert not table.visible and not table.rows
+            # 표시만 지웠다면 방향 전환 시 이전 Drive의 rows가 다시 나타난다.
+            [direction] = user.find(kind=ui.toggle, content="반납").elements
+            with user:
+                direction.set_value("return")
+            assert not table.visible and not table.rows
+
+    asyncio.run(check())
 
 
 def test_regional_boundaries_and_backgrounds():
@@ -38,6 +122,48 @@ def test_regional_boundaries_and_backgrounds():
     assert json.loads(daejeon.roads) is None and json.loads(seoul.roads)["features"]
     with pytest.raises(ValueError, match="지원하지 않는 지역"):
         regional_map("unknown")
+
+
+def test_stale_conditions_do_not_return_after_drive_round_trip(monkeypatch, tmp_path):
+    from ai_backend.ui import policy_condition_results as results
+
+    started, resume, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    drive = tmp_path / "A"
+
+    async def delayed(*args):
+        started.set()
+        await resume.wait()
+        finished.set()
+        return [], ["이전 결과"]
+
+    monkeypatch.setattr(results, "run", SimpleNamespace(io_bound=delayed))
+    monkeypatch.setattr(results, "replay_options", lambda _: {})
+
+    def page():
+        refresh, clear = results.condition_workspace("seoul", lambda: drive)
+        refresh({})
+
+        def switch():
+            nonlocal drive
+            drive = tmp_path / ("B" if drive.name == "A" else "A")
+            clear()
+
+        ui.button("Drive 전환", on_click=switch)
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            user.find(kind=ui.button, content="조건별 비교").click()
+            await asyncio.wait_for(started.wait(), timeout=5)
+            for _ in range(2):
+                user.find(kind=ui.button, content="Drive 전환").click()
+            assert drive == tmp_path / "A"
+            resume.set()
+            await asyncio.wait_for(finished.wait(), timeout=5)
+            await user.should_not_see("비교에서 빠진 기록")
+            await user.should_not_see("비교할 같은 날짜")
+
+    asyncio.run(check())
 
 
 @pytest.mark.parametrize("delay_at", ["map_init", "browser_response", "region"])
@@ -119,6 +245,39 @@ def test_drive_change_during_replay(tmp_path, monkeypatch, delay_at):
     asyncio.run(check())
 
 
+@pytest.mark.parametrize(
+    ("region", "tab", "expected"),
+    [("seoul", "A~G 검증", "2025-07-11"), ("daejeon", "마일리지 검증", "2026-05-21")],
+)
+def test_default_day_is_a_registered_validation_day(tmp_path, monkeypatch, region, tab, expected):
+    from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+    from ai_backend.rebalancing.evaluation.periods import check_baseline_validation
+    from ai_backend.rebalancing.version import DEVELOPMENT
+
+    monkeypatch.chdir(tmp_path)
+    split = load_registered_split(region)
+    publish_date_split(tmp_path, split)
+
+    def page():
+        enter, _, _ = workspace.simulation_workspace(lambda: tmp_path)
+        enter(region)
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            [mode] = user.find(kind=ui.toggle).elements
+            with user:
+                mode.set_value(tab)
+            [field] = user.find(kind=ui.input, content="검증일 (KST)").elements
+            assert field.value == expected
+            day = date.fromisoformat(field.value)
+            assert day in split.dates(DateRole.VALIDATION)
+            assert check_baseline_validation(tmp_path, region, day, DEVELOPMENT) == split.identity()
+
+    asyncio.run(check())
+
+
 def test_offline_validation_playback_and_preset(monkeypatch):
     from ai_backend.ui import scenario_workspace as panel
 
@@ -162,6 +321,8 @@ def test_offline_validation_playback_and_preset(monkeypatch):
             [mode] = user.find(kind=ui.toggle).elements
             mode.set_value("A~G 검증")
             selects = {item.label: item for item in user.find(kind=ui.select).elements}
+            assert selects["배차 전략"].value == ["R01", "R02"]
+            selects["배차 전략"].set_value(["R02", "직접 설정"])
             selects["기본 시나리오"].set_value("F")
             assert selects["예측기"].value == "model-c"
             assert not selects["FieldOps 배차"].enabled
@@ -173,5 +334,55 @@ def test_offline_validation_playback_and_preset(monkeypatch):
             await user.should_see("모의 결과 · 검증 기록")
             await user.should_see("주황색 트럭·동선")
             await user.should_see("다른 하루 불러오기")
+
+    asyncio.run(check())
+
+
+def test_routing_workspace_preview_run_and_details(tmp_path, monkeypatch):
+    from datetime import date
+    from threading import Lock
+
+    from ai_backend.rebalancing.evaluation.routing_metrics import summarize
+    from ai_backend.rebalancing.evaluation.validation import Settings
+    from ai_backend.ui import routing_workspace as routing
+
+    monkeypatch.chdir(tmp_path)
+    cfg = Settings("C", date(2025, 7, 11), "average", 10)
+
+    def simulate(drive, job, *args, **kwargs):
+        assert drive == tmp_path and job.count == 2
+        return {
+            "id": "local",
+            "count": 2,
+            "created": "today",
+            "inputs": {"strategies": list(job.strategies), "samples": job.samples},
+            "rows": [
+                {
+                    "day": "2025-07-11",
+                    "strategy": key,
+                    "repeat": 1,
+                    "routing": summarize([]),
+                }
+                for key in job.strategies
+            ],
+        }
+
+    monkeypatch.setattr(routing, "compare", simulate)
+
+    def page():
+        routing.routing_workspace(
+            "seoul", lambda: tmp_path, lambda: (cfg, None, None), Lock()
+        )
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            user.find(kind=ui.button, content="탐색 시간 예산").click()
+            await user.should_see("탐색 한도 합계")
+            user.find(kind=ui.button, content="배차 비교 실행").click()
+            await user.should_see("비교 완료", retries=30)
+            [table] = user.find(kind=ui.table).elements
+            assert len(table.rows) == 2 and table.rows[0]["rent"] == "—"
+            assert len(user.find(kind=ui.echart).elements) == 1
 
     asyncio.run(check())

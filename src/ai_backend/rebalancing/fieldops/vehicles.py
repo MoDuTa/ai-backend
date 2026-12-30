@@ -15,7 +15,6 @@ from .goals import Need, TruckGoal, policy_goals
 from .planning import StationWork, Visit, plan_work
 from .routing import (
     Point,
-    RoutingFailure,
     RoutingSettings,
     Truck,
     candidates,
@@ -25,7 +24,9 @@ from .routing import (
     units,
     within_shift,
 )
-from .shifts import Schedule
+from .shifts import REGIONAL_SHIFTS, Schedule
+from .snapshot import DispatchInput
+from .supply import FleetPlan
 from .workload import DispatchCheck, reconcile
 
 
@@ -100,9 +101,18 @@ class VehicleFleet:
         settings: RoutingSettings | None = None,
         *,
         schedule: Schedule | None = None,
+        fleet_plan: FleetPlan | None = None,
     ):
         self.settings = settings or RoutingSettings()
-        self.schedule = schedule
+        self.fleet_plan = fleet_plan
+        self.schedule = (
+            schedule if fleet_plan is None else REGIONAL_SHIFTS[fleet_plan.region]
+        )
+        self._center_shifts = fleet_plan.schedules if fleet_plan else {}
+        # 이동 중 관측 마감이 걸려도 같은 구간에 이동 지연을 다시 적용하지 않는다.
+        self._in_motion: dict[str, tuple[Point, int, int]] = {}
+        self.capture = None
+        self.measure = None
         self._held: dict[str, tuple[Visit, ...]] = {}
         self.shift_counts = Counter()
         self.depots = dict(depots)
@@ -115,6 +125,11 @@ class VehicleFleet:
             if t.center_id not in self.groups:
                 raise ValueError("차량의 소속 센터 위치가 필요합니다.")
             self.groups[t.center_id].append(t)
+        if fleet_plan and (
+            dict(fleet_plan.depots) != depots
+            or {k: len(v) for k, v in self.groups.items()} != fleet_plan.owned
+        ):
+            raise ValueError("차량 배정과 거점이 공급 계획과 다릅니다.")
         for lat, lon in [
             *depots.values(),
             *locations.values(),
@@ -163,6 +178,8 @@ class VehicleFleet:
 
     @property
     def shift_settings(self):
+        if self.fleet_plan:
+            return self.fleet_plan.signature
         return (
             asdict(self.schedule)
             if self.schedule
@@ -191,8 +208,9 @@ class VehicleFleet:
         self._held.clear()
         if self.schedule is None:
             return
-        for group in self.groups.values():
-            roster = self.schedule.roster(at, [t.truck_id for t in group])
+        for center, group in self.groups.items():
+            schedule = self._center_shifts.get(center, self.schedule)
+            roster = schedule.roster(at, [t.truck_id for t in group])
             for t in group:
                 end = roster.get(t.truck_id)
                 expired = t.duty_end is not None and t.duty_end <= at
@@ -419,6 +437,7 @@ class VehicleFleet:
             t.leg_m = 0
             t.service_left = None
             self._partial_service.pop(t.truck_id, None)
+            self._in_motion.pop(t.truck_id, None)
         t.route = route
 
     def _plan_center(
@@ -458,50 +477,54 @@ class VehicleFleet:
         )
         history = self.dispatch_history
         saved = history.next_saved(at, center, full) if history is not None else None
-        status = "ok"
         if saved is not None:
             routes = _replay_routes(saved["routes"], available, previous, pending)
             status = saved["status"]
-        elif not available:
-            routes = {}
-            status = "no_vehicle" if required else "idle"
-        else:
-            urgent = {i.station_no for i in items if i.need.source == "emergency"}
-            valid = [v for v in pending if v.station_no in self.locations]
-            if len(valid) < len(pending):
-                status = "missing_coordinates"
-            try:
-                routes = solve(
-                    available,
-                    valid,
-                    previous,
-                    self.locations,
-                    self.depots[center],
-                    urgent,
-                    at,
-                    full,
-                    self.settings,
-                )
-            except (RuntimeError, TimeoutError) as exc:
-                if isinstance(exc, TimeoutError):
-                    status = "timeout"
-                else:
-                    status = (
-                        str(exc) if isinstance(exc, RoutingFailure) else "solver_error"
+            for truck in available:
+                route = routes[truck.truck_id]
+                if (
+                    within_shift(
+                        truck,
+                        route,
+                        at,
+                        self.locations,
+                        self.depots[center],
+                        self.settings,
                     )
-                routes = {
-                    t.truck_id: feasible_prefix(t, previous[t.truck_id])
-                    for t in available
-                }
-
-        for t in available:
-            key = t.truck_id
-            checked = within_shift(
-                t, routes[key], at, self.locations, self.depots[center], self.settings
+                    != route
+                ):
+                    raise ValueError("저장한 배차 경로가 복귀 시한을 초과합니다.")
+        else:
+            case = DispatchInput(
+                center,
+                at,
+                full,
+                self.depots[center],
+                available,
+                previous,
+                pending,
+                self.locations,
+                # 반대 방향의 보호 작업 때문에 후보가 없어도 현장 요청은 남는다.
+                {
+                    i.station_no: i.need
+                    for i in items
+                    if i.need.delivery or i.need.pickup or i.need.source == "emergency"
+                },
+                tuple(
+                    v
+                    for truck in self.groups[center]
+                    for v in self._held.get(truck.truck_id, ())
+                ),
+                self.settings,
             )
-            if checked != routes[key] and saved is not None:
-                raise ValueError("저장한 배차 경로가 복귀 시한을 초과합니다.")
-            routes[key] = checked
+            if self.capture is not None:
+                self.capture(case.dumps())
+            stats = {} if self.measure is not None else None
+            routes, status = case.plan(self.settings, solve, stats=stats)
+            if self.measure is not None:
+                self.measure(
+                    case, routes, status, stats, (perf_counter() - begin) * 1000
+                )
         if history is not None and saved is None:
             # 타임아웃 시 채택한 기존 경로도 실제로 사용한 결정이다.
             history.record(at, center, full, status, routes)
@@ -516,7 +539,7 @@ class VehicleFleet:
             assigned += sum(units(v) for v in route)
             preserved |= any(v.visit_id in kept_ids for v in route)
         elapsed = perf_counter() - begin
-        budget_ms = self.settings.full_ms if full else self.settings.partial_ms
+        budget_ms = self.settings.time_limit_ms(full)
         self.reports.append(
             CenterReport(
                 at,
@@ -601,8 +624,15 @@ class VehicleFleet:
         destination = (
             self.locations[visit.station_no] if visit else self.depots[t.center_id]
         )
-        distance = self.settings.distance(t.position, destination)
-        travel = self.settings.travel(distance)
+        # 경로 탐색과 ETA는 계획 속도 그대로 둔다. 실제 이동만 지연시킨다.
+        progress = self._in_motion.pop(t.truck_id, None)
+        if progress is not None and progress[0] == destination:
+            _, distance, travel = progress
+        else:
+            distance = self.settings.distance(t.position, destination)
+            travel = self.settings.travel(distance)
+            if self.fleet_plan and self.fleet_plan.delay_percent:
+                travel = (travel * (100 + self.fleet_plan.delay_percent) + 99) // 100
         remaining = int((self._stop - at).total_seconds())
         if not visit and not (distance or t.damaged or t.returning):
             return
@@ -627,6 +657,12 @@ class VehicleFleet:
                 )
             self.metrics["overtime_seconds"] += min(remaining, travel + service)
         if travel > remaining:
+            if self.fleet_plan:
+                self._in_motion[t.truck_id] = (
+                    destination,
+                    distance - moved,
+                    travel - remaining,
+                )
             t.position = tuple(
                 a + (b - a) * remaining / travel
                 for a, b in zip(t.position, destination, strict=True)
@@ -720,6 +756,15 @@ class VehicleFleet:
         self._unloads.clear()
         self.metrics["handling_seconds"] += self.step_handling_seconds.total()
         interval.pending = self.pending_work(self._stop)
+
+    def pending_visits(self) -> tuple[tuple[str, TruckTask], ...]:
+        """아직 미완료인 정상 자전거 작업을 방문별로 동결한다."""
+        return tuple(
+            (visit.visit_id, _task(truck, visit))
+            for truck in self.trucks.values()
+            for visit in truck.route
+            if visit.delivery or visit.pickup
+        )
 
     def pending_work(self, at: datetime) -> dict[str, PendingWork]:
         """확정된 방문만 사용한다. 다음 배차와 미래의 시민 거래는 아직 알 수 없다."""

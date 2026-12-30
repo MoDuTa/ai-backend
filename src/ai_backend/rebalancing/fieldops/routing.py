@@ -2,75 +2,33 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from math import asin, ceil, cos, isfinite, radians, sin, sqrt
+from itertools import groupby
+from time import perf_counter
 
 from ortools.constraint_solver import pywrapcp, routing_enums_pb2
 
 from ..contracts.state import _count, _identifier
 from .planning import StationWork, Visit
-
-type Point = tuple[float, float]
-CAPACITY = 15
+from .routing_settings import CAPACITY, Point, RoutingSettings, units
 
 
-@dataclass(frozen=True, slots=True)
-class RoutingSettings:
-    distance_factor: float = 1.3
-    split: int = 5
-    protect_m: int = 500
-    cooldown_minutes: int = 30
-    next_visits: int = 3
-    speed_kmh: float = 20
-    service_seconds: int = 60  # 한 대당 상하차 시간
-    candidate_limit: int = 36
-    full_ms: int = 100
-    partial_ms: int = 50
-    emergency_percent: int = 250
-
-    def __post_init__(self):
-        for n in (
-            self.emergency_percent,
-            self.split,
-            self.service_seconds,
-            self.candidate_limit,
-            self.full_ms,
-            self.partial_ms,
-            self.next_visits,
-        ):
-            if type(n) is not int or n <= 0:
-                raise ValueError("분할량·작업시간·탐색 제한은 양의 정수여야 합니다.")
-        _count(self.protect_m)
-        _count(self.cooldown_minutes)
-        if not 2 <= self.next_visits <= 4 or self.split > CAPACITY:
-            raise ValueError("부분 갱신은 2~4곳, 분할량은 15대 이하입니다.")
-        if not all(
-            isfinite(x) and x > 0 for x in (self.speed_kmh, self.distance_factor)
-        ):
-            raise ValueError("속도와 거리 보정값을 확인하세요.")
-
-    def straight_distance(self, a: Point, b: Point) -> float:
-        lat, lon = map(radians, a)
-        other, other_lon = map(radians, b)
-        h = (
-            sin((lat - other) / 2) ** 2
-            + cos(lat) * cos(other) * sin((lon - other_lon) / 2) ** 2
+def search_parameters(settings: RoutingSettings, *, full: bool):
+    """매 탐색마다 독립된 파라미터를 만들고 None이면 OR-Tools 기본 해 제한을 쓴다."""
+    params = pywrapcp.DefaultRoutingSearchParameters()
+    params.first_solution_strategy = (
+        routing_enums_pb2.FirstSolutionStrategy.Value.Value(
+            settings.first_solution_strategy
         )
-        return 12_742_000 * asin(min(1, sqrt(h)))
-
-    def distance(self, a: Point, b: Point) -> int:
-        return round(self.straight_distance(a, b) * self.distance_factor)
-
-    def service_time(self, visit: Visit, first_left: int | None = None) -> int:
-        # 경계에서 이월되는 것은 다음 한 대의 작업시간뿐이다.
-        first = self.service_seconds if first_left is None else first_left
-        return first + (units(visit) - 1) * self.service_seconds
-
-    def travel(self, meters: int) -> int:
-        return ceil(3.6 * meters / self.speed_kmh)
-
-
-def units(v: Visit) -> int:
-    return v.delivery + v.pickup + v.damaged
+    )
+    params.local_search_metaheuristic = (
+        routing_enums_pb2.LocalSearchMetaheuristic.Value.Value(
+            settings.local_search_metaheuristic
+        )
+    )
+    if settings.solution_limit is not None:
+        params.solution_limit = settings.solution_limit
+    params.time_limit.FromMilliseconds(settings.time_limit_ms(full))
+    return params
 
 
 @dataclass(slots=True)
@@ -102,6 +60,13 @@ class Truck:
         return CAPACITY - self.normal - self.damaged
 
 
+def physical_stops(route: tuple[Visit, ...]) -> tuple[tuple[Visit, ...], ...]:
+    """표시·측정에서만 같은 지점 연속 방문을 묶고 작업별 QR·승계 번호를 보존한다."""
+    return tuple(
+        tuple(group) for _, group in groupby(route, key=lambda v: v.station_no)
+    )
+
+
 def feasible_prefix(truck: Truck, visits: tuple[Visit, ...]) -> tuple[Visit, ...]:
     """예약 축소나 실제 수거 실패 후에도 뒤 작업이 다른 차량의 적재를 사용하지 않게 한다."""
     normal, space = truck.normal, truck.space
@@ -131,11 +96,11 @@ def within_shift(
     settings: RoutingSettings,
 ) -> tuple[Visit, ...]:
     """부분 계획의 꼬리와 탐색 실패 시 이전 노선에도 센터 복귀 조건을 적용한다."""
-    if truck.duty_end is None:
-        return visits
     position = truck.position
     seconds = 0
-    left = (truck.duty_end - at).total_seconds()
+    left = 7200
+    if truck.duty_end is not None:
+        left = min(left, (truck.duty_end - at).total_seconds())
     for i, visit in enumerate(visits):
         destination = locations[visit.station_no]
         seconds += settings.travel(settings.distance(position, destination))
@@ -209,8 +174,12 @@ def solve(
     at: datetime,
     full: bool,
     settings: RoutingSettings,
+    *,
+    stats: dict | None = None,
 ) -> dict[str, tuple[Visit, ...]]:
-    """후보별 미배정 비용과 거리(m)를 최소화한다. 기존 유효 방문은 먼저 검토한다."""
+    """후보별 미배정 비용과 이동 비용을 최소화한다. 작업 시간은 시간 제약에만 쓴다."""
+    setup_started = perf_counter() if stats is not None else None
+    visits = list(visits)
     locked = {}
     tail = {}
     previous_ids = set()
@@ -233,19 +202,25 @@ def solve(
     def priority(v):
         return 0 if v.station_no in urgent and not v.damaged else 1 if v.damaged else 2
 
+    protected = {v.visit_id for v in locked.values()}
     visits.sort(
         key=lambda v: (
-            v.visit_id not in previous_ids,
+            v.visit_id not in protected,
             priority(v),
+            v.visit_id not in previous_ids,
             nearest[v.station_no],
             v.station_no,
             v.visit_id,
         )
     )
-    limit = max(len(previous_ids), settings.candidate_limit)
+    limit = (
+        len(visits)
+        if settings.candidate_limit is None
+        else max(len(protected), settings.candidate_limit)
+    )
     nodes = visits[:limit]
     # 빈 트럭 앞에 배치 후보만 남거나 만차 앞에 수거 후보만 남지 않게 한다.
-    # 기존 방문은 자르지 않고 처음 출발할 수 있는 가장 가까운 후보를 포함한다.
+    # 보호 방문은 자르지 않고 처음 출발할 수 있는 가장 가까운 후보를 포함한다.
     for truck in trucks:
 
         def can_start(v, t=truck):
@@ -257,6 +232,11 @@ def solve(
             extra = next((v for v in visits[limit:] if can_start(v)), None)
             if extra is not None:
                 nodes.append(extra)
+    if stats is not None:
+        stats.update(
+            nodes=len(nodes),
+            excluded_units=sum(map(units, visits)) - sum(map(units, nodes)),
+        )
     starts = [len(nodes) + i for i in range(len(trucks))]
     points = (
         [locations[v.station_no] for v in nodes]
@@ -268,7 +248,12 @@ def solve(
     )
     model = pywrapcp.RoutingModel(manager)
     distance = [[settings.distance(a, b) for b in points] for a in points]
-    model.SetArcCostEvaluatorOfAllVehicles(model.RegisterTransitMatrix(distance))
+    costs = (
+        distance
+        if settings.objective == "distance"
+        else [[settings.arc_cost(d) for d in row] for row in distance]
+    )
+    model.SetArcCostEvaluatorOfAllVehicles(model.RegisterTransitMatrix(costs))
     padding = [0] * (len(trucks) + 1)
     # 두 개의 누적 차원을 함께 제한해야 고장 자전거를 정상 재고로 배치하지 않는다.
     for name, demand, loads in (
@@ -305,30 +290,34 @@ def solve(
     model.AddConstantDimension(
         1, len(nodes) + 1 if full else settings.next_visits + 1, True, "legs"
     )
-    model.GetDimensionOrDie("legs").SetGlobalSpanCostCoefficient(100)
+    model.GetDimensionOrDie("legs").SetGlobalSpanCostCoefficient(settings.leg_span_cost)
+    penalties = (
+        settings.emergency_penalty,
+        settings.damaged_penalty,
+        settings.normal_penalty,
+    )
     for i, visit in enumerate(nodes):
         idx = manager.NodeToIndex(i)
-        penalty = (10_000_000, 1_000_000, 100_000)[priority(visit)] * units(visit)
-        model.AddDisjunction(
-            [idx], penalty + (500 if visit.visit_id in previous_ids else 0)
-        )
+        penalty = penalties[priority(visit)] * units(visit)
+        if visit.visit_id in previous_ids:
+            penalty += settings.previous_visit_penalty
+        model.AddDisjunction([idx], penalty)
         for k, truck in enumerate(trucks):
             if truck.skipped_until.get(visit.station_no, at) > at:
                 model.VehicleVar(idx).RemoveValue(k)
     for k, visit in locked.items():
         model.NextVar(model.Start(k)).SetValue(manager.NodeToIndex(nodes.index(visit)))
-    params = pywrapcp.DefaultRoutingSearchParameters()
-    params.first_solution_strategy = (
-        routing_enums_pb2.FirstSolutionStrategy.PARALLEL_CHEAPEST_INSERTION
-    )
-    params.local_search_metaheuristic = (
-        routing_enums_pb2.LocalSearchMetaheuristic.GREEDY_DESCENT
-    )
-    params.solution_limit = 5
-    params.time_limit.FromMilliseconds(
-        settings.full_ms if full else settings.partial_ms
-    )
-    solution = model.SolveWithParameters(params)
+    params = search_parameters(settings, full=full)
+    before = perf_counter()
+    try:
+        solution = model.SolveWithParameters(params)
+    finally:
+        if stats is not None:
+            stats["search_ms"] = (perf_counter() - before) * 1000
+            stats["setup_ms"] = (before - setup_started) * 1000
+            stats["solver_status"] = routing_enums_pb2.RoutingSearchStatus.Value.Name(
+                model.status()
+            )
     if solution is None:
         raise RoutingFailure(
             "timeout"

@@ -10,16 +10,67 @@ import ortools
 from ..contracts import DemandPredictor
 from ..engine import CitizenResponse, MileageLimits
 from ..experiment_settings import DEFAULT_EXPERIMENT
-from ..fieldops.routing import CAPACITY, RoutingSettings, Truck, units
+from ..fieldops.routing import Truck
+from ..fieldops.routing_settings import (
+    CAPACITY,
+    DEFAULT_ROUTING_PRESET,
+    routing_settings,
+    units,
+)
 from ..fieldops.shifts import EMERGENCY_PERCENT, REGIONAL_SHIFTS
+from ..fieldops.supply import FleetPlan
 from ..fieldops.vehicles import VehicleFleet
 from ..policies import ForecastMileage, NoMileage, RiskRule
 from .day import STEPS, ratio, run_day
 from .dispatch import mock_network
 
 
-def routed_engine(data, predictor, *, experiment=DEFAULT_EXPERIMENT, **components):
+def routed_engine(
+    data,
+    predictor,
+    *,
+    experiment=DEFAULT_EXPERIMENT,
+    routing_preset: str = DEFAULT_ROUTING_PRESET,
+    routing_override=None,
+    fleet_plan: FleetPlan | None = None,
+    **components,
+):
     """하루 평가와 학습 환경의 초기 차량·차고지 조건을 동일하게 구성한다."""
+    if fleet_plan is not None:
+        data = fleet_plan.prepare(data)
+        depots = dict(fleet_plan.depots)
+        trucks = [
+            Truck(f"{key}-truck-{i:02d}", key, depots[key])
+            for key, count in fleet_plan.owned.items()
+            for i in range(1, count + 1)
+        ]
+    else:
+        data, depots, trucks = _uniform_fleet(data, experiment.trucks_per_center)
+    settings = replace(
+        routing_override or routing_settings(routing_preset),
+        speed_kmh=experiment.speed_kmh,
+        service_seconds=experiment.service_seconds,
+        emergency_percent=EMERGENCY_PERCENT[data.region],
+    )
+    fleet = VehicleFleet(
+        trucks,
+        depots,
+        data.locations,
+        settings,
+        schedule=REGIONAL_SHIFTS[data.region],
+        fleet_plan=fleet_plan,
+    )
+    engine = data.engine(
+        predictor=predictor,
+        vehicles=fleet,
+        lead_minutes=experiment.lead_minutes,
+        **components,
+    )
+    return engine, fleet
+
+
+def _uniform_fleet(data, count):
+    """기존 A~G 및 경로 비교의 균일 차량 구성과 차량 ID를 보존한다."""
     points = defaultdict(list)
     for station in data.initial.stations:
         if station.center_id:
@@ -28,7 +79,6 @@ def routed_engine(data, predictor, *, experiment=DEFAULT_EXPERIMENT, **component
         key: (mean(p[0] for p in rows), mean(p[1] for p in rows))
         for key, rows in points.items()
     }
-    count = experiment.trucks_per_center
     if count != 1:
         centers = tuple(
             replace(c, active_trucks=count, free_slots=count * CAPACITY)
@@ -40,26 +90,26 @@ def routed_engine(data, predictor, *, experiment=DEFAULT_EXPERIMENT, **component
         for key, point in depots.items()
         for i in range(1, count + 1)
     ]
-    settings = RoutingSettings(
-        speed_kmh=experiment.speed_kmh,
-        service_seconds=experiment.service_seconds,
-        emergency_percent=EMERGENCY_PERCENT[data.region],
-    )
-    fleet = VehicleFleet(
-        trucks, depots, data.locations, settings, schedule=REGIONAL_SHIFTS[data.region]
-    )
-    engine = data.engine(
-        predictor=predictor,
-        vehicles=fleet,
-        lead_minutes=experiment.lead_minutes,
+    return data, depots, trucks
+
+
+def routed_day(
+    data,
+    predictor,
+    log,
+    *,
+    experiment=DEFAULT_EXPERIMENT,
+    routing_preset: str = DEFAULT_ROUTING_PRESET,
+    **components,
+):
+    before = perf_counter()
+    engine, fleet = routed_engine(
+        data,
+        predictor,
+        experiment=experiment,
+        routing_preset=routing_preset,
         **components,
     )
-    return engine, fleet
-
-
-def routed_day(data, predictor, log, *, experiment=DEFAULT_EXPERIMENT, **components):
-    before = perf_counter()
-    engine, fleet = routed_engine(data, predictor, experiment=experiment, **components)
     setup = perf_counter() - before
     result = run_day(
         engine,
@@ -80,8 +130,15 @@ def routed_day(data, predictor, log, *, experiment=DEFAULT_EXPERIMENT, **compone
         **result,
         "scenario": "ortools",
         "setup_seconds": setup,
-        "synthetic_depot": "mean_station_coordinates",
+        "synthetic_depot": (
+            "mean_station_coordinates"
+            if fleet.fleet_plan is None
+            else fleet.fleet_plan.source
+            if fleet.fleet_plan.simulated
+            else None
+        ),
         "ortools_version": ortools.__version__,
+        "routing_preset": routing_preset,
         "settings": asdict(fleet.settings),
         "shifts": fleet.shift_report(),
         "travel_and_handling": dict(fleet.metrics),

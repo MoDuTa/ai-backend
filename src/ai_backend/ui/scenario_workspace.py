@@ -6,6 +6,8 @@ from threading import Lock
 
 from nicegui import run, ui
 
+from ai_backend.features.regions import DAEJEON, SEOUL
+from ai_backend.rebalancing.date_split import DateRole, load_registered_split
 from ai_backend.rebalancing.engine.mileage import DEFAULT_MONTHLY_BUDGET
 from ai_backend.rebalancing.evaluation.recording import read_diagnostics, saved_options
 from ai_backend.rebalancing.evaluation.scenarios import regional_presets
@@ -20,7 +22,9 @@ from .experiment_settings import (
     purpose_field,
     response_field,
 )
+from .independent_workspace import independent_workspace
 from .policy_diagnostics import show_diagnostics
+from .routing_workspace import routing_workspace
 
 SLOTS = Lock()
 LABELS = {
@@ -32,6 +36,15 @@ LABELS = {
     "F": "F · 공동 정책 F",
     "G": "G · 정책 E / 5분 배차",
 }
+
+
+def _default_validation_day(region):
+    """실행 가이드의 예시 월에서 첫 등록 검증일을 고른다."""
+    days = load_registered_split(region).dates(DateRole.VALIDATION)
+    if not days:
+        return ""
+    month = {SEOUL: 7, DAEJEON: 5}.get(region)
+    return next((day for day in days if day.month == month), days[0]).isoformat()
 
 
 def _models(models_dir, drive, region):
@@ -104,6 +117,8 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
     def reset():
         nonlocal revision, messages
         revision += 1
+        reset_routing()
+        reset_independent()
         messages = SimpleQueue()
         models.clear()
         policies.clear()
@@ -118,6 +133,22 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
                 status.set_text(messages.get_nowait())
         except Empty:
             pass
+
+    def read_inputs():
+        settings = read_settings()
+        chosen = None
+        checkpoint = None
+        if settings.predictor == "model-c":
+            if model.value not in models:
+                raise ValueError("목록을 새로고침하고 120분 모델 C를 선택하세요.")
+            chosen = models[model.value], model.value
+        if presets[settings.preset][1] in ("E", "F"):
+            if policy.value not in policies:
+                raise ValueError("목록을 새로고침하고 저장 정책을 선택하세요.")
+            if not rl_training.available():
+                raise ValueError(f"강화학습 의존성이 필요합니다. {rl_training.INSTALL}")
+            checkpoint = policies[policy.value][2]
+        return settings, chosen, checkpoint
 
     async def execute(refresh=False):
         nonlocal busy
@@ -157,21 +188,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
                 return
             if not drive:
                 raise ValueError("새 검증에는 공유 Drive 연결이 필요합니다.")
-            settings = read_settings()
-            chosen = None
-            checkpoint = None
-            if settings.predictor == "model-c":
-                if model.value not in models:
-                    raise ValueError("목록을 새로고침하고 120분 모델 C를 선택하세요.")
-                chosen = models[model.value], model.value
-            if presets[settings.preset][1] in ("E", "F"):
-                if policy.value not in policies:
-                    raise ValueError("목록을 새로고침하고 저장 정책을 선택하세요.")
-                if not rl_training.available():
-                    raise ValueError(
-                        f"강화학습 의존성이 필요합니다. {rl_training.INSTALL}"
-                    )
-                checkpoint = policies[policy.value][2]
+            settings, chosen, checkpoint = read_inputs()
             status.set_text("검증 준비 중…")
             key = await run.io_bound(
                 _validate, drive, settings, chosen, checkpoint, messages.put
@@ -242,6 +259,9 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
             area.assumptions
             or f"{area.label} 모의 실험은 거치대 수를 넘어도 시민 반납을 허용합니다. 반납 실패율과 거치대 초과 반납 건수를 함께 확인하세요."
         ).classes("subtle")
+        ui.label(
+            "공유 날짜표를 사용하면 등록된 검증일을 선택하세요. 독립 시험일은 일반 검증에 사용할 수 없습니다."
+        ).classes("subtle")
         with ui.row().classes("w-full items-center"):
             preset = ui.select(
                 {k: LABELS[k] for k in presets},
@@ -251,7 +271,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
             purpose = purpose_field().classes("w-36")
             day = ui.input(
                 "검증일 (KST)",
-                value="2026-05-06" if area.mileage_only else "2025-07-02",
+                value=_default_validation_day(region),
             ).props("type=date outlined dense")
             seed = ui.number("시민 시드", value=42, min=0, precision=0).classes("w-28")
             predictor = ui.select(
@@ -277,6 +297,10 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
             )
             description = ui.label().classes("subtle")
         status = ui.label().props('role="status"')
+        reset_independent = independent_workspace(
+            region, get_drive, open_saved, SLOTS, refresh_saved
+        )
+        reset_routing = routing_workspace(region, get_drive, read_inputs, SLOTS)
         ui.separator()
         ui.label("저장 결과").classes("text-lg font-bold")
         with ui.row().classes("items-center w-full"):

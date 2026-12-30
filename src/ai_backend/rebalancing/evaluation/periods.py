@@ -1,6 +1,8 @@
-"""모델 C의 예측을 쓰는 정책 학습·검증·최종 시험의 월 경계."""
+"""수요 예측기와 정책의 학습·검증·최종 시험 날짜 경계."""
 
+from collections.abc import Collection
 from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
 
 from ai_backend.features.regions import SEOUL
 from ai_backend.features.registry import (
@@ -10,6 +12,8 @@ from ai_backend.features.registry import (
 )
 
 from ..contracts.state import check_lead
+from ..date_split import DateRole, DateSplit, load_registered_split
+from ..version import DEVELOPMENT
 
 PROFILE_COLUMNS = frozenset(
     column for group in DAEJEON_PROFILE for column in GROUP_OUTPUT_COLUMNS[group]
@@ -32,6 +36,135 @@ class InsufficientInput(ValueError):
     def __init__(self, message, *, days=()):
         super().__init__(message)
         self.days = tuple(days)
+
+
+def check_policy_dates(
+    training_days: Collection[str],
+    validation_days: Collection[date] = (),
+    test_days: Collection[date] = (),
+) -> None:
+    training = {date.fromisoformat(day) for day in training_days}
+    validation = set(validation_days)
+    if len(validation) != len(validation_days) or len(set(test_days)) != len(test_days):
+        raise PeriodConflict("검증일 또는 최종 시험일이 중복되었습니다.")
+    overlap = training & validation
+    if overlap:
+        raise PeriodConflict(
+            f"정책 학습일과 검증일이 겹칩니다. {min(overlap)}", days=sorted(overlap)
+        )
+    prior = training | validation
+    if test_days and prior and min(test_days) <= max(prior):
+        raise PeriodConflict(
+            "최종 시험일은 모든 학습일과 검증일 이후여야 합니다.",
+            days=[day for day in test_days if day <= max(prior)],
+        )
+
+
+def _check_role(split: DateSplit, days: Collection[date], role: DateRole) -> None:
+    """사전 검사에서 역할을 어긴 날짜만 제외하고, 미검사일은 대기로 남긴다."""
+    try:
+        split.require_days(days, role)
+    except ValueError as exc:
+        invalid = set(days).difference(split.dates(role))
+        raise PeriodConflict(str(exc), days=sorted(invalid)) from exc
+
+
+def _exclude_registered_tests(split: DateSplit, days: Collection[date]) -> None:
+    """공유 날짜표 없이 순차 검증할 때도 지역별 독립 시험일은 남겨 둔다."""
+    reserved = sorted(set(days).intersection(split.dates(DateRole.TEST)))
+    if reserved:
+        raise PeriodConflict(
+            f"{reserved[0]}은 등록된 최종 시험일이므로 검증에 사용할 수 없습니다.",
+            days=reserved,
+        )
+
+
+def check_routing_days(
+    split: DateSplit, days: Collection[date], purpose: str, policy: str
+) -> None:
+    """배차 비교 계획과 개별 실행에서 같은 등록일만 허용한다."""
+    if purpose != DEVELOPMENT or policy != "rule":
+        _check_role(split, days, DateRole.VALIDATION)
+        return
+    invalid = set(days).difference(
+        split.dates(DateRole.TRAIN), split.dates(DateRole.VALIDATION)
+    )
+    if invalid:
+        raise PeriodConflict(
+            "등록된 개발·검증일만 사용하세요. 시험일·제외일은 사용할 수 없습니다.",
+            days=sorted(invalid),
+        )
+
+
+def check_baseline_validation(
+    drive: Path, region: str, day: date, purpose: str, *, routing_rule: bool = False
+) -> dict | None:
+    """규칙·미지급 정책에는 체크포인트가 없으므로 지역 기본 날짜표를 쓴다."""
+    from ..date_split_sharing import ROOT, verify_registered_split
+
+    registered = load_registered_split(region)
+    if routing_rule:
+        check_routing_days(registered, (day,), purpose, "rule")
+    folder = drive / ROOT / region / registered.version
+    if purpose == DEVELOPMENT and not folder.exists():
+        # 날짜표를 게시하기 전의 자유 개발도 독립 시험일을 소모할 수 없다.
+        _exclude_registered_tests(registered, (day,))
+        return None
+    split = verify_registered_split(drive, region, registered.version)
+    if not routing_rule:
+        _check_role(split, (day,), DateRole.VALIDATION)
+    return split.identity()
+
+
+def check_policy_evaluation(
+    drive: Path,
+    region: str,
+    spec: dict,
+    *,
+    validation_days: Collection[date] = (),
+    test_days: Collection[date] = (),
+) -> dict | None:
+    """저장한 정책의 날짜표에서 검증·시험 날짜의 역할을 확인한다."""
+    training_days = spec["inputs"]["days"]
+    if not training_days:
+        raise InsufficientInput("저장 정책에 학습일이 없습니다.")
+    check_policy_dates(training_days, validation_days, test_days)
+    if "date_split" not in spec:
+        # 구판은 순차 검증만 허용한다. 시험일 확인 없이 예약·개봉하지 않는다.
+        if test_days:
+            raise PeriodConflict(
+                "최종 시험에는 등록된 날짜표로 학습한 정책이 필요합니다.",
+                days=test_days,
+            )
+        _exclude_registered_tests(load_registered_split(region), validation_days)
+        last = date.fromisoformat(max(training_days))
+        invalid = [day for day in validation_days if day <= last]
+        if invalid:
+            raise PeriodConflict(
+                "이전 정책은 학습 마지막 날 이후에만 검증할 수 있습니다.", days=invalid
+            )
+        return None
+
+    from ..date_split_sharing import verify_registered_split
+
+    identity = spec["date_split"]
+    if (
+        not isinstance(identity, dict)
+        or identity.get("region") != region
+        or not isinstance(identity.get("version"), str)
+    ):
+        raise PeriodConflict("저장 정책의 날짜표 지역 또는 판본이 올바르지 않습니다.")
+    split = verify_registered_split(drive, region, identity["version"])
+    if split.identity() != identity:
+        raise PeriodConflict("공유 날짜표가 저장 정책의 판본 또는 내용과 다릅니다.")
+    _check_role(
+        split, tuple(date.fromisoformat(day) for day in training_days), DateRole.TRAIN
+    )
+    if validation_days:
+        _check_role(split, validation_days, DateRole.VALIDATION)
+    if test_days:
+        _check_role(split, test_days, DateRole.TEST)
+    return identity
 
 
 def _at(value, missing, label):
@@ -94,13 +227,20 @@ def check_model_period(
     validation = set(model.get("validation_months") or ())
     tuning = set(model.get("tuning_months") or ())
     selected = validation | tuning
+    copied = set(model.get("copied_validation_months") or ())
+    if not copied <= tuning:
+        raise PeriodConflict("복사한 검증 월이 모델 선정 기간에 없습니다.")
+    optuna_validation = tuning - copied
     if not training or (independent and not selected):
         raise InsufficientInput(
             f"{purpose}에는 모델 C 학습 및 검증·튜닝 월 기록이 필요합니다."
         )
     refit = set(model.get("refit_months") or ())
     selection = set(model.get("feature_selection_months") or ())
-    months = set(training) | selected | refit | selection
+    evidence = model.get("period_evidence") or {}
+    generated = evidence.get("schema_version") == 1
+    optuna_training = set(evidence.get("optuna_training_months") or ())
+    months = set(training) | selected | refit | selection | optuna_training
     for month in months:
         if date.fromisoformat(f"{month}-01").isoformat()[:7] != month:
             raise ValueError("모델 C 월 기록은 YYYY-MM 형식이어야 합니다.")
@@ -108,28 +248,72 @@ def check_model_period(
         raise PeriodConflict(
             f"{purpose}은 모델 C 학습·검증·튜닝에 이미 사용한 마지막 월({max(months)}) 이후여야 합니다."
         )
-    evidence = model.get("period_evidence") or {}
     cutoff = datetime.combine(first_day, time(), KST) - timedelta(minutes=lead_minutes)
     missing = []
-    available = _at(evidence.get("available_at"), missing, "모델 사용 가능 시각")
-    if available and available > cutoff:
-        raise PeriodConflict(f"{purpose} 시작 후에 사용 가능한 모델 C입니다.")
+    if evidence.get("available_at") is not None:
+        available = _at(evidence["available_at"], missing, "모델 사용 가능 시각")
+        if available and available > cutoff:
+            raise PeriodConflict(f"{purpose} 시작 후에 사용 가능한 모델 C입니다.")
+    else:
+        # 실제 완료 시각이 과거 평가일보다 늦으면 당시 사용 가능했다는 근거가 아니다.
+        available = _at(
+            evidence.get("artifact_available_at"), missing, "모델 사용 가능 시각"
+        )
+        if available and available > cutoff:
+            available = None
+            missing.append("모델 사용 가능 시각")
+    groups = {
+        "training": (training, "학습"),
+        "validation": (validation, "검증"),
+        "optuna_training": (optuna_training, "Optuna 학습"),
+        "optuna_validation": (optuna_validation, "Optuna 검증"),
+        "refit": (refit, "재학습"),
+        "feature_selection": (selection, "피처 선정"),
+    }
+    if generated and optuna_validation and not optuna_training:
+        missing.append("120분 Optuna 학습 정답 경계")
+    if generated and optuna_training and not optuna_validation:
+        missing.append("120분 Optuna 검증 정답 경계")
+    if generated:
+        from ai_backend.training.model_c_data import period_cutoffs
+
+        # 자료 생성 때처럼 같은 분할의 연속된 월만 묶는다. 관측 마감과는 별개다.
+        cutoffs = {
+            key: period_cutoffs(tuple(group)) for key, (group, _) in groups.items()
+        }
     # 각 분할·정답 종류별 마지막 학습 표본과 가장 늦게 확인된 추정 근거를 검사한다.
     checked = set()
     for index, row in enumerate(evidence.get("targets", [])):
         at = _at(row.get("prediction_at"), missing, f"targets[{index}].prediction_at")
         split = _at(row.get("split_end"), missing, f"targets[{index}].split_end")
-        if split and split > cutoff:
+        if split and split > cutoff and not generated:
             raise PeriodConflict("모델 정답 기간이 기록된 사용 범위를 벗어났습니다.")
         # 증빙이 빠져도 알려진 가장 늦은 마감으로 확정 가능한 침범을 검사한다.
-        boundary = min(split or cutoff, available or cutoff)
+        boundary = min(split or cutoff, available or cutoff, cutoff)
+        partition = row.get("partition") if generated else None
+        end = None
+        if generated:
+            if partition not in groups:
+                raise PeriodConflict("모델 정답 월과 학습·선정 분할이 다릅니다.")
+            end = _at(row.get("target_end"), missing, f"targets[{index}].target_end")
+            if at and end and end != at + timedelta(minutes=row["minutes"]):
+                raise ValueError("모델 정답 종료 시각과 예측 구간이 다릅니다.")
+            if end and end > boundary:
+                raise PeriodConflict("모델 정답 종료 시각이 분할 경계를 벗어났습니다.")
         if at:
             month = at.strftime("%Y-%m")
             if month not in months:
-                raise PeriodConflict(
-                    "모델 정답 기간이 기록된 사용 범위를 벗어났습니다."
-                )
-            if any(
+                raise PeriodConflict("모델 정답 기간이 기록된 사용 범위를 벗어났습니다.")
+            if generated:
+                if month not in cutoffs[partition]:
+                    raise PeriodConflict("모델 정답 월과 학습·선정 분할이 다릅니다.")
+                expected = datetime.combine(cutoffs[partition][month], time.min, KST)
+                if split and split != expected:
+                    raise PeriodConflict(
+                        f"{partition} {month} 정답의 split_end가 분할 경계 {expected}와 다릅니다."
+                    )
+                boundary = min(boundary, expected)
+            elif any(
                 group and month == max(group)
                 for group in (training, validation, tuning, refit, selection)
             ):
@@ -142,8 +326,13 @@ def check_model_period(
             check_target(
                 at, boundary, row["minutes"], inventory=row["kind"] == "inventory"
             )
-            if split and row["minutes"] == 120 and row["kind"] == "transactions":
-                checked.add(month)
+            if (
+                split
+                and (not generated or end)
+                and row["minutes"] == 120
+                and row["kind"] == "transactions"
+            ):
+                checked.add((partition, month))
         if row.get("include_estimated_zeros") and not row.get("estimated_zero"):
             missing.append("추정 0건 근거")
         if row.get("estimated_zero"):
@@ -154,18 +343,20 @@ def check_model_period(
                 )
             except InsufficientInput as exc:
                 missing.append(str(exc))
-    for group, name in (
-        (training, "학습"),
-        (validation, "검증"),
-        (tuning, "튜닝"),
-        (refit, "재학습"),
-        (selection, "피처 선정"),
-    ):
-        if group and max(group) not in checked:
+    # 구판에는 분할명이 없지만 검증과 튜닝 마지막 월은 각각 확인한다.
+    required = groups if generated else {
+        "training": (training, "학습"),
+        "validation": (validation, "검증"),
+        "tuning": (tuning, "튜닝"),
+        "refit": (refit, "재학습"),
+        "feature_selection": (selection, "피처 선정"),
+    }
+    for partition, (group, name) in required.items():
+        if group and (partition if generated else None, max(group)) not in checked:
             missing.append(f"120분 {name} 정답 경계")
     if not selected:
         missing.append("모델 검증·튜닝 월")
-    return missing
+    return list(dict.fromkeys(missing))
 
 
 def feature_period(manifest, day, columns, *, lead_minutes=0):

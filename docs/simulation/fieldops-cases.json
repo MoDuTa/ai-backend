@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "at": "2025-07-11T08:00:00+09:00",
+  "bounds": {"minimum": 5, "target": 10, "maximum": 15},
+  "racks": 20,
+  "goal": "NONE",
+  "cases": [
+    {"region": "seoul", "stock": 0, "source": "emergency", "delivery": 10, "pickup": 0},
+    {"region": "seoul", "stock": 50, "source": "policy_none", "delivery": 0, "pickup": 0},
+    {"region": "seoul", "stock": 79, "source": "policy_none", "delivery": 0, "pickup": 0},
+    {"region": "seoul", "stock": 80, "source": "emergency", "delivery": 0, "pickup": 70},
+    {"region": "seoul", "stock": 81, "source": "emergency", "delivery": 0, "pickup": 71},
+    {"region": "daejeon", "stock": 19, "source": "policy_none", "delivery": 0, "pickup": 0},
+    {"region": "daejeon", "stock": 0, "source": "emergency", "delivery": 10, "pickup": 0},
+    {"region": "daejeon", "stock": 20, "source": "policy_none", "delivery": 0, "pickup": 0},
+    {"region": "daejeon", "stock": 79, "source": "policy_none", "delivery": 0, "pickup": 0},
+    {"region": "daejeon", "stock": 80, "source": "emergency", "delivery": 0, "pickup": 70},
+    {"region": "daejeon", "stock": 81, "source": "emergency", "delivery": 0, "pickup": 71}
+  ],
+  "routing": {
+    "origin": [37.5, 127.0],
+    "station": [37.501, 127.0],
+    "normal": 4,
+    "damaged": 7,
+    "pickup": 5,
+    "expected": {"assigned": 4, "unassigned": 1, "round_trip_m": 290, "duration_seconds": 294}
+  }
+}
