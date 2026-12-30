@@ -29,6 +29,7 @@ from ai_backend.training.model_c_metrics import normalize_selection_metric
 from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.resource_estimate import EstimateInput
 from ai_backend.training.run_history import Operator, validate_run_description
+from ai_backend.training.seoul_weight import checked_weight
 from ai_backend.training.training_settings import (
     resolve_training_settings,
     validate_run_title,
@@ -112,10 +113,14 @@ class WorkflowRequest:
     unified_profile: str | None = None
     pinned_policy: dict | None = None
     tuning_options: dict | None = None
+    seoul_weight: float = 1.0
 
     def __post_init__(self):
         PredictionHorizon(self.max_minutes)
         training_region(self.region)
+        checked_weight(
+            self.seoul_weight, estimated=self.region == SEOUL and self.include_estimated_zeros
+        )
         if self.tuning_options is not None:
             controls = resolve_tuning_options(
                 self.algorithm, self.tuning_options, selection_metric=self.selection_metric
@@ -173,6 +178,8 @@ class WorkflowRequest:
     def to_record(self) -> dict:
         """서울 요청은 지역 구분 이전의 실행기도 읽을 수 있는 형식으로 저장한다."""
         record = asdict(self)
+        if self.seoul_weight == 1.0:
+            del record["seoul_weight"]
         if self.tuning_options is None:
             del record["tuning_options"]
         for key in ("unified_revision", "pinned_datasets", "unified_profile", "pinned_policy"):
@@ -238,6 +245,7 @@ class WorkflowRequest:
             self.horizon,
             self.algorithm,
             variants or (self.training_features,), self.monthly.selected_policy,
+            self.seoul_weight,
         )
 
     def coverage(self):

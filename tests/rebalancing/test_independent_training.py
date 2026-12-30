@@ -239,12 +239,16 @@ def test_truck_training_from_calendar(tmp_path, monkeypatch, region):
     pytest.importorskip("torch")
     pytest.importorskip("gymnasium")
     from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
     from ai_backend.rebalancing.policy_checkpoints import load_recorded_policy
     from ai_backend.rebalancing.regions import get_region
     from ai_backend.rebalancing.truck_partner import MileageReference
 
     monkeypatch.chdir(tmp_path)
-    req = fixture_inputs(monkeypatch, tmp_path, region)
+    req = replace(
+        fixture_inputs(monkeypatch, tmp_path, region),
+        dispatch=DispatchSettings("R10", "R1"),
+    )
     path = get_region(region).run_path
 
     def train(request):
@@ -283,7 +287,115 @@ def test_truck_training_from_calendar(tmp_path, monkeypatch, region):
     model, record = load_recorded_policy("truck", region=region)
     assert model.width == 57 and len(record["updates"][-1]["actions"]) == 3
     check_truck_pair(tmp_path, region, req, ref, final)
+    check_matrix(tmp_path, monkeypatch, region, ref, final)
+    check_legacy_truck(record, region)
 
+
+def check_matrix(tmp_path, monkeypatch, region, ref, truck):
+    import os
+
+    from ai_backend.rebalancing.evaluation import independent_comparison as compare
+    from ai_backend.rebalancing.evaluation.recording import read_manifest
+    from ai_backend.rebalancing.resource_scenario import ResourceScenario
+
+    days = compare.validation_days(region)
+    count = 14 if os.environ.get("MODUTA_MATRIX_14_DAYS") == "1" else 2
+    monkeypatch.setattr(compare, "validation_days", lambda area: days[:count])
+    target = ResourceScenario(region, 80 if region == "seoul" else 100, 0.5)
+    key = compare.compare_independent(
+        tmp_path,
+        region,
+        ref.run_id,
+        ref.steps,
+        ref.checksum,
+        purpose="development",
+        resources=target,
+        sweep="selected"
+        if count == 14
+        else "staffing"
+        if region == "seoul"
+        else "response",
+        truck={
+            "run_id": truck.run_id,
+            "steps": truck.steps,
+            "checksum": truck.checksum,
+        },
+    )
+    batch = compare.read_batch(region, key)
+    assert batch["dispatch"]["routing_preset"] == "R10"
+    assert batch["dispatch"]["cadence"] == "R1"
+    assert key in compare.list_batches(region)
+    analysis = batch["analysis"]
+    assert len(analysis["summary"]) == 6 * len(batch["matrix"])
+    if count < 14:
+        assert all(p["screen"] == "보류" for p in analysis["pairs"])
+    assert any(
+        p["base"] == "C"
+        and p["policy"] == "T+E0-A"
+        and p["condition"]
+        == (
+            ResourceScenario(region, 80).label
+            if count < 14 and region == "seoul"
+            else target.label
+        )
+        and p["base_condition"] != target.label
+        for p in analysis["pairs"]
+    )
+    assert len(batch["rows"]) == 6 * count * (
+        (3 if region == "seoul" else 2) + int(count < 14)
+    )
+    assert len(batch["costs"]) == len(batch["matrix"]) * len(compare.PAIRS) * (
+        4 if region == "seoul" else 1
+    )
+    for row in batch["rows"]:
+        record = read_manifest(row["replay_id"], region)
+        assert record["dispatch"] == batch["dispatch"]
+        assert record["signature"]["routes"]["routing"] == batch["dispatch"]["routing"]
+        if row["policy"] == "T0":
+            assert row["approved_points"] == 0 and record["policy"]["mileage"] == {
+                "policy": "B"
+            }
+        if row["policy"] == "T+E0-A":
+            assert record["policy"]["mileage"] == ref.metadata()
+            assert record["policy"]["checksum"] == truck.checksum
+        assert row["active_peak"] >= 0
+    check_matrix_screen(batch)
+    path = compare._root(compare.get_region(region)) / key / "pairs.csv"
+    path.write_bytes(b"bad")
+    with pytest.raises(ValueError, match="정책 차이 CSV"):
+        compare.read_batch(region, key)
+
+
+def check_matrix_screen(batch):
+    import asyncio
+
+    from nicegui import ui
+    from nicegui.testing import user_simulation
+
+    from ai_backend.ui.independent_workspace import _report, daily_csv
+
+    opened = []
+
+    async def open_saved(key):
+        opened.append(key)
+
+    async def check():
+        async with user_simulation(lambda: _report(batch, open_saved)) as user:
+            await user.open("/")
+            await user.should_see("6개 정책 성능 분석")
+            await user.should_see("학습·평가 배차 R10 · R1")
+            await user.should_see("기본 편성의 규칙 C 대비 T+E0-A")
+            user.find(kind=ui.button, content="선택한 하루 지도 재생").click()
+            await asyncio.sleep(0.1)
+            assert opened == [batch["rows"][0]["replay_id"]]
+
+    asyncio.run(check())
+    assert "최대 동시 가동" in daily_csv(batch)
+    assert "정기 배차 회차" in daily_csv(batch)
+    assert "T+E0-A" in daily_csv(batch)
+
+
+def check_legacy_truck(record, region):
     from ai_backend.rebalancing.version import check_checkpoint
 
     record["spec"]["execution"]["mask_version"] = "truck-dispatch-v1"
@@ -298,13 +410,15 @@ def test_truck_training_from_calendar(tmp_path, monkeypatch, region):
 
 def check_truck_pair(drive, region, req, partner, saved):
     from ai_backend.rebalancing.day_cache import DayCache
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
     from ai_backend.rebalancing.independent_run import IndependentDays
     from ai_backend.rebalancing.regions import get_region
     from ai_backend.rebalancing.truck_inference import TruckInference
 
-    def load(ref):
+    def load(ref, dispatch=req.dispatch):
         return TruckInference.load(
             drive,
+            expected_dispatch=dispatch,
             region=region,
             purpose=req.purpose,
             run_id=saved.run_id,
@@ -315,13 +429,21 @@ def check_truck_pair(drive, region, req, partner, saved):
 
     with pytest.raises(ValueError, match="E0-A"):
         load(replace(partner, checksum="0" * 64))
+    with pytest.raises(ValueError, match="학습 배차"):
+        load(partner, DispatchSettings("R10", "R4"))
     rule = load(None)
     pair = load(partner)
     area = get_region(region)
     inputs = area.inputs()
     with DayCache(req.days) as store:
         prepared = IndependentDays(
-            drive, area, req.days, req.purpose, store, req.experiment
+            drive,
+            area,
+            req.days,
+            req.purpose,
+            store,
+            req.experiment,
+            dispatch=req.dispatch,
         )
         day = req.days[0]
         prepared.add(
@@ -779,3 +901,126 @@ def check_table(batch, region):
         )
         assert csv_row["정산 상태"] == ("정산 완료" if r["terminal"] else "이월")
         assert csv_row["마감 미결(건)"] == ("0" if r["terminal"] else "")
+
+
+def test_matrix_cancel_during_preparation(monkeypatch):
+    from contextlib import nullcontext
+    from dataclasses import asdict
+    from types import SimpleNamespace
+
+    from ai_backend.rebalancing.evaluation import independent_comparison as compare
+    from ai_backend.rebalancing.resource_scenario import ResourceScenario
+
+    days = compare.validation_days("seoul")
+    scenario = ResourceScenario("seoul")
+    added, loaded, messages, closed = [], [], [], []
+
+    class Cache(nullcontext):
+        def __exit__(self, *args):
+            closed.append(True)
+
+    def load(day):
+        loaded.append(day)
+        return (None, None)
+
+    def progress(message):
+        messages.append(message)
+        if added:
+            raise InterruptedError("비교 중단")
+
+    prepared = SimpleNamespace(holidays=(), add=lambda day, *_: added.append(day))
+    monkeypatch.setattr(compare, "DayCache", lambda _: Cache())
+    monkeypatch.setattr(compare, "IndependentDays", lambda *a, **kw: prepared)
+    with pytest.raises(InterruptedError, match="비교 중단"):
+        compare._matrix(
+            SimpleNamespace(get=load),
+            None,
+            SimpleNamespace(id="seoul"),
+            days,
+            None,
+            None,
+            {"T": prepared},
+            {"matrix": {scenario.label: asdict(scenario)}, "purpose": "development"},
+            progress,
+            dispatch=None,
+        )
+    assert loaded == added == [days[0]]
+    assert closed == [True]
+    assert messages[-1] == f"{scenario.label} · {days[1]} · 입력 준비 2/14"
+
+
+def test_truck_sweeps_and_selector(tmp_path, monkeypatch):
+    import asyncio
+    from threading import Lock
+    from types import SimpleNamespace
+
+    from nicegui import ui
+    from nicegui.testing import user_simulation
+
+    from ai_backend.rebalancing.evaluation import independent_comparison as compare
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
+    from ai_backend.rebalancing.resource_scenario import (
+        ResourceScenario,
+        comparison_scenarios,
+    )
+    from ai_backend.ui import independent_workspace as workspace
+
+    target = ResourceScenario("seoul", 80, 0.5)
+    assert [r.staffing_percent for r in comparison_scenarios(target, "staffing")] == [
+        100,
+        90,
+        80,
+        70,
+    ]
+    assert [
+        (r.staffing_percent, r.response_multiplier)
+        for r in comparison_scenarios(target, "response")
+    ] == [(100, 1), (80, 1), (80, 0.5), (80, 0)]
+    with pytest.raises(ValueError):
+        comparison_scenarios(ResourceScenario("daejeon"), "staffing")
+    monkeypatch.chdir(tmp_path)
+    runs = [
+        SimpleNamespace(
+            run_id=p,
+            policy=p,
+            steps=144,
+            dispatch=DispatchSettings("R10", "R1" if p == "E0-A" else "R4"),
+            spec={"purpose": "development"},
+            checksum="a" * 64,
+        )
+        for p in ("E0-A", "T")
+    ]
+    monkeypatch.setattr(workspace, "list_runs", lambda region: (runs, []))
+
+    def capture(*args, **kwargs):
+        assert kwargs["truck"] == {"run_id": "T", "steps": 144, "checksum": "a" * 64}
+        assert kwargs["sweep"] == "staffing" and not kwargs["stress"]
+        raise ValueError("일괄 설정 전달 완료")
+
+    monkeypatch.setattr(compare, "compare_independent", capture)
+
+    def page():
+        workspace.independent_workspace("seoul", lambda: tmp_path, None, Lock(), None)
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            user.find(kind=ui.button, content="독립 정책·결과 불러오기").click()
+            await user.should_see("정책 2개")
+            [model] = user.find(kind=ui.select, content="이 지역의 E0-A 모델").elements
+            [truck] = user.find(kind=ui.select, content="트럭 T 모델").elements
+            with user:
+                model.set_value("E0-A")
+                truck.set_value("T")
+            await user.should_see("총 84건")
+            [sweep] = user.find(kind=ui.select, content="6개 정책 실험 범위").elements
+            with user:
+                sweep.set_value("staffing")
+            await user.should_see("총 336건")
+            user.find(kind=ui.button, content="14일 비교 시작").click()
+            await user.should_see("학습 배차 알고리즘·주기를 맞추세요.")
+            runs[1].dispatch = runs[0].dispatch
+            user.find(kind=ui.button, content="14일 비교 시작").click()
+            await user.should_see("일괄 설정 전달 완료")
+
+    asyncio.run(check())

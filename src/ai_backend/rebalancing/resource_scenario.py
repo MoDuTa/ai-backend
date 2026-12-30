@@ -84,3 +84,24 @@ class ResourceScenario:
         ):
             raise ValueError("서울 센터별 근무 편성이 다릅니다.")
         return sum(v.morning + v.afternoon for v in expected.values())
+
+
+def comparison_scenarios(target: ResourceScenario, sweep: str = "selected"):
+    """화면의 건수와 실제 검증에 같은 조건 목록을 사용한다."""
+    region = target.region
+    baseline = ResourceScenario(region)
+    normal = ResourceScenario(region, target.staffing_percent)
+    if sweep == "selected":
+        cases = (baseline, normal, target)
+    elif sweep == "staffing" and region == SEOUL:
+        cases = tuple(ResourceScenario(region, n) for n in (100, 90, 80, 70))
+    elif sweep == "response":
+        cases = (
+            baseline,
+            normal,
+            ResourceScenario(region, target.staffing_percent, 0.5),
+            ResourceScenario(region, target.staffing_percent, 0.0),
+        )
+    else:
+        raise ValueError("이 지역에서 사용할 수 없는 정책 비교 조건입니다.")
+    return tuple(dict.fromkeys(cases))

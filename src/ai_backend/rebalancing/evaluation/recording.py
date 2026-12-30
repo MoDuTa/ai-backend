@@ -174,7 +174,7 @@ def _stored_manifest(key, region):
         or stored.get("purpose") != meta.get("purpose")
         or stored.get("policy") != meta["policy"]["kind"]
         or (
-            stored["policy"] in ("E", "F", "E0-A")
+            stored["policy"] in ("E", "F", "E0-A", "T")
             and meta["policy"].get("execution") != stored
         )
     ):

@@ -2,7 +2,7 @@
 
 import json
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 
 import pytest
@@ -829,6 +829,10 @@ def test_midnight_detour_keeps_one_trip_denominator_and_movement_limit(
     region, both_detour
 ):
     from ai_backend.rebalancing.evaluation import independent_review as review
+    from ai_backend.rebalancing.evaluation.independent_metrics import (
+        MATRIX_POLICIES,
+        common_matrix,
+    )
 
     class Offer(NoMileage):
         def decide(self, observation):
@@ -841,6 +845,7 @@ def test_midnight_detour_keeps_one_trip_denominator_and_movement_limit(
     expected = _expected_dates(region)
     rows = []
     carry = {}
+    matrix_rows, movement_carry = [], {}
     for i, (day, seed) in enumerate(expected):
         at = datetime.fromisoformat(day).replace(tzinfo=KST)
         end = at + timedelta(days=1)
@@ -903,6 +908,13 @@ def test_midnight_detour_keeps_one_trip_denominator_and_movement_limit(
         if terminal:
             carry.clear()
         rows.extend(common_day(samples))
+        variants = samples + [
+            replace(samples[-1], meta={**samples[-1].meta, "policy": name})
+            for name in MATRIX_POLICIES[3:]
+        ]
+        matrix_rows.extend(common_matrix({"기본": variants}, movement_carry))
+        if terminal:
+            assert not movement_carry
 
     # 다른 채택 조건을 만족하도록 비용만 고정한다. 이동시간과 분모는 실제 모의 결과다.
     for row in rows:
@@ -914,6 +926,9 @@ def test_midnight_detour_keeps_one_trip_denominator_and_movement_limit(
     model_rows = [r["full"] for r in rows if r["policy"] == "E0-A"]
     movements = 114 if both_detour else 110
     model_seconds = 2328 if both_detour else 1188
+    combined = [r for r in matrix_rows if r["policy"] == "T+E0-A"]
+    assert sum(r["requests"] for r in combined) == movements
+    assert sum(r["common_extra_seconds"] for r in combined) == model_seconds
     base_seconds = 1188 if both_detour else 0
     assert sum(r["requests"] for r in model_rows) == movements + 12
     assert sum(r["extra_seconds"] for r in model_rows) == model_seconds
@@ -1078,3 +1093,249 @@ def test_review_bound_to_analysis_and_registered_thresholds(
     batch["purpose"] = "development"
     with pytest.raises(SystemExit):
         review.main(args)
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_full_matrix_uses_both_validation_weeks(region):
+    """한 날짜의 합성 표본을 복제해 14일 집계와 마지막 날 누락 차단을 검사한다."""
+    from ai_backend.rebalancing.evaluation.independent_comparison import _matrix_results
+    from ai_backend.rebalancing.evaluation.independent_metrics import (
+        MATRIX_POLICIES,
+        common_matrix,
+    )
+    from ai_backend.rebalancing.evaluation.policy_analysis import PAIRS
+    from ai_backend.rebalancing.resource_scenario import ResourceScenario
+
+    scenario = ResourceScenario(region)
+    samples = [_day(p, region=region, stock=3) for p in MATRIX_POLICIES]
+    template = list(common_matrix({scenario.label: samples}))
+    rows = []
+    for i, (day, seed) in enumerate(_expected_dates(region)):
+        for original in template:
+            row = deepcopy(original)
+            policy = row["policy"]
+            row["full"]["application_rate"] = 1
+            row.update(
+                day=day,
+                seed=seed,
+                terminal=i % 7 == 6,
+                operations_measured=True,
+                available_peak=1,
+                active_peak=1,
+                empty_minutes=0,
+                excess_minutes=0,
+                input_hash="a" * 64,
+                source_hash="b" * 64,
+                replay_id=f"{day}-{policy}",
+                model_id="truck"
+                if policy.startswith("T")
+                else "e"
+                if policy == "E0-A"
+                else None,
+            )
+            rows.append(row)
+    batch = {
+        "region": region,
+        "criteria": asdict(CRITERIA),
+        "seed": 1,
+        "matrix": {scenario.label: asdict(scenario)},
+        "sweep": "selected",
+        "model_id": "e",
+        "truck_model": {"run_id": "truck"},
+        "rows": rows,
+    }
+    result = _matrix_results(batch)
+    assert len(rows) == 84
+    assert any(
+        (pair["base"], pair["policy"]) == ("C", "T0")
+        for pair in result["analysis"]["pairs"]
+    )
+    if region == "seoul":
+        assert result["analysis"]["min_tested_staffing"]["T0"] == 100
+    assert len(result["analysis"]["pairs"]) == len(PAIRS)
+    assert all(p["screen"] == "허용 범위" for p in result["analysis"]["pairs"])
+    assert len(result["costs"]) == len(PAIRS) * (4 if region == "seoul" else 1)
+    if region == "seoul":
+        batch["sweep"] = "staffing"
+        original_rows = rows.copy()
+        for percent in (90, 80, 70):
+            reduced = ResourceScenario(region, percent)
+            batch["matrix"][reduced.label] = asdict(reduced)
+            for row in original_rows:
+                rows.append(
+                    dict(
+                        row,
+                        condition=reduced.label,
+                        replay_id=f"{percent}-{row['replay_id']}",
+                        distance_m=13000 if row["policy"] == "T0" else 0,
+                    )
+                )
+        staffing = _matrix_results(batch)["analysis"]["min_tested_staffing"]
+        assert staffing["T0"] == 100
+        assert staffing["T"] == 70
+    rows.pop()
+    with pytest.raises(ValueError, match="누락"):
+        _matrix_results(batch)
+
+
+def _matrix_sample_days(*, second_center=False):
+    """100건 중 마지막 10건은 첫 번째 정책에서만 관측할 수 없다."""
+    from ai_backend.rebalancing.evaluation.independent_metrics import (
+        MATRIX_POLICIES,
+        common_matrix,
+    )
+    from ai_backend.rebalancing.evaluation.request_samples import RENT, RETURN, UNKNOWN
+
+    initial = NetworkSnapshot(
+        AT,
+        (
+            StationState("a", "1", 200, 110, True),
+            StationState("b", "2", 200, 110, True),
+        ),
+        (CenterState("1"), CenterState("2")),
+    )
+    trips = []
+    for n in range(100):
+        station = "b" if second_center and n >= 90 else "a"
+        trips.append(
+            Trip(
+                f"{n:03}",
+                AT + timedelta(hours=8),
+                AT + timedelta(hours=8, minutes=15),
+                station,
+                station,
+            )
+        )
+    engine = SimulationEngine(
+        initial,
+        trips,
+        response=CitizenResponse(region="seoul", seed=1),
+        policy=NoMileage(),
+    )
+    collector = SampleCollector(engine)
+    report = run_day(engine, mock=False, on_step=collector.on_step, terminal=True)
+    sample = collector.finish(report, day=DAY, seed=1, policy="B")
+    samples = []
+    for name in MATRIX_POLICIES:
+        day = deepcopy(sample)
+        day.meta.update(policy=name, operations_measured=True)
+        day.meta["full"]["application_rate"] = 1
+        if name == "B":
+            for kind, label in ((RENT, "rental"), (RETURN, "return")):
+                day.sample.first[kind][90:] = UNKNOWN
+                day.meta["full"][label].update(known=90, unknown=10, coverage=0.9)
+        if name == "T+E0-A":
+            day.sample.seconds[90:] = 120
+            day.meta["full"]["extra_seconds"] = 1200
+        samples.append(day)
+    expected = _expected_dates("seoul")
+    return {
+        row["policy"]: [
+            deepcopy(dict(row, day=d, terminal=i % 7 == 6))
+            for i, (d, _) in enumerate(expected)
+        ]
+        for row in common_matrix({"기본": samples})
+    }
+
+
+def test_matrix_requires_evidence_only_for_centers_with_demand():
+    from ai_backend.rebalancing.evaluation.independent_metrics import _metrics
+    from ai_backend.rebalancing.evaluation.policy_analysis import _compare
+
+    def check(days):
+        left, right = days["C"], days["T"]
+        return _compare(
+            _metrics(left),
+            _metrics(right),
+            left,
+            right,
+            replace(CRITERIA, min_count=1000, min_coverage=0.8),
+            _expected_dates("seoul"),
+        )
+
+    assert check(_matrix_sample_days())["screen"] == "허용 범위"
+    days = _matrix_sample_days(second_center=True)
+    metrics = _metrics(days["T"])
+    assert metrics["requests"] == 1260
+    assert metrics["by_center"]["2"]["rental_original"] == 140
+    assert metrics["by_center"]["2"]["requests"] == 0
+    result = check(days)
+    assert result["screen"] == "보류"
+    assert result["reason"] == "권역 2 · 대여 공통 표본 없음"
+
+
+def test_matrix_movement_only_scores_common_requests():
+    from ai_backend.rebalancing.evaluation.independent_metrics import _metrics
+    from ai_backend.rebalancing.evaluation.policy_analysis import _compare
+
+    days = _matrix_sample_days()
+    left, right = days["T0"], days["T+E0-A"]
+    criteria = replace(CRITERIA, min_count=1000, min_coverage=0.8)
+
+    def check():
+        return _compare(
+            _metrics(left),
+            _metrics(right),
+            left,
+            right,
+            criteria,
+            _expected_dates("seoul"),
+        )
+
+    assert _metrics(right)["requests"] == 1260
+    assert _metrics(right)["seconds_per_request"] == 12
+    assert check()["extra_seconds"] == 0
+    assert check()["screen"] == "허용 범위", check()["reason"]
+    for row in right:
+        row["common_extra_seconds"] = 90 * 11
+    assert check()["reason"] == "추가 이동 시간"
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_policy_analysis_gates(region):
+    from ai_backend.rebalancing.evaluation.independent_metrics import (
+        MATRIX_POLICIES,
+        _metrics,
+        common_matrix,
+    )
+    from ai_backend.rebalancing.evaluation.policy_analysis import _compare
+
+    expected = _expected_dates(region)
+    template = list(
+        common_matrix(
+            {"기본": [_day(p, region=region, stock=3) for p in MATRIX_POLICIES]}
+        )
+    )[1]
+    template.update(condition="기본", operations_measured=True)
+    template["full"]["application_rate"] = 1
+    left = [
+        deepcopy(dict(template, day=day, terminal=i % 7 == 6))
+        for i, (day, _) in enumerate(expected)
+    ]
+    right = deepcopy(left)
+
+    def check(criteria=CRITERIA):
+        return _compare(
+            _metrics(left), _metrics(right), left, right, criteria, expected
+        )
+
+    assert check()["screen"] == "허용 범위"
+    boundary = replace(CRITERIA, max_km_per_day=128.04)
+    right[0]["distance_m"] = 128040
+    assert check(boundary)["screen"] == "허용 범위"
+    right[0]["distance_m"] += 1
+    assert check(boundary)["reason"] == "일 운영량 상한"
+    right[0]["rental_failures"] = 1
+    right[0]["peak"]["rental_failures"] = 1
+    right[0]["by_center"]["1"]["rental_failures"] = 1
+    right[0]["approved_points"] = 200
+    right[0]["distance_m"] = 1200
+    result = check()
+    assert result["screen"] == "기준 초과" and result["worst_center"] == "1"
+    assert result["worse_days"] == 1 and result["valid_days"] == 14
+    assert result["km_saved"] == -1.2 and result["approved_delta"] == 200
+    right[-1]["unsettled_points"] = 100
+    assert check()["screen"] == "보류"
+    right[0]["requests"] += 1
+    with pytest.raises(ValueError, match="공통 분모"):
+        check()

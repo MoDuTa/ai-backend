@@ -121,6 +121,7 @@ class VehicleFleet:
         self.shift_counts = Counter()
         self.depots = dict(depots)
         self.locations = dict(locations)
+        self.activity_observer = None
         self.trucks = {t.truck_id: t for t in trucks}
         if len(self.trucks) != len(trucks):
             raise ValueError("차량 번호가 중복되었습니다.")
@@ -736,6 +737,17 @@ class VehicleFleet:
                     else self.settings.service_seconds
                 )
             self.metrics["overtime_seconds"] += min(remaining, travel + service)
+        if self.activity_observer is not None:
+            service = (
+                (
+                    t.service_left
+                    if t.service_left is not None
+                    else self.settings.service_seconds
+                )
+                if visit
+                else 0
+            )
+            self.activity_observer(at, min(remaining, travel + service))
         if travel > remaining:
             if self.fleet_plan:
                 self._in_motion[t.truck_id] = (
