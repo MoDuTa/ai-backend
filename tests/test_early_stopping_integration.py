@@ -170,3 +170,238 @@ def test_sqlite_and_portable_summary_match(tmp_path):
     resumed.set_user_attr("monitor_metadata", altered)
     with pytest.raises(ValueError, match="monitor_metadata"):
         tuning.tune_model_c(*args, **options, resume=True)
+
+
+def test_recommended_clipboard_cli_refits_actual_workers(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    import sys
+    from dataclasses import replace
+
+    import numpy as np
+    from nicegui import ui
+    from nicegui.testing.user_simulation import user_simulation
+
+    from ai_backend.training import train_model_c as training
+    from ai_backend.training.model_artifacts import read_model
+    from ai_backend.training.model_catalog import read_model_run
+    from ai_backend.ui.training_settings_state import TrainingSettingsState
+    from ai_backend.ui.tuning_results import TuningResults
+
+    datasets, selection, space = inputs(tmp_path)
+    selection = replace(selection, max_minutes=30)
+    fit = tuning.fit_model_c
+    samples = {}
+
+    def capture(*args, **kwargs):
+        models = fit(*args, **kwargs)
+        for target, model in models.items():
+            x = kwargs["monitor"].for_target(target).X
+            samples[target] = (x, model.predict(x, num_threads=1))
+        return models
+
+    monkeypatch.setattr(tuning, "fit_model_c", capture)
+    report = tuning.study_summary(
+        tuning.tune_model_c(
+            datasets, selection, space, n_trials=1, tuning_options=EARLY
+        )
+    )
+    [trial] = report["trials"]
+    copied = Mock()
+    applied = Mock()
+    monkeypatch.setattr(ui.clipboard, "write", copied)
+
+    def page():
+        TuningResults(applied).update(report)
+
+    async def interact():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("실제 실행 2회 · 최적 1회")
+            user.find(marker="copy-trial").click()
+            user.find(marker="apply-trial").click()
+
+    asyncio.run(interact())
+    applied.assert_called_once_with(report, trial)
+    payload = json.loads(copied.call_args.args[0])
+    assert payload["best_rounds_by_target"] == trial["best_rounds_by_target"]
+    for patch in (
+        {"training_features": []},
+        {"training_settings": {**trial["training_settings"], "rounds": 4}},
+        {"extra": True},
+    ):
+        with pytest.raises(ValueError):
+            training._parse_refit_config({**payload, **patch}, "seoul")
+    config = tmp_path / "best.json"
+    config.write_text(copied.call_args.args[0], encoding="utf-8")
+    models = tmp_path / "models"
+    monkeypatch.delenv("MODUTA_DRIVE_ROOT", raising=False)
+    monkeypatch.setattr(training.storage_settings, "drive_root", lambda _: None)
+    monkeypatch.setenv("MODUTA_MLFLOW_DIR", str(tmp_path / "tracking"))
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_model_c",
+            "--settings",
+            str(config),
+            "--max-minutes",
+            "30",
+            "--dataset-dir",
+            str(datasets),
+            "--models-dir",
+            str(models),
+            "--profile",
+            selection.profile,
+            "--train-months",
+            "2024-01",
+            "--validation-start",
+            "2024-02",
+            "--validation-end",
+            "2024-02",
+        ],
+    )
+    worker = Mock(wraps=training._fit_in_worker)
+    monkeypatch.setattr(training, "_fit_in_worker", worker)
+    training.main()
+    assert {call.args[1]: call.args[3] for call in worker.call_args_list} == payload[
+        "best_rounds_by_target"
+    ]
+    [folder] = models.glob("run-*")
+    run = read_model_run(folder, "CLI")
+    assert run.manifest["rounds"] == 5
+    assert run.manifest["best_rounds_by_target"] == payload["best_rounds_by_target"]
+    assert run.tuning_validation_months == ("2024-02",)
+    for target, path in run.files.items():
+        x, expected = samples[target]
+        model = read_model(path, target, run.manifest, threads=1)
+        np.testing.assert_array_equal(model.predict(x, num_threads=1), expected)
+    scores = json.loads((folder / "metrics.json").read_bytes())
+    assert scores["selection_score"] == trial["score"]
+    assert (
+        scores["target_averages"]["overall"]
+        == trial["validation"]["target_averages"]["overall"]
+    )
+    state = TrainingSettingsState()
+    state.load_model(run)
+    compatible = state.copied_model.compatible_rounds
+    assert (
+        compatible(state.resolved(), selection, None, "seoul")
+        == payload["best_rounds_by_target"]
+    )
+    for changed in (
+        replace(selection, max_minutes=60),
+        replace(selection, policy="T02"),
+    ):
+        assert compatible(state.resolved(), changed, None, "seoul") is None
+    assert compatible(state.resolved(), selection, (), "seoul") is None
+    state.set_value("rounds", 4)
+    assert compatible(state.resolved(), selection, None, "seoul") is None
+
+
+@pytest.mark.parametrize(
+    "phase",
+    [
+        "sample",
+        "matrix",
+        "early",
+        "maps",
+        "before_validation",
+        "validation",
+        "before_grant",
+        "after_grant",
+        "after_trial",
+    ],
+)
+def test_stop_acceptance_order(phase, tmp_path, monkeypatch):
+    import optuna
+
+    from ai_backend.training import tuning_monitor
+    from ai_backend.training.tuning_control import StopMode, TuningControl, request_stop
+    from ai_backend.training.tuning_monitor import TuningMonitor
+    from ai_backend.training.tuning_progress import TuningRuntime
+
+    runtime = TuningRuntime(tmp_path, "demo", region="seoul")
+    seen = []
+
+    def stop(at):
+        if phase == at and not seen:
+            mode = (
+                StopMode.AFTER_TRIAL if phase == "after_trial" else StopMode.IMMEDIATE
+            )
+            seen.append(request_stop(runtime, runtime.active(), mode=mode))
+
+    sample = tuning_monitor._sample
+
+    def sampling(*args):
+        stop("sample")
+        return sample(*args)
+
+    score = TuningMonitor.score
+    calls = 0
+
+    def evaluate(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            stop("early")
+            stop("after_trial")
+        return score(*args)
+
+    attr = optuna.Trial.set_user_attr
+
+    def record(self, key, value):
+        attr(self, key, value)
+        if key == "executed_rounds_by_target":
+            stop("maps")
+        if key == "best_rounds_by_target":
+            stop("before_validation")
+
+    check = TuningControl.check_stop
+
+    def confirm(self, **kwargs):
+        if kwargs.get("final"):
+            stop("before_grant")
+        check(self, **kwargs)
+        if kwargs.get("final"):
+            stop("after_grant")
+
+    def observe(event):
+        if event.stage == "matrix":
+            stop("matrix")
+        if event.stage == "validate":
+            stop("validation")
+
+    monkeypatch.setattr(tuning_monitor, "_sample", sampling)
+    monkeypatch.setattr(TuningMonitor, "score", evaluate)
+    monkeypatch.setattr(optuna.Trial, "set_user_attr", record)
+    monkeypatch.setattr(TuningControl, "check_stop", confirm)
+    args = inputs(tmp_path)
+    options = {"storage_dir": tmp_path, "study_name": "demo"}
+    acknowledged = []
+    study = tuning.tune_model_c(
+        *args,
+        **options,
+        n_trials=2,
+        tuning_options=EARLY,
+        on_progress=observe,
+        on_stop_acknowledged=lambda: acknowledged.append(1),
+    )
+    assert seen and acknowledged == [1]
+    assert runtime.active() is None
+    if phase == "sample":
+        assert study is None
+        return
+    report = tuning.study_summary(study)
+    complete = phase in {"after_grant", "after_trial"}
+    assert report["trial_counts"] == {("COMPLETE" if complete else "INTERRUPTED"): 1}
+    assert report["remaining_trials"] == 2 - int(complete)
+    assert len(report["ranking"]) == int(complete)
+    if phase in {"maps", "after_trial"}:
+        resumed = tuning.study_summary(
+            tuning.tune_model_c(*args, **options, resume=True)
+        )
+        assert resumed["trial_counts"]["COMPLETE"] == 2
+        assert resumed["remaining_trials"] == 0
+        assert len(resumed["ranking"]) == 2

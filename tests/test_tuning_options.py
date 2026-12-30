@@ -319,7 +319,8 @@ def test_v1_manifest_and_digest_are_unchanged(tmp_path):
     assert report == before and trial_origin(report, 0) == trial_origin(shared, 0)
 
 
-def test_cli_to_prefect_request_and_workflow_round_trip(tmp_path, monkeypatch):
+@pytest.mark.parametrize("early", [False, True])
+def test_cli_to_prefect_request_and_workflow_round_trip(tmp_path, monkeypatch, early):
     flow = Mock(return_value={})
     monkeypatch.setattr(tuning_pipeline, "tuning_workflow", flow)
     monkeypatch.setattr(
@@ -339,6 +340,7 @@ def test_cli_to_prefect_request_and_workflow_round_trip(tmp_path, monkeypatch):
             "2024-02",
             "--selection-metric",
             "mse",
+            *(["--early-stopping", "--early-stopping-patience", "7"] if early else []),
             "--no-mlflow",
         ],
     )
@@ -348,7 +350,10 @@ def test_cli_to_prefect_request_and_workflow_round_trip(tmp_path, monkeypatch):
     assert (request["n_trials"], request["sampler"], request["seed"]) == (5, "tpe", 42)
     state = TrainingSettingsState()
     state.set_preset({"preset": FAST})
-    assert request["tuning_options"] == state.tuning_options()
+    if early:
+        state.early.enabled = True
+        state.early.values["patience"] = "7"
+    assert request["tuning_options"] == state.tuning_options("mse")
     assert request["space"] == state.tuning_space().to_dict()
     job = create_workflow(
         tmp_path / "jobs",
@@ -362,7 +367,8 @@ def test_cli_to_prefect_request_and_workflow_round_trip(tmp_path, monkeypatch):
             "2024-02",
             (),
             True,
-            tuning_options={"preset": FAST},
+            tuning_options=request["tuning_options"],
+            selection_metric="mse",
         ),
     )
     saved = job.experiment().request
@@ -425,8 +431,9 @@ def test_same_revision_legacy_sqlite_resume_keeps_snapshot(tmp_path, monkeypatch
     assert "tuning_options" not in more
 
 
+@pytest.mark.parametrize("early", [False, True])
 def test_fast_workflow_cli_records_effective_budget_and_options(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, early
 ):
     from ai_backend.flows import training_pipeline
 
@@ -453,6 +460,7 @@ def test_fast_workflow_cli_records_effective_budget_and_options(
             "120",
             "--tpe-startup-trials",
             "0",
+            *(["--early-stopping", "--early-stopping-min-delta", "0.25"] if early else []),
             "--selection-metric",
             "rmse",
         ],
@@ -460,6 +468,9 @@ def test_fast_workflow_cli_records_effective_budget_and_options(
     training_pipeline.main()
     [job] = execute.call_args.args
     request = job.experiment().request
+    if early:
+        assert request.tuning_options["early_stopping"]["min_delta"] == 0.25
+        assert request.tuning_options["monitor"]["selection_metric"] == "rmse"
     assert request.tuning_trials == 5
     assert request.tuning_options["tpe_startup_trials"] == 0
     assert request.tuning_space["ranges"]["rounds"]["high"] == 300
