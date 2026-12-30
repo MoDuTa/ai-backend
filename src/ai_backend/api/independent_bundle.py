@@ -159,14 +159,18 @@ class BundleResolver:
             return zone.active
 
 
-def create_app(*, clock=None):
+def create_resolver(*, clock=None):
     root = os.environ.get("MODUTA_BUNDLE_ROOT")
     bucket = os.environ.get("MODUTA_MODEL_BUCKET")
     if bool(root) == bool(bucket):
         raise ValueError("로컬 검증 루트와 S3 버킷 중 하나만 설정하세요.")
     reader = local_reader(Path(root)) if root else s3_reader(bucket)
+    return BundleResolver(reader, clock=clock)
+
+
+def create_app(*, clock=None):
     return create_independent_app(
-        BundleResolver(reader, clock=clock),
+        create_resolver(clock=clock),
         token=os.environ["MODUTA_INFERENCE_TOKEN"],
         clock=clock,
     )
