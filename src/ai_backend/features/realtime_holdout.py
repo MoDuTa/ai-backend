@@ -3,6 +3,7 @@
 import argparse
 import gzip
 import json
+import os
 import re
 from datetime import date, timedelta
 from hashlib import sha256
@@ -340,8 +341,7 @@ def limited_choices(drive, model, meta):
     return result
 
 
-def shared_score(drive, model, meta, path):
-    """다른 PC가 남긴 점수는 같은 모델·실측·피처일 때만 연다."""
+def _score_context(drive, model, meta, path):
     if str(path) not in limited_choices(drive, model, meta):
         raise ValueError("공유 평가 입력 판본이 바뀌었습니다.")
     root = feature_root(drive, model.region)
@@ -349,7 +349,6 @@ def shared_score(drive, model, meta, path):
         path.parent.parent / f"metrics-{model.version}.json"
     )
     info = json.loads(path.with_name("manifest.json").read_text(encoding="utf8"))
-    report = json.loads(score.read_text(encoding="utf8"))
     expected = {
         "model": model.identity,
         "model_run": model.version,
@@ -367,13 +366,48 @@ def shared_score(drive, model, meta, path):
         "station_snapshot": info["station_snapshot"],
     }
     if (
-        not isinstance(report, dict)
-        or any(report.get(k) != v for k, v in expected.items())
-        or checksum(path) != info["features_sha256"]
+        checksum(path) != info["features_sha256"]
         or feature_id(info) != path.parent.parent.name
+    ):
+        raise ValueError("공유 평가 입력 판본이 바뀌었습니다.")
+    return score, expected
+
+
+def _checked_score(report, expected):
+    if not isinstance(report, dict) or any(
+        report.get(k) != v for k, v in expected.items()
     ):
         raise ValueError("저장한 결과의 모델·피처·실측 판본이 다릅니다.")
     return report
+
+
+def shared_score(drive, model, meta, path):
+    """다른 PC가 남긴 점수는 같은 모델·실측·피처일 때만 연다."""
+    score, expected = _score_context(drive, model, meta, path)
+    return _checked_score(json.loads(score.read_text(encoding="utf8")), expected)
+
+
+def publish_shared_score(drive, model, meta, path, report):
+    """완성된 제한 평가만 게시하고, 동시 실행 시에도 먼저 게시된 결과를 보존한다."""
+    score, expected = _score_context(drive, model, meta, path)
+    _checked_score(report, expected)
+    with TemporaryDirectory(dir=score.parent, prefix=".score-") as temp:
+        staged = Path(temp) / score.name
+        staged.write_text(
+            json.dumps(report, ensure_ascii=False, allow_nan=False), encoding="utf8"
+        )
+        try:
+            # Q04 결과 게시와 같은 방식으로 기존 파일을 교체하지 않는다.
+            if os.name == "nt":
+                staged.rename(score)
+            else:
+                os.link(staged, score)
+        except FileExistsError:
+            previous = _checked_score(
+                json.loads(score.read_text(encoding="utf8")), expected
+            )
+            return previous["evaluation_id"]
+    return report["evaluation_id"]
 
 
 def publish_features(

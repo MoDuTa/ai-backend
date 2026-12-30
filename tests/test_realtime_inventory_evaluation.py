@@ -181,6 +181,7 @@ def test_reads_and_scores_a_saved_lightgbm_model(tmp_path, monkeypatch):
     )
     assert report["metrics"][0]["scored"] == 1
     assert report["metrics"][0]["mae"] == 3
+    assert not list(drive.rglob("metrics-*.json"))
 
     # 동일한 입력을 제한 평가로 게시하더라도 기록은 구분하고 파일 변경은 거부한다.
     from ai_backend.features import realtime_holdout as rt
@@ -213,11 +214,21 @@ def test_reads_and_scores_a_saved_lightgbm_model(tmp_path, monkeypatch):
     assert scored["metrics"] == report["metrics"]
     assert scored["null_counts"] == info["null_counts"]
     score = limited.parent / f"metrics-{model.version}.json"
-    score.write_text(json.dumps(scored))
     assert rt.shared_score(drive, model, meta, saved) == scored
+    original = score.read_bytes()
+    repeated = evaluate_realtime(model, drive, meta["id"], saved)
+    assert repeated["evaluation_id"] != scored["evaluation_id"]
+    assert repeated["previous_shared_id"] == scored["evaluation_id"]
+    assert score.read_bytes() == original
+    assert not list(limited.parent.glob(".score-*"))
     score.write_text(json.dumps({**scored, "model": "other-model"}))
     with pytest.raises(ValueError, match="판본"):
         rt.shared_score(drive, model, meta, saved)
+    conflict = evaluate_realtime(model, drive, meta["id"], saved)
+    assert "판본" in conflict["sharing_error"]
+    assert conflict["metrics"] == scored["metrics"]
+    assert json.loads(score.read_text())["model"] == "other-model"
+    assert not list(limited.parent.glob(".score-*"))
     pq.write_table(pq.read_table(features).slice(0, 0), saved)
     with pytest.raises(ValueError, match="체크섬"):
         evaluate_realtime(model, drive, meta["id"], saved)

@@ -379,7 +379,7 @@ def evaluate_realtime(
             prediction_hash = checksum(predictions)
             progress("예측 결과 고정 완료 · 실측 재고와 대조")
             results = score_stock(db, work / STOCK, predictions, saved.horizon)
-        return {
+        report = {
             "evaluation_id": f"realtime-{uuid4().hex[:12]}",
             "model": saved.identity,
             "set": meta["id"],
@@ -399,6 +399,18 @@ def evaluate_realtime(
             "feature_id": info.get("id"),
             "metrics": results,
         }
+        if limited:
+            from ai_backend.features.realtime_holdout import publish_shared_score
+
+            progress("제한 평가 결과를 Drive에 공유")
+            try:
+                shared_id = publish_shared_score(drive, model, meta, features, report)
+                if shared_id != report["evaluation_id"]:
+                    report["previous_shared_id"] = shared_id
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                # Drive 권한이나 동기화 문제로도 이번에 계산한 점수는 확인할 수 있다.
+                report["sharing_error"] = str(exc)
+        return report
 
 
 def main():

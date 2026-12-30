@@ -140,7 +140,14 @@ def realtime_validation_panel(
                 if report.get("evaluation_kind") == "limited_retrospective"
                 else "검증"
             )
-            status.set_text(f"{label} 완료 · {report['evaluation_id']}")
+            message = f"{label} 완료 · {report['evaluation_id']}"
+            if "sharing_error" in report:
+                message += f" · Drive 공유 실패 · {report['sharing_error']}"
+            elif "previous_shared_id" in report:
+                message += f" · 기존 공유 기록 유지 · {report['previous_shared_id']}"
+            elif label == "제한 평가":
+                message += " · Drive 저장 완료"
+            status.set_text(message)
             columns = [
                 {"name": key, "label": label, "field": key}
                 for key, label in (
