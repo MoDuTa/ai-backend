@@ -74,6 +74,8 @@ class VehicleOperations(Protocol):
 
     def dispatch_open(self, at: datetime) -> bool: ...
 
+    def rostered_trucks(self, at: datetime) -> dict[str, int]: ...
+
     def pending_work(self, at: datetime) -> dict[str, PendingWork]: ...
 
     def pending_visits(self) -> tuple[tuple[str, TruckTask], ...]: ...
@@ -574,9 +576,15 @@ class SimulationEngine:
                 if self._predictor is not None
                 else {}
             )
+            roster = self._vehicles.rostered_trucks(at) if self._vehicles else None
             self._observation = self._planner.observe(
                 visible,
                 forecasts,
+                rostered_trucks={
+                    c.center_id: roster.get(c.center_id, 0) for c in visible.centers
+                }
+                if roster is not None
+                else None,
                 full_plan=full_plan,
                 region=self._region,
                 offer_network=self._offer_network,

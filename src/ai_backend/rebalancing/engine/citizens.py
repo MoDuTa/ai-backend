@@ -178,6 +178,9 @@ class Opportunity:
     carry_in: bool
 
 
+RESPONSE_MULTIPLIERS = (1.0, 0.5, 0.0)
+
+
 @dataclass(frozen=True, slots=True)
 class CitizenResponse:
     seed: int = 0
@@ -188,8 +191,14 @@ class CitizenResponse:
     rental_sensitivity: Sensitivity = M0
     return_sensitivity: Sensitivity = M0
     maximize_utility: bool = False
+    response_multiplier: float = 1.0
 
     def __post_init__(self):
+        if (
+            type(self.response_multiplier) not in (int, float)
+            or self.response_multiplier not in RESPONSE_MULTIPLIERS
+        ):
+            raise ValueError("시민 반응 배율은 0·0.5·1 중 하나입니다.")
         if type(self.seed) is not int or (
             self.intercept is not None and not isfinite(self.intercept)
         ):
@@ -215,6 +224,11 @@ class CitizenResponse:
             "rental": asdict(self.rental_sensitivity),
             "return": asdict(self.return_sensitivity),
             "maximize_utility": self.maximize_utility,
+            **(
+                {"response_multiplier": float(self.response_multiplier)}
+                if self.response_multiplier != 1
+                else {}
+            ),
         }
 
     def _utility(self, delta_points, distance_m, kind):
@@ -237,7 +251,9 @@ class CitizenResponse:
         ):
             return 0.0
         z = self.intercept + self._utility(delta_points, distance_m, kind)
-        return 1 / (1 + exp(-z)) if z >= 0 else exp(z) / (1 + exp(z))
+        # 인지·후보·난수는 유지하고 유효 제안을 수락하는 확률만 바꾼다.
+        base = 1 / (1 + exp(-z)) if z >= 0 else exp(z) / (1 + exp(z))
+        return base * self.response_multiplier
 
     def draw(
         self,

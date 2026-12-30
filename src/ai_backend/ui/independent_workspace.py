@@ -7,6 +7,7 @@ from threading import Event
 
 from nicegui import run, ui
 
+from ai_backend.rebalancing.engine.citizens import RESPONSE_MULTIPLIERS
 from ai_backend.rebalancing.evaluation.economics import costs_csv
 from ai_backend.rebalancing.evaluation.independent_metrics import (
     BATCH_SCHEMA,
@@ -16,7 +17,9 @@ from ai_backend.rebalancing.evaluation.independent_overlap import (
     SERVICE_RATES,
     service_reversals,
 )
+from ai_backend.rebalancing.fieldops.supply import STAFFING_PERCENTS
 from ai_backend.rebalancing.regions import SEOUL
+from ai_backend.rebalancing.resource_scenario import RESOURCE_SCHEMA, ResourceScenario
 
 from .rl_runs import list_runs
 
@@ -60,18 +63,29 @@ HEADINGS = {
 }
 
 
+def _headings(batch):
+    if "resources" in batch:
+        return HEADINGS | {
+            "staffing_percent": "편성 유지율(%)",
+            "response_multiplier": "수락 배율",
+            "available_peak": "최대 가용(대)",
+        }
+    return HEADINGS
+
+
 def daily_rows(batch):
     rows = []
     for row in batch["rows"]:
         values = {**row["overlap"], **row, "settlement_status": settlement_status(row)}
-        rows.append({k: values.get(k, "미기록") for k in HEADINGS})
+        values.update(batch.get("resources", {}))
+        rows.append({k: values.get(k, "미기록") for k in _headings(batch)})
     return rows
 
 
 def daily_csv(batch):
     stream = StringIO(newline="")
     writer = csv.writer(stream)
-    writer.writerow(HEADINGS.values())
+    writer.writerow(_headings(batch).values())
     for row in daily_rows(batch):
         writer.writerow(row.values())
     return stream.getvalue()
@@ -100,7 +114,15 @@ def _report(batch, open_saved):
     with ui.row().classes("items-center gap-2"):
         ui.label("비교 ID").classes("subtle")
         ui.label(uid).classes("font-mono select-all")
-    legacy = batch["schema"] != BATCH_SCHEMA
+    legacy = batch["schema"] not in (BATCH_SCHEMA, RESOURCE_SCHEMA)
+    if "resources" in batch:
+        scenario = ResourceScenario.restore(batch["region"], batch["resources"])
+        ui.label(f"운영 자원 진단 · {scenario.label} · 공식 채택 제외").classes(
+            "font-semibold"
+        )
+        ui.label(
+            "최대 가용 대수는 근무표 기준입니다. 실제 동시 출동 대수와 다를 수 있습니다."
+        ).classes("subtle")
     if legacy:
         ui.label(
             "이전 비교표 · 조회 전용입니다. 수치 판정과 비용은 다시 비교하세요."
@@ -226,7 +248,7 @@ def _report(batch, open_saved):
             "10분 안에 일부만 처리한 경우도 QR 처리 회차에 포함합니다. "
             "작업 완료 건수는 마감 당시 잔량을 모두 처리한 방문만 셉니다."
         ).classes("subtle")
-        _table(HEADINGS, daily_rows(batch), "replay_id")
+        _table(_headings(batch), daily_rows(batch), "replay_id")
         ui.button(
             "일별 CSV",
             icon="download",
@@ -250,7 +272,7 @@ def _report(batch, open_saved):
     ui.button("선택한 하루 지도 재생", icon="map", on_click=replay)
 
 
-def _execute(slot, drive, region, model, stress, stop, queue):
+def _execute(slot, drive, region, model, stress, stop, queue, resources=None):
     from ai_backend.rebalancing.evaluation.independent_comparison import (
         compare_independent,
     )
@@ -272,6 +294,7 @@ def _execute(slot, drive, region, model, stress, stop, queue):
             model.checksum,
             purpose=model.spec["purpose"],
             stress=stress,
+            resources=resources,
             progress=progress,
         )
     finally:
@@ -283,6 +306,12 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
     queue = SimpleQueue()
     stop = Event()
     models = {}
+    scenarios = [
+        ResourceScenario(region, staffing, multiplier)
+        for staffing in (STAFFING_PERCENTS if region == SEOUL else (100,))
+        for multiplier in RESPONSE_MULTIPLIERS
+    ]
+    choices = {item.label: item for item in scenarios}
     busy = False
 
     def tick():
@@ -301,10 +330,29 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         # 이전 작업이 중단 신호를 늦게 확인해도 다음 화면으로 진행 문구가 넘어가지 않는다.
         queue = SimpleQueue()
         models.clear()
+        resource.set_value("standard")
+        stress.set_value(False)
         model.set_options({}, value=None)
         history.set_options({}, value=None)
         output.clear()
         status.set_text("목록을 갱신하세요.")
+
+    def reuse(batch):
+        saved = models.get(batch["model_id"])
+        if (
+            busy
+            or not saved
+            or saved.steps != batch["model_steps"]
+            or saved.checksum != batch["policy_sha256"]
+        ):
+            ui.notify("기록과 동일한 모델과 단계를 불러온 뒤 다시 시도하세요.")
+            return
+        model.set_value(saved.run_id)
+        stress.set_value(False)
+        resource.set_value(ResourceScenario.restore(region, batch["resources"]).label)
+        status.set_text(
+            "기록의 모델과 실험 설정을 복사했습니다. 입력 자료는 실행 시 다시 확인합니다."
+        )
 
     async def action(kind):
         nonlocal busy, queue
@@ -358,6 +406,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                     stress.value,
                     stop,
                     queue,
+                    None if resource.value == "standard" else choices[resource.value],
                 )
                 if current != version or not key:
                     return
@@ -376,6 +425,11 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                 output.clear()
                 with output:
                     _report(batch, open_saved)
+                    if "resources" in batch:
+                        ui.button(
+                            "이 모델과 진단 설정 다시 사용",
+                            on_click=lambda: reuse(batch),
+                        ).props("outline")
                 status.set_text(f"비교 완료 · {key[:8]}")
         except (
             ImportError,
@@ -406,17 +460,37 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
             else "대전 2026.01.12~18 · 08.08~14"
         ).classes("text-lg font-semibold")
         ui.label(
-            "B 무지급 · C 규칙 지급 · E0-A 학습 정책을 같은 규칙 배차로 비교합니다. 기본 42건이며 추가 조건에서는 C와 E0-A만 비교합니다."
+            "B 무지급 · C 규칙 지급 · E0-A 학습 정책을 같은 규칙 배차로 비교합니다. 일반 비교에서 민감도 검사를 선택하면 C와 E0-A를 추가로 비교합니다."
         ).classes("subtle")
         refresh = ui.button(
             "독립 정책·결과 불러오기", on_click=lambda: action("refresh")
         ).props("outline")
         model = ui.select({}, label="이 지역의 E0-A 모델").classes("w-full")
+        resource = ui.select(
+            {"standard": "일반 비교", **{k: "자원 진단 · " + k for k in choices}},
+            label="운영 자원 실험 조건",
+            value="standard",
+        ).classes("w-full")
+        ui.label(
+            (
+                "서울은 재배치 업무 비중 80%의 근무표에서 편성을 줄입니다. "
+                if region == SEOUL
+                else "대전은 모의 차량 1대를 유지합니다. "
+            )
+            + "자원 진단은 42건입니다. 수락 0배에서도 원래 이용에 따른 적립은 유지됩니다."
+        ).classes("subtle")
         stress = ui.checkbox(
             "공급 60%·100%, 이동 지연 30% 포함 · 총 126건"
             if region == SEOUL
             else "초기 재고 3·7대 포함 · 총 98건"
         )
+
+        def change_condition():
+            if resource.value != "standard":
+                stress.set_value(False)
+            stress.set_visibility(resource.value == "standard")
+
+        resource.on_value_change(change_condition)
         with ui.row():
             execute = ui.button(
                 "14일 비교 시작", icon="play_arrow", on_click=lambda: action("run")
@@ -428,6 +502,6 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         history.on_value_change(lambda: output.clear())
         show = ui.button("비교표 열기", on_click=lambda: action("show"))
         output = ui.column().classes("w-full gap-3")
-        controls = (model, history, show, execute, stress, refresh)
+        controls = (model, history, show, execute, stress, refresh, resource)
         ui.timer(0.5, tick)
     return reset

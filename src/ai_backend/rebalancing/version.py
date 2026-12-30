@@ -29,6 +29,8 @@ def state_width_for(purpose: str, kind: str | None = None) -> int:
     check_purpose(purpose)
     if kind == "E0-A":
         return 24
+    if kind == "T":
+        return 57
     return 77 if purpose == "main" else 56
 
 
@@ -78,6 +80,23 @@ def execution_version(region: str, purpose: str, predictor: str, kind: str) -> d
             "dispatch": "regional-supply-v1",
         }
     space = ActionSpace(kind)
+    if space is ActionSpace.TRUCK:
+        if predictor.startswith("model-c:"):
+            raise ValueError("T는 배차용 과거 평균을 사용합니다.")
+        options = [action.intervention.value for action in space.table]
+        return {
+            **result,
+            "policy_version": "independent-truck-v1",
+            "environment_version": "independent-city-v1",
+            "observation_schema_version": "truck-57-v1",
+            "action_schema_version": "truck-intervention-v1",
+            "normalization_version": "independent-valid-v1",
+            "mask_version": "truck-dispatch-v1",
+            "reward_version": "truck-service-work-v1",
+            "dispatch": "regional-supply-v1",
+            "truck_intervention_options": options,
+            "action_table_sha256": sha256(json.dumps(options).encode()).hexdigest(),
+        }
     # E의 null은 규칙 배차 위임이다. F의 0%와 섞지 않는다.
     table = [
         [
@@ -117,27 +136,46 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
     if purpose is not None and purpose != spec.get("purpose"):
         raise ValueError("체크포인트 실행 용도(개발/본 실험)가 다릅니다.")
     kind = spec["policy"]["policy"]
-    if kind not in ("E", "F", "E0-A"):
+    if kind not in ("E", "F", "E0-A", "T"):
         raise ValueError("지원하지 않는 정책입니다.")
-    if kind == "E0-A":
+    if kind == "T":
+        from .truck_partner import MileageReference
+
+        MileageReference.parse(spec.get("mileage_partner"))
+    if kind in ("E0-A", "T"):
         from .engine.mileage import TRAINING_BUDGET_MODE
         from .observations import E0A_COLUMNS
 
         evidence = spec.get("independent", {})
         if (
-            spec["policy"].get("version") != 7
-            or spec["policy"].get("columns") != list(E0A_COLUMNS)
-            or spec["policy"].get("actions_per_station") != 5
+            spec["policy"].get("version") != (6 if kind == "T" else 7)
+            or len(spec["policy"].get("columns", []))
+            != state_width_for(spec["purpose"], kind)
+            or (
+                kind == "T"
+                and (
+                    spec["policy"].get("actions_per_station") != 3
+                    or spec["experiment"].get("approved_points") != 0
+                    or spec["rewards"].get("approved_points") != 0
+                )
+            )
             or any(
                 not re.fullmatch("[0-9a-f]{64}", evidence.get(key, ""))
                 for key in ("preflight_sha256", "input_sha256")
             )
             or evidence.get("region") != region
-            or evidence.get("budget_mode") != TRAINING_BUDGET_MODE
+            or (
+                kind == "E0-A"
+                and (
+                    evidence.get("budget_mode") != TRAINING_BUDGET_MODE
+                    or spec["policy"].get("columns") != list(E0A_COLUMNS)
+                    or spec["policy"].get("actions_per_station") != 5
+                )
+            )
             or spec["experiment"]["lead_minutes"] != 2
         ):
             raise ValueError(
-                "E0-A 체크포인트의 지역·24열 관측 판본·기준선 기록을 확인하세요. 26열 모델은 새로 학습하세요."
+                f"{kind} 체크포인트의 지역·관측 판본·기준선 기록을 확인하세요."
             )
     predictor = spec["predictor_version"]
     expected = execution_version(region, spec.get("purpose"), predictor, kind)

@@ -81,6 +81,8 @@ CENTER_COLUMNS = (
     "time_to_full_plan",
 )
 COLUMNS = STATION_COLUMNS + CENTER_COLUMNS
+TRUCK_COLUMNS = (*COLUMNS, "rostered_trucks")
+TRUCK_WIDTH = len(TRUCK_COLUMNS)
 # Q는 log1p 후 표준화, Z는 그대로 표준화, 비트·주기는 원값 유지.
 LOG_COLUMNS = (
     "inventory",
@@ -253,6 +255,8 @@ def state_schema(width: int):
         )
     if width == len(COLUMNS):
         return COLUMNS, TRANSFORMS, VALIDITY
+    if width == TRUCK_WIDTH:
+        return TRUCK_COLUMNS, (*TRANSFORMS, "log1p_z"), (*VALIDITY, "policy_supported")
     if width != len(MAIN_COLUMNS):
         raise ValueError("관측은 연결용 56열 또는 본 학습용 77열이어야 합니다.")
     transforms = tuple(
@@ -311,6 +315,7 @@ class CityObservation:
     city_stats: np.ndarray
     training_rows: np.ndarray | None = None
     missing_location: np.ndarray | None = None
+    truck_delegate: np.ndarray | None = None
 
     @property
     def width(self) -> int:
@@ -557,6 +562,40 @@ def encode_observation(
         windows,
     ):
         array.setflags(write=False)
+    if state_width == TRUCK_WIDTH:
+        if snapshot.lead_minutes != 2 or observation.rostered_trucks is None:
+            raise ValueError("T는 2분 전 관측과 센터별 근무 차량 수가 필요합니다.")
+        # 센터별 실제 적재 현황과 이 회차에 편성된 차량 수를 구분한다.
+        rows = np.zeros((n, TRUCK_WIDTH), dtype=np.float32)
+        rows[:, : len(STATION_COLUMNS)] = stations
+        rows[active, len(STATION_COLUMNS) : -1] = centers[center_index[active]]
+        roster = np.array(
+            [observation.rostered_trucks.get(k, 0) for k in layout.center_ids]
+        )
+        rows[active, -1] = roster[center_index[active]]
+        # 긴급·기배정·비근무는 기존 배차 규칙에 위임한다. 명시적 0%와 구분한다.
+        delegate = (rows[:, -1] == 0) | ~np.bool_(operating)
+        for name in ("is_empty", "is_emergency_overflow", "has_pending_task"):
+            delegate |= rows[:, TRUCK_COLUMNS.index(name)] > 0
+        delegate.setflags(write=False)
+        rows.setflags(write=False)
+        return CityObservation(
+            at,
+            layout,
+            stations,
+            centers,
+            center_index,
+            active,
+            at_target,
+            operating,
+            recent,
+            valid,
+            windows,
+            tuple(reasons),
+            np.empty(0, dtype=np.float32),
+            training_rows=rows,
+            truck_delegate=delegate,
+        )
     stats, nearby, supply = aggregate(
         observation,
         layout.station_ids,

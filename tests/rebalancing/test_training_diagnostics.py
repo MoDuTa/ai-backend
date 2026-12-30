@@ -46,6 +46,23 @@ def test_capture_failure_only_when_independent(monkeypatch, tmp_path, policy):
         assert "민감한" not in str(record)
 
 
+def test_truck_timing_does_not_estimate_mileage_comparison(tmp_path, monkeypatch):
+    from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT
+
+    monkeypatch.chdir(tmp_path)
+    day = date(2025, 1, 1)
+    req = RunRequest("truck", "T", day, day, 1, 144, experiment=TRUCK_EXPERIMENT)
+    with TrainingDiagnostics(req) as clock:
+        clock.baseline_day(1, 1.0)
+        clock.baseline_day(2, 2.0)
+        for _ in range(144):
+            with clock.measure("collect"):
+                pass
+    [record] = reports("seoul")
+    assert record["version"] == "truck-timings-v1"
+    assert record["evaluation_estimate"] is None
+
+
 @pytest.mark.parametrize("region,extra", [("seoul", 84), ("daejeon", 56)])
 def test_partial_day_not_counted_as_full_estimate(tmp_path, monkeypatch, region, extra):
     monkeypatch.chdir(tmp_path)

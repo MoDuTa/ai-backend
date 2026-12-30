@@ -20,6 +20,7 @@ from ai_backend.rebalancing.fieldops.supply import (
     SEOUL_CENTERS,
     FleetPlan,
     seoul_supply,
+    staffed_slots,
 )
 
 AT = datetime(2025, 3, 1, 8, tzinfo=timezone(timedelta(hours=9)))
@@ -100,6 +101,60 @@ def test_supply_by_season_and_distinct_vehicles(month, share, am, pm):
     assert not selected[7] & selected[16]
     assert selected[13] == selected[7] | selected[16]
     assert plan.signature == fleet.shift_report()["schedule"]
+
+
+@pytest.mark.parametrize(
+    "percent,warm,cold", [(100, 102, 65), (90, 92, 59), (80, 82, 52), (70, 71, 46)]
+)
+def test_staffing_is_applied_after_work_share(percent, warm, cold):
+    for month in range(1, 13):
+        assert staffed_slots(DAY.replace(month=month), staffing_percent=percent) == (
+            warm if 3 <= month <= 11 else cold
+        )
+    assert staffed_slots(DAY, 100, staffing_percent=80) == 102
+    assert staffed_slots(DAY, 60, staffing_percent=80) == 61
+
+
+@pytest.mark.parametrize("invalid", [True, 80.0, "80", 0, 60, 110, None])
+def test_reject_invalid_staffing(invalid):
+    with pytest.raises(ValueError, match="편성 유지율"):
+        staffed_slots(DAY, staffing_percent=invalid)
+
+
+@pytest.mark.parametrize("month", [1, 3])
+@pytest.mark.parametrize("share", [60, 80, 100])
+def test_reduction_keeps_a_subset_of_each_roster(month, share):
+    data = city(at=AT.replace(month=month))
+    previous = {}
+    for percent in (100, 90, 80, 70):
+        plan = FleetPlan.synthetic(data, supply_percent=share, staffing_percent=percent)
+        assert plan.signature.get("staffing_percent", 100) == percent
+        assert ("staffing_percent" in plan.signature) == (percent != 100)
+        _, fleet = routed_engine(data, None, fleet_plan=plan)
+        total = staffed_slots(data.initial.at.date(), share, staffing_percent=percent)
+        assert len(fleet.trucks) == sum(plan.owned.values()) == 137
+        selected = {}
+        for hour, count in [
+            (6, 0),
+            (7, total // 2),
+            (13, total),
+            (16, total - total // 2),
+            (22, 0),
+        ]:
+            fleet._staff(data.initial.at.replace(hour=hour))
+            selected[hour] = set(fleet.trucks) - fleet._held.keys()
+            assert len(selected[hour]) == count
+            if previous:
+                assert selected[hour] <= previous[hour]
+        assert selected[7].isdisjoint(selected[16])
+        assert selected[13] == selected[7] | selected[16]
+        assert plan.signature == fleet.shift_report()["schedule"]
+        previous = selected
+
+
+def test_daejeon_does_not_apply_seoul_staffing():
+    with pytest.raises(ValueError, match="대전"):
+        FleetPlan.synthetic(city("daejeon"), staffing_percent=80)
 
 
 def test_reference_table_and_stable_ties():
@@ -191,6 +246,10 @@ def test_manifest_selects_one_effective_version_and_rejects_duplicate_keys(tmp_p
     }
     write(row, past)
     assert FleetPlan.from_manifest(data, file) == plan
+    reduced = FleetPlan.from_manifest(data, file, staffing_percent=80)
+    assert reduced == replace(plan, staffing_percent=80)
+    assert reduced.owned == plan.owned
+    assert reduced.signature != plan.signature
     write(past)
     with pytest.raises(ValueError, match="유효한 서울"):
         FleetPlan.from_manifest(data, file)

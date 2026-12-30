@@ -19,6 +19,7 @@ from .fieldops.supply import FleetPlan
 from .joint_policy import IndependentPolicy
 from .policies import ForecastMileage, NoMileage
 from .regions import SEOUL
+from .resource_scenario import ResourceScenario
 
 
 def preregistration(area, run_id):
@@ -54,6 +55,7 @@ class IndependentDays:
         *,
         supply=80,
         delay=0,
+        resources: ResourceScenario | None = None,
         training=False,
     ):
         self.root = Path(drive) / "config" / "rebalancing"
@@ -63,6 +65,13 @@ class IndependentDays:
         self.purpose = purpose
         self.supply = supply
         self.delay = delay
+        self.resources = resources
+        if resources is not None and (
+            resources.region != area.id or delay or (area.id == SEOUL and supply != 80)
+        ):
+            raise ValueError(
+                "운영 자원 진단은 같은 지역의 기본 배차 조건에서 실행하세요."
+            )
         self.fleets = {}
         # 독립일 종료 정산은 다음 날 자정부터 24시간 미만이다. 월말에는
         # 제한 예산 평가에서만 다음 달 표를 미리 읽고 검증 조건에 기록한다.
@@ -93,6 +102,8 @@ class IndependentDays:
         if self.area.id == SEOUL:
             path = self.root / SEOUL / "fleet.json"
             params = {"supply_percent": self.supply, "delay_percent": self.delay}
+            if self.resources is not None:
+                params["staffing_percent"] = self.resources.staffing_percent
             if self.purpose == "development" and not path.exists():
                 fleet = FleetPlan.synthetic(raw, **params)
             else:
@@ -114,6 +125,19 @@ class IndependentDays:
             options.update(mileage_opening=ledger, walk_opening=walks)
         if policy == "E0-A":
             options["independent_policy"] = IndependentPolicy(model.offers)
+        elif policy in ("T", "T+E0-A"):
+            from .truck_inference import TruckInference
+
+            if (
+                not isinstance(model, TruckInference)
+                or model.name != policy
+                or model.region != self.area.id
+                or model.purpose != self.purpose
+                or model.holidays != self.holidays
+                or self.experiment.lead_minutes != 2
+            ):
+                raise ValueError("T 조합·지역·용도·공휴일·마감 시각을 확인하세요.")
+            options["independent_policy"] = model.policy
         elif policy in ("B", "C"):
             options["policy"] = NoMileage() if policy == "B" else ForecastMileage()
         elif policy is not None:
@@ -123,7 +147,13 @@ class IndependentDays:
             forecast,
             experiment=self.experiment,
             fleet_plan=self.fleets[day],
-            response=CitizenResponse(seed=seed, region=self.area.id),
+            response=CitizenResponse(
+                seed=seed,
+                region=self.area.id,
+                response_multiplier=self.resources.response_multiplier
+                if self.resources
+                else 1.0,
+            ),
             mileage_seed=seed,
             mileage_limits=TrainingLimits(
                 region=self.area.id, month=day.strftime("%Y-%m")
@@ -135,7 +165,7 @@ class IndependentDays:
         return engine, fleet, data
 
     def register(self, request, progress, saved):
-        if not self.training:
+        if self.training != (request.policy == "E0-A"):
             raise ValueError("학습용 원장에서만 기준선을 등록할 수 있습니다.")
         path = preregistration(self.area, request.run_id)
         main = self.purpose == "main"
@@ -185,5 +215,9 @@ class IndependentDays:
             "preflight_sha256": report["sha256"],
             "simulated_fleet": any(f.simulated for f in self.fleets.values()),
             "criteria": report["criteria"],
-            "budget_mode": TRAINING_BUDGET_MODE,
+            **(
+                {"budget_mode": TRAINING_BUDGET_MODE}
+                if self.training
+                else {"plans": {p.month: p.digest for p in self.plans}}
+            ),
         }

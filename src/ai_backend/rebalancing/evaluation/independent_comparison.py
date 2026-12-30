@@ -21,6 +21,7 @@ from ..engine.budget import KST
 from ..experiment_settings import Experiment
 from ..independent_run import IndependentDays, preregistration
 from ..regions import SEOUL, get_region
+from ..resource_scenario import RESOURCE_SCHEMA, ResourceScenario
 from ..version import code_hash, execution_version
 from .day import run_day
 from .economics import CostDay, compare_costs, costs_csv
@@ -274,6 +275,10 @@ def _case(prepared, days, seed, condition, model, meta, progress):
                 tick,
             )
             current = _common(signature, previous)
+            if prepared.resources is not None:
+                extra["available_peak"] = prepared.resources.verify(
+                    day.isoformat(), signature
+                )
             if common is not None and common != current:
                 raise ValueError(
                     f"{day} 정책별 초기 재고·시드·원장·배차 조건이 다릅니다."
@@ -335,9 +340,17 @@ def read_batch(region, key, *, verify=True):
     if (
         batch["batch_id"] != key
         or batch["region"] != region
-        or batch["schema"] not in (1, 2, 3, 4, 5, 6, 7, 8, BATCH_SCHEMA)
+        or batch["schema"]
+        not in (1, 2, 3, 4, 5, 6, 7, 8, BATCH_SCHEMA, RESOURCE_SCHEMA)
     ):
         raise ValueError("비교표 지역·ID·판본이 다릅니다.")
+    if (batch["schema"] == RESOURCE_SCHEMA) != ("resources" in batch):
+        raise ValueError("운영 자원 진단 판본과 설정이 일치하지 않습니다.")
+    resources = (
+        ResourceScenario.restore(region, batch["resources"])
+        if "resources" in batch
+        else None
+    )
     if verify:
         if batch["costs"]:
             csv_path = folder / "costs.csv"
@@ -347,6 +360,15 @@ def read_batch(region, key, *, verify=True):
                 raise ValueError("비용 CSV와 비교표가 다릅니다.")
         for row in batch["rows"]:
             record = read_manifest(row["replay_id"], region)
+            if record.get("resources") != batch.get("resources") or (
+                resources is not None
+                and (
+                    row["condition"] != "baseline"
+                    or resources.verify(row["day"], record["signature"])
+                    != row["available_peak"]
+                )
+            ):
+                raise ValueError("지도 기록과 운영 자원 실험 조건이 다릅니다.")
             replay_dir = root(region) / row["replay_id"]
             if (
                 record["independent_batch"] != key
@@ -384,6 +406,11 @@ def list_batches(region):
                 labels[path.name] = (
                     f"{batch['created']} · {batch['model_id']} · {len(batch['rows'])}건"
                 )
+                if "resources" in batch:
+                    labels[path.name] += (
+                        " · 자원 진단 · "
+                        + ResourceScenario.restore(region, batch["resources"]).label
+                    )
             except (KeyError, TypeError, ValueError, OSError):
                 labels[path.name] = f"손상된 기록 · {path.name[:8]}"
     return dict(sorted(labels.items(), key=lambda item: item[1], reverse=True))
@@ -398,11 +425,20 @@ def compare_independent(
     *,
     purpose,
     stress=False,
+    resources: ResourceScenario | None = None,
     progress=lambda message: None,
 ):
     """검증일을 임의로 교체하지 않는다. 마지막 시험 구간은 열지 않는다."""
     from ..policy_checkpoints import load_recorded_policy
 
+    if resources is not None and (
+        not isinstance(resources, ResourceScenario)
+        or resources.region != region
+        or stress
+    ):
+        raise ValueError(
+            "운영 자원 진단은 같은 지역에서 기존 민감도 검사와 따로 실행하세요."
+        )
     area = get_region(region)
     days = validation_days(region)
     model, record = load_recorded_policy(
@@ -465,6 +501,8 @@ def compare_independent(
         "code_sha256": code_hash(),
         "preflight_sha256": reg["sha256"],
     }
+    if resources is not None:
+        meta["resources"] = asdict(resources)
     rows = []
     reports = {}
     costs = []
@@ -496,6 +534,7 @@ def compare_independent(
                     experiment,
                     supply=supply,
                     delay=delay,
+                    resources=resources,
                 )
                 if set(spec["holidays"]) != {d.isoformat() for d in prepared.holidays}:
                     raise ValueError("공휴일 판본이 달라졌습니다.")
@@ -547,9 +586,15 @@ def compare_independent(
                     )
                 )
                 rows.extend(case_rows)
+        if resources is not None:
+            for item in costs:
+                item.update(
+                    staffing_percent=resources.staffing_percent,
+                    response_multiplier=resources.response_multiplier,
+                )
         result = {
             **meta,
-            "schema": BATCH_SCHEMA,
+            "schema": RESOURCE_SCHEMA if resources is not None else BATCH_SCHEMA,
             "batch_id": batch_id,
             "fixed": baseline,
             "split": split.identity(),

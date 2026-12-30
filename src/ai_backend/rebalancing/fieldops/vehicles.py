@@ -203,6 +203,18 @@ class VehicleFleet:
     def dispatch_open(self, at: datetime) -> bool:
         return self.schedule is None or self.schedule.operating(at)
 
+    def rostered_trucks(self, at: datetime) -> dict[str, int]:
+        """확정된 근무표만 조회한다. 배차·차량 상태를 앞당겨 갱신하지 않는다."""
+        result = {}
+        for center, group in self.groups.items():
+            shift = self._center_shifts.get(center, self.schedule)
+            result[center] = (
+                len(shift.roster(at, [t.truck_id for t in group]))
+                if shift
+                else len(group)
+            )
+        return result
+
     def _staff(self, at: datetime):
         """보유 차량·적재 합계는 그대로 두고 신규 작업을 받을 기사만 고른다."""
         self._held.clear()

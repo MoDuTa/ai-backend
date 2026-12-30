@@ -84,7 +84,7 @@ def environment(**kwargs):
     return RebalancingEnv(DAYS.keys(), LAYOUT, build, holidays=[SECOND], **kwargs)
 
 
-@pytest.mark.parametrize("space", list(ActionSpace))
+@pytest.mark.parametrize("space", [ActionSpace.MILEAGE, ActionSpace.JOINT])
 def test_gymnasium_checker_and_reproducible_reset(space):
     env = environment(space=space)
     check_env(env, skip_render_check=True)

@@ -156,6 +156,123 @@ def test_e0a_training_from_calendar(tmp_path, monkeypatch, region):
 
 
 @pytest.mark.parametrize("region", ["daejeon", "seoul"])
+def test_truck_training_from_calendar(tmp_path, monkeypatch, region):
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT
+    from ai_backend.rebalancing.policy_checkpoints import load_recorded_policy
+    from ai_backend.rebalancing.regions import get_region
+    from ai_backend.rebalancing.truck_partner import MileageReference
+
+    monkeypatch.chdir(tmp_path)
+    req = fixture_inputs(monkeypatch, tmp_path, region)
+    path = get_region(region).run_path
+
+    def train(request):
+        train_region(tmp_path, request, lambda **row: None, Event())
+        return read_latest(path(request.run_id), region=region)
+
+    e = train(req)
+    ref = MileageReference(e.run_id, e.steps, e.checksum)
+    partner = ref if region == "daejeon" else None
+    truck = replace(
+        req,
+        policy="T",
+        run_id="truck",
+        experiment=TRUCK_EXPERIMENT,
+        mileage_partner=partner,
+    )
+    if partner:
+        with pytest.raises(ValueError, match="고정 E0-A"):
+            train(replace(truck, mileage_partner=replace(partner, checksum="0" * 64)))
+    saved = train(truck)
+    assert saved.policy == "T" and "월 예산표" in saved.budget_label
+    assert saved.spec["mileage_partner"] == (
+        partner.metadata() if partner else {"policy": "C"}
+    )
+    resume = saved.request(146, device="cpu")
+    assert resume.mileage_partner == partner
+    if partner:
+        train(e.request(12, device="cpu"))
+        with pytest.raises(ValueError, match="학습 조건"):
+            train(replace(resume, mileage_partner=None))
+    final = train(resume)
+    assert final.steps == 146
+    assert sum(u["terminated"] for u in final.updates) == 1
+    model, record = load_recorded_policy("truck", region=region)
+    assert model.width == 57 and len(record["updates"][-1]["actions"]) == 3
+    check_truck_pair(tmp_path, region, req, ref, final)
+
+
+def check_truck_pair(drive, region, req, partner, saved):
+    from ai_backend.rebalancing.day_cache import DayCache
+    from ai_backend.rebalancing.independent_run import IndependentDays
+    from ai_backend.rebalancing.regions import get_region
+    from ai_backend.rebalancing.truck_inference import TruckInference
+
+    def load(ref):
+        return TruckInference.load(
+            drive,
+            region=region,
+            purpose=req.purpose,
+            run_id=saved.run_id,
+            steps=saved.steps,
+            checksum=saved.checksum,
+            mileage=ref,
+        )
+
+    with pytest.raises(ValueError, match="E0-A"):
+        load(replace(partner, checksum="0" * 64))
+    rule = load(None)
+    pair = load(partner)
+    area = get_region(region)
+    inputs = area.inputs()
+    with DayCache(req.days) as store:
+        prepared = IndependentDays(
+            drive, area, req.days, req.purpose, store, req.experiment
+        )
+        day = req.days[0]
+        prepared.add(
+            day,
+            inputs.load_day(drive, day, area.directory("cache")),
+            inputs.load_average(drive, day),
+        )
+        with pytest.raises(ValueError, match="조합"):
+            prepared.build(day, req.seed, "T+E0-A", model=rule)
+        engines = [
+            prepared.build(day, req.seed, p.name, model=p)[0] for p in (rule, pair)
+        ]
+        saw_truck_output = False
+        for _ in range(60 if region == "seoul" else 4):
+            for engine in engines:
+                before = engine.snapshot.at
+                plan = engine.plan()
+                if engine is engines[1]:
+                    state = plan.decision.observation
+                    saw_truck_output |= bool(plan.independent.interventions)
+                    reverse = replace(pair.policy, truck_first=True)
+                    reordered = replace(
+                        state,
+                        snapshot=replace(
+                            state.snapshot, stations=state.snapshot.stations[::-1]
+                        ),
+                    )
+                    assert pair.policy.evaluate(reordered) == plan.independent
+                    assert reverse.evaluate(state) == plan.independent
+                    assert (
+                        rule.policy.evaluate(state).interventions
+                        == plan.independent.interventions
+                    )
+                    assert (
+                        reverse.evaluate(state).interventions
+                        == plan.independent.interventions
+                    )
+                assert engine.step().plan is plan
+                assert engine.snapshot.at == before + timedelta(minutes=10)
+        assert saw_truck_output
+
+
+@pytest.mark.parametrize("region", ["daejeon", "seoul"])
 def test_extended_independent_training(tmp_path, monkeypatch, region):
     """실자료 접근 없이 장시간 연결을 따로 실행한다."""
     import os
@@ -290,6 +407,105 @@ def test_independent_comparison_and_replay(tmp_path, monkeypatch, region):
         compare.read_batch(region, key)
 
 
+@pytest.mark.parametrize(
+    "region,percent,peak", [("seoul", 80, 52), ("daejeon", 100, 1)]
+)
+def test_resource_comparison_replays_identical_conditions(
+    tmp_path, monkeypatch, region, percent, peak
+):
+    import os
+    from dataclasses import asdict
+
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    from ai_backend.rebalancing.evaluation import independent_comparison as compare
+    from ai_backend.rebalancing.evaluation.independent_review import review_template
+    from ai_backend.rebalancing.evaluation.recording import read_manifest
+    from ai_backend.rebalancing.regions import get_region
+    from ai_backend.rebalancing.resource_scenario import ResourceScenario
+    from ai_backend.ui.independent_workspace import daily_rows
+
+    monkeypatch.chdir(tmp_path)
+    req = fixture_inputs(monkeypatch, tmp_path, region)
+    train_region(tmp_path, req, lambda **row: None, Event())
+    saved = read_latest(get_region(region).run_path(req.run_id), region=region)
+    days = compare.validation_days(region)
+    if os.environ.get("MODUTA_EXTENDED_RL_TEST") != "1":
+        days = days[:2]
+        monkeypatch.setattr(compare, "validation_days", lambda area: days)
+    scenario = ResourceScenario(region, percent, 0.5)
+
+    def execute(config):
+        key = compare.compare_independent(
+            tmp_path,
+            region,
+            req.run_id,
+            req.steps,
+            saved.checksum,
+            purpose="development",
+            resources=config,
+        )
+        assert config.label in compare.list_batches(region)[key]
+        return compare.read_batch(region, key)
+
+    batch = execute(scenario)
+    assert batch["resources"] == asdict(scenario)
+    assert len(batch["rows"]) == len(days) * 3
+    assert all(item["response_multiplier"] == 0.5 for item in batch["costs"])
+    with pytest.raises(ValueError, match="공식 채택"):
+        review_template(batch)
+    for row in daily_rows(batch):
+        assert row["available_peak"] == (
+            82 if region == "seoul" and row["day"][5:7] == "09" else peak
+        )
+        assert row["staffing_percent"] == percent
+        assert row["response_multiplier"] == 0.5
+    replay = read_manifest(batch["rows"][0]["replay_id"], region)
+    assert replay["resources"] == batch["resources"]
+    assert replay["signature"]["citizen_response"]["response_multiplier"] == 0.5
+    with pytest.raises(ValueError, match="입력"):
+        replace(scenario, response_multiplier=0).verify(
+            replay["day"], replay["signature"]
+        )
+    check_table(batch, region)
+    repeated = execute(ResourceScenario.restore(region, batch["resources"]))
+    assert batch["batch_id"] != repeated["batch_id"]
+    assert [r["input_hash"] for r in batch["rows"]] == [
+        r["input_hash"] for r in repeated["rows"]
+    ]
+    assert batch["reports"] == repeated["reports"]
+
+
+def test_resource_scenarios_reject_invalid_and_mixed_conditions():
+    from ai_backend.rebalancing.evaluation.independent_comparison import (
+        compare_independent,
+    )
+    from ai_backend.rebalancing.resource_scenario import ResourceScenario
+
+    scenario = ResourceScenario("seoul", 80, 0)
+    for region, stress in [("daejeon", False), ("seoul", True)]:
+        with pytest.raises(ValueError, match="운영 자원 진단"):
+            compare_independent(
+                None,
+                region,
+                "unused",
+                1,
+                "unused",
+                purpose="development",
+                stress=stress,
+                resources=scenario,
+            )
+    for invalid in [
+        {"region": "seoul", "staffing_percent": 80},
+        {"region": "seoul", "staffing_percent": 80, "response_multiplier": False},
+        {"region": "seoul", "staffing_percent": 100, "response_multiplier": 0.8},
+        {"region": "daejeon", "staffing_percent": 80, "response_multiplier": 1},
+        {"region": "seoul", "staffing_percent": True, "response_multiplier": 0.5},
+    ]:
+        with pytest.raises(ValueError):
+            ResourceScenario.restore(invalid["region"], invalid)
+
+
 def test_reset_discards_late_comparison_progress(monkeypatch):
     import asyncio
     from queue import SimpleQueue
@@ -370,6 +586,12 @@ def check_table(batch, region):
             user.find(kind=ui.button, content="비교표 열기").click()
             await user.should_see("선택한 하루 지도 재생", retries=60)
             await user.should_see(batch["batch_id"])
+            if "resources" in batch:
+                await user.should_see("공식 채택 제외")
+                user.find(
+                    kind=ui.button, content="이 모델과 진단 설정 다시 사용"
+                ).click()
+                await user.should_see("실험 설정을 복사했습니다")
             await user.should_see("자정을 넘긴 대여 재시도의 최종 결과는 제외합니다.")
             await user.should_see("이월 재시도는 결과가 확정된 날 한 번만 포함")
             await user.should_see("두 포기율을 직접 비교하지 마세요.")

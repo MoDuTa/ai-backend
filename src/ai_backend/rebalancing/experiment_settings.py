@@ -51,3 +51,4 @@ class Experiment:
 
 
 DEFAULT_EXPERIMENT = Experiment()
+TRUCK_EXPERIMENT = Experiment(lead_minutes=2, approved_points=0)

@@ -138,7 +138,9 @@ def test_legacy_policy_is_viewable_but_cannot_resume(tmp_path, monkeypatch):
             await user.should_see(warning, retries=100)
             await user.should_see("월 예산 100P")
             [button] = user.find(kind=ui.button, content="이어서 학습").elements
-            [picker] = user.find(kind=ui.select, content="로컬 실행 · 최신 저장 단계").elements
+            [picker] = user.find(
+                kind=ui.select, content="로컬 실행 · 최신 저장 단계"
+            ).elements
             assert not button.enabled
             with user:
                 picker.set_value("new")
@@ -215,6 +217,45 @@ def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
                     break
                 await asyncio.sleep(0.05)
             assert slot.policy.status.stage == "저장 후 중단"
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_start_truck_with_rule_mileage(tmp_path, monkeypatch, region):
+    from ai_backend.rebalancing.date_split import load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+    from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(rl_workspace, "available", lambda: True)
+    slot = TrainingJob()
+    publish_date_split(tmp_path, load_registered_split(region))
+    monkeypatch.setattr(rl_training, "train_region", lambda *a, **kw: None)
+
+    def page():
+        rl_workspace.rl_workspace(
+            slot, lambda: tmp_path, lambda: True, get_region_id=lambda: region
+        )
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("건너뜀", retries=50)
+            [policy] = user.find(kind=ui.toggle).elements
+            with user:
+                policy.set_value("T")
+            await user.should_see("개입률 0·50·100%")
+            [partner] = user.find(
+                kind=ui.select, content="T 학습 중 마일리지 정책"
+            ).elements
+            assert partner.value == "rule"
+            user.find(kind=ui.button, content="새 정책 학습").click()
+            await user.should_see("학습 완료", retries=50)
+            request = slot.policy.status.request
+            assert request.region == region and request.policy == "T"
+            assert request.experiment == TRUCK_EXPERIMENT
+            assert request.mileage_partner is None and request.model_id is None
 
     asyncio.run(check())
 
