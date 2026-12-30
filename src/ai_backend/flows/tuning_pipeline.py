@@ -180,7 +180,10 @@ def run_tuning_flow(
         study_name = f"study-{uuid4().hex}"
     if not resume:
         sampler = sampler if sampler is not None else "tpe"
-        controls = resolve_tuning_options(space.algorithm, tuning_options, sampler=sampler)
+        controls = resolve_tuning_options(
+            space.algorithm, tuning_options, sampler=sampler,
+            selection_metric=selection_metric if selection_metric is not None else "mae",
+        )
         tuning_options = controls.to_dict()
         if n_trials is None:
             n_trials = controls.default_trials

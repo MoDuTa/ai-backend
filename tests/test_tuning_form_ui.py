@@ -75,6 +75,11 @@ def test_fast_preset_edits_and_budget_are_restored_per_algorithm():
         ) as user:
             await user.open("/")
             await user.should_see("180,000회")
+            assert state.tuning_options()["early_stopping"] is None
+            user.find(marker="tuning-early-stopping").click()
+            await user.should_see(marker="tuning-patience")
+            with user:
+                user.find(marker="tuning-patience").elements.pop().set_value("8")
             with user:
                 user.find(marker="tuning-preset").elements.pop().set_value(
                     "lightgbm-fast"
@@ -93,9 +98,12 @@ def test_fast_preset_edits_and_budget_are_restored_per_algorithm():
             user.find(marker="algorithm-xgboost").click()
             await user.should_not_see(marker="tuning-preset")
             assert state.preset == "standard"
+            assert state.tuning_options()["early_stopping"] is None
             user.find(marker="algorithm-lightgbm").click()
             assert state.tuning_options()["tpe_startup_trials"] == 5
             assert state.tuning_space().ranges["rounds"].high == 240
+            restored = TrainingSettingsState.from_tab(state.tab_snapshot())
+            assert restored.tuning_options()["early_stopping"]["patience"] == 8
             with user:
                 user.find(marker="tuning-startup").elements.pop().set_value("-1")
             await user.should_see("0 이상의 정수")

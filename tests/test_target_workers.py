@@ -14,7 +14,8 @@ from ai_backend.training.model_artifacts import ModelArtifacts
 from ai_backend.training.worker_process import run_worker
 
 
-def test_six_targets_use_separate_workers_and_match_direct_fit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("refit", [False, True])
+def test_six_targets_use_separate_workers_and_match_direct_fit(tmp_path, monkeypatch, refit):
     workers = []
     observed = []
     parent = psutil.Process()
@@ -22,6 +23,7 @@ def test_six_targets_use_separate_workers_and_match_direct_fit(tmp_path, monkeyp
     def monitor(folder, target, progress, on_memory, *, algorithm):
         assert not any(worker.is_running() for worker in workers)
         request = json.loads((folder / "request.json").read_text(encoding="utf-8"))
+        assert request["rounds"] == (best[target] if refit else 2)
         assert request["train_files"] == data.train_files
         assert request["rows"] == data.training_rows[target]
         assert tuple(artifacts.completed) == data.horizon.targets[: len(workers)]
@@ -42,9 +44,11 @@ def test_six_targets_use_separate_workers_and_match_direct_fit(tmp_path, monkeyp
 
     monkeypatch.setattr(training, "run_worker", monitor)
     with prepare(tmp_path, 120) as data:
-        artifacts = ModelArtifacts(
-            tmp_path, {"run_id": "test", "algorithm": "lightgbm"}, data.horizon
-        )
+        best = {target: i for i, target in enumerate(data.horizon.targets, 1)}
+        manifest = {"run_id": "test", "algorithm": "lightgbm"}
+        if refit:
+            manifest["best_rounds_by_target"] = best
+        artifacts = ModelArtifacts(tmp_path, manifest, data.horizon)
         with monkeypatch.context() as patch:
 
             def no_parent_fit(*args, **kwargs):
@@ -55,7 +59,7 @@ def test_six_targets_use_separate_workers_and_match_direct_fit(tmp_path, monkeyp
             training._fit_targets(
                 data,
                 algorithm="lightgbm",
-                settings={"rounds": 2, "num_threads": 1, "min_data_in_leaf": 2},
+                settings={"rounds": 6 if refit else 2, "num_threads": 1, "min_data_in_leaf": 2},
                 report=lambda _: None,
                 sink=artifacts,
             )
@@ -67,7 +71,7 @@ def test_six_targets_use_separate_workers_and_match_direct_fit(tmp_path, monkeyp
         )
         direct = training.fit_model_c(
             data,
-            settings={"rounds": 2, "num_threads": 1, "min_data_in_leaf": 2},
+            settings={"rounds": 6 if refit else 2, "num_threads": 1, "min_data_in_leaf": 2},
             report=lambda _: None,
         )
         saved = artifacts.load_models(threads=1)
@@ -76,7 +80,8 @@ def test_six_targets_use_separate_workers_and_match_direct_fit(tmp_path, monkeyp
             with data.training_matrix(target) as (matrix, _):
                 np.testing.assert_allclose(
                     saved[target].predict(matrix, num_threads=1),
-                    direct[target].predict(matrix, num_threads=1),
+                    direct[target].predict(matrix, num_threads=1, num_iteration=best[target] if refit else 2),
+                    rtol=0, atol=0,
                 )
 
 

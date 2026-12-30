@@ -11,6 +11,7 @@ from ai_backend.features.publish_directory import publish_directory
 from ai_backend.features.regions import SEOUL, shared_artifact_dir, training_region
 from ai_backend.features.sharing_policy import NOTICE, restricted
 from ai_backend.training.experiment_metadata import study_inputs
+from ai_backend.training.lightgbm_early_stopping import trial_rounds
 from ai_backend.training.model_c_data import validation_months
 from ai_backend.training.model_c_metrics import SELECTION_METRICS, target_average
 from ai_backend.training.prediction_horizons import PredictionHorizon
@@ -153,6 +154,7 @@ def _portable_report(report: dict) -> dict:
             "selection_metric",
             "search_space",
             "tuning_options",
+            "monitor_metadata",
             "sampler",
             "seed",
             "timeout_seconds",
@@ -182,6 +184,11 @@ def _portable_report(report: dict) -> dict:
                 )
                 if k in t
             }
+            if t["state"] == "COMPLETE":
+                item.update(trial_rounds(
+                    t, PredictionHorizon(report.get("max_minutes", 60)).targets,
+                    "monitor_metadata" in report,
+                ))
             # New snapshots exclude free-form local exceptions (paths and credentials).
             if t.get("error") and "tuning_options" not in report:
                 item["error"] = redact_user_home(t["error"])
