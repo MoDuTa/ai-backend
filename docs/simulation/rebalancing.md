@@ -1268,9 +1268,40 @@ for center, stations in work.by_center.items():
 | R03 · 시간 확대 | PARALLEL_CHEAPEST_INSERTION | GREEDY_DESCENT | 300 / 100ms | 5 | 36 |
 | R04 · 탐색 확대 | PARALLEL_CHEAPEST_INSERTION | GUIDED_LOCAL_SEARCH | 500 / 100ms | 기본 한도 | 36 |
 
-Python에서 `routed_engine(data, predictor, routing_preset="R03")` 또는 `routed_day(data, predictor, log, routing_preset="R03")`로 선택한다. 기본 호출과 학습 화면은 R02를 사용한다. 각 시간은 센터별 탐색 상한이다. 기본 한도는 OR-Tools의 해 개수 기본값이며, 후보 36개는 보호 방문과 첫 작업 가능성에 따라 늘어날 수 있다.
+R05~R12는 이전 서울 배차 비교에서 사용한 R02 변형이다. **전체 갱신**의 후보 수와 탐색 제한만 아래와 같이 바꾼다. **부분 갱신**은 모두 후보 36개, 50ms다. 시간은 센터별 탐색 상한이며 보호 방문과 첫 작업 가능성에 따라 후보 수는 늘어날 수 있다.
 
-R01은 이동시간 비용, R02~04는 거리 비용을 사용한다. R01의 후보·해 개수는 D-FOP-33에서 미정이므로 별도 제한을 두지 않았다. 속도·상하차 시간은 실험 조건, 근무표와 긴급 기준은 지역 설정을 따른다. [같은 입력으로 재실행하는 방법과 비용 계수](#배차-전략-비교와-재개)를 참고한다. 운영 설정은 Java 공동 시험 후 결정한다.
+| 전체 갱신 | R05 | R06 | R07 | R08 | R09 | R10 | R11 | R12 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 후보 상한 | 72 | 144 | 288 | 무제한 | 144 | 144 | 288 | 288 |
+| 탐색 제한(ms) | 100 | 100 | 100 | 100 | 200 | 300 | 300 | 500 |
+
+R01은 이동시간 비용, R02~R12는 거리 비용을 사용한다. R01의 후보·해 개수는 D-FOP-33에서 미정이므로 별도 제한을 두지 않았다. 속도·상하차 시간은 실험 조건, 근무표와 긴급 기준은 지역 설정을 따른다. [같은 입력으로 재실행하는 방법과 비용 계수](#배차-전략-비교와-재개)를 참고한다. 운영 설정은 Java 공동 시험 후 결정한다.
+
+### 배차 주기와 학습·평가 공통 설정
+
+탐색 전략 `R01~R12`와 정기 배차 주기 `R1~R5`를 따로 지정한다. 기본은 **R02·R1**이다. [독립 정책 학습과 기준선](../../src/ai_backend/rebalancing/independent_run.py)의 `IndependentDays`와 [하루 실행](../../src/ai_backend/rebalancing/evaluation/fleet.py)의 `routed_engine`, `routed_day`에 같은 `dispatch`를 전달한다.
+
+```python
+from ai_backend.rebalancing.evaluation.fleet import routed_engine
+from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
+
+dispatch = DispatchSettings(routing_preset="R06", cadence="R5")
+engine, fleet = routed_engine(data, predictor, dispatch=dispatch)
+```
+
+| 주기 | 정기 배차 | 서울 하루 | 대전 하루(24시간 모의) | 사이 회차 |
+| --- | --- | ---: | ---: | --- |
+| R1 | 10분 | 90 | 144 | 기존 G의 5분 중간 점검은 R1에서만 허용 |
+| R2 | 30분 | 30 | 48 | 기존 작업 실행 |
+| R3 | 60분 | 15 | 24 | 기존 작업 실행 |
+| R4 | 120분 | 8 | 12 | 기존 작업 실행 |
+| R5 | 120분 | 8 | 12 | 기존 작업 실행 및 10분마다 긴급 지점 확인 |
+
+서울은 07시 첫 배차와 08·10·12·14·16·18·20시 전체 갱신을 유지한다. 주기를 바꿔도 하루 144회의 수요·마일리지 판단, 차량 이동·상하차, 근무 교대·복귀는 계속된다. 중간 회차의 일반 목표는 다음 정기 배차로 이월하지 않는다.
+
+R5는 재고 0대 또는 거치율 400% 이상인 운영 지점 중 유효한 적정 재고 범위가 있고 기존 방문이 없는 곳만 검토한다. 기존 노선·복귀 차량을 보호하고 유휴 차량만 추가 배정한다. `routed_day`의 `dispatch_rounds`는 정기 배차(`scheduled`), 긴급 후보가 있는 회차(`emergency`), 기존 작업 유지(`keep`), G 중간 점검(`midpoint`)을 구분한다. 후보가 있어도 차량이나 적재 여력에 따라 신규 배정이 없을 수 있다.
+
+기존 `routing_preset` 또는 `routing_override` 단독 호출은 유지한다. 직접 설정은 `DispatchSettings(routing_override=설정, cadence="R2")`처럼 전달한다. 공통 설정과 기존 인자는 중복 지정할 수 없다. 기본 10분 배차의 입력 서명은 유지하며 변경한 주기와 후보 제한은 서명에 반영한다. 현재 검증 범위는 합성 입력의 엔진 동작이다. 학습 화면 선택, 저장한 설정의 자동 복원과 서울 실자료 재검증은 별도 단계다.
 
 ### 배차 전략 비교와 재개
 

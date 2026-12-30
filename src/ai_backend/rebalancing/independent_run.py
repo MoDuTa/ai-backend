@@ -15,6 +15,7 @@ from .evaluation.independent_preflight import (
     run_independent_preflight,
 )
 from .evaluation.p68 import Criteria
+from .fieldops.routing_settings import DEFAULT_DISPATCH, DispatchSettings
 from .fieldops.supply import FleetPlan
 from .joint_policy import IndependentPolicy
 from .policies import ForecastMileage, NoMileage
@@ -57,10 +58,12 @@ class IndependentDays:
         delay=0,
         resources: ResourceScenario | None = None,
         training=False,
+        dispatch: DispatchSettings = DEFAULT_DISPATCH,
     ):
         self.root = Path(drive) / "config" / "rebalancing"
         self.area = area
         self.experiment = experiment
+        self.dispatch = dispatch
         self.store = store
         self.purpose = purpose
         self.supply = supply
@@ -146,6 +149,7 @@ class IndependentDays:
             data,
             forecast,
             experiment=self.experiment,
+            dispatch=self.dispatch,
             fleet_plan=self.fleets[day],
             response=CitizenResponse(
                 seed=seed,

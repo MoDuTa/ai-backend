@@ -213,11 +213,8 @@ def solve(
             v.visit_id,
         )
     )
-    limit = (
-        len(visits)
-        if settings.candidate_limit is None
-        else max(len(protected), settings.candidate_limit)
-    )
+    cap = settings.candidate_limit_for(full)
+    limit = len(visits) if cap is None else max(len(protected), cap)
     nodes = visits[:limit]
     # 빈 트럭 앞에 배치 후보만 남거나 만차 앞에 수거 후보만 남지 않게 한다.
     # 보호 방문은 자르지 않고 처음 출발할 수 있는 가장 가까운 후보를 포함한다.

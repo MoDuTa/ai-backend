@@ -128,11 +128,13 @@ def plan_work(
     goals: Mapping[str, TruckGoal] | None = None,
     checked_at: datetime | None = None,
     emergency_percent: int = DEFAULT_EMERGENCY_PERCENT,
+    emergency_only: bool = False,
 ) -> WorkPlan:
     """전역 결정 한 건에서 모든 센터의 유지·취소·추가분을 산출한다.
 
     damaged는 대여소별 회수 대상 총수다. goals 생략 시 이번 행동을 변환한다.
     외부에서 확정한 목표를 전달하면 누락·만료 시 기존 재고 기준으로 복귀한다.
+    긴급 점검은 방문이 없는 지점의 긴급 정상차 작업만 새로 만든다.
     """
     observation = decision.observation
     snapshot = observation.snapshot
@@ -190,6 +192,15 @@ def plan_work(
             pending_pickup=pickup,
             emergency_percent=emergency_percent,
         )
+        if emergency_only:
+            if (
+                existing
+                or need.source != "emergency"
+                or not (need.delivery or need.pickup)
+            ):
+                continue
+            centers[station.center_id].append(_adjust(station, [], need, 0))
+            continue
         centers[station.center_id].append(
             _adjust(station, existing, need, damaged.get(key, 0))
         )

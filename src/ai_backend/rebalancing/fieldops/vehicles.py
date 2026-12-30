@@ -24,6 +24,7 @@ from .routing import (
     units,
     within_shift,
 )
+from .routing_settings import DispatchCadence
 from .shifts import REGIONAL_SHIFTS, Schedule
 from .snapshot import DispatchInput
 from .supply import FleetPlan
@@ -102,8 +103,11 @@ class VehicleFleet:
         *,
         schedule: Schedule | None = None,
         fleet_plan: FleetPlan | None = None,
+        cadence: DispatchCadence = DispatchCadence.R1,
     ):
         self.settings = settings or RoutingSettings()
+        self.cadence = DispatchCadence(cadence)
+        self.dispatch_rounds = Counter()
         self.fleet_plan = fleet_plan
         self.schedule = (
             schedule if fleet_plan is None else REGIONAL_SHIFTS[fleet_plan.region]
@@ -162,8 +166,17 @@ class VehicleFleet:
     def input_signature(self) -> dict:
         from hashlib import sha256
 
+        # 기존 10분 배차의 재개 서명은 새 선택 항목이 없던 때와 동일하게 유지한다.
+        routing = asdict(self.settings)
+        if self.settings.partial_candidate_limit is None:
+            routing.pop("partial_candidate_limit")
         return {
-            "routing": asdict(self.settings),
+            **(
+                {"cadence": self.cadence.value}
+                if self.cadence != DispatchCadence.R1
+                else {}
+            ),
+            "routing": routing,
             "schedule": self.shift_settings,
             "network_sha256": sha256(
                 repr(
@@ -307,6 +320,8 @@ class VehicleFleet:
         at = checked_at or snapshot.at
         if at not in (snapshot.at, snapshot.at + timedelta(minutes=5)):
             raise ValueError("배차 점검은 결정 시각 또는 5분 뒤에만 가능합니다.")
+        if at.minute % 10 and self.cadence != DispatchCadence.R1:
+            raise ValueError("5분 중간 점검은 기본 10분 배차에서만 지원합니다.")
         if self._last_at is not None and at <= self._last_at:
             raise ValueError("이미 처리한 배차 시각입니다.")
         visits = []
@@ -355,6 +370,11 @@ class VehicleFleet:
                 {key: tuple(rows.values()) for key, rows in closed.items()},
                 {},
             )
+        if not self.cadence.due(at, self.opening_shift(at)):
+            return self._between_rounds(
+                at, decision, previous, held_ids, visits, goals, original
+            )
+        self.dispatch_rounds["midpoint" if at.minute % 10 else "scheduled"] += 1
         # 계획 계산에서만 보호 방문의 수량을 고정한다. 실제 첫 작업 시각은 바꾸지 않는다.
         reserved = [
             replace(v, started=True) if v.visit_id in held_ids else v for v in visits
@@ -388,6 +408,44 @@ class VehicleFleet:
             previous,
             held_ids,
             work.by_center,
+            statuses,
+        )
+
+    def _between_rounds(
+        self, at, decision, previous, held_ids, visits, goals, original
+    ):
+        """근무 종료 처리는 유지하고 R5만 빈 차량에 미배정 긴급 작업을 추가한다."""
+        for truck in self.trucks.values():
+            if truck.truck_id in self._held:
+                self._set_route(truck, self._held[truck.truck_id], at)
+            elif truck.route:
+                self._held[truck.truck_id] = truck.route
+        by_center = {key: () for key in self.groups}
+        statuses = {}
+        if self.cadence == DispatchCadence.R5:
+            if goals is None:
+                goals = policy_goals(decision)
+            by_center = plan_work(
+                decision,
+                visits,
+                goals=goals,
+                checked_at=at,
+                emergency_percent=self.settings.emergency_percent,
+                emergency_only=True,
+            ).by_center
+            for center, items in by_center.items():
+                if items:
+                    self._plan_center(center, items, at, False)
+                    statuses[center] = self.reports[-1].status
+        self.dispatch_rounds["emergency" if statuses else "keep"] += 1
+        return self._summarize(
+            at,
+            decision.observation,
+            (original or decision).actions,
+            goals or {},
+            previous,
+            held_ids,
+            by_center,
             statuses,
         )
 

@@ -98,6 +98,53 @@ def fixture_inputs(monkeypatch, drive, region):
 
 
 @pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("training", [True, False], ids=["e0a", "limited-budget"])
+def test_independent_training_and_baselines_share_dispatch(
+    tmp_path, monkeypatch, region, training
+):
+    from ai_backend.rebalancing.day_cache import DayCache
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
+    from ai_backend.rebalancing.independent_run import IndependentDays
+    from ai_backend.rebalancing.regions import get_region
+
+    monkeypatch.chdir(tmp_path)
+    req = fixture_inputs(monkeypatch, tmp_path, region)
+    area = get_region(region)
+    inputs = area.inputs()
+    day = req.days[0]
+    config = DispatchSettings("R10", "R5")
+    with DayCache(req.days) as store:
+        prepared = IndependentDays(
+            tmp_path,
+            area,
+            req.days,
+            req.purpose,
+            store,
+            req.experiment,
+            training=training,
+            dispatch=config,
+        )
+        assert bool(prepared.plans) is not training
+        prepared.add(
+            day,
+            inputs.load_day(tmp_path, day, area.directory("cache")),
+            inputs.load_average(tmp_path, day),
+        )
+        routes = prepared.engine(day, req.seed).input_signature()["routes"]
+        assert routes["cadence"] == "R5"
+        assert routes["routing"]["full_ms"] == 300
+        assert routes["routing"]["candidate_limit"] == 144
+        for baseline in ("B", "C"):
+            engine, fleet, _ = prepared.build(day, req.seed, baseline)
+            assert engine.input_signature()["routes"] == routes
+            for _ in range(144):
+                engine.step()
+            assert fleet.dispatch_rounds["scheduled"] == (
+                8 if region == "seoul" else 12
+            )
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
 def test_e0a_training_from_calendar(tmp_path, monkeypatch, region):
     pytest.importorskip("torch")
     pytest.importorskip("gymnasium")
