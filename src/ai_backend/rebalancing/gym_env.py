@@ -18,6 +18,7 @@ from .joint_policy import ActionSpace
 from .observations import (
     CENTER_COLUMNS,
     E0A_WIDTH,
+    MILEAGE_WIDTH,
     STATION_COLUMNS,
     CityObservation,
     SlotLayout,
@@ -33,11 +34,11 @@ DATE_SAMPLING = "shuffled-without-replacement-v1"
 def policy_spec(layout: SlotLayout, space: ActionSpace, state_width: int = 56) -> dict:
     """저장 시점과 추론 시점에 같은 입출력 계약을 사용한다."""
     columns, transforms, validity = state_schema(state_width)
-    if state_width == E0A_WIDTH:
+    if state_width in (E0A_WIDTH, MILEAGE_WIDTH):
         if space != ActionSpace.MILEAGE:
             raise ValueError("E0-A 관측은 마일리지 행동만 지원합니다.")
         return {
-            "version": 5,
+            "version": 7 if state_width == MILEAGE_WIDTH else 5,
             "policy": "E0-A",
             "actions_per_station": space.width,
             "columns": list(columns),

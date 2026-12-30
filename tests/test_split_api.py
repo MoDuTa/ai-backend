@@ -18,6 +18,12 @@ def headers(tenant="001"):
     }
 
 
+def deployed(tenant):
+    rt = runtime(tenant)
+    rt.mileage.width = 24
+    return rt
+
+
 @pytest.fixture
 def client(monkeypatch):
     for tenant in ("001", "002"):
@@ -26,7 +32,7 @@ def client(monkeypatch):
             sha256(("test-" + tenant).encode()).hexdigest(),
         )
     with TestClient(
-        create_split_app(runtime, clock=lambda: AT), headers=headers()
+        create_split_app(deployed, clock=lambda: AT), headers=headers()
     ) as c:
         yield c
 
@@ -161,3 +167,29 @@ def test_live_columns():
     )
     live.fill(snapshot, ["101"], {"101": 0}, data)
     assert data.tolist() == [[0, 1, 2]]
+
+
+def test_mileage_without_budget(client):
+    row = client.post(ROOT + "mileage", json=payload("mileage")).json()["stations"][0][
+        "mileage"
+    ]
+    assert row["policy"] == "E0-A"
+    assert row["value"] == {"rentalMileage": 0, "returnMileage": 100}
+
+
+def test_split_policy_cpu():
+    torch = pytest.importorskip("torch")
+    from ai_backend.inference.split import Stations, mileage_results
+    from ai_backend.rebalancing.mileage_model import MileageModel
+    from ai_backend.rebalancing.observations import SlotLayout
+
+    rt = runtime()
+    inputs = Stations.model_validate(payload()).bind(rt.stations)
+    from dataclasses import replace
+
+    for width in (24, 26):
+        model = MileageModel(SlotLayout(("101",), ("center",)), state_width=width)
+        with torch.no_grad():
+            result = mileage_results(replace(rt, mileage=model), inputs)["service-1"]
+        assert result[0] == ("E0-A" if width == 24 else "C")
+    rt.forecast.predict.assert_not_called()

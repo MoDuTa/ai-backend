@@ -1,5 +1,6 @@
 """Prediction의 독립 호출 계약. 외부 입력은 요청한 기능에 필요한 필드로 제한한다."""
 
+import logging
 from datetime import datetime
 from typing import Literal
 
@@ -28,6 +29,10 @@ from ai_backend.api.prediction_input import (
     WireModel,
 )
 from ai_backend.api.prediction_output import FullHorizons
+from ai_backend.rebalancing.contracts import Mileage, PolicyInput
+from ai_backend.rebalancing.contracts.independent import MileageView
+from ai_backend.rebalancing.observations import MILEAGE_WIDTH
+from ai_backend.rebalancing.policies import ForecastMileage
 
 from .auth import prediction_router
 
@@ -138,6 +143,48 @@ def forecast_results(runtime, inputs):
     return results
 
 
+def mileage_results(runtime, inputs):
+    offers = {}
+    state = PolicyInput(
+        inputs.snapshot, {}, region=runtime.region, offer_network=runtime.offer_network
+    )
+    if runtime.mileage is not None and state.snapshot.at.year in runtime.calendar_years:
+        try:
+            if getattr(runtime.mileage, "width", MILEAGE_WIDTH) == MILEAGE_WIDTH:
+                offers = dict(
+                    runtime.mileage.offers(MileageView.from_input(state, None))
+                )
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger(__name__).warning(
+                "마일리지 정책 실패 (%s)", type(exc).__name__
+            )
+    fallback = {}
+    if any(not isinstance(offers.get(key), Mileage) for key in inputs.service_ids):
+        historical, error = _forecast(
+            inputs, runtime.average, True, runtime, historical=True
+        )
+        if not error:
+            fallback = ForecastMileage().decide(historical)
+    results = {}
+    for key, service in inputs.service_ids.items():
+        offer = offers.get(key)
+        policy, reason = "E0-A", None
+        if not isinstance(offer, Mileage):
+            if key not in fallback:
+                continue
+            offer = fallback[key].mileage
+            policy, reason = "C", "MILEAGE_FALLBACK"
+        results[service] = (
+            policy,
+            reason,
+            Proposal(
+                rentalMileage=offer.rental_points, returnMileage=offer.return_points
+            ),
+            None,
+        )
+    return results
+
+
 def respond(kind, request, runtime, inputs, results):
     rows = []
     for row in request.stations:
@@ -221,7 +268,12 @@ def create_split_app(resolve, *, clock=None):
             raise HTTPException(422, "WRONG_TENANT")
 
         def invoke(request, runtime, inputs):
-            results = forecast_results(runtime, inputs) if kind == "forecast" else {}
+            if kind == "forecast":
+                results = forecast_results(runtime, inputs)
+            elif kind == "mileage":
+                results = mileage_results(runtime, inputs)
+            else:
+                results = {}
             return respond(kind, request, runtime, inputs, results)
 
         return execute(req, slots[tenant, kind], clock, resolve, invoke)

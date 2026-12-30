@@ -45,7 +45,9 @@ def predictor_hash(predictor: str) -> str:
     return sha256(predictor.encode()).hexdigest()
 
 
-def execution_version(region: str, purpose: str, predictor: str, kind: str) -> dict:
+def execution_version(
+    region: str, purpose: str, predictor: str, kind: str, *, split=False
+) -> dict:
     """학습·재개·추론·하루 검증이 공유하는 의미 단위의 판본. Torch/Gym 없이 조회한다."""
     check_purpose(purpose)
     result = {
@@ -70,11 +72,15 @@ def execution_version(region: str, purpose: str, predictor: str, kind: str) -> d
         return {
             **original,
             "policy": kind,
-            "policy_version": "independent-mileage-v1",
+            "policy_version": "independent-mileage-v2"
+            if split
+            else "independent-mileage-v1",
             "environment_version": "independent-city-v1",
-            "observation_schema_version": "mileage-26-v1",
+            "observation_schema_version": "mileage-24-v2" if split else "mileage-26-v1",
             "normalization_version": "independent-valid-v1",
-            "mask_version": "independent-active-v1",
+            "mask_version": "independent-station-only-v2"
+            if split
+            else "independent-active-v1",
             "dispatch": "regional-supply-v1",
         }
     space = ActionSpace(kind)
@@ -107,7 +113,9 @@ def execution_version(region: str, purpose: str, predictor: str, kind: str) -> d
     }
 
 
-def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> None:
+def check_checkpoint(
+    record: dict, region: str, purpose: str | None = None, *, split=False
+) -> None:
     """목록 조회는 두 용도를 표시하되 자동 로드 경로에서는 호출자가 용도를 지정한다."""
     if type(record.get("schema")) is not int or record["schema"] != CHECKPOINT_SCHEMA:
         raise ValueError("지원하지 않는 체크포인트 판본입니다. 새 학습을 시작하세요.")
@@ -122,8 +130,9 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
     if kind == "E0-A":
         evidence = spec.get("independent", {})
         if (
-            spec["policy"].get("version") != 5
-            or len(spec["policy"].get("columns", [])) != 26
+            spec["policy"].get("version") != (7 if split else 5)
+            or len(spec["policy"].get("columns", [])) != (24 if split else 26)
+            or (split and evidence.get("budget_mode") != "uncapped-training")
             or any(
                 not re.fullmatch("[0-9a-f]{64}", evidence.get(key, ""))
                 for key in ("preflight_sha256", "input_sha256")
@@ -135,7 +144,9 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
                 "E0-A 체크포인트의 지역·관측 판본·기준선 기록을 확인하세요."
             )
     predictor = spec["predictor_version"]
-    expected = execution_version(region, spec.get("purpose"), predictor, kind)
+    expected = execution_version(
+        region, spec.get("purpose"), predictor, kind, split=split
+    )
     if spec.get("execution") != expected:
         raise ValueError("실행 판본 또는 행동 번호표가 현재 환경과 다릅니다.")
     days = spec["inputs"]["days"]
