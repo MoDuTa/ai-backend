@@ -100,6 +100,7 @@ from ai_backend.training.training_settings import (
 from ai_backend.training.tuning_context import TuningContext
 from ai_backend.training.tuning_options import (
     PRESETS,
+    add_early_stopping_arguments,
     cli_options,
     resolve_tuning_options,
     search_budget,
@@ -1180,6 +1181,7 @@ def main() -> None:
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--preset", choices=PRESETS)
     parser.add_argument("--tpe-startup-trials", type=int)
+    add_early_stopping_arguments(parser)
     source.add_argument(
         "--tune-space", type=Path, help="튜닝 후보 및 고정값을 담은 JSON"
     )
@@ -1212,7 +1214,7 @@ def main() -> None:
                         args.tune_trials,
                         args.tune_space,
                         args.preset,
-                        args.tpe_startup_trials,
+                        cli_options(args.preset, args.tpe_startup_trials, args),
                         args.run_title,
                         args.run_description,
                         args.group_id,
@@ -1262,7 +1264,7 @@ def main() -> None:
                 target_policy=args.target_policy,
                 max_minutes=args.max_minutes or 60,
                 tuning_trials=args.tune_trials,
-                tuning_options=cli_options(args.preset, args.tpe_startup_trials),
+                tuning_options=cli_options(args.preset, args.tpe_startup_trials, args),
                 tuning_space=load_training_settings(args.tune_space)
                 if args.tune_space
                 else None,
@@ -1273,7 +1275,9 @@ def main() -> None:
                 else None,
             )
             if request.tuning_trials is not None:
-                controls = resolve_tuning_options(request.algorithm, request.tuning_options)
+                controls = resolve_tuning_options(
+                    request.algorithm, request.tuning_options, selection_metric=request.selection_metric
+                )
                 space = controls.space(request.algorithm, request.tuning_space)
                 print("실험별 탐색 계획 · " + search_budget(
                     space, request.tuning_trials, request.horizon.model_count

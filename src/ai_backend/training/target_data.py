@@ -29,6 +29,7 @@ class TargetData:
     target_basis: str = ""
     check_stop: StopCheck | None = None
     on_stage: Callable[[str, str], None] | None = None
+    on_monitor_seconds: Callable[[float], None] | None = None
 
     @property
     def encoded_projection(self) -> tuple[str, str]:

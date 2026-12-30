@@ -219,6 +219,7 @@ def _configure(study: optuna.Study, metadata: dict, resume: bool) -> None:
                 "training_features", "feature_columns", "workflow_experiment",
                 "target_policy", "target_policy_version", "estimated_weight",
                 "zero_rule", "selected_policy", "code_version", "target_boundaries",
+                "monitor_metadata",
             )
             if key in saved and key not in metadata
         )
@@ -264,7 +265,8 @@ def open_tuning_study(
     algorithm = metadata.get("algorithm", "lightgbm")
     if not resume or tuning_options is not None:
         resolved = resolve_tuning_options(
-            algorithm, tuning_options, sampler=metadata["sampler"]
+            algorithm, tuning_options, sampler=metadata["sampler"],
+            selection_metric=metadata.get("selection_metric", "mae"),
         )
         metadata = {**metadata, "algorithm": algorithm, "tuning_options": resolved.to_dict()}
     options = {

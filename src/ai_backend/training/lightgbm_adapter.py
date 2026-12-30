@@ -1,6 +1,7 @@
 """LightGBM 회귀 모델 한 개를 디스크 메모리맵에서 학습한다."""
 
 from collections.abc import Callable
+from time import monotonic
 
 import lightgbm as lgb
 
@@ -47,7 +48,12 @@ def fit_lightgbm_regressor(
         best_trees = 0
 
         def evaluate(predictions, dataset):
-            return metric, monitor.score(target, predictions), False
+            start = monotonic()
+            try:
+                return metric, monitor.score(target, predictions), False
+            finally:
+                if data.on_monitor_seconds:
+                    data.on_monitor_seconds(monotonic() - start)
 
         def after_iteration(env):
             nonlocal best_results, best_trees
