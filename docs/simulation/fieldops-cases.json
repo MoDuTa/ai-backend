@@ -17,6 +17,19 @@
     {"region": "daejeon", "stock": 80, "source": "emergency", "delivery": 0, "pickup": 70},
     {"region": "daejeon", "stock": 81, "source": "emergency", "delivery": 0, "pickup": 71}
   ],
+  "work_generation": [
+    {"id":"missing", "stock":2, "goal":null, "pending":2, "source":"rule", "quantity":8, "add":6, "retain":2},
+    {"id":"explicit-none", "stock":2, "goal":"NONE", "pending":2, "source":"policy_none", "quantity":0, "add":0, "retain":0},
+    {"id":"invalid-delivery", "stock":2, "goal":"DELIVERY", "target":11, "pending":2, "source":"rule", "quantity":8, "add":6, "retain":2},
+    {"id":"invalid-pickup", "stock":18, "goal":"PICKUP", "target":9, "pending":2, "source":"rule", "quantity":8, "add":6, "retain":2},
+    {"id":"in-band", "stock":8, "goal":"DELIVERY", "target":9, "pending":0, "source":"policy", "quantity":1, "add":1, "retain":0},
+    {"id":"already-covered", "stock":18, "goal":"PICKUP", "target":14, "pending":4, "source":"policy", "quantity":4, "add":0, "retain":4},
+    {"id":"reduce", "stock":4, "goal":"DELIVERY", "target":6, "pending":4, "source":"policy", "quantity":2, "add":0, "retain":2},
+    {"id":"protect-started", "stock":4, "goal":"DELIVERY", "target":6, "pending":4, "started":true, "source":"policy", "quantity":2, "add":0, "retain":4},
+    {"id":"empty", "stock":0, "goal":"NONE", "pending":2, "source":"emergency", "quantity":10, "add":8, "retain":2},
+    {"id":"below-400", "stock":79, "goal":"NONE", "pending":0, "source":"policy_none", "quantity":0, "add":0, "retain":0},
+    {"id":"at-400", "stock":80, "goal":"NONE", "pending":0, "source":"emergency", "quantity":70, "add":70, "retain":0}
+  ],
   "routing": {
     "origin": [37.5, 127.0],
     "station": [37.501, 127.0],

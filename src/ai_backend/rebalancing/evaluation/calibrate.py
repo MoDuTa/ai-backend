@@ -1,0 +1,221 @@
+"""독립형 운영량 허용선 산출. 검증일과 시험일은 입력으로 받지 않는다."""
+
+import argparse
+import json
+from calendar import monthrange
+from dataclasses import asdict
+from decimal import Decimal
+from hashlib import sha256
+from pathlib import Path
+
+from ai_backend.simulation.archive_batch import archive_batch
+
+from ..date_split import DateRole
+from ..date_split_sharing import verify_registered_split
+from ..day_cache import DayCache
+from ..engine.budget import _encoded, _publish_once
+from ..experiment_settings import Experiment
+from ..independent_run import IndependentDays, diagnostic_days
+from ..regions import get_region
+from .holdout import record_usage
+from .independent_preflight import _baseline, _check_inputs, _check_saved_row
+from .p68 import Criteria
+from .preflight import Preflight
+
+SEED = 42
+
+
+def selected(split):
+    days = diagnostic_days(split.dates(DateRole.TRAIN))
+    split.require_training_days(days)
+    if len(days) != 14 or len({day.weekday() < 5 for day in days}) != 2:
+        raise ValueError("평일·주말을 포함한 학습일 14일이 필요합니다.")
+    return days
+
+
+def budget_evidence(day, budget):
+    """독립일의 가정과 원장 결과를 검산한다. 공유 판정표 v1의 형식은 보존한다."""
+    limit = budget["limit"]
+    spent = limit * (day.day - 1) // monthrange(day.year, day.month)[1]
+    if budget["opening_remaining"] != limit - spent:
+        raise ValueError(f"{day} 경과일 비례 기초 잔액과 다릅니다.")
+    return {
+        "opening_mode": "elapsed_days",
+        "limit": limit,
+        "opening_remaining": budget["opening_remaining"],
+        "closing_remaining": budget["closing_remaining"],
+        "below_100_at_close": budget["closing_remaining"] < 100,
+        "offer_unavailable_at": budget["offer_unavailable_at"],
+        "exhausted_at": budget["exhausted_at"],
+    }
+
+
+def measure_day(drive, region, day):
+    area = get_region(region)
+    split = verify_registered_split(drive, region)
+    if day not in selected(split):
+        raise ValueError("사전 선정한 기준일이 아닙니다.")
+    inputs = area.inputs()
+    with (
+        DayCache([day]) as store,
+        Preflight(
+            area,
+            [day],
+            "training",
+            "main",
+            "criteria-c-v1",
+            lead_minutes=2,
+            historical=True,
+        ) as audit,
+    ):
+        audit.policy([day.isoformat()], [SEED])
+        audit.begin(day)
+        record_usage([day], "training", region)
+        prepared = IndependentDays(
+            drive, area, [day], "main", store, Experiment(lead_minutes=2)
+        )
+        forecast = inputs.load_average(drive, day)
+        raw = audit.load_day(inputs, drive, day, area.directory("cache"))
+        audit.inspect(raw, selected=forecast)
+        prepared.add(day, raw, forecast)
+        engine = prepared.engine(day, SEED, "C")
+        signature = engine.input_signature(include_opening_evidence=True)
+        _check_inputs(signature, region, day, SEED, True, historical=True)
+        identity = {
+            "version": "criteria-c-v1",
+            "region": region,
+            "date": str(day),
+            "seed": SEED,
+            "split": split.identity(),
+            "input_sha256": sha256(_encoded(signature)).hexdigest(),
+        }
+        folder = area.directory("preflight") / "criteria-c-v1"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{day}.json"
+        if path.exists():
+            saved = json.loads(path.read_bytes())
+            if (
+                saved["identity"] != identity
+                or saved["sha256"] != sha256(_encoded(saved["row"])).hexdigest()
+            ):
+                raise ValueError(f"다른 입력 또는 손상된 기준선: {path}")
+            row = saved["row"]
+        else:
+            print(region, day, "144회 모의 실행 시작", flush=True)
+            row = _baseline(engine, "C")
+        _check_saved_row(row, signature)
+        evidence = budget_evidence(day, row["budget"])
+        _publish_once(
+            path,
+            _encoded(
+                {
+                    "identity": identity,
+                    "row": row,
+                    "sha256": sha256(_encoded(row)).hexdigest(),
+                }
+            ),
+            label="기준선",
+        )
+        audit_dir = folder.parent / "criteria-c-budget-v1"
+        audit_dir.mkdir(exist_ok=True)
+        _publish_once(
+            audit_dir / path.name,
+            _encoded({"identity": identity, "budget": evidence}),
+            label="규칙 C 예산 근거",
+        )
+        print(
+            region,
+            day,
+            row["terms"]["approved_points"],
+            row["terms"]["distance_km"],
+            flush=True,
+        )
+        return identity, row
+
+
+def summarize(split, samples):
+    """두 상한은 따로 계산한다. 같은 날에 두 최댓값이 나올 필요는 없다."""
+    days = selected(split)
+    if len(samples) != len(days):
+        raise ValueError("14일 전체를 검산한 뒤 등록하세요.")
+    rows = []
+    for day, (identity, result) in zip(days, samples, strict=True):
+        if (
+            identity["date"] != str(day)
+            or identity["region"] != split.region
+            or identity["split"] != split.identity()
+            or identity["seed"] != SEED
+            or identity["version"] != "criteria-c-v1"
+        ):
+            raise ValueError("다른 날짜·지역·판본·시드의 진단 결과입니다.")
+        rows.append(
+            {
+                "day": str(day),
+                "input_sha256": identity["input_sha256"],
+                "approved_points": result["terms"]["approved_points"],
+                "distance_km": result["terms"]["distance_km"],
+                "budget_exhausted": result["budget"]["exhausted_at"] is not None,
+                "rental_attempts": result["first_rental"]["attempts"],
+            }
+        )
+    points = max(r["approved_points"] for r in rows)
+    km = max(r["distance_km"] for r in rows)
+    if points <= 0 or km <= 0 or sum(r["rental_attempts"] for r in rows) < 1000:
+        raise ValueError("규칙 C 표본·실제 승인·차량 주행 기록이 부족합니다.")
+    criteria = Criteria(
+        min_count=1000,
+        min_coverage=0.8,
+        min_data_coverage=0.9,
+        min_application_rate=0.8,
+        max_extra_seconds=10,
+        max_center_pp=1,
+        max_points_per_day=(points * 11) // 10,
+        max_km_per_day=float(Decimal(str(km)) * Decimal("1.10")),
+    )
+    return {
+        "version": "criteria-c-v1",
+        "policy": "C",
+        "seed": SEED,
+        "split": split.identity(),
+        "days": rows,
+        "criteria": asdict(criteria),
+    }
+
+
+def publish(drive, region, report):
+    if report["split"] != verify_registered_split(drive, region).identity():
+        raise ValueError("지역 날짜표가 변경되었습니다.")
+    folder = drive / "config" / "rebalancing" / region
+    # 계산 근거를 먼저 보존하고, 학습에서 읽는 기준표를 마지막에 게시한다.
+    files = [
+        (folder / "criteria-c-v1.json", _encoded(report)),
+        (folder / "criteria.json", _encoded(report["criteria"])),
+    ]
+    for path, data in files:
+        if not path.resolve().is_relative_to(drive.resolve()) or path.is_symlink():
+            raise ValueError("공유 Drive 기준표 저장 경로를 확인하세요.")
+        if path.exists() and path.read_bytes() != data:
+            raise ValueError(f"기존 기준표와 다릅니다: {path.name}")
+    folder.mkdir(parents=True, exist_ok=True)
+    for path, data in files:
+        _publish_once(path, data, label="판정표")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--drive", type=Path, required=True)
+    parser.add_argument("--region", choices=("seoul", "daejeon"), required=True)
+    parser.add_argument("--publish", action="store_true")
+    args = parser.parse_args()
+    split = verify_registered_split(args.drive, args.region)
+    with archive_batch():
+        samples = [measure_day(args.drive, args.region, day) for day in selected(split)]
+    report = summarize(split, samples)
+    print(json.dumps(report["criteria"], ensure_ascii=False))
+    if args.publish:
+        publish(args.drive, args.region, report)
+        print("판정표와 근거 등록 확인", args.region)
+
+
+if __name__ == "__main__":
+    main()

@@ -12,6 +12,7 @@ from ai_backend.rebalancing.contracts import (
     NetworkSnapshot,
     PolicyDecision,
     PolicyInput,
+    RangePlan,
     StationAction,
     StationState,
     TruckIntervention,
@@ -136,6 +137,85 @@ def test_policy_none_differs_from_no_policy_or_expired_policy():
         TruckGoal(AT, AT, Direction.DELIVERY, 25),
     ):
         assert work(decide(), [visit], goals={"A": goal}).add_delivery == 6
+
+
+@pytest.mark.parametrize(
+    "direction, target, stock, expected",
+    [
+        (Direction.DELIVERY, 4, 2, (8, 0)),
+        (Direction.DELIVERY, 11, 2, (8, 0)),
+        (Direction.PICKUP, 9, 18, (0, 8)),
+        (Direction.PICKUP, 16, 18, (0, 8)),
+        (Direction.DELIVERY, 5, 4, (1, 0)),
+        (Direction.DELIVERY, 10, 9, (1, 0)),
+        (Direction.PICKUP, 10, 11, (0, 1)),
+        (Direction.PICKUP, 15, 16, (0, 1)),
+    ],
+)
+def test_goal_must_be_inside_directional_range(direction, target, stock, expected):
+    goal = TruckGoal(AT, AT, direction, target)
+    item = work(decide(stock), goals={"A": goal})
+    assert (item.add_delivery, item.add_pickup) == expected
+    assert item.need.source == ("policy" if sum(expected) == 1 else "rule")
+
+
+def test_late_goal_expires_at_next_boundary_even_for_none():
+    saved = AT + timedelta(minutes=1, seconds=15)
+    goals = {"A": TruckGoal(saved, AT, Direction.NONE, None)}
+    assert work(decide(), goals=goals).add_delivery == 8
+    assert work(decide(), goals=goals, checked_at=saved).need.source == "policy_none"
+    end = AT + timedelta(minutes=10)
+    before = end - timedelta(microseconds=1)
+    assert work(decide(), goals=goals, checked_at=before).need.source == "policy_none"
+    assert work(decide(), goals=goals, checked_at=end).add_delivery == 8
+
+
+def test_bad_target_only_falls_back_for_its_own_station_and_deducts_all_pending():
+    city = replace(
+        CITY,
+        stations=(replace(A, pending_delivery=5), replace(A, station_no="B")),
+    )
+    decision = PolicyDecision(PolicyInput(city, {}, {"A": BOUNDS, "B": BOUNDS}), {})
+    goals = {
+        "A": TruckGoal(AT, AT, Direction.DELIVERY, 11),
+        "B": TruckGoal(AT, AT, Direction.DELIVERY, 5),
+    }
+    visits = (
+        Visit("first", "west", "A", delivery=2, started=True, completed_units=1),
+        Visit("second", "west", "A", delivery=3),
+    )
+    a, b = plan_work(decision, visits, goals=goals).by_center["west"]
+    assert (a.need.source, a.need.delivery, a.add_delivery) == ("rule", 8, 3)
+    assert a.retained == visits
+    assert (b.need.source, b.need.delivery, b.add_delivery) == ("policy", 3, 3)
+    assigned = (*visits, Visit("new", "west", "A", delivery=a.add_delivery))
+    current = replace(city, stations=(replace(A, pending_delivery=8), city.stations[1]))
+    next_decision = replace(
+        decision, observation=replace(decision.observation, snapshot=current)
+    )
+    again = plan_work(next_decision, assigned, goals=goals).by_center["west"][0]
+    assert again.add_delivery == 0 and again.retained == assigned
+
+
+@pytest.mark.parametrize("minutes", [30, 120])
+def test_expired_range_preserves_visits_and_only_adds_repairs(minutes):
+    decision = decide(0)
+    expiry = AT + timedelta(minutes=minutes)
+    if minutes == 30:
+        plan = RangePlan(AT, expiry, minutes, 1)
+        decision = replace(
+            decision,
+            observation=replace(decision.observation, range_plans={"A": plan}),
+        )
+    visit = Visit("old", "west", "A", delivery=2)
+    assert (
+        work(decision, [visit], checked_at=expiry - timedelta(seconds=1)).add_delivery
+        == 8
+    )
+    item = work(decision, [visit], checked_at=expiry, damaged={"A": 2})
+    assert item.need.source == "missing_range"
+    assert item.retained == (visit,)
+    assert (item.add_delivery, item.add_pickup, item.add_damaged) == (0, 0, 2)
 
 
 def test_emergencies_override_none_and_allow_less_than_three():

@@ -4,6 +4,7 @@ import argparse
 import json
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from decimal import Decimal
 from math import isfinite
 from pathlib import Path
 from statistics import mean, pstdev
@@ -52,6 +53,10 @@ class Criteria:
             raise ValueError("확보율과 최소 감소율은 0 초과 1 이하여야 합니다.")
         if max(self.max_center_pp, self.tolerance_pp) > 100:
             raise ValueError("허용 악화 폭은 100%p 이하여야 합니다.")
+
+    def allows_distance(self, meters: int) -> bool:
+        # JSON에 기록한 십진 km를 기준으로 비교한다. 1m 미만의 여유를 올림하지 않는다.
+        return meters <= Decimal(str(self.max_km_per_day)) * 1000
 
 
 def baseline(ids):
@@ -272,7 +277,7 @@ def judge(report, rows, candidate, criteria, checks):
             for row in rows
         ),
         "distance": all(
-            row["totals"][candidate]["distance_m"] <= criteria.max_km_per_day * 1000
+            criteria.allows_distance(row["totals"][candidate]["distance_m"])
             for row in rows
         ),
         "return": returned["change_pp"] <= criteria.tolerance_pp,

@@ -16,6 +16,7 @@ from .observations import (
     CENTER_COLUMNS,
     E0A_WIDTH,
     STATION_COLUMNS,
+    TRUCK_WIDTH,
     CityObservation,
     SlotLayout,
     encode_mileage,
@@ -68,6 +69,8 @@ class StationPolicy(nn.Module):
         state_width: int = WIDTH,
     ):
         super().__init__()
+        if (self.space is ActionSpace.TRUCK) != (state_width == TRUCK_WIDTH):
+            raise ValueError("모델 T는 트럭 전용 57열이 필요합니다.")
         if state_width == E0A_WIDTH and self.space is not ActionSpace.MILEAGE:
             raise ValueError("E0-A 관측은 마일리지 행동만 지원합니다.")
         self.layout = layout
@@ -100,7 +103,7 @@ class StationPolicy(nn.Module):
             nn.Linear(256, 128), nn.Tanh(), nn.Linear(128, self.space.width)
         )
         # 도시 통계는 지점 수와 무관하게 시각당 한 번 정규화한다. Actor에는 연결하지 않는다.
-        independent = self.width == E0A_WIDTH
+        independent = self.width in (E0A_WIDTH, TRUCK_WIDTH)
         city_columns = () if independent else CITY_COLUMNS
         city_masks = () if independent else CITY_MASKS
         size = len(city_columns)
@@ -212,7 +215,7 @@ class StationPolicy(nn.Module):
             if len(rows.features)
             else self.mean.new_zeros(self.width)
         )
-        if self.width == E0A_WIDTH:
+        if self.width in (E0A_WIDTH, TRUCK_WIDTH):
             return torch.cat((pooled, pooled.new_tensor([bool(len(rows.features))])))
         stats = rows.city_stats
         valid = self.city_valid(stats)
@@ -263,6 +266,15 @@ class MileageModel(StationPolicy):
         city = encode_mileage(view, self.layout, holidays=self.holidays, inference=True)
         decoded = self.space.decode(city, self.predict(city))
         return {key: action.mileage for key, action in decoded.items()}
+
+
+class TruckModel(StationPolicy):
+    """지점별 개입률만 반환한다. 위임된 지점은 키 자체를 생략한다."""
+
+    space = ActionSpace.TRUCK
+
+    def interventions(self, observation: PolicyInput):
+        return {k: a.intervention for k, a in self.decide(observation).items()}
 
 
 class JointModel(StationPolicy):

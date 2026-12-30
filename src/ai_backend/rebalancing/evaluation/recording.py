@@ -236,6 +236,13 @@ def _purpose_label(meta):
         return "구판 사건 재생 전용"
     label = "본 실험" if meta["purpose"] == "main" else "개발"
     if meta.get("independent_batch"):
+        if "resources" in meta:
+            from ..resource_scenario import ResourceScenario
+
+            return (
+                f"{label} · 자원 진단 · "
+                + ResourceScenario.restore(meta["region"], meta["resources"]).label
+            )
         return f"{label} · 독립형 {meta['condition']}"
     if meta["execution"]["environment_version"] != ENVIRONMENT_VERSION:
         return f"{label} · 구판 사건 재생 전용"

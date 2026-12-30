@@ -182,6 +182,22 @@ def test_main_checks_observed_stock_and_receipt_before_baselines(tmp_path):
     signature = factory(days[0], 17, "B").input_signature(include_opening_evidence=True)
     signature["routes"] = {"schedule": {"region": "daejeon", "day": str(days[0])}}
     _check_inputs(signature, "daejeon", days[0], 17, True)
+    with pytest.raises(ValueError, match="자정 보류"):
+        _check_inputs(signature, "daejeon", days[0], 17, True, historical=True)
+    from ai_backend.rebalancing.engine import EventKind, PriorTrade
+
+    replay = Opening(
+        trades=(PriorTrade("A", EventKind.RENTAL, cutoff, cutoff),),
+        assumed_receipt=True,
+        replay_cutoff=cutoff,
+    )
+    signature["opening_evidence"] = replay.evidence()
+    _check_inputs(signature, "daejeon", days[0], 17, True, historical=True)
+    with pytest.raises(ValueError, match="전날"):
+        _check_inputs(signature, "daejeon", days[0], 17, True)
+    signature["opening_evidence"]["prior_trade_count"] = 0
+    with pytest.raises(ValueError, match="자정 보류"):
+        _check_inputs(signature, "daejeon", days[0], 17, True, historical=True)
     for current in (
         replace(opening, assumed_receipt=True),
         replace(opening, stations=(replace(opening.stations[0], inventory=None),)),

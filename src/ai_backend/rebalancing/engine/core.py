@@ -74,6 +74,10 @@ class VehicleOperations(Protocol):
 
     def dispatch_open(self, at: datetime) -> bool: ...
 
+    def dispatch_due(self, at: datetime) -> bool: ...
+
+    def rostered_trucks(self, at: datetime) -> dict[str, int]: ...
+
     def pending_work(self, at: datetime) -> dict[str, PendingWork]: ...
 
     def pending_visits(self) -> tuple[tuple[str, TruckTask], ...]: ...
@@ -422,7 +426,7 @@ class SimulationEngine:
             # 기존 E/F 체크포인트의 입력 식별값은 유지한다.
             **(
                 {"opening_evidence": self._opening.evidence()}
-                if include_opening_evidence
+                if include_opening_evidence or self._opening.replay_cutoff is not None
                 else {}
             ),
             "opening_sha256": digest(
@@ -574,12 +578,21 @@ class SimulationEngine:
                 if self._predictor is not None
                 else {}
             )
+            roster = self._vehicles.rostered_trucks(at) if self._vehicles else None
             self._observation = self._planner.observe(
                 visible,
                 forecasts,
+                rostered_trucks={
+                    c.center_id: roster.get(c.center_id, 0) for c in visible.centers
+                }
+                if roster is not None
+                else None,
                 full_plan=full_plan,
                 region=self._region,
                 offer_network=self._offer_network,
+                dispatch_due=self._vehicles.dispatch_due(at)
+                if self._vehicles
+                else True,
                 dispatch_open=self._vehicles.dispatch_open(at)
                 if self._vehicles
                 else None,
@@ -604,9 +617,7 @@ class SimulationEngine:
         if self._independent_policy is not None:
             if actions is not None:
                 raise ValueError("독립 정책에 외부 행동을 중복 지정할 수 없습니다.")
-            independent = self._independent_policy.evaluate(
-                observation, self.policy_budget
-            )
+            independent = self._independent_policy.evaluate(observation)
             actions = independent.actions()
         if actions is None:
             actions = (

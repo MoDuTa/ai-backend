@@ -126,9 +126,19 @@ class PolicyInput:
     # 실제 모의 배차기가 있으면 해당 근무표를 우선한다. 그 외는 지역 공통표를 적용한다.
     dispatch_open: bool | None = None
     offer_network: "OfferNetwork | None" = field(default=None, repr=False)
+    rostered_trucks: Mapping[str, int] | None = None
+    # 근무 중이어도 정기 배차 사이에는 T가 재배치에 개입할 수 없다.
+    dispatch_due: bool = True
 
     def __post_init__(self) -> None:
         _count(self.safety_stock)
+        if self.rostered_trucks is not None:
+            counts = dict(self.rostered_trucks)
+            if counts.keys() != {c.center_id for c in self.snapshot.centers}:
+                raise ValueError("근무표와 센터 목록이 다릅니다.")
+            for count in counts.values():
+                _count(count)
+            object.__setattr__(self, "rostered_trucks", MappingProxyType(counts))
         _count(self.spare_capacity)
         if type(self.complete_routes) is not bool:
             raise ValueError("차량 경로 확인 여부는 bool이어야 합니다.")

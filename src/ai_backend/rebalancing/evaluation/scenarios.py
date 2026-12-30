@@ -43,6 +43,7 @@ def scenario_engine(
     experiment=DEFAULT_EXPERIMENT,
     *,
     routing_override=None,
+    dispatch=None,
 ):
     """모든 시나리오에 같은 합성 권역을 적용한다. A에서도 센터별 지표를 유지한다."""
     common = {
@@ -65,6 +66,7 @@ def scenario_engine(
         midpoint_dispatch=minutes == 5,
         experiment=experiment,
         routing_override=routing_override,
+        dispatch=dispatch,
         **common,
     )
 

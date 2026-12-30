@@ -1,7 +1,7 @@
 """정책이 권고한 10분 목표와 FieldOps가 현재 재고로 확정하는 필요량."""
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from enum import StrEnum
 
 from ..contracts import InventoryRange, PolicyDecision, StationState, TruckIntervention
@@ -34,12 +34,20 @@ class TruckGoal:
         else:
             _count(self.target)
 
-    def valid_for(self, at: datetime, capacity: int) -> bool:
-        return (
-            self.at <= at < self.at + timedelta(minutes=10)
-            and self.period == planning_period(at)
-            and (self.target is None or self.target <= capacity)
-        )
+    def valid_for(self, at: datetime, bounds: InventoryRange) -> bool:
+        # 늦게 저장된 목표도 다음 10분 경계를 넘길 수 없다.
+        if self.period != planning_period(at) or self.at > at:
+            return False
+        if self.at != at and self.at < at.replace(
+            minute=at.minute // 10 * 10, second=0, microsecond=0
+        ):
+            return False
+        if self.direction is Direction.NONE:
+            return True
+        assert self.target is not None
+        if self.direction is Direction.DELIVERY:
+            return bounds.minimum <= self.target <= bounds.target
+        return bounds.target <= self.target <= bounds.maximum
 
 
 def policy_goals(decision: PolicyDecision) -> dict[str, TruckGoal]:
@@ -112,7 +120,7 @@ def normal_need(
     if bounds is None or bounds.maximum > station.capacity:
         return Need("missing_range")
     urgent = stock == 0 or emergency_pickup(station, percent=emergency_percent)
-    valid = goal is not None and goal.valid_for(at, station.capacity)
+    valid = goal is not None and goal.valid_for(at, bounds)
     if urgent:
         # 긴급 우선순위와 작업량은 별개다. 유효한 같은 방향 목표만 우선한다.
         expected = Direction.DELIVERY if stock == 0 else Direction.PICKUP
