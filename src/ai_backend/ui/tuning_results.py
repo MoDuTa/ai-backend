@@ -13,8 +13,10 @@ from ai_backend.training.prediction_horizons import (
     PredictionHorizon,
 )
 from ai_backend.training.run_history import redact_user_home
+from ai_backend.training.tuning_options import saved_tuning_options
 from ai_backend.training.tuning_progress import TuningProgress, valid_stage_seconds
 from ai_backend.ui.training_settings_form import ALGORITHM_LABELS
+from ai_backend.ui.tuning_form import PRESET_LABELS
 
 STUDY_STATUS = {
     "PREPARING": "입력 준비 중",
@@ -37,6 +39,39 @@ TRIAL_STATUS = {
 
 def score_text(value: float | None) -> str:
     return "—" if value is None else f"{value:.6g}"
+
+
+def search_description(summary: dict) -> str:
+    """Describe the saved strategy, independent of the current form and execution."""
+    if not summary.get("sampler"):
+        return ""
+    options = saved_tuning_options(summary)
+    preset = PRESET_LABELS[options.preset] if options.version == 2 else "기존 탐색 (v1)"
+    parts = [preset, summary["sampler"].upper()]
+    if summary["sampler"] == "tpe":
+        startup = options.tpe_startup_trials
+        parts.append("초기 후보 Optuna 기본값" if startup is None else f"초기 후보 {startup}개")
+    if "seed" in summary:
+        parts.append(f"시드 {summary['seed']}")
+    return " · ".join(parts)
+
+
+def cumulative_rows(overall: dict) -> list[dict]:
+    """Use pooled validation metrics. Missing directions cannot form a mean."""
+    directions = [
+        ("대여", overall.get("rental_0_120") or {}),
+        ("반납", overall.get("return_0_120") or {}),
+    ]
+    fields = ("mae", "rmse", "bias")
+    rows = [
+        {"label": label, **{key: score_text(row.get(key)) for key in fields}}
+        for label, row in directions
+    ]
+    mean = {"label": "두 방향 평균"}
+    for key in fields:
+        values = [row.get(key) for _, row in directions]
+        mean[key] = score_text(None if None in values else sum(values) / 2)
+    return [*rows, mean]
 
 
 def trial_loss(trial: dict) -> str:
@@ -129,6 +164,9 @@ class TuningResults:
                 self.status = ui.label().classes("font-semibold text-primary")
             self.identity = ui.label().classes("subtle break-all")
             self.split = ui.label().classes("subtle break-words")
+            self.strategy = ui.label().classes("subtle").mark("study-strategy")
+            with ui.expansion("저장된 탐색 범위", icon="tune").classes("w-full") as self.space_panel:
+                self.space = ui.label().classes("training-config-json w-full")
             self.progress_text = ui.label().classes("font-medium")
             self.bar = ui.linear_progress(value=0, show_value=False).classes("w-full")
             self.running = ui.label().classes("subtle")
@@ -219,6 +257,19 @@ class TuningResults:
                     .props("flat bordered dense")
                     .classes("w-full")
                 )
+                with ui.column().classes("w-full gap-1") as self.cumulative_panel:
+                    ui.label("0~120분 누적 이용량 · 전체 유효 행 기준")
+                    self.cumulative = ui.table(
+                        columns=columns({
+                            "label": "방향", "mae": "MAE", "rmse": "RMSE",
+                            "bias": "Bias (예측−실제)",
+                        }),
+                        rows=[], row_key="label",
+                    ).props("flat bordered dense").classes("w-full").mark("tuning-cumulative")
+                    ui.label(
+                        "재배치 목적이라면 누적 RMSE도 비교하세요. 순위는 선택한 구간 지표를 따릅니다. "
+                        "— 표시는 미산출입니다."
+                    ).classes("subtle")
                 self.config = (
                     ui.label()
                     .classes("training-config-json w-full")
@@ -299,6 +350,8 @@ class TuningResults:
         self.panel.set_visibility(False)
         for element in (
             self.bar,
+            self.cumulative_panel,
+            self.space_panel,
             self.history,
             self.ranked,
             self.chart,
@@ -310,6 +363,8 @@ class TuningResults:
         for element in (
             self.status,
             self.identity,
+            self.strategy,
+            self.space,
             self.progress_text,
             self.best,
             self.config,
@@ -361,6 +416,10 @@ class TuningResults:
         self.identity.set_text(
             f"{summary['study_id']} · {algorithm} · 모델 C · {metric}"
         )
+        self.strategy.set_text(search_description(summary))
+        space = summary.get("search_space")
+        self.space_panel.set_visibility(bool(space))
+        self.space.set_text(json.dumps(space, ensure_ascii=False, indent=2) if space else "")
         months, validation = (
             summary.get("training_months"),
             summary.get("validation_months"),
@@ -516,6 +575,8 @@ class TuningResults:
         self._show_trial()
 
     def _show_trial(self) -> None:
+        self.cumulative_panel.set_visibility(False)
+        self.cumulative.rows = []
         trial = self.recommendations.get(self.picker.value)
         self.apply.set_enabled(bool(trial) and not self.active)
         self.copy.set_enabled(bool(trial and self.report.get("validation_months")))
@@ -567,6 +628,9 @@ class TuningResults:
             }
         )
         self.metrics.rows = rows
+        if horizon.max_minutes == 120:
+            self.cumulative.rows = cumulative_rows(validation["overall"])
+            self.cumulative_panel.set_visibility(True)
 
     def _apply(self) -> None:
         trial = self.recommendations.get(self.picker.value)
