@@ -574,6 +574,8 @@ AI가 주는 목표는 기배정 수량을 차감하기 전의 **작업 후 총�
 
 **응답 본문 · HTTP 200**
 
+이미 3대가 배치 예정이므로 T는 이 지점의 결정을 규칙에 위임합니다. 개입률은 `null`입니다. 현재 재고 2대에서 목표 재고 10대까지 필요한 8대 중 기배정 3대를 FieldOps가 한 번 차감하면 추가 배치량은 5대입니다.
+
 ```json
 {
   "tenantId": "001",
@@ -589,9 +591,9 @@ AI가 주는 목표는 기배정 수량을 차감하기 전의 **작업 후 총�
       "centerId": "center-001",
       "truck": {
         "available": true,
-        "reason": null,
-        "policy": "T",
-        "version": "t-001-v1",
+        "reason": "TRUCK_FALLBACK",
+        "policy": "RULE",
+        "version": "fieldops-v1",
         "validFrom": "2027-01-09T08:10:00+09:00",
         "validUntil": "2027-01-09T08:20:00+09:00",
         "value": {
@@ -601,7 +603,7 @@ AI가 주는 목표는 기배정 수량을 차감하기 전의 **작업 후 총�
           "minInventory": 5,
           "targetInventory": 10,
           "maxInventory": 15,
-          "interventionPercent": 100,
+          "interventionPercent": null,
           "truckAction": "DELIVERY",
           "truckTargetInventory": 10
         }
@@ -663,7 +665,7 @@ Prediction은 응답의 지자체·요청 ID·순번·적용 시각·버전과 �
 
 #### 대여소 기준정보 전달
 
-- **백엔드**는 시험 DB와 같은 서비스 ID를 사용하는 지역별 전체 CSV를 준비합니다. 필수 열은 `stationId,stationNo,centerId,changedAt`입니다. 실모델 입력 대조를 위해 `latitude,longitude,capacity,operating`도 함께 요청합니다.
+- **백엔드**는 시험 DB와 같은 서비스 ID를 사용하는 지역별 전체 CSV를 준비합니다. 필수 열은 `stationId,stationNo,centerId,changedAt,latitude,longitude,capacity` 7개입니다. `operating`은 실모델 입력 대조용 선택 열입니다.
 - **AI팀**은 서울 `101`, 대전 `ST0003` 같은 `stationNo`를 문자열로 보존하고 지역별 학습 자료와 대조합니다. 매핑이 확인된 기준판을 시험용 모델과 함께 준비합니다. 기준판 변경 시 양 팀이 동일한 판본을 사용하는지 확인합니다.
 
 #### 로컬 Docker 실행
