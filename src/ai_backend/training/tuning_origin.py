@@ -6,6 +6,7 @@ from math import isfinite
 
 from ai_backend.features import local_data
 from ai_backend.training.experiment_metadata import study_inputs
+from ai_backend.training.lightgbm_early_stopping import trial_rounds
 from ai_backend.training.model_c_data import parse_months
 from ai_backend.training.model_c_metrics import target_average
 from ai_backend.training.prediction_horizons import PredictionHorizon
@@ -68,6 +69,12 @@ def trial_origin(report: dict, number: int) -> dict:
         }
         origin.update(study_inputs(report))
         options = saved_tuning_options(report)
+        origin.update(trial_rounds(
+            trial, PredictionHorizon(report.get("max_minutes", 60)).targets,
+            options.early_stopping is not None,
+        ))
+        if options.monitor:
+            origin["monitor_metadata"] = deepcopy(report["monitor_metadata"])
         if options.version == 2:
             origin["tuning_options"] = options.to_dict()
         # Complete snapshots validate all trials when computing their digest below.

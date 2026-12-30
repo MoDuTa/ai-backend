@@ -9,7 +9,7 @@ import optuna
 from ai_backend.training.lightgbm_early_stopping import EarlyStoppingSpec
 from ai_backend.training.model_c_metrics import normalize_selection_metric
 from ai_backend.training.training_settings import training_schema
-from ai_backend.training.tuning_monitor import MonitorSpec
+from ai_backend.training.tuning_monitor import MonitorSpec, validate_monitor_metadata
 from ai_backend.training.tuning_space import (
     TuningSpace,
     build_tuning_space,
@@ -146,6 +146,7 @@ def resolve_tuning_options(
 def saved_tuning_options(record: Mapping) -> TuningOptions:
     """Validate without injecting fields into legacy reports, origins or checksums."""
     if "tuning_options" not in record:
+        validate_monitor_metadata(record, None)
         return TuningOptions(version=1)
     if "algorithm" not in record or "sampler" not in record:
         raise ValueError("저장된 tuning_options에 알고리즘과 Sampler가 필요합니다.")
@@ -158,6 +159,7 @@ def saved_tuning_options(record: Mapping) -> TuningOptions:
     )
     if raw != options.to_dict():
         raise ValueError("저장된 tuning_options에 전체 설정이 필요합니다.")
+    validate_monitor_metadata(record, options.monitor)
     return options
 
 

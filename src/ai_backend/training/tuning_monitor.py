@@ -1,8 +1,9 @@
 """Trial 간 공유하는 검증 표본. 순위는 별도로 전체 검증에서 결정한다."""
 
 import json
+import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 from math import isfinite
 from statistics import mean
@@ -168,6 +169,49 @@ def _sample(data, spec, target, quotas, context) -> TargetMonitorSample:
     )
 
 
+def _quotas(spec, months):
+    base, extra = divmod(spec.max_rows, len(months))
+    return {month: base + (index < extra) for index, month in enumerate(sorted(months))}
+
+
+def validate_monitor_metadata(record: Mapping, spec: MonitorSpec | None) -> None:
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    if spec is None:
+        if "monitor_metadata" in record:
+            raise ValueError("비활성 Study에 monitor_metadata가 있습니다.")
+        return
+    raw = record.get("monitor_metadata")
+    months = record.get("validation_months")
+    targets = PredictionHorizon(record.get("max_minutes", 60)).targets
+    if (
+        not isinstance(raw, dict)
+        or not isinstance(raw.get("targets"), dict)
+        or raw["targets"].keys() != set(targets)
+        or type(raw.get("max_rows")) is not int
+        or raw != {**asdict(spec), "targets": raw["targets"]}
+        or not months
+    ):
+        raise ValueError("Study의 monitor_metadata와 검증 표본 설정이 다릅니다.")
+    quotas = _quotas(spec, months)
+    for key, sample in raw["targets"].items():
+        if (
+            not isinstance(sample, dict)
+            or sample.keys() != {"count", "monthly_counts", "digest"}
+            or not isinstance(sample["digest"], str)
+            or not re.fullmatch("[0-9a-f]{64}", sample["digest"])
+            or type(sample["count"]) is not int
+            or not isinstance(record.get("validation_rows"), dict)
+            or type(record["validation_rows"].get(key)) is not int
+            or not 1 <= sample["count"] <= record["validation_rows"][key]
+            or not isinstance(counts := sample["monthly_counts"], dict)
+            or counts.keys() != quotas.keys()
+            or any(type(n) is not int or not 0 <= n <= quotas[m] for m, n in counts.items())
+            or sum(counts.values()) != sample["count"]
+        ):
+            raise ValueError(f"{key}의 monitor_metadata를 확인하세요.")
+
+
 def build_monitor(data: "PreparedModelCData", spec: MonitorSpec) -> TuningMonitor:
     """입력 준비 후 필요한 실행에서만 한 번 호출한다. 부족분은 다른 달에 이월하지 않는다."""
     months = sorted(data.validation_features)
@@ -180,8 +224,7 @@ def build_monitor(data: "PreparedModelCData", spec: MonitorSpec) -> TuningMonito
         for name in data.columns
     ):
         raise ValueError("검증 피처에 정답이나 증빙 열을 사용할 수 없습니다.")
-    base, extra = divmod(spec.max_rows, len(months))
-    quotas = {month: base + (index < extra) for index, month in enumerate(months)}
+    quotas = _quotas(spec, months)
     context = sha256(
         _json(
             [

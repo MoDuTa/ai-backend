@@ -52,7 +52,13 @@ class RoundSummary:
 
     def validate(self, targets: tuple[str, ...], rounds: int) -> None:
         executed, best = self.executed_rounds_by_target, self.best_rounds_by_target
-        if executed.keys() != set(targets) or best.keys() != set(targets):
+        if (
+            not isinstance(executed, dict)
+            or not isinstance(best, dict)
+            or type(rounds) is not int
+            or executed.keys() != set(targets)
+            or best.keys() != set(targets)
+        ):
             raise ValueError("반복 기록과 학습 타깃이 다릅니다.")
         for target in targets:
             if (
@@ -61,3 +67,17 @@ class RoundSummary:
                 or not 1 <= best[target] <= executed[target] <= rounds
             ):
                 raise ValueError(f"{target} 최적 반복 수와 실행 횟수를 확인하세요.")
+
+
+ROUND_FIELDS = ("executed_rounds_by_target", "best_rounds_by_target")
+
+
+def trial_rounds(record: dict, targets: tuple[str, ...], enabled: bool) -> dict:
+    """Only a completed candidate can supply refit rounds."""
+    if not enabled:
+        if any(k in record for k in ROUND_FIELDS):
+            raise ValueError("조기 종료를 사용하지 않은 Trial에 반복 기록이 있습니다.")
+        return {}
+    summary = RoundSummary(*(record.get(k) for k in ROUND_FIELDS))
+    summary.validate(targets, record["training_settings"].get("rounds"))
+    return {k: dict(record[k]) for k in ROUND_FIELDS}
