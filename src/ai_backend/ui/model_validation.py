@@ -50,6 +50,7 @@ from ai_backend.ui.model_c_results import (
 )
 from ai_backend.ui.model_diagnostics import settings_panel, training_panel
 from ai_backend.ui.q04 import q04_panel
+from ai_backend.ui.realtime_validation import realtime_validation_panel
 from ai_backend.ui.rl_compatibility import model_period, saved_model
 from ai_backend.ui.training_job import EvaluationJob
 
@@ -383,6 +384,25 @@ def validation_workspace(
                 }
             }
             choices = {path: label for path, (label, months) in roots.items() if months}
+
+            def realtime_features(month):
+                locations = {}
+                for path, (label, _) in roots.items():
+                    folder = Path(path)
+                    if item.profile != "legacy":
+                        folder /= item.profile
+                    features = folder / month / "features.parquet"
+                    if features.is_file() and features.with_name("manifest.json").is_file():
+                        locations[str(features)] = label
+                return locations
+
+            realtime_validation_panel(
+                item,
+                get_drive,
+                realtime_features,
+                evaluation,
+                lambda: selected is item and not (busy or scanning or evaluation.running),
+            )
             if not choices:
                 ui.label(
                     "이 모델의 학습 기간 이후에 같은 피처 조합으로 생성된 검증 월이 필요합니다."
