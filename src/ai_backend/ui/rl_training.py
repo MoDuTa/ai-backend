@@ -292,7 +292,10 @@ def _train(drive, request, report, stop, store, timing=None):
                 check_unused,
                 record_usage,
             )
-            from ai_backend.rebalancing.independent_run import IndependentDays
+            from ai_backend.rebalancing.independent_run import (
+                IndependentDays,
+                diagnostic_days,
+            )
             from ai_backend.simulation.archive_batch import archive_batch
 
             check_unused(days, region.id)
@@ -351,6 +354,14 @@ def _train(drive, request, report, stop, store, timing=None):
                     raise _Paused
                 before = perf_counter()
 
+            if stop.is_set():
+                raise _Paused
+            if saved:
+                report(stage="저장된 B·C 검산 기록 확인")
+            else:
+                # 등록 콜백은 첫 하루가 끝난 뒤에만 온다. 시작은 소요 시간 표본에서 제외한다.
+                total = 2 * (len(diagnostic_days(days)) if request.purpose == "main" else 1)
+                report(stage=f"B·C 학습일 보상 검산 0/{total}")
             with measure("baseline_registration"):
                 checkpoint = replace(
                     checkpoint,

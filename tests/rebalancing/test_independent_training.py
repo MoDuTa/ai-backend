@@ -233,7 +233,10 @@ def test_e0a_training_from_calendar(tmp_path, monkeypatch, region):
         check_checkpoint(manifest, region)
     train_region(tmp_path, saved.request(12, device="cpu"), lambda **row: None, Event())
     assert read_latest(run, region=region).steps == 12
-    assert any("검산" in row.get("stage", "") for row in history)
+    stages = [row["stage"] for row in history if "stage" in row]
+    ready = max(i for i, stage in enumerate(stages) if "자료와 권역 준비" in stage)
+    assert stages[ready + 1] == "B·C 학습일 보상 검산 0/2"
+    assert stages.index("B·C 학습일 보상 검산 1/2") > ready + 1
 
 
 @pytest.mark.parametrize("region", ["daejeon", "seoul"])
