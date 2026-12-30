@@ -192,7 +192,7 @@ def feature_columns(paths: list[Path]) -> tuple[str, ...]:
                 or pa.types.is_floating(dtype)
                 or pa.types.is_boolean(dtype)
             ) or name.startswith(
-                ("target_", "estimated_slots_", "weight_0_30", "weight_30_60", "weight_60_120")
+                ("target_", "last_estimate_", "estimated_slots_", "weight_0_30", "weight_30_60", "weight_60_120")
             ):
                 raise ValueError(f"학습에 사용할 수 없는 피처입니다. {name}")
     return columns
@@ -299,7 +299,7 @@ def stage_month(
             factor = daejeon_policy.WEIGHT if policy == "C" else 1.0
             value = f"(CASE WHEN {slots} > 0 THEN {factor} WHEN {slots} = 0 THEN 1 END)::FLOAT"
         expressions.append(f"CASE WHEN {condition} THEN {value} END AS {name}")
-    if guarded and horizon.max_minutes == 120:
+    if guarded:
         # 기간 마스킹에서 살아남은 추정 구간만 근거에 포함한다.
         for lo, hi in horizon.intervals:
             marker = f"last_estimate_{lo}_{hi}"

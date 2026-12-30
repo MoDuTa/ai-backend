@@ -249,6 +249,12 @@ def test_available_policy_switch(city, monthly, tmp_path):
                 set_field("training-target-policy", selected)
             else:
                 set_field("training-estimated", True)
+                await user.should_see(marker="training-seoul-weight")
+                set_field("training-seoul-weight", 0.4)
+                await user.should_see("추정 0건 학습 가중치 0.4")
+                set_field("training-estimated", False)
+                await user.should_not_see(marker="training-seoul-weight")
+                set_field("training-estimated", True)
             await user.should_see(f"{selected} · 기간 경계 제외 전", retries=60)
             user.find(kind=ui.tab, content="워크플로우").click()
             await user.should_see(marker="workflow-check")
@@ -265,6 +271,9 @@ def test_available_policy_switch(city, monthly, tmp_path):
                 user.find(
                     kind=ui.checkbox, content="학습·검증 정답에 추정 0건 포함"
                 ).click()
+                await user.should_see(marker="workflow-seoul-weight")
+                set_field("workflow-seoul-weight", 0.7)
+                await user.should_see("추정 0건 학습 가중치 0.7")
             await user.should_see(f"{selected} · 기간 경계 제외 전", retries=120)
 
     asyncio.run(exercise())
@@ -309,6 +318,7 @@ def test_restore_policy_requires_saved_profile(tmp_path, monkeypatch):
                 "region": "seoul",
                 "profile": plan.profile + "9",
                 "target_basis": ESTIMATED_TARGET_BASIS,
+                "estimated_weight": 0.3,
                 "selected_policy": "T02",
                 "target_policy_version": "v2",
                 "max_minutes": 60,
@@ -326,6 +336,7 @@ def test_restore_policy_requires_saved_profile(tmp_path, monkeypatch):
                     )
                 )
             assert loaded == [plan.profile]
+            await user.should_see("추정 0건 학습 가중치 0.3")
             await user.should_see(marker="training-estimated")
             [picker] = user.find(marker="training-estimated").elements
             assert picker.value

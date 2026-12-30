@@ -35,6 +35,7 @@ class EstimateInput:
     algorithm: str
     variants: tuple[tuple[str, ...] | None, ...]
     policy: str | None = None
+    seoul_weight: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -170,11 +171,11 @@ def estimate(inputs: EstimateInput) -> Estimate:
     rows = max(totals)
     basis, selected = expected
     width = max(map(len, selected))
-    # float32 피처와 정답. RF 정답은 float64, 대전 C는 float32 가중치가 추가된다.
+    # RF 정답은 float64, 대전 C 및 가중 서울 T02는 float32 가중치가 추가된다.
     matrix = rows * (
         4 * width
         + (8 if inputs.algorithm == "random_forest" else 4)
-        + (4 if basis == WEIGHTED else 0)
+        + (4 if basis == WEIGHTED or inputs.seoul_weight != 1 else 0)
     )
     copied = 0
     for month in inputs.validation:

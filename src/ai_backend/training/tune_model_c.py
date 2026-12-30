@@ -43,6 +43,7 @@ from ai_backend.training.prediction_horizons import (
     PredictionHorizon,
 )
 from ai_backend.training.run_history import dataset_reference, local_tracking_dir
+from ai_backend.training.seoul_weight import saved_weight, weight_metadata
 from ai_backend.training.train_model_c import (
     Selection,
     fit_model_c,
@@ -275,6 +276,7 @@ def tune_model_c(
                 check_stop=check_stop,
                 expected_datasets=expected_datasets,
                 policy=selection.policy,
+                seoul_weight=selection.seoul_weight,
                 training_features=groups,
                 horizon=horizon,
             )
@@ -312,6 +314,7 @@ def tune_model_c(
             "datasets": [dataset_reference(item) for item in data.inputs],
             "target_basis": data.target_basis,
             **(policy_metadata(data.target_basis) if region == DAEJEON else {}),
+            **weight_metadata(data.seoul_weight),
             "scoring_version": FLOW_SCORING_VERSION,
             "selection_metric": metric,
             "search_space": space.to_dict(),
@@ -522,6 +525,7 @@ def main() -> None:
     parser.add_argument("--dataset-dir", type=Path, default=storage_settings.TRAINING_SETS)
     from ai_backend.features.target_bundle import policy_for
     parser.add_argument("--target-policy", choices=("T01", "T02", "A", "B", "C"))
+    parser.add_argument("--seoul-weight", type=float, help="서울 T02 추정 구간 학습 가중치 (0.1~1.0)")
     parser.add_argument("--profile")
     parser.add_argument("--train-months", nargs="+")
     parser.add_argument("--validation-start")
@@ -587,6 +591,7 @@ def main() -> None:
             args.validation_end or validation[-1],
             args.max_minutes or saved.get("max_minutes", 60),
             args.target_policy or policy_for(saved),
+            saved_weight(saved) if args.seoul_weight is None else args.seoul_weight,
         )
         if not all(
             (

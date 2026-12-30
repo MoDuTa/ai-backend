@@ -108,6 +108,11 @@ from ai_backend.training.run_history import (
     tracking_client,
     validate_run_description,
 )
+from ai_backend.training.seoul_weight import (
+    checked_weight,
+    saved_weight,
+    weight_metadata,
+)
 from ai_backend.training.study_sharing import save_model_study
 from ai_backend.training.training_settings import (
     MODEL_ALGORITHMS,
@@ -139,6 +144,7 @@ class Selection:
     validation_end: str
     max_minutes: int = 60
     policy: str | None = None
+    seoul_weight: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -211,6 +217,7 @@ def _fit_in_worker(
             "train_files": data.train_files,
             "rows": data.training_rows[target],
             "target_basis": data.target_basis,
+            "seoul_weight": data.seoul_weight,
             "feature_columns": data.columns,
             "categorical": data.categorical,
             "category_values": data.encoding,
@@ -593,7 +600,8 @@ def train_model_c(
     selection_record = {"training_features": list(groups)} if groups is not None else {}
     link = experiment_metadata(workflow_experiment)
     if tuning_origin is not None and (
-        tuning_origin.get("training_features")
+        saved_weight(tuning_origin) != selection.seoul_weight
+        or tuning_origin.get("training_features")
         != selection_record.get("training_features")
         or (
             link
@@ -601,7 +609,7 @@ def train_model_c(
             != workflow_experiment
         )
     ):
-        raise ValueError("원본 Optuna Study와 학습 피처 또는 실험 그룹이 다릅니다.")
+        raise ValueError("원본 Optuna Study와 학습 피처, 가중치 또는 실험 그룹이 다릅니다.")
     models_dir = regional_output(models_dir, region)
     dataset_dir = model_dataset_dir(dataset_dir, region, inventory_dir, rental_dir)
     horizon = horizon or PredictionHorizon(selection.max_minutes)
@@ -738,6 +746,7 @@ def train_model_c(
             threads=threads,
             region=region,
             expected_datasets=expected_datasets, policy=selection.policy,
+            seoul_weight=selection.seoul_weight,
             training_features=groups,
             horizon=horizon,
             progress=lambda month: report(
@@ -760,6 +769,7 @@ def train_model_c(
             )
             if region == SEOUL and references and "selected_policy" in references[0]:
                 policy = {k: references[0][k] for k in ("selected_policy", "target_policy_version")}
+            policy.update(weight_metadata(data.seoul_weight))
             if tuning_origin is not None:
                 # Compare actual staged inputs, including the roles and hashes of every month.
                 context = {
@@ -841,6 +851,7 @@ def train_model_c(
                             or bool(source_study and source_study.get("local_only")),
                             "datasets": references,
                             "target_basis": data.target_basis,
+                            **weight_metadata(data.seoul_weight),
                             "columns": data.columns,
                             **selection_record,
                             "categorical": data.categorical,
@@ -1100,6 +1111,10 @@ def _parse_refit_config(payload: dict, region: str):
     if payload.pop("region", SEOUL) != region:
         raise ValueError("추천 설정과 학습 지역이 다릅니다.")
     from ai_backend.features.target_bundle import policies
+    checked_weight(
+        payload.pop("seoul_weight", 1.0),
+        estimated=region == SEOUL and payload.get("target_choice") in (None, "T02"),
+    )
     if "target_choice" in payload and payload.pop("target_choice") not in policies(region):
         raise ValueError("추천 설정의 정답 정책과 지역이 다릅니다.")
     groups = training_groups(payload.pop("training_features", None), region)
@@ -1127,6 +1142,7 @@ def main() -> None:
     parser.add_argument("--dataset-dir", type=Path, default=storage_settings.TRAINING_SETS)
     parser.add_argument("--models-dir", type=Path, default=DEFAULT_MODELS_DIR)
     parser.add_argument("--target-policy", choices=("T01", "T02", "A", "B", "C"))
+    parser.add_argument("--seoul-weight", type=float, help="서울 T02 추정 구간 학습 가중치 (0.1~1.0)")
     parser.add_argument("--training-features", nargs="*", help="피처 묶음 ID, 값 없이 지정하면 필수 열만 사용")
     parser.add_argument("--profile", required=True)
     parser.add_argument("--train-months", nargs="+", required=True)
@@ -1180,6 +1196,14 @@ def main() -> None:
         # 추천 피처와 정책은 같은 설정 파일 사본에서 복원한다.
         payload = load_training_settings(args.settings) if args.settings else None
         choice = payload.get("target_choice") if payload is not None else None
+        factor = args.seoul_weight
+        if payload and "training_settings" in payload:
+            saved_factor = payload.get("seoul_weight", 1.0)
+            if factor is not None and factor != saved_factor:
+                raise ValueError("추천 설정과 선택한 추정 0건 가중치가 다릅니다.")
+            factor = saved_factor
+        if factor is not None:
+            selection = replace(selection, seoul_weight=factor)
         optuna_evidence = payload.get("optuna_period_evidence") if payload else None
         settings, study_months, tuning_local_only, groups = (
             _parse_refit_config(payload, args.region)

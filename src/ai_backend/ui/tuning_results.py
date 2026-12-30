@@ -13,6 +13,7 @@ from ai_backend.training.prediction_horizons import (
     PredictionHorizon,
 )
 from ai_backend.training.run_history import redact_user_home
+from ai_backend.training.seoul_weight import saved_weight, weight_label
 from ai_backend.training.tuning_options import saved_tuning_options
 from ai_backend.training.tuning_progress import TuningProgress, valid_stage_seconds
 from ai_backend.ui.training_settings_form import ALGORITHM_LABELS
@@ -427,7 +428,7 @@ class TuningResults:
         if months and validation:
             policy = (
                 f" · 정답 정책 {daejeon_policy.label(summary.get('target_basis'))}"
-                if summary.get("region") == DAEJEON else ""
+                if summary.get("region") == DAEJEON else weight_label(summary)
             )
             self.split.set_text(
                 f"{summary['profile']} · 학습 {', '.join(months)} · 검증 {validation[0]} ~ {validation[-1]}"
@@ -646,6 +647,8 @@ class TuningResults:
                 "tuning_validation_months": months,
             }
             from ai_backend.features.target_bundle import policy_for
+            if (factor := saved_weight(self.report)) != 1:
+                payload["seoul_weight"] = factor
             if choice := policy_for(self.report):
                 payload["target_choice"] = choice
             if "training_features" in self.report:

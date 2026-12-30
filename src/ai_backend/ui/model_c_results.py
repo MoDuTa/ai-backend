@@ -24,6 +24,7 @@ from ai_backend.training.prediction_horizons import (
     PredictionHorizon,
 )
 from ai_backend.training.run_history import HISTORY_ERRORS, list_training_failures
+from ai_backend.training.seoul_weight import weight_label
 from ai_backend.training.train_model_c import Progress
 
 EVALUATION_METRICS = {key: key.upper() for key in SELECTION_METRICS}
@@ -826,6 +827,7 @@ def comparison_panel(
                 f"정답 정책 {daejeon_policy.label(reports[key].get('target_basis'))}"
                 if reports[key].get("region") == DAEJEON
                 else TARGET_BASIS_LABELS.get(reports[key].get("target_basis"), "정답 기준 미기록")
+                + weight_label(reports[key])
             )
             for key, label in labels.items()
         }

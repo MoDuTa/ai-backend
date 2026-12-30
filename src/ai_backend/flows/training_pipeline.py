@@ -86,6 +86,7 @@ from ai_backend.training.run_history import (
     read_run_export,
     redact_user_home,
 )
+from ai_backend.training.seoul_weight import saved_weight
 from ai_backend.training.study_sharing import publish_study
 from ai_backend.training.train_model_c import (
     DEFAULT_MODELS_DIR,
@@ -432,6 +433,8 @@ def checked_model(
     # a bundle that records its complete settings before it can reuse or publish it.
     if run.region != request.region:
         raise ValueError("저장 모델과 워크플로우의 지역이 다릅니다.")
+    if request.seoul_weight != saved_weight(run.manifest):
+        raise ValueError("저장 모델과 워크플로우의 추정 0건 가중치가 다릅니다.")
     if request.unified_revision and target_bundle.policy_for(run.manifest) != request.monthly.selected_policy:
         raise ValueError("저장 모델과 워크플로우의 공통 정답 정책이 다릅니다.")
     if request.region == DAEJEON and (
@@ -543,6 +546,7 @@ def train_workflow_model(
                 request.start,
                 request.end,
                 request.max_minutes, request.monthly.selected_policy,
+                request.seoul_weight,
             ),
             region=request.region,
             inventory_dir=input_path(drive, INVENTORY_COUNTS)
@@ -842,6 +846,7 @@ def tune_workflow_settings(
                     request.start,
                     request.end,
                     request.max_minutes, request.monthly.selected_policy,
+                    request.seoul_weight,
                 ),
                 tuning_space_from_config(request.algorithm, request.tuning_space),
                 region=request.region,
@@ -870,6 +875,8 @@ def tune_workflow_settings(
             or request.tuning_space != report.get("search_space")
         ):
             raise ValueError("추천 Study와 워크플로우의 튜닝 설정이 다릅니다.")
+        if request.seoul_weight != saved_weight(report):
+            raise ValueError("추천 Study와 워크플로우의 추정 0건 가중치가 다릅니다.")
         if request.unified_revision and target_bundle.policy_for(report) != request.monthly.selected_policy:
             raise ValueError("추천 Study와 워크플로우의 정답 정책이 다릅니다.")
         if (
@@ -1165,6 +1172,7 @@ def main() -> None:
     )
     parser.add_argument("--prepare-missing", action="store_true")
     parser.add_argument("--include-estimated-zeros", action="store_true")
+    parser.add_argument("--seoul-weight", type=float, help="서울 T02 추정 구간 학습 가중치 (0.1~1.0)")
     parser.add_argument("--target-policy", choices=("A", "B", "C"))
     parser.add_argument("--rounds", type=int)
     parser.add_argument("--selection-metric", choices=SELECTION_METRICS)
@@ -1221,6 +1229,7 @@ def main() -> None:
                 or args.prepare_missing
                 or args.max_minutes is not None
                 or args.include_estimated_zeros
+                or args.seoul_weight is not None
                 or args.target_policy
             ):
                 parser.error(
@@ -1259,6 +1268,7 @@ def main() -> None:
                 training_features=args.training_features,
                 unified_revision=args.unified_revision,
                 include_estimated_zeros=args.include_estimated_zeros,
+                seoul_weight=1.0 if args.seoul_weight is None else args.seoul_weight,
                 target_policy=args.target_policy,
                 max_minutes=args.max_minutes or 60,
                 tuning_trials=args.tune_trials,

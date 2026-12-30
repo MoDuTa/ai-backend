@@ -14,6 +14,7 @@ from ai_backend.training.daejeon_policy import WEIGHTED
 from ai_backend.training.model_c_data import BATCH_ROWS, encoded_sql, feature_batch_rows
 from ai_backend.training.model_c_metrics import fill_feature_batch
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
+from ai_backend.training.seoul_weight import ESTIMATED_TARGET_BASIS, checked_weight
 from ai_backend.training.tuning_control import StopCheck
 
 
@@ -27,6 +28,7 @@ class TargetData:
     categorical: list[str]
     horizon: PredictionHorizon = DEFAULT_HORIZON
     target_basis: str = ""
+    seoul_weight: float = 1.0
     check_stop: StopCheck | None = None
     on_stage: Callable[[str, str], None] | None = None
 
@@ -38,9 +40,19 @@ class TargetData:
         """두 방향은 한 구간의 추정 칸을 공유한다. 검증 SQL에는 사용하지 않는다."""
         if target not in self.horizon.targets:
             raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
-        if self.target_basis != WEIGHTED:
+        interval = target.split("_", 1)[1]
+        factor = checked_weight(
+            self.seoul_weight, estimated=self.target_basis == ESTIMATED_TARGET_BASIS
+        )
+        if self.target_basis == WEIGHTED:
+            return ", x.weight_" + interval
+        if factor == 1:
             return ""
-        return ", x.weight_" + target.split("_", 1)[1]
+        # 같은 구간에 추정 칸이 여러 개 있어도 한 번만 적용한다.
+        return (
+            f", IF(x.last_estimate_{interval} IS NULL, 1.0, {factor})::FLOAT"
+            f" AS weight_{interval}"
+        )
 
     def training_batches(self, target: str) -> pa.RecordBatchReader:
         """Stream encoded features and observed labels for one regression target."""
@@ -61,7 +73,7 @@ class TargetData:
         with self.weighted_matrix(target, label_dtype=label_dtype) as (x, y, weights):
             if weights is not None:
                 raise ValueError(
-                    "대전 C 방식은 가중치가 포함된 학습 행렬을 사용하세요."
+                    "가중치가 포함된 학습 행렬을 사용하세요."
                 )
             yield x, y
 
@@ -84,7 +96,7 @@ class TargetData:
         row_bytes = (
             width * np.dtype(np.float32).itemsize + np.dtype(label_dtype).itemsize
         )
-        weighted = self.target_basis == WEIGHTED
+        weighted = bool(self.weight_sql(target))
         check_space(folder, count * (row_bytes + (4 if weighted else 0)))
         # 임시 파일은 타깃마다 닫는다. 여러 달의 배열을 RAM에 한꺼번에 쌓지 않는다.
         with (
