@@ -2,9 +2,11 @@
 
 import gzip
 import json
+import os
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from hashlib import sha256
+from pathlib import Path
 
 import pytest
 
@@ -21,6 +23,8 @@ from ai_backend.rebalancing.engine import Trip
 from ai_backend.rebalancing.evaluation import recording, validation
 from ai_backend.rebalancing.evaluation.scenarios import PRESETS
 from ai_backend.rebalancing.evaluation.validation import Settings
+from ai_backend.rebalancing.experiment_settings import Experiment
+from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
 from ai_backend.rebalancing.predictors import FixedDemandPredictor
 
 START = datetime(2025, 7, 2, tzinfo=KST)
@@ -149,13 +153,87 @@ def test_legacy_policy_protects_test_days_before_usage(
 
 
 def test_midpoint_requires_ten_minute_dispatch(sample):
-    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
-
     with pytest.raises(ValueError, match="5분 중간 점검"):
         validation.validate_day(
             sample,
             Settings("C", DAY, "average", 5),
             baseline_dispatch=DispatchSettings("R06", "R5"),
+        )
+
+
+def _verify_dispatch_pair(keys):
+    """같은 120분 주기여도 R4와 R5를 구분하고 배차 외의 입력은 고정한다."""
+    signatures = []
+    for cadence, key in zip(("R4", "R5"), keys, strict=True):
+        meta, report, _, replay = recording.read_replay(key)
+        assert meta["preset"] == "C" and meta["minutes"] == 120
+        assert meta["dispatch"]["routing_preset"] == "R06"
+        assert meta["dispatch"]["cadence"] == cadence
+        assert f"R06 · {cadence} · 120분 배차" in replay["caption"]
+        assert ("10분마다 긴급 점검" in replay["caption"]) == (cadence == "R5")
+        assert report["steps"] == 144 and report["balance_error"] == 0
+        assert report["shifts"]["active_steps"] == 90
+        assert report["shifts"]["inactive_steps"] == 54
+        rounds = report["dispatch_rounds"]
+        assert rounds["scheduled"] == 8
+        assert rounds.get("keep", 0) + rounds.get("emergency", 0) == 82
+        if cadence == "R4":
+            assert not rounds.get("emergency")
+        signature = meta["signature"]
+        routes = signature["routes"]
+        assert routes["cadence"] == cadence
+        assert routes["routing"]["candidate_limit"] == 144
+        signatures.append(
+            {
+                **signature,
+                "routes": {k: v for k, v in routes.items() if k != "cadence"},
+            }
+        )
+    assert signatures[0] == signatures[1]
+
+
+def _dispatch_pair(drive, settings):
+    return [
+        validation.validate_day(
+            drive, settings, baseline_dispatch=DispatchSettings("R06", cadence)
+        )
+        for cadence in ("R4", "R5")
+    ]
+
+
+def test_daily_dispatch_pair_and_replay(sample):
+    keys = _dispatch_pair(sample, Settings("C", DAY, "average", 10))
+    _verify_dispatch_pair(keys)
+
+
+def test_seoul_dispatch_pair_real_data():
+    """명시적으로 지정한 Drive에서 검증일만 읽고 재생 결과는 로컬에 남긴다."""
+    root = os.environ.get("MODUTA_SEOUL_DISPATCH_TEST_ROOT")
+    if not root:
+        pytest.skip(
+            "서울 실자료 검증에는 MODUTA_SEOUL_DISPATCH_TEST_ROOT가 필요합니다."
+        )
+    from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+
+    day = date(2025, 1, 13)
+    load_registered_split("seoul").require_days([day], DateRole.VALIDATION)
+    settings = Settings(
+        "C", day, "average", 10, seed=42, experiment=Experiment(lead_minutes=2)
+    )
+    keys = _dispatch_pair(Path(root).resolve(strict=True), settings)
+    _verify_dispatch_pair(keys)
+    for key in keys:
+        meta, report = recording.read_report(key)
+        assert report["lead_minutes"] == 2
+        assert report["first_rental"]["attempts"] > 0
+        if meta["dispatch"]["cadence"] == "R5":
+            assert report["dispatch_rounds"].get("emergency", 0) > 0
+        print(
+            key,
+            meta["dispatch"]["cadence"],
+            report["dispatch_rounds"],
+            report["first_rental"],
+            report["reward"]["seoul"]["distance_km"],
         )
 
 
