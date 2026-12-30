@@ -28,6 +28,8 @@ from ai_backend.api.independent_bundle import (
 from ai_backend.api.independent_input import IndependentRequest
 from ai_backend.rebalancing.contracts import PolicyInput
 from ai_backend.rebalancing.contracts.independent import MileageView
+from ai_backend.rebalancing.fieldops.dispatch_checkpoint import dispatch_record
+from ai_backend.rebalancing.fieldops.routing_settings import DEFAULT_DISPATCH
 from ai_backend.rebalancing.gym_env import policy_spec
 from ai_backend.rebalancing.joint_policy import ActionSpace
 from ai_backend.rebalancing.mileage_model import MileageModel
@@ -106,6 +108,14 @@ def _files(tenant, region):
     raw = io.BytesIO()
     torch.save(model.state_dict(), raw)
     weights = put(root + "/policy/mileage/e/policy.pt", raw.getvalue())
+    days = {
+        "2025-01-02": {
+            "routes": {
+                "routing": DEFAULT_DISPATCH.routing.input_signature(),
+                "cadence": DEFAULT_DISPATCH.cadence.value,
+            }
+        }
+    }
     manifest = {
         "schema": CHECKPOINT_SCHEMA,
         "local_only": False,
@@ -124,7 +134,8 @@ def _files(tenant, region):
             "predictor_version": "historical",
             "experiment": {"lead_minutes": 2},
             "execution": execution_version(region, "main", "historical", "E0-A"),
-            "inputs": {"days": {"2025-01-02": {}}},
+            "inputs": {"days": days},
+            "dispatch": dispatch_record(days, DEFAULT_DISPATCH),
         },
         "normalization": _stats(model),
         "sha256": {"policy.pt": weights},
@@ -405,7 +416,17 @@ def test_corrupt_candidate_does_not_replace(files, name):
 
 @pytest.mark.parametrize(
     "field",
-    ["local_only", "region", "purpose", "columns", "normalization", "probe", "future"],
+    [
+        "local_only",
+        "region",
+        "purpose",
+        "columns",
+        "normalization",
+        "probe",
+        "future",
+        "missing_dispatch",
+        "wrong_cadence",
+    ],
 )
 def test_reject_incompatible_artifacts(files, field):
     fs = files.copy()
@@ -418,6 +439,10 @@ def test_reject_incompatible_artifacts(files, field):
         data["spec"][field] = "invalid"
     elif field == "columns":
         data["spec"]["policy"]["columns"].reverse()
+    elif field == "missing_dispatch":
+        del data["spec"]["dispatch"]
+    elif field == "wrong_cadence":
+        data["spec"]["dispatch"]["cadence"] = "R5"
     elif field == "normalization":
         data["normalization"]["scale"][0] = 0
     elif field == "probe":
