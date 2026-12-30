@@ -6,6 +6,7 @@ import json
 from collections import Counter
 from dataclasses import replace
 from datetime import date
+from hashlib import sha256
 from math import isfinite
 from pathlib import Path
 from threading import Event
@@ -252,6 +253,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     identity = {
         "code": code_hash(),
+        "script_sha256": sha256(Path(__file__).read_bytes()).hexdigest(),
         "ortools": ortools.__version__,
         "split": split.identity(),
         "predictor": inputs.average_version,

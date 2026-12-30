@@ -288,3 +288,49 @@ def test_dispatch_pair_rejects_non_validation_day(tmp_path, monkeypatch):
         pair.main()
     assert exc.value.code == 2
     assert not (tmp_path / "pairs").exists()
+
+
+def test_dispatch_pair_resume_requires_same_script(tmp_path, monkeypatch):
+    import sys
+    from hashlib import sha256
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import benchmark_dispatch_pair as pair
+
+    day = "2025-01-13"
+    script = tmp_path / "pair.py"
+    script.write_bytes(b"seed = 42")
+    monkeypatch.setattr(pair, "__file__", str(script))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(script),
+            "--drive-root",
+            str(tmp_path),
+            "--output",
+            str(tmp_path),
+            "--day",
+            day,
+            "--resume",
+        ],
+    )
+    split = pair.load_registered_split(pair.SEOUL)
+    monkeypatch.setattr(pair, "verify_registered_split", lambda *_: split)
+    monkeypatch.setattr(pair, "check_unused", lambda *_: None)
+    monkeypatch.setattr(pair, "summarize", lambda rows: len(rows))
+    identity = {
+        "code": pair.code_hash(),
+        "script_sha256": sha256(script.read_bytes()).hexdigest(),
+        "ortools": pair.ortools.__version__,
+        "split": split.identity(),
+        "predictor": pair.get_region(pair.SEOUL).inputs().average_version,
+        "preset": "R06",
+        "seed": 42,
+    }
+    saved = tmp_path / f"{day}.json"
+    saved.write_text(json.dumps({"day": day, "identity": identity}), encoding="utf-8")
+    pair.main()
+    script.write_bytes(b"seed = 43")
+    with pytest.raises(ValueError, match="기존 측정 조건"):
+        pair.main()
