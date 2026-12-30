@@ -238,6 +238,7 @@ def stage_month(
     horizon: PredictionHorizon = DEFAULT_HORIZON,
     region: str = SEOUL,
     policy: str | None = None,
+    keep_weight_markers: bool = False,
 ) -> dict[str, int]:
     features, targets = source
     target_cols = horizon.target_columns
@@ -299,8 +300,8 @@ def stage_month(
             factor = daejeon_policy.WEIGHT if policy == "C" else 1.0
             value = f"(CASE WHEN {slots} > 0 THEN {factor} WHEN {slots} = 0 THEN 1 END)::FLOAT"
         expressions.append(f"CASE WHEN {condition} THEN {value} END AS {name}")
-    if guarded:
-        # 기간 마스킹에서 살아남은 추정 구간만 근거에 포함한다.
+    if guarded and (horizon.max_minutes == 120 or keep_weight_markers):
+        # 120분 경계 근거와 가중 학습에만 표식을 남긴다. 가려진 구간은 제외한다.
         for lo, hi in horizon.intervals:
             marker = f"last_estimate_{lo}_{hi}"
             expressions.append(

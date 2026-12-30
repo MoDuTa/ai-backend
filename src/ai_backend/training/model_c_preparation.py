@@ -250,13 +250,15 @@ def prepare_model_c_data(
                 key = None
                 cached = None
                 staged_columns = columns
+                # 가중치 값은 학습 시 계산한다. 표식 유무가 같은 결합본만 재사용한다.
+                keep_weight_markers = month in training and seoul_weight != 1.0
                 if cache is not None:
                     if local_only:
                         cache.discard(month)
                     else:
                         key = (
                             dataset_id, checksum(files[-1]), available_columns,
-                            target_basis, cutoffs[month],
+                            target_basis, cutoffs[month], keep_weight_markers,
                         )
                         cached = cache.lookup(month, key, columns)
                         if cached is None:
@@ -278,6 +280,7 @@ def prepare_model_c_data(
                         staged_columns,
                         region=region,
                         horizon=horizon, policy=policy,
+                        keep_weight_markers=keep_weight_markers,
                     )
                 if file_versions(files) != versions:
                     raise ValueError(

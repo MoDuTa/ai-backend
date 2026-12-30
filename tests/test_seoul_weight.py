@@ -56,6 +56,7 @@ def test_interval_weights_and_boundary(tmp_path, minutes):
             date(2025, 2, 1),
             ("station_no",),
             horizon=horizon,
+            keep_weight_markers=True,
         )
         data = TargetData(
             db=db,
@@ -136,13 +137,63 @@ def test_workflow_preserves_weight():
         replace(request, include_estimated_zeros=False)
 
 
-@pytest.mark.parametrize(
-    "algorithm", ["lightgbm", "xgboost", "random_forest", "catboost"]
-)
-def test_weighted_fit_keeps_unweighted_evaluation(tmp_path, algorithm):
-    from ai_backend.training.model_c_preparation import prepare_model_c_data
-    from ai_backend.training.train_model_c import fit_model_c, score_model_c
+def capture_training_weights(monkeypatch, algorithm):
+    """실제 학습은 진행하면서 엔진에 전달된 정답·가중치를 복사한다."""
+    import numpy as np
 
+    seen = []
+
+    def record(labels, weights):
+        assert weights is not None
+        # CatBoost의 파일 기반 Pool은 정답을 문자열로 반환한다.
+        seen.append(
+            (np.array(labels, dtype=float, copy=True), np.array(weights, copy=True))
+        )
+
+    if algorithm in ("lightgbm", "xgboost"):
+        import lightgbm
+        import xgboost
+
+        engine = lightgbm if algorithm == "lightgbm" else xgboost
+        train = engine.train
+
+        def train_with_check(params, matrix, *args, **kwargs):
+            record(matrix.get_label(), matrix.get_weight())
+            return train(params, matrix, *args, **kwargs)
+
+        monkeypatch.setattr(engine, "train", train_with_check)
+    elif algorithm == "random_forest":
+        from sklearn.ensemble import RandomForestRegressor
+
+        fit = RandomForestRegressor.fit
+
+        def fit_with_check(self, x, y, sample_weight=None):
+            record(y, sample_weight)
+            return fit(self, x, y, sample_weight=sample_weight)
+
+        monkeypatch.setattr(RandomForestRegressor, "fit", fit_with_check)
+    else:
+        from catboost import Pool
+
+        from ai_backend.training import catboost_adapter
+
+        run = catboost_adapter._run_worker
+
+        def check_worker_input(folder, *args, **kwargs):
+            pool = Pool(
+                str(folder / "training.tsv"),
+                column_description=str(folder / "columns.cd"),
+                delimiter="\t",
+            )
+            record(pool.get_label(), pool.get_weight())
+            return run(folder, *args, **kwargs)
+
+        monkeypatch.setattr(catboost_adapter, "_run_worker", check_worker_input)
+    return seen
+
+
+@pytest.fixture
+def sources(tmp_path):
     sources = {}
     for month in ("2025-01", "2025-03"):
         folder = tmp_path / "features-base" / month
@@ -171,6 +222,50 @@ def test_weighted_fit_keeps_unweighted_evaluation(tmp_path, algorithm):
             labels,
         )
         sources[month] = (features, labels)
+    return sources
+
+
+def test_cached_staging_switches_weights_without_changing_validation(tmp_path, sources):
+    from ai_backend.training.model_c_preparation import prepare_model_c_data
+    from ai_backend.training.queue_staging import queue_staging
+
+    marker = "last_estimate_0_30"
+    with queue_staging():
+        for factor in (1.0, 0.3, 0.7, 1.0):
+            with prepare_model_c_data(
+                tmp_path,
+                "features-base",
+                sources,
+                ("2025-01",),
+                ("2025-03",),
+                threads=1,
+                horizon=PredictionHorizon(30),
+                seoul_weight=factor,
+            ) as data:
+                assert marker not in pq.read_schema(data.staged["2025-03"]).names
+                assert (marker in pq.read_schema(data.staged["2025-01"]).names) == (
+                    factor != 1
+                )
+                with data.weighted_matrix("rental_0_30") as (_, _, weights):
+                    if factor == 1:
+                        assert weights is None
+                    else:
+                        assert sorted(weights) == pytest.approx(
+                            [factor] * 24 + [1] * 24
+                        )
+
+
+@pytest.mark.parametrize(
+    "algorithm", ["lightgbm", "xgboost", "random_forest", "catboost"]
+)
+def test_weighted_fit_keeps_unweighted_evaluation(
+    tmp_path, sources, algorithm, monkeypatch
+):
+    import numpy as np
+
+    from ai_backend.training.model_c_preparation import prepare_model_c_data
+    from ai_backend.training.train_model_c import fit_model_c, score_model_c
+
     with prepare_model_c_data(
         tmp_path,
         "features-base",
@@ -181,9 +276,16 @@ def test_weighted_fit_keeps_unweighted_evaluation(tmp_path, algorithm):
         horizon=PredictionHorizon(30),
         seoul_weight=0.2,
     ) as data:
-        models = fit_model_c(
-            data, algorithm=algorithm, report=lambda _: None, rounds=2, threads=1
-        )
+        with monkeypatch.context() as patch:
+            seen = capture_training_weights(patch, algorithm)
+            models = fit_model_c(
+                data, algorithm=algorithm, report=lambda _: None, rounds=2, threads=1
+            )
+        # 행 순서와 무관하게 대여 0·반납 1은 추정 칸 포함, 대여 4·반납 5는 실측이다.
+        assert len(seen) == 2
+        for offset, (labels, weights) in enumerate(seen):
+            assert sorted(labels) == [offset] * 24 + [offset + 4] * 24
+            np.testing.assert_allclose(weights, np.where(labels == offset, 0.2, 1.0))
         scores = score_model_c(data, models, threads=1, algorithm=algorithm)
         baseline = score_model_c(
             replace(data, seoul_weight=1.0), models, threads=1, algorithm=algorithm
