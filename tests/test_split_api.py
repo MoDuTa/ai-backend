@@ -135,3 +135,29 @@ def test_inventory_boundaries(client, ts):
         ]
         == "INVENTORY_UNAVAILABLE"
     )
+
+
+@pytest.mark.parametrize("tenant", ["001", "002"])
+def test_projection(client, tenant):
+    p = payload(tenant=tenant)
+    row = client.post(
+        ROOT.replace("001", tenant) + "forecast", json=p, headers=headers(tenant)
+    ).json()["stations"][0]["forecast"]
+    assert row["available"] and row["policy"] == "MODEL_C"
+    assert [row["value"][k]["rental"] for k in ("30", "60", "120")] == [2, 3, 6]
+    assert row["value"]["120"] == {"rental": 6, "return": 7, "inventory": 1}
+
+
+def test_live_columns():
+    import numpy as np
+
+    from ai_backend.inference.split import Stations
+    from ai_backend.inference.split_features import LiveColumns
+
+    snapshot = Stations.model_validate(payload()).bind(runtime().stations).snapshot
+    data = np.zeros((1, 3))
+    live = LiveColumns(
+        "seoul", ["slot", "rental_last_30m", "return_last_60m"], {}, None
+    )
+    live.fill(snapshot, ["101"], {"101": 0}, data)
+    assert data.tolist() == [[0, 1, 2]]

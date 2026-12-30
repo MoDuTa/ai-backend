@@ -312,7 +312,8 @@ class _Forecast:
         columns = manifest["feature_columns"]
         if (
             manifest["region"] != release.region
-            or manifest["format"] != "lightgbm-encoded-120m-v1"
+            or manifest["format"]
+            not in ("lightgbm-encoded-120m-v1", "lightgbm-live-120m-v2")
             or manifest["run_id"] != ref.version
             or not columns
             or len(columns) != len(set(columns))
@@ -342,9 +343,21 @@ class _Forecast:
             table[key].to_pylist()
             for key in ("sourceStationId", "predictionAt", "availableAt")
         ]
-        self.data = np.column_stack([table[col].to_numpy() for col in columns]).astype(
-            np.float64, copy=False
-        )
+        self.dynamic = None
+        if manifest["format"] == "lightgbm-live-120m-v2":
+            from ai_backend.inference.split_features import LiveColumns
+
+            self.dynamic = LiveColumns(
+                release.region, columns, manifest.get("neighbors", {}), table
+            )
+        self.data = np.column_stack(
+            [
+                np.full(len(ids), np.nan)
+                if self.dynamic and col in self.dynamic.selected
+                else table[col].to_numpy()
+                for col in columns
+            ]
+        ).astype(np.float64, copy=False)
         if np.isinf(self.data).any():
             raise ValueError("무한대 피처를 사용할 수 없습니다.")
         self.rows = {}
@@ -380,7 +393,10 @@ class _Forecast:
         ]
         if not keys:
             return {}
+        # 정적 인코딩 행은 공유하되 요청마다 별도 사본에 이번 회차 실적을 쓴다.
         data = self.data[[items[key] for key in keys]]
+        if self.dynamic:
+            self.dynamic.fill(snapshot, keys, items, data)
         values = zip(
             *(m.predict(data, num_threads=1) for m in self.models), strict=True
         )

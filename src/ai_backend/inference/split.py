@@ -8,6 +8,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import Field, model_validator
 
+from ai_backend.api.full_plan import _predictions
 from ai_backend.api.independent import KST, _Sequence, execute, readiness
 from ai_backend.api.independent_input import (
     LEAD,
@@ -18,7 +19,7 @@ from ai_backend.api.independent_input import (
     Operations,
     StationRecord,
 )
-from ai_backend.api.independent_runtime import Work
+from ai_backend.api.independent_runtime import Work, _forecast
 from ai_backend.api.prediction_input import (
     Count,
     Identifier,
@@ -121,6 +122,22 @@ RESPONSES = {
 }
 
 
+def forecast_results(runtime, inputs):
+    # 트럭 회차와 관계없이 세 전망을 항상 같은 기준시각으로 산출한다.
+    state, error = _forecast(inputs, runtime.forecast, True, runtime)
+    results = {}
+    for key, service in inputs.service_ids.items():
+        if key not in state.projections:
+            results[service] = (None, error or "FORECAST_UNAVAILABLE", None, None)
+            continue
+        try:
+            value = FullHorizons.model_validate(_predictions(state, key, full=True))
+            results[service] = ("MODEL_C", None, value, None)
+        except (ArithmeticError, ValueError):
+            results[service] = (None, "INVALID_FORECAST", None, None)
+    return results
+
+
 def respond(kind, request, runtime, inputs, results):
     rows = []
     for row in request.stations:
@@ -204,7 +221,8 @@ def create_split_app(resolve, *, clock=None):
             raise HTTPException(422, "WRONG_TENANT")
 
         def invoke(request, runtime, inputs):
-            return respond(kind, request, runtime, inputs, {})
+            results = forecast_results(runtime, inputs) if kind == "forecast" else {}
+            return respond(kind, request, runtime, inputs, results)
 
         return execute(req, slots[tenant, kind], clock, resolve, invoke)
 

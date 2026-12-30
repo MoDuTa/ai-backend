@@ -410,3 +410,5 @@ uv run --locked pytest -q tests/test_prediction_api.py tests/test_full_plan.py t
 03. 준비 조회와 POST는 본문 파싱 전에 지자체별 내부 인증을 검사한다. 순번과 응답 캐시는 프로세스·지역·API별이며 트럭 두 회차 유형은 한 순번을 쓴다. 복제본 간 중복 발행 방지는 Prediction에서 처리한다.
 
 04. 분리 계약은 대여소 재고 마감 정각을 허용하고 수신 시각은 추적에만 쓴다. 센터는 마감 전에 수신해야 한다. 요청의 현 센터가 우선하고 미등록·거치대 불일치 지점은 개별 보류한다. CSV의 stationNo가 원본 번호다.
+
+05. /forecast는 매 10분 모델 C의 세 구간을 합산한다. lightgbm-live-120m-v2는 features.parquet의 회차별 정적 입력과 요청의 최근 실적을 결합한다. manifest의 neighbors는 방식 → 방향 → 원본 번호 → 이웃 번호 배열이다. T4·N-D에는 usageHistory 여섯 칸이 필요하다. 준비한 시각 외에는 지점 예측을 보류한다.
