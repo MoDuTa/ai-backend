@@ -39,7 +39,10 @@ def test_unified_tune_resume(monthly, tmp_path, monkeypatch, choice):
         train, valid = "2025-06", "2025-07"
     for month in (train, valid):
         plan.generate(month)
-    selection = Selection(plan.profile, (train,), valid, valid, policy=choice)
+    selection = Selection(
+        plan.profile, (train,), valid, valid, policy=choice,
+        seoul_weight=0.3 if choice == "T02" else 1.0,
+    )
     groups = ("month",) if choice == "T02" else ("month", "weather")
     model = read_model_run(
         train_model_c(
@@ -62,6 +65,7 @@ def test_unified_tune_resume(monthly, tmp_path, monkeypatch, choice):
         station_identity=plan.station_identity,
         target_policy=plan.target_policy,
         include_estimated_zeros=plan.include_estimated_zeros,
+        seoul_weight=selection.seoul_weight,
         training_features=groups,
         rounds=None,
         settings=None,
@@ -89,6 +93,9 @@ def test_unified_tune_resume(monthly, tmp_path, monkeypatch, choice):
     )
     assert policy_for(study.user_attrs) == policy_for(run.manifest) == choice
     assert policy_for(run.manifest["tuning_origin"]) == choice
+    if choice == "T02":
+        assert study.user_attrs["estimated_weight"] == run.manifest["estimated_weight"] == 0.3
+        assert run.manifest["tuning_origin"]["estimated_weight"] == 0.3
     assert job.experiment().request.monthly.selected_policy == choice
     if choice == "C":
         with pytest.raises(ValueError, match="고정한 정답"):

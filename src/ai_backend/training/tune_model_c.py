@@ -44,6 +44,7 @@ from ai_backend.training.prediction_horizons import (
     PredictionHorizon,
 )
 from ai_backend.training.run_history import dataset_reference, local_tracking_dir
+from ai_backend.training.seoul_weight import saved_weight, weight_metadata
 from ai_backend.training.train_model_c import (
     Selection,
     fit_model_c,
@@ -204,6 +205,7 @@ def _tracking_inputs(saved, study_uuid, selection, groups, expected_datasets):
         or not months or selection.validation_start != months[0]
         or selection.validation_end != months[-1]
         or policy_for(saved) != selection.policy
+        or saved_weight(saved) != selection.seoul_weight
         or saved.get("training_features") != (list(groups) if groups is not None else None)
         or (expected_datasets is not None and any(
             expected_datasets.get(row["name"].rsplit("/", 1)[-1]) != row["sha256"]
@@ -356,6 +358,7 @@ def tune_model_c(
                     check_stop=check_stop,
                     expected_datasets=expected_datasets,
                     policy=selection.policy,
+                    seoul_weight=selection.seoul_weight,
                     training_features=groups,
                     horizon=horizon,
                 )
@@ -404,6 +407,7 @@ def tune_model_c(
             "profile": selection.profile,
             "algorithm": space.algorithm,
             **(policy_metadata(inputs["target_basis"]) if region == DAEJEON else {}),
+            **weight_metadata(selection.seoul_weight),
             "scoring_version": FLOW_SCORING_VERSION,
             "selection_metric": metric,
             "search_space": space.to_dict(),
@@ -614,6 +618,7 @@ def main() -> None:
     parser.add_argument("--dataset-dir", type=Path, default=storage_settings.TRAINING_SETS)
     from ai_backend.features.target_bundle import policy_for
     parser.add_argument("--target-policy", choices=("T01", "T02", "A", "B", "C"))
+    parser.add_argument("--seoul-weight", type=float, help="서울 T02 추정 구간 학습 가중치 (0.1~1.0)")
     parser.add_argument("--profile")
     parser.add_argument("--train-months", nargs="+")
     parser.add_argument("--validation-start")
@@ -683,6 +688,7 @@ def main() -> None:
             args.validation_end or validation[-1],
             args.max_minutes or saved.get("max_minutes", 60),
             args.target_policy or policy_for(saved),
+            saved_weight(saved) if args.seoul_weight is None else args.seoul_weight,
         )
         if not all(
             (

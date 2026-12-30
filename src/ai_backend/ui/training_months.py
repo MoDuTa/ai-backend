@@ -1,7 +1,7 @@
 """Select real monthly datasets for one Model C training run."""
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from nicegui import ui
@@ -12,6 +12,7 @@ from ai_backend.features.data_versions import dataset_checksum
 from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.training import daejeon_policy
 from ai_backend.training.model_c_data import validate_target_basis, validation_months
+from ai_backend.training.seoul_weight import ESTIMATED_TARGET_BASIS
 from ai_backend.training.train_model_c import Selection
 
 
@@ -24,6 +25,25 @@ class MonthDraft:
     start: str | None = None
     end: str | None = None
     policy: str | None = None
+    seoul_weight: float = 1.0
+
+
+def weight_slider(prefix: str, value: float = 1.0):
+    """서울 학습과 워크플로우에서 동일한 눈금과 안내를 사용한다."""
+    with ui.column().classes("w-full gap-1") as panel:
+        caption = ui.label().classes("text-sm font-medium")
+        slider = (
+            ui.slider(min=0.1, max=1.0, step=0.1, value=value)
+            .props('label markers aria-label="추정 0건 학습 가중치"')
+            .classes("w-full max-w-xs")
+            .mark(f"{prefix}-seoul-weight")
+        )
+        caption.bind_text_from(slider, "value", lambda v: f"추정 0건 학습 가중치 {v:.1f}")
+        ui.label(
+            "추정 0건이 한 칸이라도 있는 구간에만 적용합니다. "
+            "실측·확인 구간은 1.0이며 검증 점수에는 가중치를 적용하지 않습니다."
+        ).classes("subtle")
+    return panel, slider
 
 
 def study_dataset_location(
@@ -149,9 +169,26 @@ def dataset_panel(
                 picker = ui.checkbox("정답에 추정 0건 포함", value=draft.policy == "T02").mark("training-estimated")
             detail = ui.label().classes("subtle").mark("training-target-samples")
             warning = ui.label().classes("text-warning")
+        if region == SEOUL:
+            panel, slider = weight_slider("training", draft.seoul_weight)
+            panel.set_visibility(False)
         summary = ui.label().classes("subtle").props('aria-live="polite"')
 
+    selection = None
+
+    def adjust_weight() -> None:
+        # 가중치만 바뀌면 월별 파일을 다시 읽거나 선택한 피처를 초기화하지 않는다.
+        nonlocal selection
+        if not panel.visible:
+            return
+        draft.seoul_weight = slider.value
+        if selection is not None:
+            selection = replace(selection, seoul_weight=slider.value)
+            on_selection(selection)
+
     def summarize() -> None:
+        nonlocal selection
+        estimated = False
         draft.start, draft.end = start.value, end.value
         if picker is not None:
             draft.policy = picker.value if region == DAEJEON else ("T02" if picker.value else "T01")
@@ -184,6 +221,7 @@ def dataset_panel(
                     if unavailable and policy in ("B", "C", "T02"):
                         raise ValueError("선택한 정답이 모든 월에 준비되어야 합니다.")
                 basis = validate_target_basis(sources, (*chosen, *valid), policy)
+                estimated = region == SEOUL and basis == ESTIMATED_TARGET_BASIS
                 if region == DAEJEON:
                     daejeon_policy.metadata(basis)
             except (ValueError, OSError, KeyError) as exc:
@@ -194,8 +232,11 @@ def dataset_panel(
                     message += f" · 정답 정책 {daejeon_policy.label(basis)}"
                 if active_profile:
                     selection = Selection(
-                        active_profile, chosen, draft.start, draft.end, policy=policy
+                        active_profile, chosen, draft.start, draft.end, policy=policy,
+                        seoul_weight=draft.seoul_weight if estimated else 1.0,
                     )
+        if region == SEOUL:
+            panel.set_visibility(draft.policy == "T02" if split_targets else estimated)
         summary.set_text(message)
         on_selection(selection)
 
@@ -255,6 +296,8 @@ def dataset_panel(
         summarize()
         render_grid()
 
+    if region == SEOUL:
+        slider.on_value_change(adjust_weight)
     if picker is not None:
         picker.on_value_change(summarize)
     start.on_value_change(change_period)

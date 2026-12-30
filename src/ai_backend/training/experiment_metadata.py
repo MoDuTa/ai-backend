@@ -50,7 +50,10 @@ def experiment_tags(metadata: dict) -> dict[str, str]:
 def study_inputs(report: dict) -> dict:
     """전체 열을 사용했던 기존 Study의 공유 체크섬을 그대로 유지한다."""
     from ai_backend.features.target_bundle import policy_for
+    from ai_backend.training.seoul_weight import saved_weight, weight_metadata
+
     result = experiment_metadata(report.get("workflow_experiment"))
+    result.update(weight_metadata(saved_weight(report)))
     if policy_for(report):
         result.update({k: report[k] for k in ("selected_policy", "target_policy",
             "target_policy_version", "zero_rule", "estimated_weight") if k in report})

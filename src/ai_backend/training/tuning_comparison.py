@@ -5,6 +5,7 @@ import re
 from ai_backend.features.dataset_catalog import MONTH_PATTERN
 from ai_backend.training.model_c_data import TARGET_BASIS_LABELS
 from ai_backend.training.prediction_horizons import PredictionHorizon
+from ai_backend.training.seoul_weight import saved_weight, weight_metadata
 from ai_backend.training.training_settings import MODEL_ALGORITHMS
 
 
@@ -101,6 +102,7 @@ def comparison_model(manifest: dict) -> dict | None:
             "region": manifest.get("region"),
             "profile": profile,
             "target_basis": manifest["target_basis"],
+            **weight_metadata(saved_weight(manifest)),
             "feature_columns": columns,
             "training_rows": rows,
             "datasets": datasets,

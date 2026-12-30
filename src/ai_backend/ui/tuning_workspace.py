@@ -564,6 +564,7 @@ class TuningWorkspace:
     ) -> None:
         self.context.check(report)
         from ai_backend.features.target_bundle import policy_for
+        from ai_backend.training.seoul_weight import saved_weight
         validation = report["validation_months"]
         await self.start(
             dataset_dir,
@@ -573,6 +574,7 @@ class TuningWorkspace:
                 validation[0],
                 validation[-1],
                 report.get("max_minutes", 60), policy_for(report),
+                saved_weight(report),
             ),
             tuning_space_from_config(report["algorithm"], report["search_space"]),
             report["n_trials"],
