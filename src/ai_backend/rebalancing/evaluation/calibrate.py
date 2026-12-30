@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from calendar import monthrange
 from dataclasses import asdict
 from decimal import Decimal
 from hashlib import sha256
@@ -30,6 +31,23 @@ def selected(split):
     if len(days) != 14 or len({day.weekday() < 5 for day in days}) != 2:
         raise ValueError("평일·주말을 포함한 학습일 14일이 필요합니다.")
     return days
+
+
+def budget_evidence(day, budget):
+    """독립일의 가정과 원장 결과를 검산한다. 공유 판정표 v1의 형식은 보존한다."""
+    limit = budget["limit"]
+    spent = limit * (day.day - 1) // monthrange(day.year, day.month)[1]
+    if budget["opening_remaining"] != limit - spent:
+        raise ValueError(f"{day} 경과일 비례 기초 잔액과 다릅니다.")
+    return {
+        "opening_mode": "elapsed_days",
+        "limit": limit,
+        "opening_remaining": budget["opening_remaining"],
+        "closing_remaining": budget["closing_remaining"],
+        "below_100_at_close": budget["closing_remaining"] < 100,
+        "offer_unavailable_at": budget["offer_unavailable_at"],
+        "exhausted_at": budget["exhausted_at"],
+    }
 
 
 def measure_day(drive, region, day):
@@ -86,6 +104,7 @@ def measure_day(drive, region, day):
             print(region, day, "144회 모의 실행 시작", flush=True)
             row = _baseline(engine, "C")
         _check_saved_row(row, signature)
+        evidence = budget_evidence(day, row["budget"])
         _publish_once(
             path,
             _encoded(
@@ -96,6 +115,13 @@ def measure_day(drive, region, day):
                 }
             ),
             label="기준선",
+        )
+        audit_dir = folder.parent / "criteria-c-budget-v1"
+        audit_dir.mkdir(exist_ok=True)
+        _publish_once(
+            audit_dir / path.name,
+            _encoded({"identity": identity, "budget": evidence}),
+            label="규칙 C 예산 근거",
         )
         print(
             region,

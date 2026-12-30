@@ -646,7 +646,7 @@ def _judge(rows, metrics, criteria, safety, expected, center_changes):
         worst > criteria.max_center_pp + 1e-10
         or any(
             r["approved_points"] > criteria.max_points_per_day
-            or r["distance_m"] > 1000 * criteria.max_km_per_day
+            or not criteria.allows_distance(r["distance_m"])
             for r in rows
             if r["policy"] != "B"
         )

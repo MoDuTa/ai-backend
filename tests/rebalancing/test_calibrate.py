@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import asdict
+from datetime import date
 
 import pytest
 
@@ -56,6 +57,37 @@ def test_calibration_freezes_separate_maxima(region, tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="기존"):
         calibrate.publish(tmp_path, region, report)
     assert (folder / "criteria.json").read_bytes() == b"old"
+
+
+def test_distance_uses_decimal_threshold_in_both_judgments():
+    split = load_registered_split("seoul")
+    rows = samples(split)
+    rows[0][1]["terms"]["distance_km"] = 116.4
+    criteria = Criteria(**calibrate.summarize(split, rows)["criteria"])
+    assert criteria.allows_distance(128040)
+    assert not criteria.allows_distance(128041)
+    fractional = Criteria(**calibrate.summarize(split, samples(split))["criteria"])
+    assert fractional.allows_distance(11136)
+    assert not fractional.allows_distance(11137)
+
+
+@pytest.mark.parametrize("day,opening", [(1, 2900), (15, 1500), (29, 100)])
+@pytest.mark.parametrize("closing", [0, 9, 10, 75, 100])
+def test_elapsed_budget_evidence(day, opening, closing):
+    when = date(2024, 2, day)
+    budget = {
+        "limit": 2900,
+        "opening_remaining": opening,
+        "closing_remaining": closing,
+        "offer_unavailable_at": "10:00" if closing < 10 else None,
+        "exhausted_at": "11:00" if closing == 0 else None,
+    }
+    result = calibrate.budget_evidence(when, budget)
+    assert result["below_100_at_close"] == (closing < 100)
+    assert bool(result["offer_unavailable_at"]) == (closing < 10)
+    assert bool(result["exhausted_at"]) == (closing == 0)
+    with pytest.raises(ValueError, match="기초 잔액"):
+        calibrate.budget_evidence(when, dict(budget, opening_remaining=opening - 1))
 
 
 def test_calibration_rejects_partial_mixed_or_absent_signal():

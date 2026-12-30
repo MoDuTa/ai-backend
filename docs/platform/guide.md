@@ -1169,6 +1169,8 @@ uv run --locked --group rl python -m ai_backend.rebalancing.evaluation.calibrate
 uv run --locked --group rl python -m ai_backend.rebalancing.evaluation.calibrate --drive "$drive" --region daejeon
 ```
 
+규칙 C 보정에서는 각 독립일의 기초 잔액을 `월 배정액 − floor(월 배정액 × 전날까지 경과 일수 ÷ 월 일수)`로 가정한다. 일별 잔액과 표시 중단·소진 시각은 지역별 로컬 검산 폴더의 `criteria-c-budget-v1/<날짜>.json`에 기록한다. 자정 잔액 100P 미만은 100P 승인에 부족하다는 뜻이다. 원장의 표시 중단은 10P 미만, 완전 소진은 0P다. 승인 합계에는 다음 날 종료 정산이 포함되므로 자정까지의 차감액과 구분한다.
+
 도중에 중단되면 같은 명령을 재실행한다. 원본에서 다시 만든 입력과 로컬 기록의 해시, 수량·승인·보상 검산 결과를 대조한다. 14일을 모두 확인한 뒤 명령 끝에 `--publish`를 붙이면 지역별 `config/rebalancing/{region}/criteria-c-v1.json`에 계산 근거를 먼저 쓰고 `criteria.json`에 판정값을 등록한다. 기존 파일이 다르면 덮어쓰지 않는다. 시드·배차·차량·예산·기간 또는 계산 규칙을 바꿀 때는 새 판본으로 구분한다.
 
 **과거 자료로 본 실험을 시작할 때**는 첫 학습일의 전날 자료도 준비한다. 월초에는 전월 운행 파일이 필요하다. 전날 22:58 이상 자정 미만에 등록 대여소 거래가 한 건도 확인되지 않으면 중단한다. 자정의 환경 재고로 시민 운행은 처리하지만 마일리지와 차량 판단은 보류한다. 00:10 회차에서는 00:08 직전까지의 상태를 사용한다. 하루는 계속 144단계다.
