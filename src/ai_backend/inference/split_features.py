@@ -1,5 +1,6 @@
 """고정 인코딩 행과 요청 직전 실적을 학습 열 순서로 결합한다."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 from pydantic import TypeAdapter
@@ -11,7 +12,7 @@ from ai_backend.rebalancing.evaluation.dynamic_features import (
     simulated_values,
 )
 
-from .features import MissingFeatures, _relations
+from .features import MissingFeatures, _relations, history_matches
 
 _NEIGHBORS = TypeAdapter(dict[str, dict[str, dict[Identifier, list[Identifier]]]])
 
@@ -46,17 +47,20 @@ class LiveColumns:
 
     def matches(self, station, index):
         # LightGBM은 결측 입력에도 예측값을 반환하므로 불일치 행은 추론 전에 뺀다.
-        return self.history is None or self.history[index][-1] == station.recent_10m
+        return self.history is None or history_matches(station, self.history[index])
 
     def fill(self, snapshot, keys, items, data):
+        history = None
+        if self.history is not None:
+            # 연결 수는 유지하되 보류 지점의 요청 누적값과 T4 이력은 모두 집계에서 뺀다.
+            history = {key: self.history[items[key]] for key in keys}
+            if len(keys) != len(snapshot.stations):
+                snapshot = replace(
+                    snapshot, stations=tuple(snapshot.by_station[key] for key in keys)
+                )
         numbers, links = _relations(
             self.selected, tuple(snapshot.by_station), self.sources
         )
-        history = None
-        if self.history is not None:
-            # 만료·불일치 지점의 과거 실적은 정상 이웃의 N-D 집계에도 포함하지 않는다.
-            history = dict.fromkeys(snapshot.by_station, (Usage(),) * 6)
-            history.update((key, self.history[items[key]]) for key in keys)
         values = simulated_values(
             snapshot, numbers, links, self.selected, history_by_station=history
         )

@@ -124,6 +124,17 @@ def _relations(columns, numbers, sources):
     return tuple(index), result
 
 
+def history_matches(station, history: tuple[Usage, ...]) -> bool:
+    """6칸 이력의 누적 대여·반납과 요청에서 관측된 값만 대조한다."""
+    updated = replace(station, usage_history=history)
+    return all(
+        value is None or value == actual
+        for value, actual in zip(
+            station.recent_counts, updated.recent_counts, strict=True
+        )
+    )
+
+
 def _observations(request, sources, columns, cutoff, excluded):
     rows = []
     recorded = any(c.startswith(("recorded_", "nd_")) for c in columns)
@@ -145,13 +156,7 @@ def _observations(request, sources, columns, cutoff, excluded):
                 excluded[key] = "missing_history"
                 continue
             # 누적값만으로는 거래 발생 칸 수를 알 수 없다. 별도 이력과 맞는지 확인한다.
-            updated = replace(station, usage_history=history)
-            if any(
-                value is not None and value != actual
-                for value, actual in zip(
-                    station.recent_counts, updated.recent_counts, strict=True
-                )
-            ):
+            if not history_matches(station, history):
                 excluded[key] = "history_mismatch"
                 continue
         if key not in excluded:

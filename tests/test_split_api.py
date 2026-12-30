@@ -422,7 +422,22 @@ def test_center_collision_only_for_participating_stations(configured, kind, reas
     assert held[kind]["reason"] == reason and not held[kind]["available"]
 
 
-@pytest.mark.parametrize("case", ["expired", "mismatch", "matched"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "expired",
+        "matched",
+        "unknown",
+        "rental10",
+        "rental30",
+        "rental60",
+        "return10",
+        "return30",
+        "return60",
+        "mismatch30and60",
+        "observed_zero",
+    ],
+)
 def test_t4_isolates_bad_history_from_forecasts_and_neighbors(configured, case):
     from dataclasses import replace
     from unittest.mock import Mock
@@ -437,20 +452,42 @@ def test_t4_isolates_bad_history_from_forecasts_and_neighbors(configured, case):
     from ai_backend.inference.split_features import LiveColumns
 
     p = payload()
-    other = dict(p["stations"][0], stationId="other", rentals=[1, 1, 1])
+    p["stations"][0].update(rentals=[0, 0, 0], returns=[0, 0, 0])
+    other = dict(
+        p["stations"][0], stationId="other", rentals=[1, 2, 3], returns=[1, 2, 3]
+    )
+    history = [[1, 1], [0, 0], [0, 0], [1, 1], [0, 0], [1, 1]]
+    # 대여·반납 한 방향의 누적값 한 개만 다르도록 한다.
+    if case.startswith(("rental", "return")):
+        counts = other["rentals" if case.startswith("rental") else "returns"]
+        counts[{"10": 0, "30": 1, "60": 2}[case[-2:]]] += 1
+    elif case == "observed_zero":
+        other["rentals"][0] = 0
+    elif case == "unknown":
+        other["rentals"] = [None, 2, None]
+    elif case == "mismatch30and60":
+        other["rentals"] = [1, 1, 1]
+        history[0][0], history[3][0] = 0, 8
     if case == "expired":
         other["snapshotAt"] = "2024-02-29T07:48:00+09:00"
     p["stations"].append(other)
-    history = [[0, 0]] * 5 + [[2 if case == "mismatch" else 1, 0]]
     model = _Forecast.__new__(_Forecast)
     model.rows = {AT: {"101": 0, "102": 1}}
     model.dynamic = LiveColumns(
         "seoul",
-        ["recorded_slots_10m", "nd_sd_rental_sum_10m"],
+        [
+            "recorded_slots_10m",
+            "nd_sd_rental_sum_10m",
+            "nd_sd_rental_sum_60m",
+            "nd_sd_return_sum_30m",
+            "sd_return_sum_60m",
+            "nd_sd_active_neighbors_60m",
+            "nd_sd_mapped_neighbors",
+        ],
         {"sd": {"both": {"101": ["102"]}}},
         pa.table({"usageHistory": [[[0, 0]] * 6, history]}),
     )
-    model.data = np.zeros((2, 2))
+    model.data = np.zeros((2, 7))
     model.models = [Mock() for _ in range(6)]
     for booster in model.models:
         booster.predict.side_effect = lambda data, **_: np.ones(len(data))
@@ -468,11 +505,14 @@ def test_t4_isolates_bad_history_from_forecasts_and_neighbors(configured, case):
     good, second = response.json()["stations"]
     assert good["forecast"]["available"]
     data = model.models[0].predict.call_args.args[0]
-    if case == "matched":
+    assert data[0, 6] == 1
+    if case in ("matched", "unknown"):
         assert second["forecast"]["available"]
-        assert data.shape == (2, 2) and data[0, 1] == 1
+        assert data.shape == (2, 7)
+        assert data[0].tolist() == [0, 1, 3, 2, 3, 1, 1]
     else:
-        assert data.shape == (1, 2) and np.isnan(data[0, 1])
+        assert data.shape == (1, 7)
+        assert np.isnan(data[0, 1:5]).all() and data[0, 5] == 0
         assert second["forecast"]["reason"] == (
             "INVENTORY_UNAVAILABLE" if case == "expired" else "FORECAST_UNAVAILABLE"
         )
