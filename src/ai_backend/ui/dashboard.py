@@ -42,7 +42,11 @@ from ai_backend.training.run_history import (
     Operator,
     local_tracking_dir,
 )
-from ai_backend.training.seoul_weight import WEIGHTS, saved_weight
+from ai_backend.training.seoul_weight import (
+    ESTIMATED_TARGET_BASIS,
+    WEIGHTS,
+    saved_weight,
+)
 from ai_backend.training.train_model_c import (
     DEFAULT_MODELS_DIR,
     Selection,
@@ -614,8 +618,11 @@ def dashboard(
             on_selection=choose_months,
         )
 
-    def restore_policy_inputs(info: dict, choice: str | None) -> bool:
-        """저장된 공통 판본이 없는 경우 목록 첫 번째 학습셋으로 대체하지 않는다."""
+    def restore_policy_inputs(info: dict) -> bool:
+        """단일 정답 T02도 가중치가 생략된 기존 모델과 Trial은 1.0으로 복원한다."""
+        choice = policy_for(info)
+        if choice is None and info.get("target_basis") != ESTIMATED_TARGET_BASIS:
+            return True
         horizon = PredictionHorizon(info.get("max_minutes", 60))
         profile = info["profile"]
         # 예측 시간 변경 후 화면 갱신은 비동기이므로 바꾸기 전에 해당 시간의 목록을 읽는다.
@@ -642,8 +649,7 @@ def dashboard(
             ui.notify("현재 선택한 지역의 모델만 불러올 수 있습니다.", type="warning")
             return
         try:
-            choice = policy_for(item.manifest)
-            if (choice or saved_weight(item.manifest) != 1) and not restore_policy_inputs(item.manifest, choice):
+            if not restore_policy_inputs(item.manifest):
                 return
             settings.load_model(item)
         except (KeyError, TypeError, ValueError):
@@ -660,8 +666,7 @@ def dashboard(
             return
         try:
             tuning_view.context.check(report)
-            choice = policy_for(report)
-            if (choice or saved_weight(report) != 1) and not restore_policy_inputs(report, choice):
+            if not restore_policy_inputs(report):
                 return
             settings.load_trial(
                 report["algorithm"], trial["training_settings"], source=(report, trial)

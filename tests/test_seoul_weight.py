@@ -114,6 +114,54 @@ def test_marker_is_never_a_feature(tmp_path):
         feature_columns([path])
 
 
+@pytest.mark.parametrize("original", [None, 0.3])
+def test_copied_rounds_require_original_weight(original):
+    from types import SimpleNamespace
+
+    from ai_backend.training.lightgbm_early_stopping import refit_rounds
+    from ai_backend.training.train_model_c import Selection
+    from ai_backend.training.training_settings import resolve_training_settings
+    from ai_backend.ui.training_settings_state import TrainingSettingsState
+
+    horizon = PredictionHorizon(60)
+    best = dict(zip(horizon.targets, [7, 9, 12, 14], strict=True))
+    settings = resolve_training_settings("lightgbm", {"rounds": 100})
+    manifest = {
+        "region": "seoul",
+        "target_basis": ESTIMATED_TARGET_BASIS,
+        "best_rounds_by_target": best,
+        "training_settings": settings,
+    }
+    if original is not None:
+        manifest["estimated_weight"] = original
+    state = TrainingSettingsState()
+    state.load_model(
+        SimpleNamespace(
+            algorithm="lightgbm",
+            version="run-1",
+            manifest=manifest,
+            validation_months=("2025-03",),
+            tuning_validation_months=(),
+            profile="features-base-estimated_zero_v2",
+        )
+    )
+    initial = original or 1.0
+    for factor in (initial, 0.7, initial):
+        selection = Selection(
+            "features-base-estimated_zero_v2",
+            ("2025-01",),
+            "2025-03",
+            "2025-03",
+            seoul_weight=factor,
+        )
+        rounds = state.copied_model.compatible_rounds(
+            state.resolved(), selection, None, "seoul"
+        )
+        assert refit_rounds("lightgbm", horizon.targets, settings, rounds, None) == (
+            best if factor == initial else None
+        )
+
+
 def test_workflow_preserves_weight():
     from ai_backend.flows.workflow_state import WorkflowRequest
 

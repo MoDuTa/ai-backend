@@ -8,6 +8,7 @@ from ai_backend.features.local_data import local_profile
 from ai_backend.features.sharing_policy import run_local_only
 from ai_backend.training.lightgbm_early_stopping import EarlyStoppingSpec
 from ai_backend.training.period_evidence import saved_optuna_evidence
+from ai_backend.training.seoul_weight import saved_weight
 from ai_backend.training.settings_schema import NumericSetting, SettingsSchema
 from ai_backend.training.training_settings import (
     resolve_training_settings,
@@ -30,11 +31,13 @@ class CopiedSettings(NamedTuple):
     policy: str | None = None
     max_minutes: int = 60
     region: str | None = None
+    seoul_weight: float = 1.0
 
     def compatible_rounds(self, settings, selection, groups, region):
         if (
             self.original_settings == settings and self.training_features == groups
             and self.policy == selection.policy and self.region == region
+            and self.seoul_weight == selection.seoul_weight
             and self.max_minutes == selection.max_minutes
         ):
             return self.best_rounds_by_target
@@ -334,6 +337,7 @@ class TrainingSettingsState:
             policy_for(item.manifest),
             item.manifest.get("max_minutes", 60),
             item.manifest.get("region"),
+            saved_weight(item.manifest),
         )
 
     def load_trial(
