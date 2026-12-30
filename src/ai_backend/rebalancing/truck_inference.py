@@ -1,14 +1,15 @@
 """로컬 검증용 트럭 정책 복원. 누락된 모델을 규칙 정책으로 자동 대체하지 않는다."""
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 
 from .contracts import PolicyInput, TruckIntervention
 from .contracts.independent import SeparateDecision, SplitPolicy
 from .date_split_sharing import verify_registered_split
+from .fieldops.routing_settings import DispatchSettings
 from .joint_policy import IndependentPolicy
-from .policies import ForecastMileage
+from .policies import ForecastMileage, NoMileage
 from .regions import get_region
 from .truck_partner import MileageReference
 
@@ -17,8 +18,10 @@ from .truck_partner import MileageReference
 class _RuleWithTruck:
     interventions: Callable[[PolicyInput], Mapping[str, TruckIntervention]]
 
+    unpaid: bool = False
+
     def evaluate(self, state):
-        offers = ForecastMileage().decide(state)
+        offers = (NoMileage() if self.unpaid else ForecastMileage()).decide(state)
         return SeparateDecision(
             {k: a.mileage for k, a in offers.items()}, self.interventions(state)
         )
@@ -34,10 +37,29 @@ class TruckInference:
     holidays: frozenset[date]
     mileage: MileageReference | None
     policy: SplitPolicy
+    training_partner: dict
 
     @property
     def name(self):
-        return "T+E0-A" if self.mileage is not None else "T"
+        if self.mileage is not None:
+            return "T+E0-A"
+        return "T0" if self.policy.unpaid else "T"
+
+    def variants(self):
+        """모든 지급 조건에 같은 동결 T 가중치를 재사용한다."""
+        if self.mileage is None:
+            raise ValueError("여섯 정책 비교에는 E0-A와 T를 모두 지정하세요.")
+        return {
+            "T+E0-A": self,
+            **{
+                name: replace(
+                    self,
+                    mileage=None,
+                    policy=_RuleWithTruck(self.policy.truck, name == "T0"),
+                )
+                for name in ("T0", "T")
+            },
+        }
 
     @classmethod
     def load(
@@ -51,6 +73,7 @@ class TruckInference:
         checksum,
         mileage=None,
         device="cpu",
+        expected_dispatch: DispatchSettings | None = None,
     ):
         from .policy_checkpoints import load_recorded_policy
 
@@ -78,6 +101,11 @@ class TruckInference:
             )
 
         check_training(spec)
+        if expected_dispatch is not None and (
+            DispatchSettings.from_training_days(spec["inputs"]["days"])
+            != expected_dispatch
+        ):
+            raise ValueError("E0-A와 T의 학습 배차 알고리즘·주기를 맞추세요.")
         truck.requires_grad_(False)
         if mileage is None:
             policy = _RuleWithTruck(truck.interventions)
@@ -103,5 +131,13 @@ class TruckInference:
             model.requires_grad_(False)
             policy = IndependentPolicy(model.offers, truck.interventions)
         return cls(
-            region, purpose, run_id, steps, checksum, truck.holidays, mileage, policy
+            region,
+            purpose,
+            run_id,
+            steps,
+            checksum,
+            truck.holidays,
+            mileage,
+            policy,
+            spec["mileage_partner"],
         )
