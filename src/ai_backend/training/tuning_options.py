@@ -213,7 +213,8 @@ def search_budget(space: TuningSpace, n_trials: int, model_count: int) -> str:
     )
     fits = n_trials * model_count
     limit = "트리" if space.algorithm == "random_forest" else "부스팅 반복"
+    ceiling = f"모델당 최대 {upper:,}회 · " if space.algorithm == "lightgbm" else ""
     return (
         f"{n_trials} Trial × 모델 {model_count}개 · 최대 {fits}회 학습 · "
-        f"{limit} 최대 {fits * upper:,}회 · 최종 번들 재학습 {model_count}회 별도"
+        f"{ceiling}{limit} 최대 {fits * upper:,}회 · 최종 번들 재학습 {model_count}회 별도"
     )

@@ -141,9 +141,11 @@ def write_workflow_inputs(drive: Path) -> None:
         evidence.project("start_kst, end_kst").write_parquet(str(coverage))
 
 
-@pytest.mark.parametrize("algorithm", ["lightgbm", "random_forest"])
+@pytest.mark.parametrize(
+    "algorithm, early", [("lightgbm", False), ("random_forest", False), ("lightgbm", True)]
+)
 def test_monthly_workflow_uses_the_winning_trial_for_the_final_bundle(
-    tmp_path, monkeypatch, algorithm
+    tmp_path, monkeypatch, algorithm, early
 ):
     monkeypatch.setenv("MLFLOW_ENABLE_ASYNC_LOGGING", "true")
     monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
@@ -162,6 +164,7 @@ def test_monthly_workflow_uses_the_winning_trial_for_the_final_bundle(
         algorithm=algorithm,
         selection_metric="rmse",
         tuning_trials=2,
+        tuning_options={"early_stopping": {}} if early else None,
         tuning_space={
             "ranges": {"rounds": [2, 3]},
             "fixed_settings": {"num_threads": 1},
@@ -235,6 +238,10 @@ def test_monthly_workflow_uses_the_winning_trial_for_the_final_bundle(
         "ai_backend.training.tuning_storage.load_local_study",
         lambda *a, **kw: pytest.fail("공유된 원본 대신 로컬 DB를 다시 열었습니다."),
     )
+    if early:
+        assert checkpoint["best_rounds_by_target"] == manifest["best_rounds_by_target"]
+        assert origin["monitor_metadata"]["selection_metric"] == "rmse"
+        request = job.experiment().request
     restored = training_pipeline.tune_workflow_settings(job, request, step["datasets"])
     assert restored.settings == manifest["training_settings"]
     assert job.read()["steps"]["tune"]["status"] == "reused"
@@ -903,6 +910,8 @@ def test_workflow_screen_submits_random_forest(tmp_path, monkeypatch, tune):
                     algorithm.set_value("lightgbm")
                     user.find(marker="workflow-preset").elements.pop().set_value("lightgbm-fast")
                 await user.should_see("9,000회")
+                user.find(marker="workflow-early-stopping").click()
+                await user.should_see(marker="workflow-min_rounds")
                 with user:
                     algorithm.set_value("random_forest")
                     user.find(marker="workflow-trials").elements.pop().set_value(2)
@@ -928,6 +937,7 @@ def test_workflow_screen_submits_random_forest(tmp_path, monkeypatch, tune):
     if tune:
         assert request["tuning_trials"] == 2
         assert request["tuning_options"]["preset"] == "standard"
+        assert request["tuning_options"]["early_stopping"] is None
         assert request["tuning_options"]["tpe_startup_trials"] == 1
         assert "max_samples" in request["tuning_space"]["ranges"]
         assert request["rounds"] == 100
