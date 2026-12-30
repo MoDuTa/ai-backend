@@ -205,7 +205,7 @@ def allocate_month(
     )
 
 
-def _publish_once(path: Path, data: bytes) -> None:
+def _publish_once(path: Path, data: bytes, *, label: str = "예산표") -> None:
     """계획과 지역 행은 불변이다. 재시도는 같은 파일을 확인하고 누락분만 생성한다."""
     if not path.exists():
         with NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
@@ -223,7 +223,7 @@ def _publish_once(path: Path, data: bytes) -> None:
         finally:
             temp.unlink(missing_ok=True)
     if path.read_bytes() != data:
-        raise ValueError(f"저장된 예산표와 다른 판본입니다: {path.name}")
+        raise ValueError(f"저장된 {label}와 다른 판본입니다: {path.name}")
 
 
 def _regional_files(folder: Path, plan: BudgetPlan):

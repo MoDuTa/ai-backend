@@ -103,6 +103,45 @@ def test_directional_increase_is_visible_and_paid_once(
     assert result.reward.seoul.approved_points == 200
 
 
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("kind", [EventKind.RENTAL, EventKind.RETURN])
+def test_response_multiplier_preserves_common_draws(region, kind):
+    reference = CitizenResponse(region=region, seed=5)
+    for multiplier in (0, 0.5, 1):
+        response = replace(reference, response_multiplier=multiplier)
+        assert response.awareness_rate == reference.awareness_rate
+        for draw in ("aware", "accept"):
+            assert response.draw(AT, "ride", kind, draw) == reference.draw(
+                AT, "ride", kind, draw
+            )
+        assert response.probability(
+            100, 100, kind
+        ) == multiplier * reference.probability(100, 100, kind)
+        signature = engine(response=response).input_signature()["citizen_response"]
+        assert signature.get("response_multiplier", 1) == multiplier
+        assert ("response_multiplier" in signature) == (multiplier != 1)
+
+
+@pytest.mark.parametrize("invalid", [False, True, 0.2, -1, "0", float("nan"), None])
+def test_invalid_response_multiplier(invalid):
+    with pytest.raises(ValueError, match="반응 배율"):
+        replace(YES, response_multiplier=invalid)
+
+
+def test_zero_response_keeps_original_payment_and_free_retry():
+    response = replace(YES, response_multiplier=0)
+    result = engine(response=response).step(
+        {"A": RENT, "C": StationAction(Mileage.RENTAL_200)}
+    )
+    (choice,) = result.choices
+    assert not choice.accepted and choice.probability == 0
+    assert result.approved_points == 100
+    assert result.payments[0].station_no == "A"
+    retry = engine(A=0, response=response).step({})
+    assert retry.choices[0].retry and retry.choices[0].accepted
+    assert retry.approved_points == 0
+
+
 def test_limit_applies_to_mileage_candidates_and_free_retry():
     sim = SimulationEngine(
         city(D=3),

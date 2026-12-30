@@ -8,14 +8,19 @@ from enum import StrEnum
 import numpy as np
 
 from .contracts import (
-    CityBudget,
     Mileage,
     PolicyInput,
     StationAction,
     TruckIntervention,
 )
 from .contracts.independent import MileageView, SeparateDecision
-from .observations import CityObservation, SlotLayout, encode_observation
+from .observations import (
+    TRUCK_COLUMNS,
+    TRUCK_WIDTH,
+    CityObservation,
+    SlotLayout,
+    encode_observation,
+)
 
 MILEAGE = tuple(Mileage)
 INTERVENTIONS = (TruckIntervention.NONE, TruckIntervention.HALF, TruckIntervention.FULL)
@@ -24,20 +29,35 @@ INTERVENTIONS = (TruckIntervention.NONE, TruckIntervention.HALF, TruckInterventi
 class ActionSpace(StrEnum):
     MILEAGE = "E"
     JOINT = "F"
+    TRUCK = "T"
 
     @property
     def table(self) -> tuple[StationAction, ...]:
         """복원 시 판본을 대조하는 번호표와 실제 행동 해독 순서를 공유한다."""
+        if self is ActionSpace.TRUCK:
+            return tuple(StationAction(Mileage.NONE, t) for t in INTERVENTIONS)
         trucks = INTERVENTIONS if self is ActionSpace.JOINT else (None,)
         return tuple(StationAction(m, t) for m in MILEAGE for t in trucks)
 
     @property
     def width(self) -> int:
+        if self is ActionSpace.TRUCK:
+            return len(INTERVENTIONS)
         return len(MILEAGE) * (len(INTERVENTIONS) if self is ActionSpace.JOINT else 1)
 
     def masks(self, city: CityObservation) -> np.ndarray:
-        """대여소 순서로 이어 붙인 5N 또는 15N개의 bool. 비활성의 0은 자리표시다."""
+        """대여소 순서로 펼친 허용 행동. 비활성·규칙 위임의 0은 자리표시다."""
         mask = np.repeat(city.active[:, None], self.width, axis=1)
+        if self is ActionSpace.TRUCK:
+            if city.truck_delegate is None:
+                raise ValueError("T 전용 관측이 필요합니다.")
+            mask[city.truck_delegate | city.at_target] = False
+            # 1대 차이에서는 50%도 올림하면 100%와 같아 중복 선택을 막는다.
+            gap = (
+                city.stations[:, TRUCK_COLUMNS.index("inventory")]
+                - city.stations[:, TRUCK_COLUMNS.index("target_inventory")]
+            )
+            mask[np.abs(gap) == 1, 1] = False
         if self is ActionSpace.JOINT:
             # 근무 외에는 트럭 개입 0%만 허용한다. 지급 다섯 단계는 유지한다.
             restricted = city.at_target if city.truck_operating else city.active
@@ -91,6 +111,8 @@ class ActionSpace(StrEnum):
         result = {}
         table = self.table
         for i in np.flatnonzero(city.active):
+            if self is ActionSpace.TRUCK and city.truck_delegate[i]:
+                continue
             result[city.layout.station_ids[i]] = table[int(values[i])]
         return result, count
 
@@ -117,7 +139,11 @@ class BatchedPolicy:
 
     def decide(self, observation: PolicyInput) -> dict[str, StationAction]:
         city = encode_observation(
-            observation, layout=self.layout, holidays=self.holidays, inference=True
+            observation,
+            layout=self.layout,
+            holidays=self.holidays,
+            inference=True,
+            state_width=TRUCK_WIDTH if self.space is ActionSpace.TRUCK else 56,
         )
         features = city.joined()
         n = len(city.active)
@@ -151,10 +177,8 @@ class IndependentPolicy:
     allow_partial: bool = False
     truck_first: bool = False
 
-    def evaluate(
-        self, state: PolicyInput, budget: CityBudget | None
-    ) -> SeparateDecision:
-        view = MileageView.from_input(state, budget)
+    def evaluate(self, state: PolicyInput) -> SeparateDecision:
+        view = MileageView.from_input(state)
         valid = {
             s.station_no
             for s in view.stations
@@ -177,8 +201,6 @@ class IndependentPolicy:
                 return {}, type(exc).__name__
 
         def offers():
-            if budget is None or budget.limit == 0:
-                return {}, "budget_unavailable" if budget is None else "unallocated"
             return run(self.mileage, view, Mileage)
 
         def dispatch():

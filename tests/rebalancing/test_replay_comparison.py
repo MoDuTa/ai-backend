@@ -477,6 +477,19 @@ def test_frozen_batch_uses_only_reserved_dates_once(
         assert not executed and not (holdout._claims() / trial.key).exists()
         path.write_bytes(previous)
 
+    # Windows가 첫 이름 변경을 일시 거부해도 같은 예약만 재시도한다.
+    rename = Path.rename
+    blocked = []
+
+    def briefly_locked(path, target):
+        if target == holdout._claims() / trial.key and not blocked:
+            blocked.append(path)
+            error = PermissionError("busy")
+            error.winerror = 5
+            raise error
+        return rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", briefly_locked)
     if audit_failure:
 
         def fail_write(self):
@@ -499,6 +512,7 @@ def test_frozen_batch_uses_only_reserved_dates_once(
         assert saved["decision"]["verdict"] == "미통과"
         assert not saved["validation_dates"]
         assert holdout.blockers(saved)
+    assert len(blocked) == 1
     with pytest.raises(ValueError, match="최종 시험"):
         holdout.Trial(trial.key)
 

@@ -74,15 +74,6 @@ def body(tenant="001", at=AT, *, seq=1, targets=False):
         "bundleVersion": "bundle-1",
         "baseTime": at.isoformat(),
         "planType": "TRUCK_TARGETS" if targets else "FULL_PLAN",
-        "budget": {
-            "tenantId": tenant,
-            "month": at.strftime("%Y-%m"),
-            "limit": 1000,
-            "remaining": 700,
-            "version": "ledger-1",
-            "snapshotAt": observed,
-            "receivedAt": received,
-        },
         "stations": [
             {
                 "stationId": "service-1",
@@ -247,46 +238,24 @@ def test_explicit_zero_is_not_delegation_or_a_missing_decision():
     assert station["mileage"]["value"]["rentalMileage"] == 0
 
 
-@pytest.mark.parametrize(
-    ("updates", "status"),
-    [
-        (None, "missing"),
-        ({"month": "2024-01"}, "wrong_month"),
-        ({"limit": None, "remaining": None}, "unallocated"),
-        ({"limit": 0, "remaining": 0}, "zero_allocation"),
-        ({"remaining": 1100}, "invalid"),
-        ({"receivedAt": (AT - timedelta(minutes=2)).isoformat()}, "stale"),
-        ({"snapshotAt": (AT - timedelta(minutes=12)).isoformat()}, "stale"),
-    ],
-)
-def test_unusable_budget_holds_only_mileage(updates, status):
-    rt = runtime()
-    payload = body()
-    if updates is None:
-        payload.pop("budget")
-    else:
-        payload["budget"].update(updates)
+@pytest.mark.parametrize("tenant", ["001", "002"])
+@pytest.mark.parametrize("remaining", [None, 0, 50, 1000])
+def test_legacy_budget_is_ignored_and_mileage_only_proposes(tenant, remaining):
+    rt = runtime(tenant)
+    payload = body(tenant)
+    url = URL.replace("001", tenant)
     with client_for(rt) as client:
-        result = client.post(URL, json=payload).json()
+        legacy = dict(payload, budget={"month": "2024-01", "remaining": remaining})
+        response = client.post(url, json=legacy)
+        assert response.status_code == 200
+        result = response.json()
+        assert client.post(url, json=payload).json() == result
+    rt.mileage.offers.assert_called_once()
+    assert "budgetStatus" not in result and "budgetVersion" not in result
     row = result["stations"][0]
-    assert result["budgetStatus"] == status
     assert row["forecast"]["available"] and row["truck"]["available"]
-    assert not row["mileage"]["available"]
-    rt.mileage.offers.assert_not_called()
-
-
-def test_effective_month_and_zero_balance_preserve_potential_offer():
-    midnight = AT.replace(day=1, hour=0)
-    payload = body(at=midnight)
-    payload["budget"]["remaining"] = 0
-    with client_for(runtime(), midnight) as client:
-        row = first(client, payload)
-    value = row["mileage"]["value"]
-    assert value["returnMileage"] == 100
-    assert value["displayReturnMileage"] == 0
-    payload["budget"]["month"] = "2024-01"
-    with client_for(runtime(), midnight) as client:
-        assert not first(client, payload)["mileage"]["available"]
+    assert row["mileage"]["available"] and row["mileage"]["policy"] == "E0-A"
+    assert row["mileage"]["value"] == {"rentalMileage": 0, "returnMileage": 100}
 
 
 def test_partial_stale_station_sorted_by_id_preserves_other_inputs():
@@ -334,7 +303,7 @@ def test_resolved_bundle_and_result_are_pinned_across_concurrent_retries():
         resolve.return_value = replace(rt, version="new")
         assert first(client, body()) == results[0]
         conflict = body()
-        conflict["budget"]["remaining"] = 0
+        conflict["stations"][0]["normalInventory"] = 1
         assert client.post(URL, json=conflict).status_code == 409
         assert client.post(URL, json=body(seq=2)).status_code == 409
         assert (
@@ -514,8 +483,6 @@ def test_liveness_readiness_auth_and_tenant_containment():
         ("stations.0.centerId", "another"),
         ("centers.0.stations.0.stationId", "other"),
         ("stations.0.capacity", 9),
-        ("budget.tenantId", "002"),
-        ("budget.remaining", True),
         ("stations.0.snapshotAt", "2024-02-29T08:00:00Z"),
         ("stations.0.rentals", [1, 0, 1]),
         ("centers.0.operationsAvailable", 1),
@@ -540,15 +507,12 @@ def contract_examples():
         ("001", "targets"),
         ("002", "full"),
         ("002", "targets"),
-        ("001", "missing_budget"),
         ("002", "late_receipt"),
     ):
         targets = case == "targets"
         at = AT + SLOT if targets else AT
         payload = body(tenant, at, targets=targets)
         bundle = runtime(tenant)
-        if case == "missing_budget":
-            payload.pop("budget")
         if case == "late_receipt":
             bundle = replace(
                 bundle,
@@ -576,12 +540,29 @@ def contract_examples():
     return examples
 
 
+def test_legacy_budget_is_the_only_ignored_extension():
+    rt = runtime()
+    with client_for(rt) as client:
+        payload = body()
+        assert client.post(URL, json={**payload, "extraBudget": 10}).status_code == 422
+        expected = client.post(URL, json=payload)
+        assert expected.status_code == 200
+        for value in (None, 100, "legacy", [], {"balance": 10}):
+            retry = client.post(URL, json={**payload, "budget": value})
+            assert retry.status_code == 200 and retry.json() == expected.json()
+    rt.mileage.offers.assert_called_once()
+
+
 def test_documented_independent_contract():
     import json
     from pathlib import Path
 
     folder = Path(__file__).resolve().parents[1] / "docs" / "inference"
     schema = create_independent_app(lambda _: None, token=TOKEN).openapi()
+    request = schema["components"]["schemas"]["IndependentRequest"]
+    assert request["additionalProperties"] is False
+    assert "budget" not in request["required"]
+    assert request["properties"]["budget"]["deprecated"] is True
     for name, expected in (("openapi", schema), ("examples", contract_examples())):
         doc = (folder / f"{name}-v2.json").read_text(encoding="utf8")
         assert TOKEN not in doc

@@ -13,9 +13,18 @@ from ai_backend.rebalancing.engine.mileage import (
     DEFAULT_MONTHLY_BUDGET,
     experiment_limits,
 )
-from ai_backend.rebalancing.experiment_settings import DEFAULT_EXPERIMENT, Experiment
+from ai_backend.rebalancing.experiment_settings import (
+    DEFAULT_EXPERIMENT,
+    TRUCK_EXPERIMENT,
+    Experiment,
+)
+from ai_backend.rebalancing.fieldops.routing_settings import (
+    DEFAULT_DISPATCH,
+    DispatchSettings,
+)
 from ai_backend.rebalancing.regions import SEOUL, get_region
 from ai_backend.rebalancing.training_device import DEVICES
+from ai_backend.rebalancing.truck_partner import MileageReference
 from ai_backend.rebalancing.version import DEVELOPMENT, check_checkpoint, check_purpose
 
 
@@ -29,7 +38,7 @@ class RunRequest:
     steps: int
     completed: int = 0
     region: str = SEOUL
-    budget: int = DEFAULT_MONTHLY_BUDGET
+    budget: int | None = DEFAULT_MONTHLY_BUDGET
     model_id: str | None = None
     models_dir: Path = Path("data/models")
     intercept: float | None = -1.5
@@ -39,6 +48,8 @@ class RunRequest:
     split_version: str = "v001"
     selected_days: tuple[date, ...] | None = None
     split_id: str | None = None
+    mileage_partner: MileageReference | None = None
+    dispatch: DispatchSettings = DEFAULT_DISPATCH
 
     def __post_init__(self):
         check_purpose(self.purpose)
@@ -49,34 +60,47 @@ class RunRequest:
             raise ValueError("날짜표 내용 식별자를 확인하세요.")
         if self.device not in DEVICES:
             raise ValueError("학습 장치를 확인하세요.")
+        if (
+            not isinstance(self.dispatch, DispatchSettings)
+            or self.dispatch.routing_override is not None
+        ):
+            raise ValueError(
+                "학습 화면에서 지원하는 배차 알고리즘과 주기를 선택하세요."
+            )
         area = get_region(self.region)
         area.run_path(self.run_id)
-        if area.mileage_only and self.policy not in ("E", "E0-A"):
+        if self.mileage_partner is not None:
+            if self.policy != "T" or not isinstance(
+                self.mileage_partner, MileageReference
+            ):
+                raise ValueError("고정 E0-A는 T에서만 선택할 수 있습니다.")
+            area.run_path(self.mileage_partner.run_id)
+        if area.mileage_only and self.policy not in ("E", "E0-A", "T"):
             raise ValueError(
-                f"{area.label}은 마일리지 정책 E만 지원합니다. 독립형은 E0-A를 선택하세요."
+                f"{area.label}은 마일리지 정책 E와 독립형 E0-A·T를 지원합니다."
             )
-        if self.policy == "E0-A":
+        if self.policy in ("E0-A", "T"):
+            baseline = TRUCK_EXPERIMENT if self.policy == "T" else DEFAULT_EXPERIMENT
             if (
                 self.model_id is not None
                 or self.intercept != -1.5
                 or self.experiment.lead_minutes != 2
-                or self.experiment.weights != DEFAULT_EXPERIMENT.weights
+                or self.experiment.weights != baseline.weights
                 or self.experiment.trucks_per_center != 1
             ):
                 raise ValueError(
-                    "E0-A의 2분 마감·R2·기준 보상·규칙 차량·과거 평균 설정을 확인하세요."
+                    f"{self.policy}의 2분 마감·R2·기준 보상·차량·과거 평균 설정을 확인하세요."
                 )
-            object.__setattr__(
-                self, "budget", 0
-            )  # 직접 입력을 쓰지 않고 해당 월의 예산표를 불러온다.
-        experiment_limits(self.budget)
+            object.__setattr__(self, "budget", None if self.policy == "E0-A" else 0)
+        else:
+            experiment_limits(self.budget)
         CitizenResponse(self.seed, self.intercept)
         if self.model_id is not None and not re.fullmatch(
             r"model-[0-9a-f]{64}", self.model_id
         ):
             raise ValueError("120분 모델 C의 식별자를 확인하세요.")
         if (
-            self.policy not in ("E", "F", "E0-A")
+            self.policy not in ("E", "F", "E0-A", "T")
             or type(self.first) is not date
             or type(self.last) is not date
             or self.first > self.last
@@ -135,6 +159,8 @@ class SavedRun:
         if not isinstance(days, dict):
             raise TypeError("날짜별 입력 명세가 없습니다.")
         if self.policy == "E0-A":
+            return None
+        if self.policy == "T":
             return 0
         limits = {day["limits"].get("city_monthly") for day in days.values()}
         if len(limits) != 1:
@@ -154,6 +180,8 @@ class SavedRun:
     @property
     def budget_label(self) -> str:
         if self.policy == "E0-A":
+            return "학습 · 지자체 예산 제한 없음 · 개인 한도 적용"
+        if self.policy == "T":
             return "월 예산표 · " + ", ".join(
                 f"{m} {a:,}P"
                 for m, a in sorted(
@@ -178,11 +206,22 @@ class SavedRun:
     def intercept(self):
         return self.spec["inputs"]["days"][self.days[0]].get("citizen_intercept", -1.5)
 
+    @property
+    def dispatch(self) -> DispatchSettings:
+        days = self.spec["inputs"]["days"]
+        if (
+            self.policy not in ("E0-A", "T")
+            and days
+            and all(day.get("routes") is None for day in days.values())
+        ):
+            return DEFAULT_DISPATCH
+        return DispatchSettings.from_training_days(days)
+
     def request(
         self, target: int, *, models_dir=Path("data/models"), device="auto"
     ) -> RunRequest:
         budget = self.budget
-        if budget is None:
+        if budget is None and self.policy != "E0-A":
             raise ValueError(
                 "도시 예산 없이 학습한 이전 기록입니다. 새 학습을 시작하세요."
             )
@@ -215,6 +254,10 @@ class SavedRun:
             split_version=split.get("version"),
             selected_days=days,
             split_id=split.get("split_id"),
+            dispatch=self.dispatch,
+            mileage_partner=MileageReference.parse(self.spec["mileage_partner"])
+            if self.policy == "T"
+            else None,
         )
 
     def reward(self, update):
@@ -269,7 +312,7 @@ def read_latest(folder: Path, *, region: str = SEOUL) -> SavedRun | None:
         manifest.stat().st_mtime,
         device_label=record.get("device_label", "CPU"),
     )
-    if saved.policy not in ("E", "F", "E0-A") or not saved.days:
+    if saved.policy not in ("E", "F", "E0-A", "T") or not saved.days:
         raise ValueError("지원하지 않는 정책 또는 학습 날짜")
     if saved.budget is not None:
         experiment_limits(saved.budget)

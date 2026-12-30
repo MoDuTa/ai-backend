@@ -118,7 +118,7 @@ class DispatchCheck:
 
 
 def reconcile(
-    at, center, items, snapshot, actions, goals, previous, current, status, held_ids
+    at, center, items, observation, actions, goals, previous, current, status, held_ids
 ):
     """요청 Q는 기배정 차감 전이다. 인계·잔량은 같은 방문 ID로 한 번만 계산한다."""
     old, new = defaultdict(list), defaultdict(list)
@@ -143,13 +143,17 @@ def reconcile(
             or need.source in ("unknown_inventory", "missing_range")
         ):
             continue
-        station = snapshot.by_station[key]
+        station = observation.snapshot.by_station[key]
         stock = station.inventory
         action = actions.get(key)
         intervention = action.intervention if action else None
         reasons = []
-        valid = goal and goal.valid_for(at, station.capacity)
-        if goal and not valid:
+        bounds = observation.ranges.get(key)
+        if goal and (
+            need.source == "missing_range"
+            or bounds is None
+            or not goal.valid_for(at, bounds)
+        ):
             reasons.append("invalid_or_expired_goal")
         reasons.append(need.source)
         direction = (

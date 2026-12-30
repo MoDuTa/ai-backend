@@ -19,7 +19,7 @@ from .date_split import DateSplit, check_resume_dates
 from .date_split_sharing import verify_registered_split
 from .gym_env import DATE_SAMPLING, RebalancingEnv, policy_spec
 from .joint_policy import ActionSpace
-from .mileage_model import JointModel, MileageModel, StationPolicy
+from .mileage_model import JointModel, MileageModel, StationPolicy, TruckModel
 from .observations import SlotLayout
 from .regions import SEOUL, get_region
 from .training_device import device_label, resolve_device
@@ -157,7 +157,7 @@ def load_recorded_policy(
     width = state_width_for(spec["purpose"], kind)
     if policy_spec(layout, space, width) != policy:
         raise ValueError("저장된 관측 열 또는 행동 형식이 현재 정책과 다릅니다.")
-    model_type = MileageModel if space is ActionSpace.MILEAGE else JointModel
+    model_type = {m.space: m for m in (MileageModel, JointModel, TruckModel)}[space]
     with torch.random.fork_rng(devices=[]):
         model = model_type(
             layout, [date.fromisoformat(d) for d in spec["holidays"]], state_width=width
@@ -193,7 +193,7 @@ class CheckpointRun:
         kind = env.policy_spec()["policy"]
         if env.state_width != state_width_for(self.purpose, kind):
             raise ValueError(
-                "체크포인트 용도와 관측 열이 다릅니다. E0-A는 26열, E/F 개발은 56열, 본 학습은 77열입니다."
+                "체크포인트 용도와 관측 열이 다릅니다. E0-A는 24열, T는 57열, E/F 개발은 56열, 본 학습은 77열입니다."
             )
         assumptions = get_region(self.region).assumptions
         # 화면에서 고른 날짜표도 학습 준비 중에 공유본이 바뀔 수 있다.
@@ -233,9 +233,15 @@ class CheckpointRun:
             "holidays": sorted(d.isoformat() for d in env.holidays),
             "inputs": env.training_inputs(),
         }
-        if kind == "E0-A":
+        if kind in ("E0-A", "T"):
             spec["independent"] = self.independent or {}
             spec["mapping_version"] = "regional-supply-v1"
+        if kind == "T":
+            spec["mileage_partner"] = (
+                env.fixed_mileage.reference.metadata()
+                if env.fixed_mileage
+                else {"policy": "C"}
+            )
         check_checkpoint(
             {"schema": CHECKPOINT_SCHEMA, "spec": spec}, self.region, self.purpose
         )
