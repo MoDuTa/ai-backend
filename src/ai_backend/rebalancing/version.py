@@ -179,7 +179,15 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
             )
     predictor = spec["predictor_version"]
     expected = execution_version(region, spec.get("purpose"), predictor, kind)
-    days = spec["inputs"]["days"]
+    actual = spec.get("execution")
+    legacy_truck = kind == "T" and actual == {
+        **expected,
+        "mask_version": "truck-dispatch-v1",
+    }
+    if actual != expected and not legacy_truck:
+        raise ValueError("실행 판본 또는 행동 번호표가 현재 환경과 다릅니다.")
+    inputs = spec.get("inputs")
+    days = inputs.get("days") if isinstance(inputs, dict) else None
     if (
         not isinstance(days, dict)
         or not days
@@ -187,22 +195,12 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
     ):
         raise ValueError("체크포인트의 날짜별 학습 입력이 올바르지 않습니다.")
     # 구판 T는 매 회차에 배차하는 R1에서만 동일한 선택 통계를 보장한다.
-    if (
-        kind == "T"
-        and spec.get("execution")
-        == {
-            **expected,
-            "mask_version": "truck-dispatch-v1",
-        }
-        and all(
-            isinstance(day.get("routes"), dict)
-            and day["routes"].get("cadence", "R1") == "R1"
-            for day in days.values()
-        )
+    if legacy_truck and not all(
+        isinstance(day.get("routes"), dict)
+        and day["routes"].get("cadence", "R1") == "R1"
+        for day in days.values()
     ):
-        expected = {**expected, "mask_version": "truck-dispatch-v1"}
-    if spec.get("execution") != expected:
-        raise ValueError("실행 판본 또는 행동 번호표가 현재 환경과 다릅니다.")
+        raise ValueError("구판 T 실행 판본은 모든 학습일이 R1 배차여야 합니다.")
     for day in days.values():
         model = day.get("forecast_model")
         if (model is not None or predictor.startswith("model-c:")) and (

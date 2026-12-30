@@ -269,6 +269,8 @@ def test_truck_training_from_calendar(tmp_path, monkeypatch, region):
 
     record["spec"]["execution"]["mask_version"] = "truck-dispatch-v1"
     check_checkpoint(record, region)  # 구판 R1은 매번 배차하므로 동일
+    with pytest.raises(ValueError, match="날짜별 학습 입력"):
+        check_checkpoint({**record, "spec": {**record["spec"], "inputs": {}}}, region)
     first = next(iter(record["spec"]["inputs"]["days"].values()))
     first["routes"]["cadence"] = "R4"
     with pytest.raises(ValueError, match="판본"):
