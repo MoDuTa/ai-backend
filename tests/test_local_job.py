@@ -36,10 +36,11 @@ def test_nested_work_is_allowed_but_another_request_is_rejected(isolated_user):
 
 def test_competing_process_and_abnormal_exit(isolated_user: Path):
     script = """from ai_backend.local_job import local_job
-import sys
+import os, sys
 with local_job():
     print('locked', flush=True)
-    sys.stdin.read()
+    sys.stdin.read(1)
+    os._exit(17)
 """
     with subprocess.Popen(
         [sys.executable, "-c", script],
@@ -52,8 +53,14 @@ with local_job():
             with pytest.raises(FileExistsError, match="이 PC에서"), local_job():
                 pytest.fail("A second process acquired the running job's lease")
         finally:
-            process.kill()
-            process.wait(timeout=5)
+            # Windows 가상환경에서는 Popen.pid가 잠금을 가진 Python이 아닌
+            # 실행기일 수 있다. 잠금 보유자가 정리 코드 없이 종료할 때까지 기다린다.
+            try:
+                process.communicate("x", timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
+        assert process.returncode == 17
     with local_job():
         assert (isolated_user / "MoDuTa" / "training-platform.lock").is_file()
 
