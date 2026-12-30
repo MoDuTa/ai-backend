@@ -8,7 +8,6 @@ import pytest
 
 from ai_backend.rebalancing.contracts import (
     CenterState,
-    CityBudget,
     Demand,
     InventoryRange,
     NetworkSnapshot,
@@ -38,18 +37,17 @@ LINKS = OfferNetwork(
 )
 STATE = PolicyInput(CITY, {}, offer_network=LINKS)
 LAYOUT = SlotLayout(("1", "2", "absent"), ("c",))
-BUDGET = CityBudget(200, 50)
 
 
-def view(state=STATE, budget=BUDGET):
-    return MileageView.from_input(state, budget)
+def view(state=STATE):
+    return MileageView.from_input(state)
 
 
 def test_direct_offers_require_exact_two_minute_cutoff():
     pytest.importorskip("torch")
     from ai_backend.rebalancing.mileage_model import MileageModel
 
-    model = MileageModel(LAYOUT, state_width=26)
+    model = MileageModel(LAYOUT, state_width=24)
     assert model.offers(view()).keys() == {"1", "2"}
     for seconds in (0, 119, 121):
         invalid = replace(view(), cutoff=AT - timedelta(seconds=seconds))
@@ -59,7 +57,7 @@ def test_direct_offers_require_exact_two_minute_cutoff():
 
 def test_e0a_schema_usage_pairs_and_neighbors():
     city = encode_mileage(view(), LAYOUT, holidays={AT.date()})
-    assert city.width == len(E0A_COLUMNS) == 26
+    assert city.width == len(E0A_COLUMNS) == 24
     assert city.active.tolist() == [True, True, False]
     assert city.recent_valid[0].tolist() == [True, True, True, False, True, True]
     assert city.inactive_reason[-1] == "absent"
@@ -91,15 +89,14 @@ def test_e0a_schema_usage_pairs_and_neighbors():
             0,
             np.log(3),
             np.log(4),
-            0.25,
-            26 / 31,
         ],
     )
     np.testing.assert_array_equal(rows[1, 22:24], [-1, -1])
     assert not rows[2].any()
-    assert not encode_mileage(view(budget=None), LAYOUT).active.any()
-    assert not encode_mileage(view(budget=CityBudget(0, 0)), LAYOUT).active.any()
-    assert encode_mileage(view(budget=CityBudget(10, 0)), LAYOUT).active.sum() == 2
+    assert not hasattr(view(), "budget")
+    assert not {"monthly_budget_ratio", "remaining_month_ratio"}.intersection(
+        E0A_COLUMNS
+    )
 
 
 def test_nearest_three_with_valid_status_and_location_only():
@@ -134,7 +131,7 @@ def test_truck_and_forecast_cannot_affect_actor_critic():
     from ai_backend.rebalancing.gym_env import policy_spec
     from ai_backend.rebalancing.mileage_model import JointModel, MileageModel
 
-    model = MileageModel(LAYOUT, state_width=26)
+    model = MileageModel(LAYOUT, state_width=24)
     altered = replace(
         STATE,
         snapshot=replace(
@@ -158,13 +155,13 @@ def test_truck_and_forecast_cannot_affect_actor_critic():
     r1, r2 = model.active_rows(base), model.active_rows(changed)
     assert torch.equal(r1.allowed, r2.allowed)
     assert torch.equal(model.value_input(r1), model.value_input(r2))
-    assert model.value_input(r1).shape == (27,)
+    assert model.value_input(r1).shape == (25,)
     assert model.value(r1).item() == model.value(r2).item()
-    empty = model.active_rows(encode_mileage(view(budget=None), LAYOUT))
+    empty = model.active_rows(encode_mileage(replace(view(), stations=()), LAYOUT))
     assert model.value_input(empty).count_nonzero() == 0
-    assert policy_spec(LAYOUT, ActionSpace.MILEAGE, 26)["policy"] == "E0-A"
+    assert policy_spec(LAYOUT, ActionSpace.MILEAGE, 24)["policy"] == "E0-A"
     with pytest.raises(ValueError):
-        JointModel(LAYOUT, state_width=26)
+        JointModel(LAYOUT, state_width=24)
 
 
 @pytest.mark.parametrize("region", ["seoul", "daejeon"])
@@ -189,7 +186,7 @@ def test_e0a_ppo_without_forecast(region):
         [AT.date()],
         LAYOUT,
         build,
-        state_width=26,
+        state_width=24,
         space=ActionSpace.MILEAGE,
         max_steps=4,
     )

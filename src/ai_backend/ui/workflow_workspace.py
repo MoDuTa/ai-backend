@@ -34,8 +34,8 @@ from ai_backend.ui.daejeon_policy import policy_picker
 from ai_backend.ui.horizon_picker import DEFAULT_UI_MINUTES, horizon_options
 from ai_backend.ui.monthly_selection import MonthlySelection
 from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob
-from ai_backend.ui.training_settings_state import startup_value
-from ai_backend.ui.tuning_form import PRESET_LABELS
+from ai_backend.ui.training_settings_state import EarlyStoppingDraft, startup_value
+from ai_backend.ui.tuning_form import PRESET_LABELS, early_stopping_fields
 from ai_backend.ui.workflow_comparison import WorkflowComparison
 from ai_backend.ui.workflow_experiments import ExperimentForm
 from ai_backend.ui.workflow_queue_panel import QueuePanel
@@ -216,11 +216,14 @@ def workflow_workspace(
                 ).props("outlined dense inputmode=numeric").mark("workflow-startup")
                 budget = ui.label().classes("subtle").mark("workflow-budget")
 
+                early = EarlyStoppingDraft()
+
                 def controls():
                     return resolve_tuning_options(algorithm.value, {
                         "preset": preset.value,
                         "tpe_startup_trials": startup_value(startup.value),
-                    })
+                        **(early.options() if algorithm.value == "lightgbm" else {}),
+                    }, selection_metric=metric.value)
 
                 def update_budget():
                     try:
@@ -240,16 +243,24 @@ def workflow_workspace(
                     trials.set_value(5)
                     update_budget()
 
+                def early_changed():
+                    update_budget()
+                    experiments.invalidate()
+
+                early_stopping_fields(early, "workflow", early_changed).bind_visibility_from(
+                    algorithm, "value", backward=lambda a: a == "lightgbm"
+                )
                 preset.on_value_change(select_preset)
                 algorithm.on_value_change(lambda: preset.set_value("standard"))
                 for field in (algorithm, minutes, trials, startup):
                     field.on_value_change(update_budget)
-                update_budget()
             metric = ui.select(
                 {key: key.upper() for key in SELECTION_METRICS},
                 value="mae",
                 label="워크플로우 검증 지표",
             ).props("outlined dense")
+            metric.on_value_change(update_budget)
+            update_budget()
             ui.separator()
             ui.label("학습 피처와 실험 구성").classes("font-bold")
             experiments = ExperimentForm(

@@ -98,7 +98,7 @@ def _files(tenant, region):
     )
 
     layout = SlotLayout(("0001",), ("c",))
-    model = MileageModel(layout, state_width=26)
+    model = MileageModel(layout, state_width=24)
     with torch.no_grad():
         for p in model.parameters():
             p.zero_()
@@ -113,9 +113,10 @@ def _files(tenant, region):
         "spec": {
             "region": region,
             "purpose": "main",
-            "policy": policy_spec(layout, ActionSpace.MILEAGE, 26),
+            "policy": policy_spec(layout, ActionSpace.MILEAGE, 24),
             "holidays": [],
             "independent": {
+                "budget_mode": "uncapped-training",
                 "preflight_sha256": "7" * 64,
                 "input_sha256": "8" * 64,
                 "region": region,
@@ -223,14 +224,6 @@ def _body(tenant):
                 **times,
             }
         ],
-        "budget": {
-            "tenantId": tenant,
-            "month": "2025-04",
-            "limit": 1000,
-            "remaining": 500,
-            "version": "budget",
-            **times,
-        },
     }
 
 
@@ -253,8 +246,7 @@ def test_operating_holiday_feature_after_training_year(
     monkeypatch.setattr(model, "predict", predict)
     body = _body(tenant)
     body["baseTime"] = when.isoformat()
-    body["budget"]["month"] = "2026-01"
-    for row in (body["budget"], body["stations"][0]):
+    for row in body["stations"]:
         row["snapshotAt"] = (when - timedelta(minutes=4)).isoformat()
         row["receivedAt"] = (when - timedelta(minutes=3)).isoformat()
     token = secrets.token_hex()
@@ -312,9 +304,7 @@ def test_cpu_s3_and_tenants(files):
                 region=runtime.region,
                 offer_network=runtime.offer_network,
             )
-            offline = runtime.mileage.offers(
-                MileageView.from_input(state, inputs.budget)
-            )["0001"]
+            offline = runtime.mileage.offers(MileageView.from_input(state))["0001"]
             result = api.post(url, json=body)
             assert result.status_code == 200, result.text
             assert api.post(url, json=body).content == result.content

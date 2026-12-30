@@ -9,6 +9,7 @@ from .events import EventKind
 
 LEAD = timedelta(minutes=2)
 WINDOW = timedelta(minutes=10)
+HISTORICAL_OPENING = "historical-defer-midnight-v1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,10 +34,44 @@ class Opening:
     stations: tuple[StationState, ...] = ()
     centers: tuple[CenterState, ...] = ()
     assumed_receipt: bool = False
+    # 과거 운행 파일을 확인한 독립 실험만 사용한다. 실측 시각을 만들지 않는다.
+    replay_cutoff: datetime | None = None
+
+    def __post_init__(self):
+        if self.replay_cutoff is None:
+            return
+        if (
+            self.assumed_receipt is not True
+            or self.observed_at is not None
+            or self.received_at is not None
+            or self.stations
+            or self.centers
+            or self.covered
+            or not self.trades
+            or any(
+                t.at != t.received_at
+                or not self.replay_cutoff - 6 * WINDOW
+                <= t.at
+                < self.replay_cutoff + LEAD
+                for t in self.trades
+            )
+        ):
+            raise ValueError(
+                "과거 실험은 전날 거래만 사용하고 첫 재고와 수신 시각을 비워야 합니다."
+            )
 
     def evidence(self) -> dict:
         """첫 관측의 수신 근거만 남긴다. 재고 0대도 관측한 지점이다."""
         return {
+            **(
+                {
+                    "mode": HISTORICAL_OPENING,
+                    "replay_cutoff": self.replay_cutoff.isoformat(),
+                    "prior_trade_count": len(self.trades),
+                }
+                if self.replay_cutoff is not None
+                else {}
+            ),
             "assumed_receipt": self.assumed_receipt,
             "first_stock_count": sum(s.inventory is not None for s in self.stations),
             "observed_at": self.observed_at.isoformat() if self.observed_at else None,
@@ -44,8 +79,23 @@ class Opening:
         }
 
 
-def opening_issues(evidence: dict, cutoff: datetime) -> list[str]:
+def opening_issues(evidence: dict, cutoff: datetime, *, historical=False) -> list[str]:
     """실행 전 검사와 저장된 판정표에 같은 첫 관측 조건을 적용한다."""
+    if historical:
+        count = evidence.get("prior_trade_count")
+        if (
+            evidence.get("mode") != HISTORICAL_OPENING
+            or evidence.get("replay_cutoff") != cutoff.isoformat()
+            or evidence.get("assumed_receipt") is not True
+            or type(evidence.get("first_stock_count")) is not int
+            or evidence["first_stock_count"] != 0
+            or evidence.get("observed_at", False) is not None
+            or evidence.get("received_at", False) is not None
+            or type(count) is not int
+            or count <= 0
+        ):
+            return ["과거 실험의 전날 거래 또는 자정 보류 근거 미확인"]
+        return []
     issues = []
     if evidence.get("assumed_receipt") is not False:
         issues.append("전날 거래 수신 시각 미확인")
@@ -68,6 +118,8 @@ class CutoffWindow:
 
     def __init__(self, initial: NetworkSnapshot, opening: Opening):
         boundary = initial.at - LEAD
+        if opening.replay_cutoff is not None and opening.replay_cutoff != boundary:
+            raise ValueError("과거 실험의 전날 거래 마감일이 다릅니다.")
         if (opening.stations or opening.centers) and (
             opening.observed_at != boundary or opening.received_at != boundary
         ):

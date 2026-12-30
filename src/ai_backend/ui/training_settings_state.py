@@ -6,6 +6,7 @@ from typing import NamedTuple
 
 from ai_backend.features.local_data import local_profile
 from ai_backend.features.sharing_policy import run_local_only
+from ai_backend.training.lightgbm_early_stopping import EarlyStoppingSpec
 from ai_backend.training.period_evidence import saved_optuna_evidence
 from ai_backend.training.settings_schema import NumericSetting, SettingsSchema
 from ai_backend.training.training_settings import (
@@ -24,6 +25,37 @@ class CopiedSettings(NamedTuple):
     training_features: tuple[str, ...] | None = None
     optuna_months: tuple[str, ...] = ()
     optuna_evidence: dict | None = None
+    best_rounds_by_target: dict | None = None
+    original_settings: dict | None = None
+    policy: str | None = None
+    max_minutes: int = 60
+    region: str | None = None
+
+    def compatible_rounds(self, settings, selection, groups, region):
+        if (
+            self.original_settings == settings and self.training_features == groups
+            and self.policy == selection.policy and self.region == region
+            and self.max_minutes == selection.max_minutes
+        ):
+            return self.best_rounds_by_target
+        return None
+
+
+class EarlyStoppingDraft:
+    def __init__(self, spec: EarlyStoppingSpec | None = None):
+        self.enabled = spec is not None
+        self.values = {k: str(v) for k, v in vars(spec or EarlyStoppingSpec()).items()}
+
+    def options(self) -> dict:
+        if not self.enabled:
+            return {}
+        try:
+            return {"early_stopping": {
+                k: float(v) if k == "min_delta" else int(v)
+                for k, v in self.values.items()
+            }}
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("조기 종료의 최소 반복 수, 미개선 횟수와 개선 폭을 확인하세요.") from exc
 
 
 def _number_input(value: object, rule: NumericSetting) -> object:
@@ -62,6 +94,9 @@ class TrainingSettingsState:
         self.model_count = 4
         self._trials: dict[str, str | int] = {}
         self._presets: dict[str, str] = {}
+        self.early = EarlyStoppingDraft()
+        self.monitor_rows = 4096
+        self.monitor_metric = "mae"
         self._startups: dict[str, str] = {}
         self._search: dict[str, dict] = {}
         self._drafts: dict[str, dict[str, object]] = {}
@@ -181,7 +216,13 @@ class TrainingSettingsState:
         self._startups[self.algorithm] = value
 
     def set_preset(self, options: dict | None) -> None:
-        controls = resolve_tuning_options(self.algorithm, options)
+        monitor = options.get("monitor") if isinstance(options, dict) else None
+        metric = monitor.get("selection_metric", "mae") if isinstance(monitor, dict) else "mae"
+        controls = resolve_tuning_options(self.algorithm, options, selection_metric=metric)
+        if self.algorithm == "lightgbm" and (options is None or "early_stopping" in options):
+            self.early = EarlyStoppingDraft(controls.early_stopping)
+            self.monitor_rows = controls.monitor.max_rows if controls.monitor else 4096
+            self.monitor_metric = metric
         self._presets[self.algorithm] = controls.preset
         self.trial_input = controls.default_trials
         startup = controls.tpe_startup_trials
@@ -194,13 +235,17 @@ class TrainingSettingsState:
         draft["fixed_settings"] = space["fixed_settings"]
         self._search[self.algorithm] = draft
 
-    def tuning_options(self) -> dict:
-        return self.controls().to_dict()
+    def tuning_options(self, metric: str | None = None) -> dict:
+        return self.controls(metric).to_dict()
 
-    def controls(self) -> TuningOptions:
+    def controls(self, metric: str | None = None) -> TuningOptions:
+        extra = self.early.options() if self.algorithm == "lightgbm" else {}
+        if extra:
+            extra["monitor"] = {"max_rows": self.monitor_rows}
         return resolve_tuning_options(
             self.algorithm,
-            {"preset": self.preset, "tpe_startup_trials": startup_value(self.startup_input)},
+            {"preset": self.preset, "tpe_startup_trials": startup_value(self.startup_input), **extra},
+            selection_metric=metric or self.monitor_metric,
         )
 
     @property
@@ -272,6 +317,8 @@ class TrainingSettingsState:
         optuna_months = set(item.tuning_validation_months).difference(
             item.manifest.get("copied_validation_months", ())
         )
+        from ai_backend.features.target_bundle import policy_for
+
         evidence = saved_optuna_evidence(item.manifest)
         self.load_trial(item.algorithm, values)
         self._copied[item.algorithm] = CopiedSettings(
@@ -282,6 +329,11 @@ class TrainingSettingsState:
             getattr(item, "training_features", None),
             tuple(sorted(optuna_months)),
             evidence,
+            item.manifest.get("best_rounds_by_target"),
+            dict(values),
+            policy_for(item.manifest),
+            item.manifest.get("max_minutes", 60),
+            item.manifest.get("region"),
         )
 
     def load_trial(

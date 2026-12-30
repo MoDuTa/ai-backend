@@ -139,6 +139,38 @@ def test_segments_keep_all_observations_without_historical_baseline():
     assert sum(v.samples for v in scores.by_hour.values()) == scores.model.samples == 8
 
 
+def test_refit_rounds_in_model_detail_and_compare():
+    first, second = model(rounds=300), model(rounds=7)
+    best = {target: 80 + i for i, target in enumerate(first.horizon.targets)}
+    first.manifest["best_rounds_by_target"] = best
+
+    def page():
+        settings_panel(first, None)
+        settings_panel(second, None)
+        parameter_panel(
+            {"a": {}, "b": {}}, {"a": "A", "b": "B"}, {"a": first, "b": second}
+        )
+
+    async def interact():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("탐색 상한 · 300회")
+            await user.should_see("학습 반복 · 7회")
+            [table] = user.find(kind=ui.table).elements
+            assert {"name": "● 탐색 상한", "run1": "300", "run2": "—"} in table.rows
+            assert {"name": "● 반복", "run1": "—", "run2": "7"} in table.rows
+            for target, count in best.items():
+                name = f"최종 학습 · {first.horizon.model_labels[target]}"
+                await user.should_see(f"{name} · {count}회")
+                assert {
+                    "name": f"● {name}",
+                    "run1": str(count),
+                    "run2": "—",
+                } in table.rows
+
+    asyncio.run(interact())
+
+
 def test_diagnostics_in_model_detail_and_compare():
     first, second = model(), model(rounds=7)
     first.manifest["training_telemetry"] = {

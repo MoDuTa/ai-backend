@@ -26,7 +26,7 @@ from .request_samples import (
 )
 
 POLICIES = ("B", "C", "E0-A")
-BATCH_SCHEMA = 8
+BATCH_SCHEMA = 9
 # 실행 코드에서 검증할 항목과 별도 민감도·시민 부담 검토가 필요한 항목이다.
 SAFETY_CHECKS = (
     "registration",
@@ -422,6 +422,12 @@ def _metrics(rows):
     return {
         **_service(rows),
         **{key: sum(r[key] for r in rows) for key in COST},
+        "potential_points": sum(r["potential_points"] for r in rows)
+        if all("potential_points" in r for r in rows)
+        else None,
+        "first_exhausted_at": min(
+            (r["exhausted_at"] for r in rows if r.get("exhausted_at")), default=None
+        ),
         "excluded_requests": sum(r["excluded_requests"] for r in rows),
         "peak": _service([r["peak"] for r in rows]),
         "by_center": {
@@ -640,7 +646,7 @@ def _judge(rows, metrics, criteria, safety, expected, center_changes):
         worst > criteria.max_center_pp + 1e-10
         or any(
             r["approved_points"] > criteria.max_points_per_day
-            or r["distance_m"] > 1000 * criteria.max_km_per_day
+            or not criteria.allows_distance(r["distance_m"])
             for r in rows
             if r["policy"] != "B"
         )

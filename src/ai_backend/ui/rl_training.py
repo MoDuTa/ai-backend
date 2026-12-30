@@ -103,7 +103,7 @@ class PolicyJob:
 
     def _execute(self, drive, request, queued_at=None):
         try:
-            timing = {"queued_at": queued_at} if request.policy == "E0-A" else {}
+            timing = {"queued_at": queued_at} if request.policy in ("E0-A", "T") else {}
             train_region(drive, request, self.report, self._stop, **timing)
         except _Paused:
             self.report(stage="저장 후 중단", running=False)
@@ -177,7 +177,7 @@ def train_region(drive, request, report, stop, *, queued_at=None):
     from ai_backend.rebalancing.day_cache import DayCache
 
     diagnostics = nullcontext()
-    if request.policy == "E0-A":
+    if request.policy in ("E0-A", "T"):
         from ai_backend.rebalancing.training_diagnostics import TrainingDiagnostics
 
         diagnostics = TrainingDiagnostics(request, queued_at=queued_at)
@@ -205,6 +205,7 @@ def _train(drive, request, report, stop, store, timing=None):
         PPOSettings,
         train_joint,
         train_mileage,
+        train_truck,
     )
     from ai_backend.rebalancing.policy_checkpoints import CheckpointRun, _code_hash
     from ai_backend.rebalancing.training_device import device_label, resolve_device
@@ -265,7 +266,8 @@ def _train(drive, request, report, stop, store, timing=None):
         date_split=split,
         drive=drive,
     )
-    independent = request.policy == "E0-A"
+    independent = request.policy in ("E0-A", "T")
+    partner = None
     with Preflight(
         region,
         days,
@@ -273,6 +275,7 @@ def _train(drive, request, report, stop, store, timing=None):
         request.purpose,
         request.run_id,
         lead_minutes=request.experiment.lead_minutes,
+        historical=independent and request.purpose == "main",
     ) as audit:
         if not independent:
             _prepare(drive, request, report, region, inputs, store, audit)
@@ -282,31 +285,54 @@ def _train(drive, request, report, stop, store, timing=None):
                 record_usage,
             )
             from ai_backend.rebalancing.independent_run import IndependentDays
+            from ai_backend.simulation.archive_batch import archive_batch
 
             check_unused(days, region.id)
             audit.policy([d.isoformat() for d in days], [request.seed])
-            report(stage="월 예산표와 공휴일 확인")
+            report(stage="학습용 원장과 공휴일 확인")
             with measure("budget_and_calendar"):
                 prepared = IndependentDays(
-                    drive, region, days, request.purpose, store, request.experiment
+                    drive,
+                    region,
+                    days,
+                    request.purpose,
+                    store,
+                    request.experiment,
+                    training=request.policy == "E0-A",
+                    dispatch=request.dispatch,
                 )
-            for day in days:
-                if stop.is_set():
-                    raise _Paused
-                report(stage=f"{region.label} · {day} 자료와 권역 준비")
-                with measure("prepare_day"):
-                    audit.begin(day)
-                    record_usage([day], "training", region.id)
-                    with measure("read_files"):
-                        forecast = inputs.load_average(drive, day)
-                        data = audit.load_day(
-                            inputs, drive, day, region.directory("cache")
-                        )
-                    audit.inspect(data, selected=forecast)
-                    prepared.add(day, data, forecast)
-                timing.info["day_cache_bytes"] = store.size
-                report(cache_bytes=store.size)
+            with archive_batch():
+                for day in days:
+                    if stop.is_set():
+                        raise _Paused
+                    report(stage=f"{region.label} · {day} 자료와 권역 준비")
+                    with measure("prepare_day"):
+                        audit.begin(day)
+                        record_usage([day], "training", region.id)
+                        with measure("read_files"):
+                            forecast = inputs.load_average(drive, day)
+                            data = audit.load_day(
+                                inputs, drive, day, region.directory("cache")
+                            )
+                        audit.inspect(data, selected=forecast)
+                        prepared.add(day, data, forecast)
+                    timing.info["day_cache_bytes"] = store.size
+                    report(cache_bytes=store.size)
 
+            if request.mileage_partner is not None:
+                from ai_backend.rebalancing.truck_partner import FixedMileage
+
+                report(stage="고정 E0-A 학습일과 가중치 확인")
+                partner = FixedMileage.load(
+                    request.mileage_partner,
+                    region=region.id,
+                    purpose=request.purpose,
+                    split=identity,
+                    days=days,
+                    layout=store.layout,
+                    holidays=prepared.holidays,
+                    device=device,
+                )
             before = perf_counter()
 
             def diagnostic(done, total):
@@ -330,7 +356,7 @@ def _train(drive, request, report, stop, store, timing=None):
     layout = store.layout
     process = psutil.Process()
     started = None
-    limits = experiment_limits(request.budget)
+    limits = None if independent else experiment_limits(request.budget)
     report(stage="입력 판본 대조" if request.completed else "관측 통계 준비")
 
     def build(day, seed):
@@ -345,6 +371,7 @@ def _train(drive, request, report, stop, store, timing=None):
             forecast,
             response=CitizenResponse(seed=seed, intercept=request.intercept),
             experiment=request.experiment,
+            dispatch=request.dispatch,
             mileage_seed=seed,
             mileage_limits=limits,
         )[0]
@@ -414,7 +441,7 @@ def _train(drive, request, report, stop, store, timing=None):
         if stop.is_set() and saved_steps < request.steps:
             raise _Paused
 
-    train = train_joint if request.policy == "F" else train_mileage
+    train = {"F": train_joint, "T": train_truck}.get(request.policy, train_mileage)
     original = torch.get_num_threads()
     try:
         torch.set_num_threads(2)
@@ -424,7 +451,10 @@ def _train(drive, request, report, stop, store, timing=None):
             days,
             layout,
             build,
-            space=ActionSpace.MILEAGE if independent else ActionSpace(request.policy),
+            space=ActionSpace.MILEAGE
+            if request.policy == "E0-A"
+            else ActionSpace(request.policy),
+            fixed_mileage=partner,
             state_width=state_width_for(request.purpose, request.policy),
             holidays=prepared.holidays if independent else (),
             experiment=request.experiment,

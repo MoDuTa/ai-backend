@@ -276,6 +276,7 @@ def test_random_forest_shared_bundle_revalidates_and_imports_mlflow(
     assert run.manifest["category_values"]["holiday_name"] == ["신정"]
     assert run.manifest["random_forest_version"] == sklearn.__version__
     assert run.manifest["skops_version"] == skops.__version__
+    assert "training_order_version" not in run.manifest
     for target in TARGETS:
         assert run.files[target].name == f"{target}.skops"
         assert (
@@ -411,11 +412,13 @@ def test_cli_settings_match_boosters_manifest_and_mlflow(tmp_path, monkeypatch):
     assert manifest["training_settings"] == expected
     assert manifest["rounds"] == 3
     assert manifest["lightgbm_version"] == lgb.__version__
+    assert manifest["training_order_version"] == "month-station-time-v1"
     params = tracking_client(tracking).get_run(manifest["mlflow_run_id"]).data.params
     assert {key: params[key] for key in expected} == {
         key: str(value) for key, value in expected.items()
     }
     assert params["lightgbm_version"] == lgb.__version__
+    assert params["training_order_version"] == manifest["training_order_version"]
     for target in TARGETS:
         raw = (folder / manifest["models"][target]).read_text(encoding="utf-8")
         booster = lgb.Booster(model_str=raw)

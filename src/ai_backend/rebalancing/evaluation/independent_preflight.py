@@ -13,7 +13,8 @@ from statistics import pstdev
 from ..date_split import load_registered_split
 from ..engine import CitizenResponse, EventKind, Outcome, SimulationEngine
 from ..engine.budget import KST, _encoded, _publish_once
-from ..engine.cutoff import LEAD, opening_issues
+from ..engine.cutoff import HISTORICAL_OPENING, LEAD, opening_issues
+from ..engine.mileage import TRAINING_BUDGET_MODE, TrainingLimits
 from ..engine.rewards import REWARD_WEIGHTS
 from ..policies import ForecastMileage, NoMileage
 from .day import STEPS, run_day
@@ -48,7 +49,7 @@ def _split(region, days, purpose, seed):
     return split.identity()
 
 
-def _check_inputs(data, region, day, seed, main):
+def _check_inputs(data, region, day, seed, main, *, historical=False):
     if (
         data["citizen_seed"] != seed
         or data["citizen_response"]
@@ -56,7 +57,10 @@ def _check_inputs(data, region, day, seed, main):
     ):
         raise ValueError("지역별 R2 시민 반응과 시드를 확인하세요.")
     limits = data["limits"]
-    if (
+    if limits.get("budget_mode") == TRAINING_BUDGET_MODE:
+        if limits != asdict(TrainingLimits(region=region, month=day.strftime("%Y-%m"))):
+            raise ValueError("학습 원장의 지역·월·개인 한도를 확인하세요.")
+    elif (
         limits.get("region") != region
         or limits.get("month") != day.strftime("%Y-%m")
         or not limits.get("schedule")
@@ -79,7 +83,9 @@ def _check_inputs(data, region, day, seed, main):
         evidence = data.get("opening_evidence")
         if not isinstance(evidence, dict):
             raise ValueError("본 진단에 전날 23:58 관측 근거가 없습니다.")
-        issues = opening_issues(evidence, datetime.combine(day, time(), KST) - LEAD)
+        issues = opening_issues(
+            evidence, datetime.combine(day, time(), KST) - LEAD, historical=historical
+        )
         if issues:
             raise ValueError(" · ".join(issues))
         routes = data["routes"]
@@ -212,17 +218,25 @@ def _check_saved_row(row, data, *, legacy=False):
             or daily < terms["approved_points"] - row["settlement_approved"]
         ):
             raise ValueError("기준선의 당일·정산 잠재 지급액 합계가 일치하지 않습니다.")
+    budget = row["budget"]
+    if data["limits"].get("budget_mode") == TRAINING_BUDGET_MODE:
+        valid_budget = budget is None
+    else:
+        valid_budget = (
+            budget is not None
+            and budget["limit"] == data["limits"]["city_monthly"]
+            and budget["opening_remaining"]
+            - budget["closing_remaining"]
+            + row["settlement_approved"]
+            == terms["approved_points"]
+        )
     if (
         row["steps"] != STEPS
         or set(terms) != set(UNITS)
         or any(not isfinite(x) or x < 0 for x in terms.values())
         or row["losses"] != {key: terms[key] * REWARD_WEIGHTS[key] for key in UNITS}
         or not isclose(row["score"], -fsum(row["losses"].values()))
-        or row["budget"]["limit"] != data["limits"]["city_monthly"]
-        or row["budget"]["opening_remaining"]
-        - row["budget"]["closing_remaining"]
-        + row["settlement_approved"]
-        != terms["approved_points"]
+        or not valid_budget
         or not row["first_rental"]["attempts"]
         or not row["coverage"]["forecast_and_range"]
     ):
@@ -238,6 +252,7 @@ def run_independent_preflight(
     criteria: Criteria,
     registration: Path,
     purpose: str = "development",
+    historical: bool = False,
     progress: Callable[[int, int], None] | None = None,
 ) -> dict:
     """B/C를 같은 날짜·시드로 실행한다. 다른 설정으로 기존 판정표를 덮어쓸 수 없다."""
@@ -247,6 +262,8 @@ def run_independent_preflight(
     split = _split(region, days, purpose, seed)
     inputs, results, budget = {}, {}, {}
     main = purpose == "main"
+    if historical and not main:
+        raise ValueError("과거 실험의 자정 보류 판본은 독립 본 진단에만 등록합니다.")
     for i, day in enumerate(sorted(days)):
         key = day.isoformat()
         results[key] = {}
@@ -255,10 +272,10 @@ def run_independent_preflight(
             if engine.snapshot.at != datetime.combine(day, time(), KST):
                 raise ValueError("진단 날짜와 초기 재고 시각이 다릅니다.")
             data = engine.input_signature(include_opening_evidence=main)
-            _check_inputs(data, region, day, seed, main)
+            _check_inputs(data, region, day, seed, main, historical=historical)
             if inputs.setdefault(key, data) != data:
                 raise ValueError(f"{day} B/C 입력·차량 설정이 다릅니다.")
-            for month, amount, digest in data["limits"]["schedule"]:
+            for month, amount, digest in data["limits"].get("schedule", ()):
                 if budget.setdefault(month, (amount, digest)) != (amount, digest):
                     raise ValueError(f"{month} 예산표 판본이 일치하지 않습니다.")
             results[key][policy] = _baseline(engine, policy)
@@ -275,6 +292,7 @@ def run_independent_preflight(
         "seed": seed,
         "purpose": purpose,
         "main_ready": main,
+        **({"opening_mode": HISTORICAL_OPENING} if historical else {}),
         "criteria": asdict(criteria),
         "weights": dict(REWARD_WEIGHTS),
         "units": UNITS,
@@ -313,6 +331,9 @@ def load_independent_preflight(
             raise ValueError("진단 판정표 해시가 일치하지 않습니다.")
         results = record["results"]
         main = record["purpose"] == "main"
+        historical = "opening_mode" in record
+        if historical and (not main or record["opening_mode"] != HISTORICAL_OPENING):
+            raise ValueError("본 진단의 첫 관측 판본이 다릅니다.")
         # 이전 개발 체크포인트는 정산 잠재액이 미기록인 상태 그대로 재개한다.
         legacy = record["version"] == "independent-baseline-v1" and not main
         days = tuple(date.fromisoformat(k) for k in results)
@@ -336,7 +357,9 @@ def load_independent_preflight(
         for day in days:
             key = day.isoformat()
             data = record["inputs"][key]
-            _check_inputs(data, region, day, record["seed"], main)
+            _check_inputs(
+                data, region, day, record["seed"], main, historical=historical
+            )
             for row in results[key].values():
                 _check_saved_row(row, data, legacy=legacy)
         if main:

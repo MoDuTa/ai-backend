@@ -7,7 +7,6 @@ import pytest
 
 from ai_backend.rebalancing.contracts import (
     CenterState,
-    CityBudget,
     Mileage,
     NetworkSnapshot,
     StationAction,
@@ -32,7 +31,7 @@ def test_independent_inputs_combined_once():
     def offers(view):
         assert not hasattr(view, "forecasts")
         assert not hasattr(view.stations[0], "pending_delivery")
-        assert view.budget.limit == 300
+        assert not hasattr(view, "budget")
         calls.append("mileage")
         return {"002": Mileage.RETURN_100}
 
@@ -55,10 +54,7 @@ def test_independent_inputs_combined_once():
     assert plan.decision.actions["002"] == StationAction(Mileage.RETURN_100)
     assert engine.snapshot.at == AT + 10 * M
     reverse = replace(policy, truck_first=True)
-    assert (
-        reverse.evaluate(plan.decision.observation, CityBudget(300, 300))
-        == plan.independent
-    )
+    assert reverse.evaluate(plan.decision.observation) == plan.independent
     assert calls[2:] == ["truck", "mileage"]
 
 
@@ -69,25 +65,21 @@ def test_failures_and_missing_budget(truck_first):
 
     state = SimulationEngine(CITY, []).observe()
     policy = IndependentPolicy(lambda _: {"001": Mileage.NONE}, fail, True, truck_first)
-    # 소진 후에도 산정액을 남길 수 있다. 무배정과 미수신은 각각 보류한다.
-    empty = CityBudget(100, 0)
-    assert policy.evaluate(state, empty).offers == {"001": Mileage.NONE}
-    assert policy.evaluate(state, empty).truck_error == "RuntimeError"
-    assert policy.evaluate(state, None).offer_error == "budget_unavailable"
-    assert policy.evaluate(state, CityBudget(0, 0)).offer_error == "unallocated"
+    assert policy.evaluate(state).offers == {"001": Mileage.NONE}
+    assert policy.evaluate(state).truck_error == "RuntimeError"
     truck = {"002": TruckIntervention.FULL}
     bad = replace(policy, mileage=fail, truck=lambda _: truck)
-    assert bad.evaluate(state, empty).interventions == truck
-    assert bad.evaluate(state, empty).offer_error == "RuntimeError"
+    assert bad.evaluate(state).interventions == truck
+    assert bad.evaluate(state).offer_error == "RuntimeError"
     with pytest.raises(RuntimeError):
-        replace(bad, allow_partial=False).evaluate(state, empty)
+        replace(bad, allow_partial=False).evaluate(state)
     with pytest.raises(ValueError):
         replace(
             policy,
             truck=None,
             mileage=lambda _: {"unknown": Mileage.NONE},
             allow_partial=False,
-        ).evaluate(state, empty)
+        ).evaluate(state)
     with pytest.raises(ValueError):
         SimulationEngine(CITY, [], policy=NoMileage(), independent_policy=policy)
 
@@ -109,6 +101,35 @@ def test_post_cutoff_approval_not_visible_until_next_window(minute):
     assert engine.policy_budget.remaining == (initial - 100 if minute < 18 else initial)
     engine.step()
     assert engine.policy_budget.remaining == initial - 100
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_raw_offer_is_independent_of_ledger_and_cost_uses_approval(region):
+    from ai_backend.rebalancing.engine import CitizenResponse, MileageState
+    from ai_backend.rebalancing.engine.mileage import TrainingLimits
+    from ai_backend.rebalancing.engine.rewards import REWARD_WEIGHTS
+
+    policy = IndependentPolicy(lambda _: {"001": Mileage.RENTAL_100})
+    training = TrainingLimits(region=region, month="2025-01")
+    for limits, paid in (
+        (training, 100),
+        (MileageLimits(city_monthly=0), 0),
+        (LIMITS, 100),
+    ):
+        engine = SimulationEngine(
+            CITY,
+            [Trip("id", AT + M, AT + 8 * M, "001", "002")],
+            response=CitizenResponse(seed=1, region=region),
+            independent_policy=policy,
+            mileage_limits=limits,
+            mileage_opening=MileageState(AT, {}),
+        )
+        result = engine.step()
+        assert result.plan.independent.offers["001"] is Mileage.RENTAL_100
+        assert sum(p.potential for p in result.payments) == 100
+        assert result.reward.seoul.approved_points == paid
+        assert REWARD_WEIGHTS["approved_points"] == 0.0002
+        assert MileageState.from_dict(engine.mileage_state.to_dict()).limits == limits
 
 
 def test_month_boundary_does_not_expose_previous_balance():

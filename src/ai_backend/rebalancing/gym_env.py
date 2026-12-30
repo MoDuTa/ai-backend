@@ -2,14 +2,14 @@
 
 from collections import Counter
 from collections.abc import Callable, Collection
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import date, timedelta
 
 import gymnasium as gym
 import numpy as np
 
 from .city_value import CITY_COLUMNS, CITY_MASKS, CITY_TRANSFORMS, CITY_VALID_IF
-from .contracts.independent import MileageView
+from .contracts.independent import MileageView, SeparateDecision
 from .engine import SimulationEngine
 from .engine.core import STEP
 from .experiment_settings import DEFAULT_EXPERIMENT, Experiment
@@ -19,12 +19,15 @@ from .observations import (
     CENTER_COLUMNS,
     E0A_WIDTH,
     STATION_COLUMNS,
+    TRUCK_WIDTH,
     CityObservation,
     SlotLayout,
     encode_mileage,
     encode_observation,
     state_schema,
 )
+from .policies import ForecastMileage
+from .truck_partner import FixedMileage
 
 DAY_STEPS = timedelta(days=1) // STEP
 DATE_SAMPLING = "shuffled-without-replacement-v1"
@@ -33,11 +36,25 @@ DATE_SAMPLING = "shuffled-without-replacement-v1"
 def policy_spec(layout: SlotLayout, space: ActionSpace, state_width: int = 56) -> dict:
     """저장 시점과 추론 시점에 같은 입출력 계약을 사용한다."""
     columns, transforms, validity = state_schema(state_width)
+    if space == ActionSpace.TRUCK or state_width == TRUCK_WIDTH:
+        if space != ActionSpace.TRUCK or state_width != TRUCK_WIDTH:
+            raise ValueError("T는 트럭 전용 57열과 3개 행동을 사용합니다.")
+        return {
+            "version": 6,
+            "policy": "T",
+            "actions_per_station": space.width,
+            "columns": list(columns),
+            "transforms": list(transforms),
+            "valid_if": list(validity),
+            "station_ids": list(layout.station_ids),
+            "center_ids": list(layout.center_ids),
+            "critic": {"pool": "active_station_mean", "masks": ["any_active"]},
+        }
     if state_width == E0A_WIDTH:
         if space != ActionSpace.MILEAGE:
             raise ValueError("E0-A 관측은 마일리지 행동만 지원합니다.")
         return {
-            "version": 5,
+            "version": 7,
             "policy": "E0-A",
             "actions_per_station": space.width,
             "columns": list(columns),
@@ -88,6 +105,7 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         max_steps: int = DAY_STEPS,
         state_width: int = 56,
         experiment: Experiment = DEFAULT_EXPERIMENT,
+        fixed_mileage: FixedMileage | None = None,
     ):
         super().__init__()
         if not days or any(type(day) is not date for day in days):
@@ -101,10 +119,20 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         self._date_position = 0
         self.layout = layout
         self.space = ActionSpace(space)
+        if fixed_mileage is not None and self.space is not ActionSpace.TRUCK:
+            raise ValueError("고정 마일리지 상대 정책은 T 학습에서만 사용합니다.")
+        self.fixed_mileage = fixed_mileage
         self._make_engine = make_engine
         self.holidays = frozenset(holidays)
         self._max_steps = max_steps
-        self.experiment = experiment
+        # 실제 승인액은 원장과 평가표에 보존하고 T의 학습 손실에서만 제외한다.
+        self.experiment = (
+            replace(experiment, approved_points=0)
+            if self.space is ActionSpace.TRUCK
+            else experiment
+        )
+        if self.space is ActionSpace.TRUCK and experiment.lead_minutes != 2:
+            raise ValueError("T는 적용 2분 전 입력만 사용합니다.")
         self._city: CityObservation | None = None
         self._truncated_city: CityObservation | None = None
         self._engine: SimulationEngine | None = None
@@ -161,7 +189,7 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         if self.state_width == E0A_WIDTH:
             if engine.lead_minutes != 2:
                 raise ValueError("E0-A는 적용 2분 전 마감이 필요합니다.")
-            view = MileageView.from_input(engine.observe(), engine.policy_budget)
+            view = MileageView.from_input(engine.observe())
             return encode_mileage(view, self.layout, holidays=self.holidays)
         return encode_observation(
             engine.observe(),
@@ -262,6 +290,19 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         assert self._engine is not None
         # 무결성 오류가 발생한 구간은 다시 진행하지 않는다. 예외는 호출자에게 전달한다.
         self._city = None
+        if self.space is ActionSpace.TRUCK:
+            # 두 결정 모두 같은 마감 상태에서 계산한 뒤 엔진을 한 번만 전진한다.
+            state = self._engine.observe()
+            if self.fixed_mileage is None:
+                offers = {
+                    k: a.mileage for k, a in ForecastMileage().decide(state).items()
+                }
+            else:
+                offers = self.fixed_mileage.policy.evaluate(state).offers
+            actions = SeparateDecision(
+                offers,
+                {key: a.intervention for key, a in actions.items()},
+            ).actions()
         result = self._engine.step(actions)
         self._steps += 1
         self._blocked += blocked
@@ -280,6 +321,15 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
             result.closing_budget.remaining if result.closing_budget else None
         )
         info["decision_active"] = int(current.active.sum())
+        if self.space is ActionSpace.TRUCK:
+            free = (
+                self.space.masks(current).reshape(-1, self.space.width).sum(axis=1) > 1
+            )
+            info["truck_choices"] = int(free.sum())
+            info["truck_forced"] = info["decision_active"] - info["truck_choices"]
+            info["truck_delegated"] = int(
+                (current.active & current.truck_delegate).sum()
+            )
         reward = result.reward
         work = TruckWork.from_result(result)
         if terminated:
@@ -303,6 +353,10 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
             )
         info["seoul"] = asdict(reward.seoul)
         info["truck_work"] = asdict(work)
+        if self.space is ActionSpace.TRUCK:
+            info["truck_loss_terms"] = reward.seoul.losses(
+                weights=self.experiment.weights
+            )
         info["by_center"] = {
             key: asdict(terms) for key, terms in reward.by_center.items()
         }

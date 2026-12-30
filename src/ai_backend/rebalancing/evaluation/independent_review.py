@@ -23,6 +23,8 @@ from .recording import encode
 
 
 def review_template(batch):
+    if "resources" in batch:
+        raise ValueError("운영 자원 진단 결과는 공식 채택에 사용할 수 없습니다.")
     if batch["schema"] != BATCH_SCHEMA:
         raise ValueError("이전 비교표는 조회 전용입니다. 새 기준으로 다시 비교하세요.")
     return {

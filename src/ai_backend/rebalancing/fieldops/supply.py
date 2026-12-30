@@ -5,6 +5,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import date
+from fractions import Fraction
 from itertools import pairwise
 from pathlib import Path
 from statistics import mean
@@ -39,6 +40,15 @@ _REGULAR = (10, 11, 10, 13, 13, 9, 17, 12, 12, 13, 13)
 _ALL = (17, 17, 16, 21, 21, 14, 25, 20, 18, 23, 19)
 
 
+def seoul_fleet_path(root: Path, day: date, purpose: str) -> Path:
+    """기존 운영·개발용 담당표와 회고 실험용 판본이 서로를 덮지 않게 한다."""
+    default = root / SEOUL / "fleet.json"
+    scenario = default.parent / f"historical-{day.year}" / default.name
+    if purpose == "main" and scenario.is_file():
+        return scenario
+    return default
+
+
 @dataclass(frozen=True, slots=True)
 class Supply:
     owned: int
@@ -63,12 +73,43 @@ def _allocate(total: int, weights: tuple[int, ...]) -> list[int]:
     return result
 
 
-def seoul_supply(day: date, supply_percent: int = 80) -> dict[str, Supply]:
-    """서울 배송 137대의 보유량과 해당 일자 조별 가용량을 따로 계산한다."""
+STAFFING_PERCENTS = (100, 90, 80, 70)
+
+
+def staffed_slots(
+    day: date, supply_percent: int = 80, *, staffing_percent: int = 100
+) -> int:
+    """재배치 업무 비중으로 확정한 정수 편성에만 유지율을 한 번 적용한다."""
     if type(supply_percent) is not int or supply_percent not in (60, 80, 100):
         raise ValueError("서울 재배치 업무 비율은 60·80·100% 중 하나입니다.")
+    if type(staffing_percent) is not int or staffing_percent not in STAFFING_PERCENTS:
+        raise ValueError("편성 유지율은 100·90·80·70% 중 하나입니다.")
     peak = 3 <= day.month <= 11
-    active = round((143 if peak else 91) * 8 * supply_percent / 900)
+    baseline = round((143 if peak else 91) * 8 * supply_percent / 900)
+    # 65대의 90%는 58.5대이므로 59대로 올린다. 은행가 반올림을 쓰지 않는다.
+    return (baseline * staffing_percent + 50) // 100
+
+
+def _retain_shift(counts: list[int], target: int) -> list[int]:
+    """조별 기준에서 한 자리씩 줄여 낮은 편성이 항상 높은 편성의 부분집합이 되게 한다."""
+    remaining = counts.copy()
+    for _ in range(sum(counts) - target):
+        # 반 자리 보정 후 기준 대비 가장 많이 남은 센터부터 줄인다. 동률은 센터 표 순서다.
+        index = max(
+            (i for i, n in enumerate(remaining) if n),
+            key=lambda i: Fraction(2 * remaining[i] - 1, counts[i]),
+        )
+        remaining[index] -= 1
+    return remaining
+
+
+def seoul_supply(
+    day: date, supply_percent: int = 80, *, staffing_percent: int = 100
+) -> dict[str, Supply]:
+    """서울 배송 137대의 보유량과 해당 일자 조별 가용량을 따로 계산한다."""
+    peak = 3 <= day.month <= 11
+    active = staffed_slots(day, supply_percent)
+    target = staffed_slots(day, supply_percent, staffing_percent=staffing_percent)
     owned = _allocate(137, _ALL)
     assigned = _allocate(active, _ALL if peak else _REGULAR)
     extra_am = False
@@ -81,6 +122,13 @@ def seoul_supply(day: date, supply_percent: int = 80) -> dict[str, Supply]:
             morning += int(extra_am)
             extra_am = not extra_am
         result[name] = Supply(count, morning, n - morning)
+    if target < active:
+        am = _retain_shift([s.morning for s in result.values()], target // 2)
+        pm = _retain_shift([s.afternoon for s in result.values()], target - target // 2)
+        result = {
+            k: Supply(result[k].owned, a, p)
+            for k, a, p in zip(SEOUL_CENTERS, am, pm, strict=True)
+        }
     return result
 
 
@@ -143,6 +191,7 @@ class FleetPlan:
     supply_percent: int = 80
     delay_percent: int = 0
     daejeon_trucks: int = 1
+    staffing_percent: int = 100
 
     def __post_init__(self):
         if (
@@ -156,7 +205,9 @@ class FleetPlan:
         if type(self.delay_percent) is not int or self.delay_percent not in (0, 30):
             raise ValueError("실제 차량 이동 지연은 0·30% 중 하나입니다.")
         if self.region == DAEJEON and (
-            type(self.daejeon_trucks) is not int
+            type(self.staffing_percent) is not int
+            or self.staffing_percent != 100
+            or type(self.daejeon_trucks) is not int
             or not 1 <= self.daejeon_trucks <= 20
             or self.delay_percent
             or self.supply_percent != 80
@@ -167,6 +218,10 @@ class FleetPlan:
             raise ValueError("이동 지연은 기본 차량 공급 80% 조건에서만 비교합니다.")
         if self.region == SEOUL and self.daejeon_trucks != 1:
             raise ValueError("서울에는 대전 차량 설정을 적용할 수 없습니다.")
+        if self.region == SEOUL:
+            staffed_slots(
+                self.day, self.supply_percent, staffing_percent=self.staffing_percent
+            )
         expected = set(self.owned)
         groups = dict(self.station_centers)
         if (
@@ -185,9 +240,7 @@ class FleetPlan:
     def owned(self) -> dict[str, int]:
         if self.region == DAEJEON:
             return {"mock-1": self.daejeon_trucks}
-        return {
-            k: v.owned for k, v in seoul_supply(self.day, self.supply_percent).items()
-        }
+        return dict(zip(SEOUL_CENTERS, _allocate(137, _ALL), strict=True))
 
     @property
     def schedules(self) -> dict[str, Schedule]:
@@ -195,13 +248,21 @@ class FleetPlan:
             return {}  # 기존 대전의 24시간 모의 배차
         return {
             k: v.schedule()
-            for k, v in seoul_supply(self.day, self.supply_percent).items()
+            for k, v in seoul_supply(
+                self.day, self.supply_percent, staffing_percent=self.staffing_percent
+            ).items()
         }
 
     @property
     def signature(self) -> dict:
         return {
             "version": "regional-supply-v1",
+            # 기존 체크포인트와 기본 편성의 입력 해시를 유지한다.
+            **(
+                {"staffing_percent": self.staffing_percent}
+                if self.staffing_percent != 100
+                else {}
+            ),
             "region": self.region,
             "day": self.day.isoformat(),
             "valid_from": self.valid_from.isoformat(),
@@ -225,6 +286,7 @@ class FleetPlan:
         *,
         supply_percent: int = 80,
         delay_percent: int = 0,
+        staffing_percent: int = 100,
     ) -> "FleetPlan":
         """서울 권역 JSON에서 당일 유효한 전체 기준판을 선택한다. 구간 양끝 포함."""
         manifest = json.loads(
@@ -272,6 +334,7 @@ class FleetPlan:
                     **row,
                     supply_percent=supply_percent,
                     delay_percent=delay_percent,
+                    staffing_percent=staffing_percent,
                 )
         raise ValueError(f"{day}에 유효한 서울 차량 기준판이 없습니다.")
 
@@ -288,6 +351,7 @@ class FleetPlan:
         simulated: bool,
         supply_percent: int = 80,
         delay_percent: int = 0,
+        staffing_percent: int = 100,
     ) -> "FleetPlan":
         """승인된 모의 또는 실제 담당표를 명시한다. 유효 기간 양끝 날짜를 포함한다."""
         plan = cls(
@@ -302,6 +366,7 @@ class FleetPlan:
             _digest(_locations(data)),
             supply_percent,
             delay_percent,
+            staffing_percent=staffing_percent,
         )
         plan._check(data)
         return plan
@@ -320,6 +385,7 @@ class FleetPlan:
         supply_percent: int = 80,
         delay_percent: int = 0,
         daejeon_trucks: int = 1,
+        staffing_percent: int = 100,
     ) -> "FleetPlan":
         """개발·모의 시험용. 경도순 균등 분할과 평균점을 실제 관할로 표시하지 않는다."""
         locations = _locations(data)
@@ -351,6 +417,7 @@ class FleetPlan:
             supply_percent,
             delay_percent,
             daejeon_trucks,
+            staffing_percent=staffing_percent,
         )
         plan._check(data)
         return plan
