@@ -216,6 +216,9 @@ class VehicleFleet:
     def dispatch_open(self, at: datetime) -> bool:
         return self.schedule is None or self.schedule.operating(at)
 
+    def dispatch_due(self, at: datetime) -> bool:
+        return self.cadence.due(at, self.opening_shift(at))
+
     def rostered_trucks(self, at: datetime) -> dict[str, int]:
         """확정된 근무표만 조회한다. 배차·차량 상태를 앞당겨 갱신하지 않는다."""
         result = {}
@@ -370,7 +373,7 @@ class VehicleFleet:
                 {key: tuple(rows.values()) for key, rows in closed.items()},
                 {},
             )
-        if not self.cadence.due(at, self.opening_shift(at)):
+        if not self.dispatch_due(at):
             return self._between_rounds(
                 at, decision, previous, held_ids, visits, goals, original
             )
@@ -437,6 +440,16 @@ class VehicleFleet:
                 if items:
                     self._plan_center(center, items, at, False)
                     statuses[center] = self.reports[-1].status
+        # 긴급 배차 계산을 마친 뒤에만 기존 방문을 대조 대상에 추가한다.
+        # 지점별로 한 번만 기록해 같은 방문을 신규 요청으로 세지 않는다.
+        checks = {
+            key: {item.station_no: item for item in items}
+            for key, items in by_center.items()
+        }
+        for visit in visits:
+            checks[visit.center_id].setdefault(
+                visit.station_no, StationWork(visit.station_no, Need("keep"), (), ())
+            )
         self.dispatch_rounds["emergency" if statuses else "keep"] += 1
         return self._summarize(
             at,
@@ -445,7 +458,7 @@ class VehicleFleet:
             goals or {},
             previous,
             held_ids,
-            by_center,
+            {key: tuple(rows.values()) for key, rows in checks.items()},
             statuses,
         )
 

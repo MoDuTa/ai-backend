@@ -87,7 +87,12 @@ def test_dispatch_frequency_keeps_shift_and_decision_clock(cadence, expected):
     engine, fleet = build(DAY, stock=15, cadence=cadence)
     history = engine.track_dispatch()
     for _ in range(144):
+        observed = engine.observe()
+        scheduled = fleet.dispatch_rounds["scheduled"]
         engine.step()
+        assert (fleet.dispatch_rounds["scheduled"] > scheduled) == (
+            observed.dispatch_open and observed.dispatch_due
+        )
     assert engine.snapshot.at == DAY + timedelta(days=1)
     assert fleet.dispatch_rounds["scheduled"] == expected
     assert fleet.dispatch_rounds["keep"] == 90 - expected
@@ -107,6 +112,10 @@ def test_held_route_continues_between_scheduled_rounds():
     visit = fleet.trucks["T"].route[0]
     result = engine.step()
     assert len(fleet.reports) == 1 and not result.new_assignments
+    (check,) = result.dispatch_checks
+    assert check.retained_quantity == 5
+    assert check.assigned_quantity == check.requested_quantity == 0
+    assert check.before[0][1].visit_id == check.after[0][1].visit_id == visit.visit_id
     assert len(result.completed_tasks) == 5
     assert {e.visit_id for e in fleet.events if e.kind == "applied"} == {visit.visit_id}
     assert not fleet.metrics["cancelled_visits"]

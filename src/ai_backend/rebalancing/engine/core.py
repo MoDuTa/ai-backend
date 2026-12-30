@@ -74,6 +74,8 @@ class VehicleOperations(Protocol):
 
     def dispatch_open(self, at: datetime) -> bool: ...
 
+    def dispatch_due(self, at: datetime) -> bool: ...
+
     def rostered_trucks(self, at: datetime) -> dict[str, int]: ...
 
     def pending_work(self, at: datetime) -> dict[str, PendingWork]: ...
@@ -588,6 +590,9 @@ class SimulationEngine:
                 full_plan=full_plan,
                 region=self._region,
                 offer_network=self._offer_network,
+                dispatch_due=self._vehicles.dispatch_due(at)
+                if self._vehicles
+                else True,
                 dispatch_open=self._vehicles.dispatch_open(at)
                 if self._vehicles
                 else None,

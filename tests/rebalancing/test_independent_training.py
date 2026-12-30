@@ -256,6 +256,15 @@ def test_truck_training_from_calendar(tmp_path, monkeypatch, region):
     assert model.width == 57 and len(record["updates"][-1]["actions"]) == 3
     check_truck_pair(tmp_path, region, req, ref, final)
 
+    from ai_backend.rebalancing.version import check_checkpoint
+
+    record["spec"]["execution"]["mask_version"] = "truck-dispatch-v1"
+    check_checkpoint(record, region)  # 구판 R1은 매번 배차하므로 동일
+    first = next(iter(record["spec"]["inputs"]["days"].values()))
+    first["routes"]["cadence"] = "R4"
+    with pytest.raises(ValueError, match="판본"):
+        check_checkpoint(record, region)
+
 
 def check_truck_pair(drive, region, req, partner, saved):
     from ai_backend.rebalancing.day_cache import DayCache

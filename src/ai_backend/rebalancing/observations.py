@@ -574,7 +574,7 @@ def encode_observation(
         )
         rows[active, -1] = roster[center_index[active]]
         # 긴급·기배정·비근무는 기존 배차 규칙에 위임한다. 명시적 0%와 구분한다.
-        delegate = (rows[:, -1] == 0) | ~np.bool_(operating)
+        delegate = (rows[:, -1] == 0) | (not operating or not observation.dispatch_due)
         for name in ("is_empty", "is_emergency_overflow", "has_pending_task"):
             delegate |= rows[:, TRUCK_COLUMNS.index(name)] > 0
         delegate.setflags(write=False)

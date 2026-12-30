@@ -84,7 +84,7 @@ def test_forced_delegation_is_not_zero_intervention(obs):
     assert T.decode_masked(city, np.array([2])) == ({}, 1)
 
 
-def truck_env(*, max_steps=5):
+def truck_env(*, max_steps=5, cadence="R1"):
     pytest.importorskip("gymnasium")
     from ai_backend.rebalancing.engine import CitizenResponse, Opening
     from ai_backend.rebalancing.experiment_settings import Experiment
@@ -106,6 +106,7 @@ def truck_env(*, max_steps=5):
             [Truck("v", "c", depot)],
             {"c": depot},
             {"a": (37.501, 127), "b": (37.502, 127)},
+            cadence=cadence,
         )
         return SimulationEngine(
             snap,
@@ -177,6 +178,30 @@ def test_truck_ppo():
     )
     with pytest.raises(ValueError, match="과거 평균"):
         execution_version("seoul", "main", "model-c:model-" + "0" * 64, "T")
+
+
+@pytest.mark.parametrize(
+    "cadence, steps", [("R2", 3), ("R3", 6), ("R4", 12), ("R5", 12)]
+)
+def test_truck_waits_for_scheduled_round(cadence, steps):
+    env = truck_env(max_steps=steps + 1, cadence=cadence)
+    env.reset(seed=1)
+    for _ in range(steps):
+        *_, info = env.step(np.zeros(2, dtype=int))
+        assert info["truck_choices"] == 0
+    *_, info = env.step(np.zeros(2, dtype=int))
+    assert info["truck_choices"] > 0
+
+
+def test_truck_ppo_excludes_intermediate_rounds():
+    pytest.importorskip("torch")
+    from ai_backend.rebalancing.mileage_training import PPOSettings, train_truck
+
+    env = truck_env(max_steps=8, cadence="R4")
+    _, updates = train_truck(
+        env, steps=8, settings=PPOSettings(rollout_steps=8, batch_size=8, epochs=1)
+    )
+    assert updates and all(sum(u.actions) == u.forced_actions for u in updates)
 
 
 def test_truck_gym_and_fieldops():

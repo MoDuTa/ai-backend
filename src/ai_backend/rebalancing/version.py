@@ -91,7 +91,7 @@ def execution_version(region: str, purpose: str, predictor: str, kind: str) -> d
             "observation_schema_version": "truck-57-v1",
             "action_schema_version": "truck-intervention-v1",
             "normalization_version": "independent-valid-v1",
-            "mask_version": "truck-dispatch-v1",
+            "mask_version": "truck-dispatch-v2",
             "reward_version": "truck-service-work-v1",
             "dispatch": "regional-supply-v1",
             "truck_intervention_options": options,
@@ -179,8 +179,6 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
             )
     predictor = spec["predictor_version"]
     expected = execution_version(region, spec.get("purpose"), predictor, kind)
-    if spec.get("execution") != expected:
-        raise ValueError("실행 판본 또는 행동 번호표가 현재 환경과 다릅니다.")
     days = spec["inputs"]["days"]
     if (
         not isinstance(days, dict)
@@ -188,6 +186,23 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
         or not all(isinstance(v, dict) for v in days.values())
     ):
         raise ValueError("체크포인트의 날짜별 학습 입력이 올바르지 않습니다.")
+    # 구판 T는 매 회차에 배차하는 R1에서만 동일한 선택 통계를 보장한다.
+    if (
+        kind == "T"
+        and spec.get("execution")
+        == {
+            **expected,
+            "mask_version": "truck-dispatch-v1",
+        }
+        and all(
+            isinstance(day.get("routes"), dict)
+            and day["routes"].get("cadence", "R1") == "R1"
+            for day in days.values()
+        )
+    ):
+        expected = {**expected, "mask_version": "truck-dispatch-v1"}
+    if spec.get("execution") != expected:
+        raise ValueError("실행 판본 또는 행동 번호표가 현재 환경과 다릅니다.")
     for day in days.values():
         model = day.get("forecast_model")
         if (model is not None or predictor.startswith("model-c:")) and (

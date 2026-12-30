@@ -141,6 +141,7 @@ class InventoryPlanner:
         internal_120m: bool = False,
         region: str = "seoul",
         dispatch_open: bool | None = None,
+        dispatch_due: bool = True,
         rostered_trucks: Mapping[str, int] | None = None,
         offer_network: OfferNetwork | None = None,
     ) -> PolicyInput:
@@ -231,6 +232,7 @@ class InventoryPlanner:
             complete_routes=complete_routes,
             region=region,
             dispatch_open=dispatch_open,
+            dispatch_due=dispatch_due,
             rostered_trucks=rostered_trucks,
             offer_network=offer_network,
             range_plans=plans,
