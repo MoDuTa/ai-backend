@@ -45,6 +45,33 @@ def test_reconnect_preserves_client_and_heartbeat(caplog):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("phase", ["connecting", "reading"])
+def test_restore_survives_expired_client(monkeypatch, phase):
+    from ai_backend.ui.tab_state import TabState
+
+    async def scenario():
+        async with user_simulation(lambda: ui.label("test")) as user:
+            client = await user.open("/")
+            calls = []
+
+            async def connected():
+                if phase == "connecting":
+                    client.delete()
+
+            async def javascript(*args, **kwargs):
+                calls.append("read")
+                client.delete()
+                raise TimeoutError
+
+            monkeypatch.setattr(client, "connected", connected)
+            monkeypatch.setattr(ui, "run_javascript", javascript)
+            with client:
+                assert await TabState.read("local") is None
+            assert calls == ([] if phase == "connecting" else ["read"])
+
+    asyncio.run(scenario())
+
+
 def test_drive_timeout_keeps_saved_path(tmp_path, monkeypatch, caplog):
     writes = []
     loaded = asyncio.Event()
