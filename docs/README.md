@@ -23,6 +23,8 @@
 | 추론 | [서버 아키텍처](inference/architecture.md) · [API 명세](inference/api.md) · [OpenAPI](inference/openapi.json) · [예시](inference/examples.json) | 계약이나 배포 방식 변경 |
 | 운영 | [모델 버전 이력](operations/model-versions.md) · [장애 대응](operations/runbook.md) | 승인·교체·롤백 또는 복구 절차 변경 |
 
+후순위 대전 공동 정책 F를 재개할 때는 [결정 현황과 남은 협의](models/reinforcement.md#대전-f-결정-현황)를 먼저 확인합니다. 기존 E/F 이력과 현재 독립형 실험의 결과는 분리합니다.
+
 ## 평가 결과
 
 | 지역 | 지도학습 | 재배치 정책 | 담당 |
