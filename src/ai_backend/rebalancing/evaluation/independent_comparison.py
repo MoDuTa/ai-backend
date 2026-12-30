@@ -383,6 +383,7 @@ def _matrix(
     fixed = None
     with ExitStack() as stack:
         for condition, settings in meta["matrix"].items():
+            progress(f"{condition} · 편성 준비")
             scenario = ResourceScenario.restore(area.id, settings)
             cache = stack.enter_context(DayCache(days))
             prepared = IndependentDays(
@@ -397,7 +398,8 @@ def _matrix(
             )
             if prepared.holidays != variants["T"].holidays:
                 raise ValueError("공휴일 판본이 달라졌습니다.")
-            for day in days:
+            for index, day in enumerate(days, start=1):
+                progress(f"{condition} · {day} · 입력 준비 {index}/{len(days)}")
                 prepared.add(day, *originals.get(day))
             frozen = _fixed(prepared)
             if fixed is None:

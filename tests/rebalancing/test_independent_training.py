@@ -852,6 +852,52 @@ def check_table(batch, region):
         assert csv_row["마감 미결(건)"] == ("0" if r["terminal"] else "")
 
 
+def test_matrix_cancel_during_preparation(monkeypatch):
+    from contextlib import nullcontext
+    from dataclasses import asdict
+    from types import SimpleNamespace
+
+    from ai_backend.rebalancing.evaluation import independent_comparison as compare
+    from ai_backend.rebalancing.resource_scenario import ResourceScenario
+
+    days = compare.validation_days("seoul")
+    scenario = ResourceScenario("seoul")
+    added, loaded, messages, closed = [], [], [], []
+
+    class Cache(nullcontext):
+        def __exit__(self, *args):
+            closed.append(True)
+
+    def load(day):
+        loaded.append(day)
+        return (None, None)
+
+    def progress(message):
+        messages.append(message)
+        if added:
+            raise InterruptedError("비교 중단")
+
+    prepared = SimpleNamespace(holidays=(), add=lambda day, *_: added.append(day))
+    monkeypatch.setattr(compare, "DayCache", lambda _: Cache())
+    monkeypatch.setattr(compare, "IndependentDays", lambda *a, **kw: prepared)
+    with pytest.raises(InterruptedError, match="비교 중단"):
+        compare._matrix(
+            SimpleNamespace(get=load),
+            None,
+            SimpleNamespace(id="seoul"),
+            days,
+            None,
+            None,
+            {"T": prepared},
+            {"matrix": {scenario.label: asdict(scenario)}, "purpose": "development"},
+            progress,
+            dispatch=None,
+        )
+    assert loaded == added == [days[0]]
+    assert closed == [True]
+    assert messages[-1] == f"{scenario.label} · {days[1]} · 입력 준비 2/14"
+
+
 def test_truck_sweeps_and_selector(tmp_path, monkeypatch):
     import asyncio
     from threading import Lock
