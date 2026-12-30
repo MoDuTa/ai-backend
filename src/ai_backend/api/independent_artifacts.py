@@ -1,0 +1,423 @@
+"""A13 · 기동 시 검증하는 CPU 전용 지자체별 독립 정책 묶음.
+
+서비스 수요 예측에는 인코딩을 완료한 마감 전 피처만 사용한다. 배차 규칙용
+평균은 서비스 모델 C와 분리하고 E0-A에는 두 결과 모두 전달하지 않는다.
+"""
+
+import csv
+import io
+import json
+import re
+from datetime import date, datetime
+from hashlib import sha256
+from typing import Annotated, Literal, Protocol
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
+import torch
+from pydantic import Field
+
+from ai_backend.rebalancing.adapters.base import return_options
+from ai_backend.rebalancing.contracts import CityBudget, Demand, StationForecast, Usage
+from ai_backend.rebalancing.contracts.independent import MileageStation, MileageView
+from ai_backend.rebalancing.engine import ReturnLimit
+from ai_backend.rebalancing.engine.citizens import OfferNetwork
+from ai_backend.rebalancing.gym_env import policy_spec
+from ai_backend.rebalancing.joint_policy import ActionSpace
+from ai_backend.rebalancing.mileage_model import MileageModel
+from ai_backend.rebalancing.observations import E0A_WIDTH, SlotLayout
+from ai_backend.rebalancing.policy_checkpoints import _restore_policy
+from ai_backend.rebalancing.predictors import HistoricalAveragePredictor
+from ai_backend.rebalancing.version import check_checkpoint
+from ai_backend.training.prediction_horizons import PredictionHorizon
+
+from .independent import IndependentRuntime
+from .independent_input import LEAD, REGIONS, StationRef
+from .prediction_input import Identifier, Kst, WireModel
+
+
+class Reader(Protocol):
+    def __call__(
+        self, key: str, limit: int, *, version_id: str | None = None
+    ) -> bytes: ...
+
+
+Version = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$")]
+Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+TARGETS = PredictionHorizon(120).targets
+MIB = 1024 * 1024
+
+
+class Ref(WireModel):
+    version: Version
+    sha256: Digest
+
+
+class Stations(WireModel):
+    day: date
+    sha256: Digest
+    version_id: Identifier | None = None
+
+
+class Probe(WireModel):
+    # 저장 전에 로컬에서 계산한 단일 대여소 결정과 비교한다.
+    station_id: Identifier
+    at: Kst
+    expected: Literal["none", "rental_100", "rental_200", "return_100", "return_200"]
+
+
+class Release(WireModel):
+    format: Literal["independent-v1"]
+    approved: Literal[True]
+    tenant_id: Identifier
+    region: Literal["seoul", "daejeon"]
+    version: Version
+    stations: Stations
+    average: Ref
+    mileage: Ref
+    probe: Probe
+    calendars: dict[Annotated[str, Field(pattern=r"^[1-9][0-9]{3}$")], Ref] = Field(
+        default_factory=dict, max_length=4
+    )
+    forecast: Ref | None = None
+    truck: Literal["RULE"] = "RULE"
+
+
+def _verified(
+    read: Reader, path: str, expected: str, limit: int, *, version_id=None
+) -> bytes:
+    body = read(path, limit, version_id=version_id) if version_id else read(path, limit)
+    if len(body) > limit or sha256(body).hexdigest() != expected:
+        raise ValueError("배포 파일 크기 또는 SHA-256이 일치하지 않습니다.")
+    return body
+
+
+def _stations(read: Reader, release: Release, cutoff: datetime):
+    path = f"stations/{release.tenant_id}/{release.stations.day}.csv"
+    data = _verified(
+        read,
+        path,
+        release.stations.sha256,
+        8 * MIB,
+        version_id=release.stations.version_id,
+    )
+    table = csv.DictReader(io.StringIO(data.decode("utf-8-sig")))
+    if not table.fieldnames or len(set(table.fieldnames)) != len(table.fieldnames):
+        raise ValueError("대여소 기준판 열을 확인하세요.")
+    stations, locations = {}, {}
+    latest_change = None
+    for row in table:
+        service, source = row["stationId"], row["sourceStationId"]
+        lat, lon = float(row["latitude"]), float(row["longitude"])
+        changed = datetime.fromisoformat(row["changedAt"])
+        if (
+            row["tenantId"] != release.tenant_id
+            or service in stations
+            or source in locations
+            or not -90 <= lat <= 90
+            or not -180 <= lon <= 180
+            or changed.tzinfo is None
+            or changed >= cutoff
+            or changed.astimezone(release.probe.at.tzinfo).date() > release.stations.day
+        ):
+            raise ValueError("대여소 기준판의 소속·번호·좌표·시각을 확인하세요.")
+        stations[service] = StationRef(source, row["centerId"], int(row["capacity"]))
+        if latest_change is None or changed > latest_change:
+            latest_change = changed
+        locations[source] = (lat, lon)
+    limit = ReturnLimit.UNLIMITED if release.region == "seoul" else ReturnLimit.RACKS
+    return stations, OfferNetwork(return_options(locations, 300), limit), latest_change
+
+
+def verify_offer(model, release: Release, stations):
+    probe = release.probe
+    ref = stations[probe.station_id]
+    row = MileageStation(
+        ref.source_id, ref.center_id, True, 1, ref.capacity, (Usage(0, 0),) * 3, ()
+    )
+    view = MileageView(
+        release.region, probe.at, probe.at - LEAD, (row,), CityBudget(1000, 500)
+    )
+    if model.offers(view)[ref.source_id].value != probe.expected:
+        raise ValueError("배포 전 로컬 추론 결과와 다릅니다.")
+
+
+def _calendar(read: Reader, release: Release) -> frozenset[date]:
+    """운영 연도별 특일 API 원본을 확인한다. 부분 응답은 평일 판정에 쓸 수 없다."""
+    days = set()
+    for year, ref in release.calendars.items():
+        path = f"models/{release.region}/calendar/{ref.version}/{year}.json"
+        response = json.loads(_verified(read, path, ref.sha256, MIB))["response"]
+        body = response["body"]
+        rows = body["items"]["item"]
+        if isinstance(rows, dict):
+            rows = [rows]
+        # 같은 날짜에 여러 기념일이 있어 중복 제거 전의 건수를 사용한다.
+        size = str(body.get("numOfRows"))
+        if (
+            response["header"]["resultCode"] != "00"
+            or not isinstance(rows, list)
+            or str(body.get("pageNo")) != "1"
+            or str(body.get("totalCount")) != str(len(rows))
+            or not size.isdecimal()
+            or int(size) < len(rows)
+        ):
+            raise ValueError(f"{year}년 공휴일 응답이 불완전합니다.")
+        annual = set()
+        for row in rows:
+            raw = str(row["locdate"])
+            if not re.fullmatch(year + r"[0-9]{4}", raw) or row["isHoliday"] not in (
+                "Y",
+                "N",
+            ):
+                raise ValueError(f"{year}년 공휴일 항목이 올바르지 않습니다.")
+            day = date.fromisoformat(raw)
+            if row["isHoliday"] == "Y":
+                annual.add(day)
+        if not annual:
+            raise ValueError(f"{year}년 공휴일이 비어 있습니다.")
+        days.update(annual)
+    return frozenset(days)
+
+
+def _mileage(read: Reader, release: Release, stations):
+    ref = release.mileage
+    root = f"models/{release.region}/policy/mileage/{ref.version}"
+    manifest = json.loads(
+        _verified(read, root + "/manifest.json", ref.sha256, 16 * MIB)
+    )
+    check_checkpoint(manifest, release.region, "main")
+    spec = manifest["spec"]
+    policy = spec["policy"]
+    layout = SlotLayout(tuple(policy["station_ids"]), tuple(policy["center_ids"]))
+    if (
+        manifest.get("local_only") is not False
+        or manifest["steps"] <= 0
+        or policy_spec(layout, ActionSpace.MILEAGE, E0A_WIDTH) != policy
+        or not {s.source_id for s in stations.values()} <= set(layout.station_ids)
+        or not {s.center_id for s in stations.values()} <= set(layout.center_ids)
+    ):
+        raise ValueError("E0-A 본 실험과 대여소·관측·행동 판본이 다릅니다.")
+    raw = _verified(read, root + "/policy.pt", manifest["sha256"]["policy.pt"], 8 * MIB)
+    state = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
+    with torch.device("cpu"):
+        model = MileageModel(
+            layout,
+            [date.fromisoformat(day) for day in spec["holidays"]],
+            state_width=E0A_WIDTH,
+        )
+    _restore_policy(model, manifest, state)
+    model.eval()
+    # 저장 시점의 기준 응답만 학습 달력으로 재현하고, 실제 요청에는 운영 달력만 쓴다.
+    verify_offer(model, release, stations)
+    model.holidays = _calendar(read, release)
+    return model
+
+
+class _Average:
+    """같은 지자체의 전월까지로 만든 ISO 요일·10분 칸 평균을 하루씩 인덱싱한다."""
+
+    def __init__(self, raw, release: Release, sources):
+        table = pq.read_table(io.BytesIO(raw))
+        metadata = table.schema.metadata or {}
+        self.month = metadata[b"month"].decode()
+        if (
+            metadata[b"region"].decode() != release.region
+            or not re.fullmatch("[0-9]{4}-(0[1-9]|1[0-2])", self.month)
+            or date.fromisoformat(metadata[b"history_through"].decode())
+            >= date.fromisoformat(self.month + "-01")
+        ):
+            raise ValueError("월별 과거 평균 산출 근거가 다릅니다.")
+        # 서울 전역 280만 행을 파이썬 객체와 중복 검사 set에 동시에 보관하지 않는다.
+        self.sources = sorted(sources)
+        mapped = pc.index_in(table["sourceStationId"], value_set=pa.array(self.sources))
+        if not table.num_rows or mapped.null_count:
+            raise ValueError("미등록 지점이 있거나 월별 평균이 비었습니다.")
+        day, slot = (table[key].to_numpy() for key in ("isoWeekday", "slot"))
+        if (
+            day.dtype.kind not in "iu"
+            or slot.dtype.kind not in "iu"
+            or day.min() < 1
+            or day.max() > 7
+            or slot.min() < 0
+            or slot.max() >= 144
+        ):
+            raise ValueError("요일과 시간 칸을 확인하세요.")
+        positions = (
+            mapped.to_numpy() * 1008
+            + (day.astype(np.int32) - 1) * 144
+            + slot.astype(np.int32)
+        )
+        if np.bincount(positions).max() > 1:
+            raise ValueError("지역·요일·시간별 평균 행이 중복됐습니다.")
+        self.values = np.full((len(sources) * 1008, 2), np.nan)
+        for col, name in enumerate(("rentals", "returns")):
+            values = table[name].to_numpy()
+            if not np.isfinite(values).all() or values.min() < 0:
+                raise ValueError("대여·반납 평균을 확인하세요.")
+            self.values[positions, col] = values
+        self.values = self.values.reshape(len(sources), 1008, 2)
+        self.today = None
+
+    def coverage_at(self, at, *, full_plan: bool) -> set[str]:
+        """실제 예측기와 같은 시작 칸부터 연속된 대여·반납 자료가 있는 원본 번호."""
+        if at.strftime("%Y-%m") != self.month or (at - LEAD).month != at.month:
+            return set()
+        start = at.weekday() * 144 + at.hour * 6 + at.minute // 10
+        slots = np.arange(start, start + (12 if full_plan else 6)) % 1008
+        complete = np.isfinite(self.values[:, slots, :]).all(axis=(1, 2))
+        return {self.sources[i] for i in np.flatnonzero(complete)}
+
+    def ready_at(self, at):
+        return bool(self.coverage_at(at, full_plan=at.hour % 2 == 0 and at.minute == 0))
+
+    def _daily(self, day):
+        start = day.weekday() * 144
+        for key, series in zip(self.sources, self.values, strict=True):
+            for index in range(start, start + 144 + 11):
+                rental, returned = series[index % 1008]
+                if not np.isnan(rental):
+                    yield (
+                        key,
+                        (index // 144) % 7 + 1,
+                        index % 144,
+                        Demand(float(rental), float(returned)),
+                    )
+
+    def predict(self, snapshot, *, full_plan):
+        day = snapshot.at.date()
+        if day.strftime("%Y-%m") != self.month:
+            return {}
+        predictor = self.today
+        if predictor is None or predictor.day != day:
+            predictor = HistoricalAveragePredictor(day, self._daily(day))
+            self.today = predictor
+        return predictor.predict(snapshot, full_plan=full_plan)
+
+
+class _Forecast:
+    """마감 전에 고정한 LightGBM 인코딩 행을 서비스 시각에만 사용한다."""
+
+    def __init__(self, read: Reader, release: Release, sources):
+        from lightgbm import Booster
+
+        ref = release.forecast
+        root = f"models/{release.region}/forecast/{ref.version}"
+        manifest = json.loads(_verified(read, root + "/manifest.json", ref.sha256, MIB))
+        columns = manifest["feature_columns"]
+        if (
+            manifest["region"] != release.region
+            or manifest["format"] != "lightgbm-encoded-120m-v1"
+            or manifest["run_id"] != ref.version
+            or not columns
+            or len(columns) != len(set(columns))
+            or manifest["local_only"] is not False
+        ):
+            raise ValueError("120분 모델 C의 지역·형식·공유 범위를 확인하세요.")
+        files = manifest["sha256"]
+        self.models = []
+        for target in TARGETS:
+            filename = target + ".txt"
+            raw = _verified(read, root + "/" + filename, files[filename], 128 * MIB)
+            model = Booster(model_str=raw.decode())
+            if model.feature_name() != columns or model.num_model_per_iteration() != 1:
+                raise ValueError("모델 C의 열 순서 또는 출력 수가 다릅니다.")
+            self.models.append(model)
+        raw = _verified(
+            read, root + "/features.parquet", files["features.parquet"], 256 * MIB
+        )
+        table = pq.read_table(io.BytesIO(raw))
+        metadata = table.schema.metadata or {}
+        if (
+            metadata.get(b"region") != release.region.encode()
+            or metadata.get(b"run_id") != ref.version.encode()
+        ):
+            raise ValueError("인코딩 피처의 지역과 모델 판본이 다릅니다.")
+        ids, times, arrived = [
+            table[key].to_pylist()
+            for key in ("sourceStationId", "predictionAt", "availableAt")
+        ]
+        self.data = np.column_stack([table[col].to_numpy() for col in columns]).astype(
+            np.float64, copy=False
+        )
+        if np.isinf(self.data).any():
+            raise ValueError("무한대 피처를 사용할 수 없습니다.")
+        self.rows = {}
+        for i, (key, at, observed) in enumerate(zip(ids, times, arrived, strict=True)):
+            items = self.rows.setdefault(at, {})
+            if (
+                key not in sources
+                or key in items
+                or not isinstance(at, datetime)
+                or at.utcoffset() != release.probe.at.utcoffset()
+                or at.minute % 10
+                or at.second
+                or at.microsecond
+                or observed >= at - LEAD
+            ):
+                raise ValueError("모델 C 입력의 마감 또는 대여소·시각 키 오류입니다.")
+            items[key] = i
+        if not self.rows:
+            raise ValueError("모델 C 피처가 없습니다.")
+
+    def coverage_at(self, at) -> set[str]:
+        return set(self.rows.get(at, ()))
+
+    def ready_at(self, at):
+        return at in self.rows
+
+    def predict(self, snapshot, *, full_plan):
+        items = self.rows.get(snapshot.at, {})
+        keys = [
+            s.station_no
+            for s in snapshot.stations
+            if s.operating and s.inventory is not None and s.station_no in items
+        ]
+        if not keys:
+            return {}
+        data = self.data[[items[key] for key in keys]]
+        values = zip(
+            *(m.predict(data, num_threads=1) for m in self.models), strict=True
+        )
+        output = {}
+        for key, row in zip(keys, values, strict=True):
+            nums = list(map(float, row))
+            output[key] = StationForecast(
+                Demand(*nums[:2]),
+                Demand(*nums[2:4]),
+                Demand(*nums[4:]) if full_plan else None,
+            )
+        return output
+
+
+def load_release(read: Reader, tenant: str, release: Release, *, slot: datetime):
+    if release.tenant_id != tenant or release.region != REGIONS[tenant]:
+        raise ValueError("지자체와 추론 묶음이 다릅니다.")
+    if release.stations.day > (slot - LEAD).date():
+        raise ValueError("미래 대여소 기준판입니다.")
+    stations, network, latest_change = _stations(read, release, slot - LEAD)
+    sources = {ref.source_id for ref in stations.values()}
+    average = _Average(
+        _verified(
+            read,
+            f"models/{release.region}/forecast/{release.average.version}/average.parquet",
+            release.average.sha256,
+            128 * MIB,
+        ),
+        release,
+        sources,
+    )
+    return IndependentRuntime(
+        region=release.region,
+        version=release.version,
+        stations=stations,
+        station_day=release.stations.day,
+        stations_changed_at=latest_change,
+        mileage=_mileage(read, release, stations),
+        calendar_years=frozenset(map(int, release.calendars)),
+        offer_network=network,
+        average=average,
+        forecast=_Forecast(read, release, sources) if release.forecast else None,
+    )
