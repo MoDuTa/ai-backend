@@ -60,7 +60,8 @@ def test_supported_external_features_do_not_require_live_data_at_load(loader):
     assert store.select(START).release.version == "v0"
 
 
-def test_boundary_reuse_and_explicit_rollback(loader):
+def test_boundary_reuse_and_explicit_rollback(loader, monkeypatch):
+    monkeypatch.setattr(releases, "current_round", lambda: START + STEP)
     store = RegionalModels("001")
     first, second = release(0), release(1)
     assert store.refresh(lambda *_: schedule(first, second))
@@ -224,3 +225,32 @@ def test_s3_stream_closed_on_truncation_or_excess(size):
         read_s3(client, "bucket", "key", 5)
     assert body.closed
     client.get_object.assert_called_once_with(Bucket="bucket", Key="key")
+
+
+@pytest.mark.parametrize("pin", [False, True])
+def test_future_releases_keep_active_until_next_round(loader, monkeypatch, pin):
+    now = START
+    monkeypatch.setattr(releases, "current_round", lambda: now)
+    store = RegionalModels("001")
+    assert store.refresh(lambda *_: schedule(release(0)))
+    first = store.select(now, pin=pin)
+    future = schedule(release(1), release(2))
+    assert not store.refresh(lambda *_: future)
+    assert store.select(now) is first
+    assert loader.call_count == 3  # 공통 지급 모델과 시점별 예측 모델 두 개
+    assert store.select(now + STEP, pin=False).release.version == "v1"
+    assert len(store._bundles) == 2
+    now += STEP
+    assert store.refresh(lambda *_: future)
+    assert store.select(now).release.version == "v1"
+    assert store.select(now + STEP).release.version == "v2"
+
+
+def test_pinned_retry_survives_same_round_replacement(loader, monkeypatch):
+    at = START + STEP
+    monkeypatch.setattr(releases, "current_round", lambda: at)
+    store = RegionalModels("001")
+    assert store.refresh(lambda *_: schedule(release(0)))
+    pinned = store.select(at)
+    assert not store.refresh(lambda *_: schedule(release(1), release(2)))
+    assert store.select(at) is pinned

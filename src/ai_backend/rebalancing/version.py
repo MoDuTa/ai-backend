@@ -141,6 +141,8 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
     if kind == "T":
         from .truck_partner import MileageReference
 
+        # 학습 상대는 규칙 C 또는 실행 ID·단계·체크섬을 고정한 E0-A다.
+        # 현재 배포된 지급 모델과는 독립적으로 체크포인트에 기록된 조건을 검증한다.
         MileageReference.parse(spec.get("mileage_partner"))
     if kind in ("E0-A", "T"):
         from .engine.mileage import TRAINING_BUDGET_MODE

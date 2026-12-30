@@ -94,3 +94,50 @@ def test_synthetic_bundle_cannot_serve_in_production():
     resolver = demo_resolver(lambda: AT)
     resolver.synthetic = False
     assert resolver("001") is None
+
+
+@pytest.mark.parametrize(
+    ("partner", "allowed"),
+    [
+        ({"policy": "C"}, True),
+        (
+            {"policy": "E0-A", "run_id": "fixed-1", "steps": 144, "checksum": "7" * 64},
+            True,
+        ),
+        ({"policy": "E0-A", "run_id": " ", "steps": 144, "checksum": "7" * 64}, False),
+        (
+            {"policy": "E0-A", "run_id": "fixed-1", "steps": 0, "checksum": "7" * 64},
+            False,
+        ),
+        (
+            {"policy": "E0-A", "run_id": "fixed-1", "steps": 144, "checksum": "bad"},
+            False,
+        ),
+        ({"policy": "C", "run_id": "other"}, False),
+        ({"policy": "F"}, False),
+        (None, False),
+    ],
+)
+def test_truck_release_checks_training_partner(partner, allowed):
+    import json
+
+    from ai_backend.api.independent_artifacts import Release, _truck_policy
+    from ai_backend.inference.split_demo import demo_files
+
+    files = demo_files("001", "seoul", AT, with_truck=True)
+    release = json.loads(files["models/seoul/active.json"])
+    path = "models/seoul/policy/truck/t/manifest.json"
+    record = json.loads(files[path])
+    record["spec"]["mileage_partner"] = partner
+    files[path] = json.dumps(record).encode()
+    release["truck"]["sha256"] = sha256(files[path]).hexdigest()
+    approved = Release.model_validate_json(json.dumps(release))
+
+    def load():
+        return _truck_policy(lambda key, limit: files[key], approved)
+
+    if allowed:
+        assert callable(load())
+    else:
+        with pytest.raises(ValueError):
+            load()

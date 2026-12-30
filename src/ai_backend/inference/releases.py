@@ -17,6 +17,7 @@ from ai_backend.api.prediction_input import Identifier, Kst, WireModel
 from .artifacts import Component, Read, Reference, Version, load_component, read_s3
 from .auth import TENANT_REGIONS
 from .features import feature_layout
+from .health import current_round
 from .stations import StationStore, StationTable
 
 LOG = logging.getLogger(__name__)
@@ -147,8 +148,15 @@ class RegionalModels:
 
         # 재기동 시 구판 손상이 신판 복구를 막지 않게 각각 검사한다.
         ok = True
+        at = current_round()
         for release in releases:
             if release.valid_from in ready:
+                continue
+            # 현재 판본과 바로 다음 판본이 있으면 먼 미래 가중치를 매번 내려받지 않는다.
+            if any(t <= at for t in ready) and any(
+                at < t < release.valid_from for t in ready
+            ):
+                ok = False
                 continue
             try:
                 policy = component("mileage", release.mileage)
@@ -180,7 +188,23 @@ class RegionalModels:
             )
         with self._lock:
             self._versions = identities
-            self._bundles = tuple(ready[t] for t in sorted(ready)[-2:])
+            # 새 일정 두 건이 모두 미래여도 현재 회차와 가장 가까운 다음 전환을 보존한다.
+            # 첫 응답이 이미 나갔다면 같은 회차의 재시도에는 고정한 판본이 우선한다.
+            at = current_round()
+            starts = sorted(ready)
+            effective = [t for t in starts if t <= at]
+            pinned = self._served.get(at)
+            current = next(
+                (t for t in effective if ready[t].release.version == pinned),
+                effective[-1] if effective else None,
+            )
+            if current is not None and current not in starts[-2:]:
+                starts = [current, starts[starts.index(current) + 1]]
+                ok = False  # 나머지 미래 판본은 다음 갱신에서 다시 시도한다.
+            elif current is None and len(starts) > 2:
+                starts = starts[:2]
+                ok = False
+            self._bundles = tuple(ready[t] for t in starts[-2:])
         return ok
 
 

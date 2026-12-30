@@ -118,7 +118,7 @@ uv run --isolated --locked --only-group inference-s3 --only-group rl python -m a
 - 서비스 센터 ID와 정책 센터 ID가 다르면 해당 `releases[]` 항목에 `"centerMap": {"north": "C01", "south": "C02"}`처럼 전체 대응표를 넣습니다. 값은 정책에 등록된 센터와 일대일이어야 합니다. 생략 시 정책에 같은 ID가 존재하는 경우만 연결합니다. 센터 매핑을 바꾸면 새 승인 판본을 사용합니다.
 - [패키지 복원](../../src/ai_backend/inference/artifacts.py)은 승인 해시와 완료 표시, 명세·실제 파일 체크섬을 대조합니다. 일정 16 KiB, 명세 16 MiB, 회귀 모델 각 256 MiB, 정책 8 MiB까지 지원합니다. 여섯 회귀 모델의 합성 입력 시험과 E0-A 상태·정규화 검사를 모두 통과해야 한 조합으로 채택합니다. 임시 사본은 복원 후 삭제합니다.
 - 일정은 적용 시각 오름차순으로 1~2건을 둡니다. 재기동 때 직전 판본도 복구하려면 두 건을 함께 게시합니다. 한국 시간 10분 경계에서 `validFrom ≤ baseTime < validUntil`을 적용합니다. 겹치면 준비된 최신 시작 시각을 우선하며 전환 후 그 판본이 만료되면 구판으로 자동 복귀하지 않습니다.
-- 프로세스별로 지역당 두 조합을 메모리에 보관하고 같은 모델은 재사용합니다. 최근 144개 요청 회차는 최초 선택에 고정하며 이미 교체되어 복원할 수 없는 고정 판본은 503으로 처리합니다. [장애 복구와 롤백](../operations/runbook.md#추론-모델-복구)을 참고하세요.
+- 프로세스별로 지역당 두 조합을 메모리에 보관하고 같은 모델은 재사용합니다. 미래 두 판본이 현재 회차를 밀어내는 경우 현재 판본과 가장 가까운 다음 판본을 유지하고 나머지는 다음 갱신으로 미룹니다. 최근 144개 요청 회차는 최초 선택에 고정하며 이미 교체되어 복원할 수 없는 고정 판본은 503으로 처리합니다. [장애 복구와 롤백](../operations/runbook.md#추론-모델-복구)을 참고하세요.
 
 기본 서버는 번호가 변환된 요청과 해당 회차의 `Bundle`로 [수요 예측](#서울대전-수요-예측)을 실행합니다. `bundle.stations`에는 기준 파일 날짜·SHA-256·서비스 ID별 원본 행이 들어 있습니다. 검증용으로 전체 추론 함수를 교체할 때는 `create_server(infer=...)`를 사용합니다. 아래 사항은 최종 운영 검증 기준입니다.
 
@@ -428,7 +428,7 @@ uv run --locked pytest -q tests/test_prediction_api.py tests/test_full_plan.py t
 - `python -m ai_backend.inference.server --mode split`으로 실행한다. 기존 v1과 통합 v2는 각각 `--mode v1`, `--mode v2`다. 분리형은 inference·rl·api-models 의존성을 설치한다.
 - `models/{region}/active.json`의 `format`은 `split-v2`다. 공통 참조 형식은 [Release](../../src/ai_backend/api/independent_artifacts.py)에 정의한다. 묶음·개별 버전은 최대 40자이고 승인된 파일은 같은 버전으로 덮어쓰지 않는다. CSV는 stationId·stationNo·centerId·capacity·latitude·longitude·changedAt이 필요하다. tenantId가 있으면 요청 지역과 대조한다.
 - `centerMap`은 예를 들어 서울에서 `{"center-001":"이수"}`, 대전에서 `{"center-002":"mock-1"}`이다. 실제 매핑과 근무표는 배포 전에 해당 지역 담당자가 확인한다. 합성 대수를 실측 대수로 해석하지 않는다.
-- T는 `models/{region}/policy/truck/{version}/manifest.json`과 `policy.pt`를 읽는다. T를 채택하지 않은 지역은 `truck: "RULE"`로 지정한다. 새 묶음에서 로드가 실패하면 이전 활성 판본을 유지한다. 운영 중 T의 개별 추론이 실패하면 규칙으로 전환한다.
+- T는 `models/{region}/policy/truck/{version}/manifest.json`과 `policy.pt`를 읽는다. 승인된 T의 `spec.mileage_partner`는 규칙 C 또는 실행 ID·양수 학습 단계·가중치 체크섬이 고정된 E0-A여야 한다. 학습 상대와 운영 시점의 마일리지 정책은 별도로 선택한다. T를 채택하지 않은 지역은 `truck: "RULE"`로 지정한다. 새 묶음에서 로드가 실패하면 이전 활성 판본을 유지한다. 운영 중 T의 개별 추론이 실패하면 규칙으로 전환한다.
 - 운영용 S3, EKS, 실모델, 실제 Prediction 저장·발행 및 복구 시간은 합성 시험과 별도로 검증한다. 실제 운영 배포와 ECR 발행은 이 작업에 포함되지 않는다.
 
 
