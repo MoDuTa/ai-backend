@@ -258,6 +258,8 @@ class ExperimentForm:
                 summary += " · 메모리 예상은 첫 회차 기준"
             if form[0].unified_revision:
                 summary += f" · 정답 {form[0].monthly.selected_policy}"
+            if form[0].include_estimated_zeros:
+                summary += f" · 추정 0건 학습 가중치 {form[0].seoul_weight:.1f}"
             self.summary.set_text(summary)
             self.rows.clear()
             with self.rows:

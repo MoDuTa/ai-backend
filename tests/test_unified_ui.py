@@ -249,6 +249,12 @@ def test_available_policy_switch(city, monthly, tmp_path):
                 set_field("training-target-policy", selected)
             else:
                 set_field("training-estimated", True)
+                await user.should_see(marker="training-seoul-weight")
+                set_field("training-seoul-weight", 0.4)
+                await user.should_see("추정 0건 학습 가중치 0.4")
+                set_field("training-estimated", False)
+                await user.should_not_see(marker="training-seoul-weight")
+                set_field("training-estimated", True)
             await user.should_see(f"{selected} · 기간 경계 제외 전", retries=60)
             user.find(kind=ui.tab, content="워크플로우").click()
             await user.should_see(marker="workflow-check")
@@ -265,6 +271,9 @@ def test_available_policy_switch(city, monthly, tmp_path):
                 user.find(
                     kind=ui.checkbox, content="학습·검증 정답에 추정 0건 포함"
                 ).click()
+                await user.should_see(marker="workflow-seoul-weight")
+                set_field("workflow-seoul-weight", 0.7)
+                await user.should_see("추정 0건 학습 가중치 0.7")
             await user.should_see(f"{selected} · 기간 경계 제외 전", retries=120)
 
     asyncio.run(exercise())
@@ -309,6 +318,7 @@ def test_restore_policy_requires_saved_profile(tmp_path, monkeypatch):
                 "region": "seoul",
                 "profile": plan.profile + "9",
                 "target_basis": ESTIMATED_TARGET_BASIS,
+                "estimated_weight": 0.3,
                 "selected_policy": "T02",
                 "target_policy_version": "v2",
                 "max_minutes": 60,
@@ -326,9 +336,107 @@ def test_restore_policy_requires_saved_profile(tmp_path, monkeypatch):
                     )
                 )
             assert loaded == [plan.profile]
+            await user.should_see("추정 0건 학습 가중치 0.3")
             await user.should_see(marker="training-estimated")
             [picker] = user.find(marker="training-estimated").elements
             assert picker.value
+
+    asyncio.run(exercise())
+
+
+def test_single_target_restores_default_after_weighted_model_and_trial(
+    tmp_path, monkeypatch
+):
+    import json
+    from types import SimpleNamespace
+
+    from test_model_c_training import make_training_fixture
+
+    import ai_backend.ui.dashboard as dashboard_ui
+    from ai_backend.training.build_targets import ESTIMATED_TARGET_BASIS
+    from ai_backend.ui.tab_state import TabState
+
+    datasets, _ = make_training_fixture(tmp_path)
+    profile = "features-base-estimated_zero_v2"
+    root = (datasets / "features-base").rename(datasets / profile)
+    for manifest in root.glob("*/manifest.json"):
+        manifest.write_text(json.dumps({"target_basis": ESTIMATED_TARGET_BASIS}))
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    callbacks = {}
+    validation = dashboard_ui.validation_workspace
+    tuning = dashboard_ui.TuningWorkspace
+
+    def capture_model(*args, **kwargs):
+        if kwargs["region"] == "seoul":
+            callbacks["model"] = kwargs["load_settings"]
+        return validation(*args, **kwargs)
+
+    def capture_trial(folder, apply, **kwargs):
+        if kwargs["region"] == "seoul":
+            callbacks["trial"] = apply
+        return tuning(folder, apply, **kwargs)
+
+    monkeypatch.setattr(dashboard_ui, "validation_workspace", capture_model)
+    monkeypatch.setattr(dashboard_ui, "TuningWorkspace", capture_trial)
+    monkeypatch.setattr(
+        dashboard_ui.TrainingSettingsState, "load_model", lambda *_: None
+    )
+    monkeypatch.setattr(
+        dashboard_ui.TrainingSettingsState, "load_trial", lambda *a, **kw: None
+    )
+    state = TabState(
+        "weight",
+        {
+            "configured": str(drive),
+            "drive": str(drive),
+            "region": "seoul",
+            "profile": profile,
+            "max_minutes": 60,
+            "location": str(datasets.resolve()),
+            "checked": ["2024-01"],
+            "start": "2024-02",
+            "end": "2024-02",
+            "tab": "training",
+            "seoul_weight": 0.4,
+        },
+    )
+    page = partial(
+        dashboard, drive, datasets, tmp_path / "models", tmp_path / "jobs", state=state
+    )
+
+    async def exercise():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("Drive 연결됨", retries=100)
+            await user.should_see("추정 0건 학습 가중치 0.4", retries=100)
+            for source, factor in (
+                ("model", None),
+                ("model", 0.3),
+                ("trial", None),
+                ("trial", 0.7),
+                ("model", None),
+            ):
+                info = {
+                    "region": "seoul",
+                    "profile": profile,
+                    "target_basis": ESTIMATED_TARGET_BASIS,
+                    "algorithm": "lightgbm",
+                    "selection_metric": "mae",
+                    "max_minutes": 60,
+                }
+                if factor is not None:
+                    info["estimated_weight"] = factor
+                with user:
+                    if source == "model":
+                        callbacks[source](
+                            SimpleNamespace(region="seoul", manifest=info)
+                        )
+                    else:
+                        callbacks[source](info, {"number": 0, "training_settings": {}})
+                await user.should_see(f"추정 0건 학습 가중치 {factor or 1.0:.1f}")
+                [slider] = user.find(marker="training-seoul-weight").elements
+                assert slider.value == (factor or 1.0)
 
     asyncio.run(exercise())
 
