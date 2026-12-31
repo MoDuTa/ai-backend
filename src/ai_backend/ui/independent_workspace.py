@@ -8,6 +8,7 @@ from threading import Event
 from nicegui import run, ui
 
 from ai_backend.rebalancing.engine.citizens import RESPONSE_MULTIPLIERS
+from ai_backend.rebalancing.evaluation.citizen_analysis import citizen_csv
 from ai_backend.rebalancing.evaluation.economics import costs_csv
 from ai_backend.rebalancing.evaluation.independent_metrics import (
     BATCH_SCHEMA,
@@ -254,8 +255,103 @@ def _report(batch, open_saved):
     _details(batch, open_saved)
 
 
+def _citizen_panel(batch):
+    rows = batch["citizen_summary"]
+    with ui.expansion("시민 반응과 마일리지 효율", icon="directions_bike").classes(
+        "w-full"
+    ):
+        ui.label(
+            "변경 성공은 제안을 수락한 뒤 대체 지점에서 거래한 건입니다. "
+            "원지점 승인에는 반대 방향에서 동선을 바꾼 이용자도 포함됩니다."
+        ).classes("subtle")
+        ui.label(
+            "실패 감소는 같은 조건의 규칙 C 대비 공통 첫 시도 기준입니다. T+E0-A는 T와 비교합니다. "
+            "실패가 줄지 않거나 정산이 미결이면 건당 추가 승인액을 표시하지 않습니다. 음수는 절감입니다."
+        ).classes("subtle")
+        shared = {
+            "condition": "조건",
+            "response": "대여/반납 계수 · 선택",
+            "policy": "정책",
+        }
+        _table(
+            {
+                **shared,
+                "completed": "변경 성공",
+                "approved_points": "승인(P)",
+                "original_paid": "원지점(P)",
+                "diverted_paid": "유도 지점(P)",
+                "retry_paid": "재탐색(P)",
+                "original_share": "원지점 비중",
+                "points_per_change": "변경 성공당 P",
+                "base": "대조",
+                "avoided": "실패 감소(건)",
+                "additional_points": "추가 승인(P)",
+                "points_per_avoided": "실패 감소당 추가 P",
+                "closed": "정산",
+            },
+            [
+                {
+                    **r,
+                    "id": i,
+                    "original_share": _rate(r["original_share"]),
+                    "closed": "완료" if r["closed"] else "미결",
+                    **{
+                        key: "미산출" if r[key] is None else round(r[key], 2)
+                        for key in ("points_per_change", "points_per_avoided")
+                    },
+                }
+                for i, r in enumerate(rows)
+                if r["direction"] == "all"
+            ],
+            "id",
+        )
+        ui.label(
+            "인지와 후보 유무는 각각 전체 기회에서 집계합니다. 둘 다 충족해야 제안하며 수락률은 수락 건수 ÷ 제안 건수입니다."
+        ).classes("subtle")
+        _table(
+            {
+                **shared,
+                "direction": "방향",
+                "opportunities": "기회",
+                "aware": "인지",
+                "candidates": "후보 있음",
+                "offers": "제안",
+                "accepted": "수락",
+                "acceptance_rate": "수락률",
+                "completed": "변경 성공",
+                "failed": "변경 실패",
+                "unknown": "재고 미상",
+                "free_moves": "무상 재탐색",
+                "extra_m": "추가 이동(m)",
+                "extra_seconds": "추가 이동(초)",
+                "approved_points": "승인(P)",
+            },
+            [
+                {
+                    **r,
+                    "id": i,
+                    "direction": "대여" if r["direction"] == "rental" else "반납",
+                    "acceptance_rate": _rate(r["acceptance_rate"]),
+                }
+                for i, r in enumerate(rows)
+                if r["direction"] != "all"
+            ],
+            "id",
+        )
+        ui.button(
+            "시민 반응 CSV",
+            icon="download",
+            on_click=lambda: ui.download(
+                citizen_csv(rows).encode("utf-8-sig"),
+                f"citizens-{batch['batch_id']}.csv",
+            ),
+        )
+
+
 def _details(batch, open_saved):
     uid = batch["batch_id"]
+    if batch.get("citizen_summary"):
+        _citizen_panel(batch)
     if batch["costs"]:
         with ui.expansion("비용 민감도와 손익분기점", icon="calculate").classes(
             "w-full"
@@ -607,6 +703,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
 
         modes = {
             "selected": "선택 조건과 기본 편성 대조",
+            "sensitivity": "시민 반응 5조건 · 수락 1·0.5·0배 및 대여·반납 계수 비교",
             "candidate": "선택한 편성에서 최대 효용과 거리 우선 비교 · 수락 1배",
             "response": "선택한 편성에서 수락 1·0.5·0배 일괄 비교",
         }
@@ -625,10 +722,14 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
             stress.set_visibility(standard and not truck.value)
             sweep.set_visibility(bool(truck.value))
             resource.set_visibility(not truck.value or sweep.value != "staffing")
-            if truck.value and sweep.value == "candidate":
+            if truck.value and sweep.value == "sensitivity":
+                resource.set_label(
+                    "편성만 사용 · 지역 기준, 저반응, 무반응, 반납 교체, 양방향 M1"
+                )
+            elif truck.value and sweep.value == "candidate":
                 resource.set_label("편성만 사용 · 후보 선택 방식 2종 비교")
             elif truck.value and sweep.value == "response":
-                resource.set_label("기준 편성 선택 · 수락 배율은 1·0.5·0으로 대체")
+                resource.set_label("편성만 사용 · 지역 기준 계수, 수락 1·0.5·0배")
             else:
                 resource.set_label("운영 자원 실험 조건")
             if truck.value:

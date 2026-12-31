@@ -342,6 +342,7 @@ def check_matrix(tmp_path, monkeypatch, region, ref, truck):
     assert key in compare.list_batches(region)
     analysis = batch["analysis"]
     assert len(analysis["summary"]) == 6 * len(batch["matrix"])
+    assert len(batch["citizen_summary"]) == 18 * len(batch["matrix"])
     if count < 14:
         assert all(p["screen"] == "보류" for p in analysis["pairs"])
     assert any(
@@ -375,6 +376,28 @@ def check_matrix(tmp_path, monkeypatch, region, ref, truck):
             assert record["policy"]["checksum"] == truck.checksum
         assert row["active_peak"] >= 0
     check_matrix_screen(batch)
+    if count < 14 and region == "daejeon":
+        # 실제 가중치를 다시 쓰되 기울기와 수락 배율만 바꿔 기록·재열기까지 확인한다.
+        monkeypatch.setattr(compare, "validation_days", lambda area: days[:1])
+        extra = compare.compare_independent(
+            tmp_path,
+            region,
+            ref.run_id,
+            ref.steps,
+            ref.checksum,
+            purpose="development",
+            sweep="sensitivity",
+            truck={
+                "run_id": truck.run_id,
+                "steps": truck.steps,
+                "checksum": truck.checksum,
+            },
+        )
+        alternate = compare.read_batch(region, extra)
+        assert len(alternate["rows"]) == 30
+        assert len(alternate["citizen_summary"]) == 90
+        assert len({r["response"] for r in alternate["citizen_summary"]}) == 3
+        monkeypatch.setattr(compare, "validation_days", lambda area: days[:count])
     path = compare._root(compare.get_region(region)) / key / "pairs.csv"
     path.write_bytes(b"bad")
     with pytest.raises(ValueError, match="정책 차이 CSV"):
@@ -398,6 +421,7 @@ def check_matrix_screen(batch):
         async with user_simulation(lambda: _report(batch, open_saved)) as user:
             await user.open("/")
             await user.should_see("6개 정책 성능 분석")
+            await user.should_see("시민 반응과 마일리지 효율")
             await user.should_see("학습·평가 배차 R10 · R1")
             await user.should_see("기본 편성의 규칙 C 대비 T+E0-A")
             user.find(kind=ui.button, content="선택한 하루 지도 재생").click()
@@ -599,6 +623,10 @@ def test_independent_comparison_and_replay(tmp_path, monkeypatch, region):
     batch = compare.read_batch(region, key)
     assert batch["dispatch"] == saved.spec["dispatch"]
     assert batch["minutes"] == 120
+    for totals in batch["citizen_summary"]:
+        if totals["direction"] == "all":
+            metric = batch["reports"][totals["condition"]]["metrics"][totals["policy"]]
+            assert totals["approved_points"] == metric["approved_points"]
     assert "R06 · R5" in compare.list_batches(region)[key]
     assert len(batch["rows"]) == (
         {"seoul": 126, "daejeon": 98}[region] if extended else 6
@@ -720,6 +748,8 @@ def test_resource_comparison_replays_identical_conditions(
     assert batch["dispatch"] == saved.spec["dispatch"]
     assert batch["dispatch"]["routing_preset"] == "R10"
     assert batch["resources"] == asdict(scenario)
+    assert len(batch["citizen_summary"]) == 9
+    assert all(r["condition"] == scenario.label for r in batch["citizen_summary"])
     assert len(batch["rows"]) == len(days) * 3
     assert all(item["response_multiplier"] == 0.5 for item in batch["costs"])
     with pytest.raises(ValueError, match="공식 채택"):
@@ -857,6 +887,7 @@ def check_table(batch, region, *, scheduled):
             user.find(kind=ui.button, content="비교표 열기").click()
             await user.should_see("선택한 하루 지도 재생", retries=60)
             await user.should_see(batch["batch_id"])
+            await user.should_see("시민 반응과 마일리지 효율")
             await user.should_see(
                 f"배차 알고리즘 {batch['dispatch']['routing_preset']} · 배차 주기 {batch['dispatch']['cadence']}"
             )

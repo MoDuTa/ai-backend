@@ -9,7 +9,24 @@ from .engine.citizens import M0, M1, RESPONSE_MULTIPLIERS, CitizenResponse
 from .fieldops.supply import STAFFING_PERCENTS, seoul_supply
 
 RESOURCE_SCHEMA = "resource-v3"
-BEHAVIORS = {"regional": "지역 기준 · 최대 효용", "nearest": "지역 기준 · 거리 우선"}
+BEHAVIORS = {
+    "regional": "지역 기준 · 최대 효용",
+    "nearest": "지역 기준 · 거리 우선",
+    "alternate_return": "반납 계수 교체",
+    "both_m1": "대여·반납 M1 가정",
+}
+
+
+def _sensitivities(region, behavior):
+    if behavior == "both_m1":
+        return M1, M1
+    use_m1 = (region == SEOUL) != (behavior == "alternate_return")
+    return M0, M1 if use_m1 else M0
+
+
+def response_label(region, behavior):
+    pair = "/".join("M1" if v == M1 else "M0" for v in _sensitivities(region, behavior))
+    return f"{pair} · {BEHAVIORS[behavior]}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,12 +56,14 @@ class ResourceScenario:
 
     def response(self, seed: int) -> CitizenResponse:
         """독립형 B/C 진단, 학습, 평가에서 같은 지역별 R2 조건을 사용한다."""
+        # 지역 기준에서 반납만 바꾸거나, 두 방향 모두 M1로 가정해 전이 영향을 본다.
+        rental, returns = _sensitivities(self.region, self.behavior)
         return CitizenResponse(
             seed=seed,
             region=self.region,
             maximize_utility=self.behavior != "nearest",
-            rental_sensitivity=M0,
-            return_sensitivity=M1 if self.region == SEOUL else M0,
+            rental_sensitivity=rental,
+            return_sensitivity=returns,
             response_multiplier=self.response_multiplier,
         )
 
@@ -55,7 +74,11 @@ class ResourceScenario:
             if self.region == SEOUL
             else "모의 차량 1대"
         )
-        suffix = "" if self.behavior == "regional" else " · " + BEHAVIORS[self.behavior]
+        suffix = (
+            ""
+            if self.behavior == "regional"
+            else " · " + response_label(self.region, self.behavior)
+        )
         return f"{roster} · 수락 {self.response_multiplier:g}배{suffix}"
 
     @classmethod
@@ -120,6 +143,18 @@ def comparison_scenarios(target: ResourceScenario, sweep: str = "selected"):
         cases = (baseline, normal, target)
     elif sweep == "staffing" and region == SEOUL:
         cases = tuple(ResourceScenario(region, n) for n in (100, 90, 80, 70))
+    elif sweep == "sensitivity":
+        # 편성을 바꾸지 않고 수락 강도와 기울기를 각각 바꾼다. 대전은 지역 기본이 M0/M0다.
+        cases = (
+            baseline,
+            normal,
+            ResourceScenario(region, target.staffing_percent, 0.5),
+            ResourceScenario(region, target.staffing_percent, 0),
+            ResourceScenario(
+                region, target.staffing_percent, behavior="alternate_return"
+            ),
+            ResourceScenario(region, target.staffing_percent, behavior="both_m1"),
+        )
     elif sweep == "candidate":
         cases = (
             baseline,

@@ -33,6 +33,7 @@ from ..resource_scenario import RESOURCE_SCHEMA, ResourceScenario, comparison_sc
 from ..truck_inference import TruckInference
 from ..truck_partner import MileageReference
 from ..version import code_hash, execution_version
+from .citizen_analysis import citizen_evidence, summarize
 from .day import run_day
 from .economics import CostDay, compare_costs, costs_csv
 from .holdout import check_unused, record_usage
@@ -59,6 +60,7 @@ _OLD_RESOURCES = ("resource-v1", "resource-v2")
 _OLD_MATRICES = ("policy-matrix-v2", "policy-matrix-v3")
 _LEGACY_MATRIX = "policy-matrix-v2"
 _WITH_DISPATCH = (
+    10,
     BATCH_SCHEMA,
     RESOURCE_SCHEMA,
     MATRIX_SCHEMA,
@@ -241,6 +243,7 @@ def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
                 weights=prepared.experiment.weights,
             )
         report.update(
+            citizen_activity=citizen_evidence(report, engine.settlement),
             scenario=name,
             shifts=fleet.shift_report(),
             overlap=overlap.summary(),
@@ -291,6 +294,7 @@ def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
             "source_hash": meta["files"]["report.json"],
             "model_id": policy.get("run_id"),
             **operations,
+            "citizen_activity": report["citizen_activity"],
             "overlap": report["overlap"],
             **_budget_evidence(report),
             "dispatch_rounds": report["dispatch_rounds"],
@@ -396,7 +400,7 @@ def _matrix(
     *,
     dispatch,
 ):
-    """동일한 원본에서 편성과 수락률만 바꾸고 정책별 주간 원장은 분리한다."""
+    """동일한 원본에서 편성과 시민 반응만 바꾸고 정책별 주간 원장은 분리한다."""
     generators = {}
     fixed = None
     with ExitStack() as stack:
@@ -477,6 +481,7 @@ def _root(area):
 
 
 def _save(area, report):
+    report["citizen_summary"] = summarize(report)
     folder = _root(area)
     folder.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=folder, prefix=".pending-") as tmp:
@@ -541,6 +546,13 @@ def read_batch(region, key, *, verify=True):
     if matrix != ("matrix" in batch) or matrix != ("truck_model" in batch):
         raise ValueError("정책 비교 판본과 모델 설정이 다릅니다.")
     if verify:
+        current = batch["schema"] in (BATCH_SCHEMA, RESOURCE_SCHEMA, MATRIX_SCHEMA)
+        if current and (
+            not batch.get("citizen_summary")
+            or any("citizen_activity" not in row for row in batch["rows"])
+            or batch["citizen_summary"] != summarize(batch)
+        ):
+            raise ValueError("시민 반응 요약과 일별 근거가 다릅니다.")
         if matrix and any(batch[k] != v for k, v in _matrix_results(batch).items()):
             raise ValueError("정책 분석과 일별 근거가 다릅니다.")
         if matrix:
@@ -619,8 +631,10 @@ def read_batch(region, key, *, verify=True):
                 != record["files"]["timeline.jsonl.gz"]
             ):
                 raise ValueError("지도 기록과 비교표의 조건이 다릅니다.")
-            if matrix or batch["schema"] in (9, BATCH_SCHEMA):
+            if current or matrix or batch["schema"] in (9, 10):
                 report = json.loads((replay_dir / "report.json").read_bytes())
+                if current and row["citizen_activity"] != report["citizen_activity"]:
+                    raise ValueError("재생 기록과 시민 반응 근거가 다릅니다.")
                 if matrix and any(
                     row[k] != report["operations"][k]
                     for k in ("empty_minutes", "excess_minutes", "active_peak")

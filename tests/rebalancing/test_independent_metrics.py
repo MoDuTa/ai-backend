@@ -1145,6 +1145,13 @@ def test_full_matrix_uses_both_validation_weeks(region):
         "rows": rows,
     }
     result = _matrix_results(batch)
+    # 구판 비교표의 지역·편성·수락 배율 3개 키는 조회만 유지한다.
+    legacy = deepcopy(batch)
+    legacy["schema"] = "policy-matrix-v3"
+    legacy["matrix"][scenario.label].pop("behavior")
+    assert _matrix_results(legacy) == result
+    with pytest.raises(ValueError, match="실험 설정"):
+        _matrix_results({**legacy, "schema": "policy-matrix-v4"})
     assert len(rows) == 84
     assert any(
         (pair["base"], pair["policy"]) == ("C", "T0")
