@@ -1,0 +1,44 @@
+"""서울 보상 진단의 경계 사례."""
+
+from types import SimpleNamespace as Item
+
+import pytest
+
+from ai_backend.rebalancing.contracts import Mileage, StationAction, TruckIntervention
+from ai_backend.rebalancing.evaluation.seoul_rewards import SeoulRewardAudit, shares
+
+
+def test_offers_ignore_withheld():
+    stations = {
+        k: Item(center_id="1", capacity=10, inventory=v)
+        for k, v in zip("abcd", [0, 20, 3, 0], strict=True)
+    }
+    decision = Item(
+        observation=Item(snapshot=Item(by_station=stations)),
+        actions={
+            "a": StationAction(Mileage.RENTAL_100),
+            "b": StationAction(Mileage.RETURN_200),
+            "c": StationAction(Mileage.NONE),
+            "d": StationAction(Mileage.NONE, TruckIntervention.NONE),
+        },
+    )
+    audit = SeoulRewardAudit()
+    audit.observe(
+        Item(plan=Item(decision=decision, independent=Item(offers={"a", "b", "c"}))),
+        None,
+    )
+    report = audit.summary(
+        {
+            "by_center": [
+                {"center_id": "1", "failures": 1},
+                {"center_id": "2", "failures": 0},
+            ],
+            "seoul": {"failures": 1},
+            "weights": {"failures": 1},
+        }
+    )
+    assert report["actions"]["no_offer_rate"] == pytest.approx(1 / 3)
+    assert report["actions"]["opposite_offers"] == 2
+    assert report["actions"]["truck_actions"]["0"] == 1
+    assert report["centers"][1]["no_offer_rate"] is None
+    assert shares({"x": 0}, {"x": 1}) == {"x": None}

@@ -22,6 +22,7 @@ from ..engine.inventory import cumulative_net
 from ..engine.rewards import REWARD_WEIGHTS
 from .dispatch import schedule_visits
 from .seoul_payments import SeoulPayments
+from .seoul_rewards import SeoulRewardAudit
 
 STEPS = timedelta(days=1) // STEP
 
@@ -156,6 +157,7 @@ def run_day(
         if engine.mileage_assumptions.get("seoul")
         else None
     )
+    audit = SeoulRewardAudit() if seoul else None
     stopped_at = start.at if opening_budget and not opening_budget.can_offer else None
     # 노출 차단(잔액 부족)과 정확히 0P가 된 시각은 다르다. 시작부터 0P면 관측 시작 시각이다.
     exhausted_at = (
@@ -212,6 +214,8 @@ def run_day(
                 controls["assigned_delivery"] += task.delivery
         if on_step is not None:
             on_step(result)
+        if audit:
+            audit.observe(result, actual)
         reward_steps.append(result.reward)
         planning += planned - before
         execution += perf_counter() - planned
@@ -391,13 +395,15 @@ def run_day(
             exhausted_at.isoformat() if exhausted_at else None
         )
     elapsed = perf_counter() - begin
+    reward_report = _reward_report(reward_steps, station_failures, mock, weights)
     return {
         "settlement": settlement,
         "scenario": "mock_dispatch" if mock else "no_truck",
         "lead_minutes": engine.lead_minutes,
         **({"station_attempts": attempts} if include_stations else {}),
         "steps": STEPS,
-        "reward": _reward_report(reward_steps, station_failures, mock, weights),
+        "reward": reward_report,
+        **({"seoul_reward": audit.summary(reward_report)} if audit else {}),
         "excess_percent": engine.excess_percent,
         "stations": len(start.stations),
         "centers": len(start.centers),
