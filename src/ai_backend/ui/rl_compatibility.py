@@ -5,11 +5,13 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 
 from ai_backend.features.custom_features import CUSTOM_KEY
+from ai_backend.features.regions import SEOUL
 from ai_backend.features.registry import RL_SUPPLY
 from ai_backend.rebalancing.evaluation.feature_supply import (
     column_sources,
     unsupported_columns,
 )
+from ai_backend.training.feature_selection import SEOUL_WEATHER
 
 
 def supply_summary(roles, unit):
@@ -55,11 +57,20 @@ class Compatibility:
         )
 
 
+def supply_role(region, key):
+    roles = RL_SUPPLY[region]
+    if region == SEOUL and key in SEOUL_WEATHER:
+        # 강수량·강수형태처럼 원본 묶음이 여러 개면 모두 같은 공급 방식을 지원해야 한다.
+        sources = {roles.get(source) for source in SEOUL_WEATHER[key]}
+        return sources.pop() if len(sources) == 1 else None
+    return roles.get(key)
+
+
 def incompatible(region, groups):
     return tuple(
         key
         for key in groups
-        if key not in RL_SUPPLY[region] and not CUSTOM_KEY.fullmatch(key)
+        if supply_role(region, key) is None and not CUSTOM_KEY.fullmatch(key)
     )
 
 
@@ -73,7 +84,7 @@ def preview(region, minutes, groups, last_month, labels):
     first = next_month([last_month])
     period = f"기간상 첫 후보 {first}" if first else "사용 월 확인 필요"
     summary = supply_summary(
-        (RL_SUPPLY[region].get(k, "external") for k in groups), "묶음"
+        (supply_role(region, k) or "external" for k in groups), "묶음"
     )
     note = (
         " · 사용자 외부 자료 등록 확인 필요"

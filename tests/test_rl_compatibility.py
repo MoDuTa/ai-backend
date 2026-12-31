@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pytest
 from nicegui.testing.user_simulation import user_simulation
 
+from ai_backend.training.feature_selection import SEOUL_WEATHER
 from ai_backend.ui.rl_compatibility import incompatible, preview
 from ai_backend.ui.training_features import TrainingFeaturePicker
 
@@ -27,19 +28,30 @@ def test_fixed_picker(tmp_path):
             picker.show_compatibility(state, period, "seoul", ("2025-12",))
 
         picker = TrainingFeaturePicker(change)
-        picker.configure("seoul", tmp_path, "profile", ("month", "bus"), {})
+        picker.configure(
+            "seoul", tmp_path, "profile", ("month", "bus", "weather", "precipitation"), {}
+        )
         change()
 
     async def exercise():
         async with user_simulation(page) as user:
             await user.open("/")
             await user.should_not_see(marker="rl-fixed-only")
-            await user.should_see("외부 자료 1묶음")
+            await user.should_see("외부 자료 5묶음")
             await user.should_see("2026-01")
             [mode] = user.find(marker="training-feature-mode").elements
             with user:
                 mode.set_value("subset")
             [selected] = user.find(marker="training-features").elements
-            assert selected.value == ["month", "bus"]
+            with user:
+                selected.set_value(list(SEOUL_WEATHER))
+            await user.should_see("강화학습 후보 · 외부 자료 4묶음")
+            await user.should_not_see("강화학습 연계 불가")
 
     asyncio.run(exercise())
+
+
+def test_seoul_weather_options_are_regional():
+    groups = tuple(SEOUL_WEATHER)
+    assert incompatible("seoul", groups) == ()
+    assert incompatible("daejeon", groups) == groups

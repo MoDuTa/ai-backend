@@ -88,6 +88,7 @@ class TrainingFeaturePicker:
         self._updating = False
         self._labels = {}
         self._automatic: tuple[str, ...] = ()
+        self._legacy_weather: tuple[str, ...] = ()
         with ui.element("section").classes("dashboard-card") as self.card:
             with ui.row().classes("panel-heading w-full items-center justify-between"):
                 ui.html("<h2>학습 피처</h2>")
@@ -173,7 +174,9 @@ class TrainingFeaturePicker:
         if coverage:
             available = coverage.selectable
         automatic = coverage.automatic if coverage else ()
+        self._legacy_weather = ()
         if region == SEOUL:
+            self._legacy_weather = tuple(key for key in available if key in WEATHER_DATA_GROUPS)
             # 이전 모델과 저장한 화면이 사용했던 날씨 묶음도 복원할 수 있게 한다.
             prior = set(copied_draft.training_features or ()) if copied_draft else set()
             if isinstance(restored, (CopiedFeatureDraft, SharedFeatureDraft)):
@@ -310,7 +313,12 @@ class TrainingFeaturePicker:
 
     def _apply_draft(self, draft: CopiedFeatureDraft) -> None:
         self._source = draft.source
-        options = self.groups.options
+        # 같은 기간에서 설정만 복사해도 해당 월에 있는 기존 기상 묶음을 복원한다.
+        requested = (draft.groups or ()) + draft.missing
+        options = {
+            **self.groups.options,
+            **{key: self._labels[key] for key in self._legacy_weather if key in requested},
+        }
         self._missing = ()
         if draft.groups is None:
             # 공통 학습셋에서 원본 전체 열(None)은 기간별 자동 선택과 다르다.
@@ -320,14 +328,13 @@ class TrainingFeaturePicker:
             )
         else:
             mode = "subset"
-            requested = draft.groups + draft.missing
             self._missing = tuple(k for k in requested if k not in options)
             values = [k for k in requested if k in options]
         self._updating = True
         try:
             self._set_modes()
             self.mode.set_value(mode)
-            self.groups.set_value(values)
+            self.groups.set_options(options, value=values)
         finally:
             self._updating = False
 
