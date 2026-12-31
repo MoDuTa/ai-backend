@@ -80,23 +80,34 @@ def weather_rows(archives):
 
 def stage_weather(db, rows):
     db.register("observations", pa.Table.from_pylist(list(rows), schema=WEATHER_SCHEMA))
-    # 소급 복구된 관측은 수신 이전에 사용하지 않는다. 동일 키의 상충 값은 제외.
+    # 값 검사를 통과한 행만 수신 시각 계산에 참여한다.
+    valid = []
     fields = []
     for key, (name, lo, hi) in WEATHER.items():
         extra = " AND v IN (0,1,2,3,5,6,7)" if key == "PTY" else ""
-        fields.append(f"""max(v) FILTER (WHERE category='{key}'
-            AND v BETWEEN {lo} AND {hi}{extra}) AS {name},
-            min(received) FILTER (WHERE category='{key}') AS {name}_received""")
+        valid.append(f"(category='{key}' AND v BETWEEN {lo} AND {hi}{extra})")
+        fields.append(f"""max(v) FILTER (WHERE category='{key}') AS {name},
+            min(received) FILTER (WHERE category='{key}') AS {name}_received,
+            min(conflict_at) FILTER (WHERE category='{key}') AS {name}_conflict_at""")
+    # 같은 값의 재수신은 무시하고, 다른 정상값이 도착한 시각부터만 결측 처리한다.
     db.execute(f"""
         CREATE TEMP TABLE weather AS
-        WITH valid AS (
+        WITH parsed AS (
             SELECT nx,ny,base_datetime::TIMESTAMP AS observed,category,
-                   min(collected_at)::TIMESTAMP AS received, min(try_cast(value AS FLOAT)) AS v
+                   collected_at::TIMESTAMP AS received, try_cast(value AS FLOAT) AS v
             FROM observations WHERE collected_at >= base_datetime
-            GROUP BY nx,ny,base_datetime,category
-            HAVING min(try_cast(value AS FLOAT))=max(try_cast(value AS FLOAT))
+        ), receipts AS (
+            SELECT nx,ny,observed,category,v,min(received) AS received
+            FROM parsed WHERE {" OR ".join(valid)}
+            GROUP BY nx,ny,observed,category,v
+        ), first_value_per_key AS (
+            SELECT *, lead(received) OVER by_time AS conflict_at
+            FROM receipts
+            WINDOW by_time AS (PARTITION BY nx,ny,observed,category ORDER BY received,v)
+            QUALIFY row_number() OVER by_time = 1
         )
-        SELECT nx,ny,observed,{",".join(fields)} FROM valid GROUP BY nx,ny,observed
+        SELECT nx,ny,observed,{",".join(fields)} FROM first_value_per_key
+        GROUP BY nx,ny,observed
     """)
 
 
@@ -246,7 +257,9 @@ def write_inputs(db, model, start, end, files, rows, path):
     ]
     for name, _, _ in WEATHER.values():
         columns.append(
-            f"CASE WHEN w.{name}_received<=t.prediction_at_kst THEN w.{name} END AS {name}"
+            f"""CASE WHEN w.{name}_received <= t.prediction_at_kst
+                AND (w.{name}_conflict_at IS NULL OR t.prediction_at_kst < w.{name}_conflict_at)
+                THEN w.{name} END AS {name}"""
         )
     sql = f"""SELECT {",".join(columns)} FROM sites s CROSS JOIN times t
         LEFT JOIN holidays h ON t.day=h.day
