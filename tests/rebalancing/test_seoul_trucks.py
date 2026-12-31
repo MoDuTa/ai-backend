@@ -161,3 +161,46 @@ def test_same_residual_and_missing_neighbors():
     observed.missing.add(("1", 1))
     with pytest.raises(ValueError, match="공통 표본"):
         compare(observed, simulated, {"1": "a"})
+
+
+def test_environment_cases_and_spread():
+    from ai_backend.rebalancing.evaluation.seoul_sensitivity import CASES, spread
+
+    assert CASES["staff70"].depot == CASES["L2"].depot == CASES["delay30"].depot
+    row = {
+        "day": AT.date(),
+        "case": "L2",
+        "km": 15,
+        "rental_failure": None,
+        "return_failure": 0.0,
+        "simulated_delivery": 3,
+        "simulated_pickup": 1,
+        "closing_normal": 0,
+        "closing_depot": 5,
+        "mean_stations": 2,
+    }
+    assert next(spread([row]))["range"] is None
+    assert next(spread([row, {**row, "km": 18}]))["range"] == 3
+
+
+def test_sensitivity_writes_complete_results(tmp_path):
+    import json
+
+    from ai_backend.rebalancing.evaluation.seoul_residuals import Hourly
+    from ai_backend.rebalancing.evaluation.seoul_sensitivity import CASES, measure
+    from ai_backend.rebalancing.predictors import FixedDemandPredictor
+
+    data = city()
+    plan = FleetPlan.synthetic(data)
+    obs = Hourly()
+    obs.stock = {(k, h): 5 for k in data.locations for h in range(24)}
+    out = tmp_path / "sample"
+    result = measure(data, FixedDemandPredictor(), plan, obs, CASES["setup3"], 101, out)
+    assert result["balance_error"] == 0
+    assert result["station_hours"] == 231
+    assert (
+        len((out / "timeline.csv").read_text(encoding="utf-8-sig").splitlines()) == 145
+    )
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf8"))
+    assert manifest["inputs"]["citizen_response"]["retry_profile"] == "distance_v1"
+    assert manifest["summary"] == result

@@ -337,6 +337,8 @@ def solve(
             == routing_enums_pb2.RoutingSearchStatus.ROUTING_FAIL_TIMEOUT
             else "no_solution"
         )
+    if stats is not None:
+        stats["objective"] = solution.ObjectiveValue()
     result = {}
     for k, truck in enumerate(trucks):
         route = []
