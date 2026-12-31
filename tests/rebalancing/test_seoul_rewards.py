@@ -172,3 +172,58 @@ def test_incremental_points_need_positive_gains_and_settlement():
         ]
         is None
     )
+
+
+def test_evaluation_seed_scope():
+    from ai_backend.rebalancing.evaluation.independent_comparison import (
+        _evaluation_seed,
+    )
+
+    assert _evaluation_seed("seoul", "main", 7, None) == 7
+    assert _evaluation_seed("seoul", "development", 7, 0) == 0
+    for region, purpose, seed in (
+        ("seoul", "main", 8),
+        ("daejeon", "development", 8),
+        ("seoul", "development", True),
+    ):
+        with pytest.raises(ValueError):
+            _evaluation_seed(region, purpose, 7, seed)
+
+
+def test_frozen_policy_dispersion(monkeypatch):
+    from ai_backend.rebalancing.evaluation import seoul_policy_report as diag
+
+    monkeypatch.setattr(
+        diag,
+        "read_manifest",
+        lambda key, region: {
+            "signature": {"citizen_seed": key, "trips_sha256": "same"}
+        },
+    )
+
+    def sample(seed):
+        batch = _batch()
+        batch.update(
+            batch_id=str(seed),
+            model_id="m",
+            seed=seed,
+            evaluation_seed=seed,
+            training_seed=17,
+        )
+        for row in batch["rows"]:
+            row.update(seed=seed, replay_id=str(seed))
+        return batch
+
+    a, b = sample(1), sample(2)
+    assert diag.spread([None, 1])["sample_sd"] is None
+    report = diag.repeated([a, b])
+    assert report["runs"][0]["training_seed"] == 17
+    assert report["runs"][0]["pairs"][0]["daily_spread"]["rental_rate_pp"]["n"] == 14
+    pair = report["by_evaluation_seed"][0]
+    assert pair["centers"]["1"]["rental_rate_pp"]["sample_sd"] == 0
+    assert pair["spread"]["approved_delta"]["n"] == 2
+    with pytest.raises(ValueError, match="시드"):
+        diag.repeated([a, a])
+    b["fixed"] = {"plans": "different"}
+    with pytest.raises(ValueError, match="조건"):
+        diag.repeated([a, b])

@@ -699,6 +699,21 @@ def list_batches(region):
     return dict(sorted(labels.items(), key=lambda item: item[1], reverse=True))
 
 
+def _evaluation_seed(region, purpose, training_seed, override):
+    if override is None:
+        return training_seed
+    if (
+        region != SEOUL
+        or purpose != "development"
+        or type(override) is not int
+        or not 0 <= override < 2**32
+    ):
+        raise ValueError(
+            "평가 시드 변경은 서울 개발 검증의 32비트 부호 없는 정수만 가능합니다."
+        )
+    return override
+
+
 def compare_independent(
     drive,
     region,
@@ -711,6 +726,7 @@ def compare_independent(
     resources: ResourceScenario | None = None,
     truck: dict | None = None,
     sweep: str = "selected",
+    evaluation_seed: int | None = None,
     progress=lambda message: None,
 ):
     """검증일을 임의로 교체하지 않는다. 마지막 시험 구간은 열지 않는다."""
@@ -763,7 +779,7 @@ def compare_independent(
     inputs = area.inputs()
     if spec["predictor_version"] != inputs.average_version:
         raise ValueError("학습과 검증의 과거 평균 판본이 다릅니다.")
-    seed = spec["seed"]
+    seed = _evaluation_seed(region, purpose, spec["seed"], evaluation_seed)
     experiment = Experiment(**spec["experiment"])
     batch_id = uuid4().hex
     expected = [(d.isoformat(), seed) for d in days]
@@ -791,6 +807,9 @@ def compare_independent(
         "preflight_sha256": reg["sha256"],
         **({"opening_mode": reg["opening_mode"]} if "opening_mode" in reg else {}),
     }
+    if region == SEOUL:
+        meta["training_seed"] = spec["seed"]
+        meta["evaluation_seed"] = seed
     if truck is not None:
         if (
             stress
