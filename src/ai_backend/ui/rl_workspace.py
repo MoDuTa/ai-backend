@@ -243,7 +243,94 @@ def rl_workspace(
         except (OSError, ValueError, TypeError) as exc:
             ui.notify(str(exc), type="warning")
 
-    def begin(resuming=False):
+    def new_request(region, precompute=False):
+        run_id = (
+            f"{region}-{policy.value}-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
+        )
+        independent = policy.value in ("E0-A", "T")
+        reference = None
+        if policy.value == "T" and partner.value != "rule":
+            reference = partners.get(partner.value)
+            if not reference or runs[reference.run_id].spec["purpose"] != purpose.value:
+                raise ValueError("같은 용도의 고정 E0-A 또는 규칙 지급 C를 선택하세요.")
+        if not independent and not predictor.value:
+            raise ValueError("예측기를 선택하세요.")
+        split, rows = dates.selection()
+        return RunRequest(
+            run_id,
+            policy.value,
+            rows[0].day,
+            rows[-1].day,
+            _integer(seed.value),
+            _integer(steps.value),
+            region=region,
+            budget=None if independent else _integer(budget.value),
+            model_id=None
+            if independent or predictor.value == "average"
+            else predictor.value,
+            models_dir=models_dir,
+            intercept=-1.5 if independent else RESPONSE_INTERCEPT[response.value],
+            mileage_partner=reference,
+            dispatch=dispatch.read(),
+            experiment=TRUCK_EXPERIMENT
+            if policy.value == "T"
+            else Experiment(lead_minutes=2)
+            if independent
+            else panel.read(),
+            device=device.value,
+            purpose=purpose.value,
+            split_version=split.version,
+            selected_days=tuple(row.day for row in rows if row.role == DateRole.TRAIN),
+            split_id=split.identity()["split_id"],
+            precompute_only=precompute,
+            share_statistics=share.value and share.enabled,
+        )
+
+    preview_scope = None
+
+    async def preview_statistics(force=False):
+        nonlocal preview_scope
+        region, drive = get_region_id(), get_drive()
+        if not drive or not dates.can_train or not ready or displayed_region != region:
+            preview_scope = None
+            cache_hint.set_text("학습 기간과 실행 환경을 확인하세요.")
+            return
+        status = local_status()
+        # 폼과 최근 실행 결과가 바뀔 때만 디스크를 조회한다. 캐시 확인 버튼으로 재조회 가능.
+        scope = (
+            drive,
+            region,
+            dates.revision,
+            dates.first.value,
+            dates.last.value,
+            *(field.value for field in fields),
+            predictor.value,
+            partner.value,
+            status.attempt_id if status else None,
+            status.normalization if status else None,
+        )
+        if scope == preview_scope and not force:
+            return
+        preview_scope = scope
+        cache_hint.set_text("표준화 캐시 확인 중")
+        try:
+            request = new_request(region)
+            cache = request.statistics_cache(drive, None)
+            message = await run.io_bound(cache.candidates)
+        except (ValueError, TypeError, KeyError, OSError):
+            message = "학습 조건을 확인하세요."
+        if (
+            not cache_hint.is_deleted
+            and preview_scope == scope
+            and drive == get_drive()
+            and region == get_region_id()
+        ):
+            cache_hint.set_text(message or "캐시 확인 실패")
+
+    async def refresh_cache():
+        await preview_statistics(force=True)
+
+    def begin(resuming=False, precompute=False):
         region = get_region_id()
         drive = get_drive()
         if (
@@ -268,52 +355,7 @@ def rl_workspace(
                     _integer(target.value), models_dir=models_dir, device=device.value
                 )
             else:
-                run_id = f"{region}-{policy.value}-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
-                independent = policy.value in ("E0-A", "T")
-                reference = None
-                if policy.value == "T" and partner.value != "rule":
-                    reference = partners.get(partner.value)
-                    if (
-                        not reference
-                        or runs[reference.run_id].spec["purpose"] != purpose.value
-                    ):
-                        raise ValueError(
-                            "같은 용도의 고정 E0-A 또는 규칙 지급 C를 선택하세요."
-                        )
-                if not independent and not predictor.value:
-                    raise ValueError("예측기를 선택하세요.")
-                split, rows = dates.selection()
-                request = RunRequest(
-                    run_id,
-                    policy.value,
-                    rows[0].day,
-                    rows[-1].day,
-                    _integer(seed.value),
-                    _integer(steps.value),
-                    region=region,
-                    budget=None if independent else _integer(budget.value),
-                    model_id=None
-                    if independent or predictor.value == "average"
-                    else predictor.value,
-                    models_dir=models_dir,
-                    intercept=-1.5
-                    if independent
-                    else RESPONSE_INTERCEPT[response.value],
-                    mileage_partner=reference,
-                    dispatch=dispatch.read(),
-                    experiment=TRUCK_EXPERIMENT
-                    if policy.value == "T"
-                    else Experiment(lead_minutes=2)
-                    if independent
-                    else panel.read(),
-                    device=device.value,
-                    purpose=purpose.value,
-                    split_version=split.version,
-                    selected_days=tuple(
-                        row.day for row in rows if row.role == DateRole.TRAIN
-                    ),
-                    split_id=split.identity()["split_id"],
-                )
+                request = new_request(region, precompute)
         except (ValueError, TypeError) as exc:
             ui.notify(str(exc), type="warning")
             return
@@ -345,14 +387,18 @@ def rl_workspace(
         request = status.request
         with job_panel:
             ui.label(
-                f"이 PC에서 학습 중 · {get_region(request.region).label} · {request.policy} · {request.run_id}"
+                f"이 PC에서 {'사전 계산 중' if request.precompute_only else '학습 중'} · {get_region(request.region).label} · {request.policy} · {request.run_id}"
             ).classes("text-sm font-semibold break-all")
             ui.label(dispatch_label(request.dispatch)).classes("subtle")
             if status.stopping:
-                ui.label("중단 요청을 받았습니다. 이번 갱신을 저장한 뒤 멈춥니다.")
+                ui.label(
+                    "사전 계산 중단 요청을 받았습니다."
+                    if request.precompute_only
+                    else "중단 요청을 받았습니다. 이번 갱신을 저장한 뒤 멈춥니다."
+                )
             else:
                 ui.button(
-                    "저장 후 중단",
+                    "사전 계산 중단" if request.precompute_only else "저장 후 중단",
                     icon="pause",
                     on_click=lambda: pause(status.attempt_id),
                 ).props("outline")
@@ -392,6 +438,15 @@ def rl_workspace(
             elem.set_enabled(not running and not independent)
         dates.set_enabled(not running)
         start.set_enabled(enabled and dates.can_train)
+        prepare.set_enabled(enabled and dates.can_train)
+        check_cache.set_enabled(enabled and dates.can_train)
+        can_share = (independent or predictor.value == "average") and (
+            policy.value != "T" or partner.value == "rule"
+        )
+        if not can_share:
+            share.set_value(False)
+        share.set_enabled(not running and can_share)
+        local_only.set_visibility(not can_share)
         saved = runs.get(picker.value)
         resume.set_enabled(
             enabled
@@ -509,6 +564,7 @@ def rl_workspace(
             count.set_text("수집한 단계 없음")
             timestamp.set_text("관측 대기")
             resources.set_text("")
+            cache_result.set_text("")
             for field in (active, missing, reward, mean):
                 field.set_text("—")
         badge.set_text(f"{area.label} 전역")
@@ -594,10 +650,21 @@ def rl_workspace(
                 else f"월 예산 {request.budget:,}P"
             )
         )
-        progress.set_value(status.collected / request.steps)
-        count.set_text(
-            f"{status.collected:,} / {request.steps:,}단계  ·  저장 {status.saved:,}단계"
-        )
+        cache_result.set_text(status.normalization)
+        if request.precompute_only or status.stage == "표준화 통계 계산":
+            total = len(request.days) * 144
+            complete = status.stage == "표준화 통계 준비 완료"
+            progress.set_value(1 if complete else status.calibration_steps / total)
+            count.set_text(
+                "통계 준비 완료 · 학습 단계 차감 없음"
+                if complete
+                else f"표준화 {status.calibration_steps:,} / {total:,}회 · 학습 전"
+            )
+        else:
+            progress.set_value(status.collected / request.steps)
+            count.set_text(
+                f"{status.collected:,} / {request.steps:,}단계  ·  저장 {status.saved:,}단계"
+            )
         resources.set_text(
             f"프로세스 메모리 {status.rss_bytes / 2**20:,.0f} MiB · 임시 캐시 {status.cache_bytes / 2**20:,.0f} MiB · 학습 {status.steps_per_second:.2f}단계/초"
             if status.rss_bytes
@@ -743,6 +810,36 @@ def rl_workspace(
                 )
                 forecast_hint = ui.label().classes("subtle")
                 policy.on_value_change(lambda: controls())
+                with ui.column().classes("w-full gap-1 rounded-lg border p-3"):
+                    with ui.row().classes("w-full items-center justify-between"):
+                        ui.label("표준화 통계").classes("font-semibold")
+                        check_cache = ui.button(
+                            "캐시 확인", icon="refresh", on_click=refresh_cache
+                        ).props("flat dense")
+                    cache_hint = (
+                        ui.label()
+                        .classes("text-sm text-primary")
+                        .props('role="status"')
+                        .mark("rl-cache-status")
+                    )
+                    ui.label(
+                        "선택한 학습일 전체를 1회 모의 실행합니다. 같은 입력이면 새 학습에서 로컬, Drive 순으로 재사용합니다."
+                    ).classes("subtle")
+                    share = ui.checkbox("통계만 공유 Drive에 저장", value=False).mark(
+                        "rl-cache-share"
+                    )
+                    local_only = ui.label(
+                        "모델 C 또는 고정 E0-A를 사용하면 로컬에만 저장합니다."
+                    ).classes("subtle")
+                    prepare = (
+                        ui.button(
+                            "표준화 통계 사전 계산",
+                            icon="calculate",
+                            on_click=lambda: begin(precompute=True),
+                        )
+                        .props("outline no-caps")
+                        .mark("rl-precompute")
+                    )
                 start = ui.button(
                     "새 정책 학습", icon="play_arrow", on_click=lambda: begin()
                 ).props("unelevated no-caps")
@@ -786,6 +883,7 @@ def rl_workspace(
             caption = ui.label("모델과 학습 기간을 선택하세요.").classes("subtle")
             hardware = ui.label().classes("text-sm font-semibold text-primary")
             with ui.column().classes("training-state w-full gap-2"):
+                cache_result = ui.label().classes("subtle break-all")
                 phase = ui.label("실행 대기").classes("font-bold break-all")
                 progress = (
                     ui.linear_progress(value=0)
@@ -808,5 +906,11 @@ def rl_workspace(
             job_panel.set_visibility(False)
     dates.on_change = controls
     controls()
+
+    async def refresh_preview():
+        if visible():
+            await preview_statistics()
+
     ui.timer(0.6, sync)
+    ui.timer(0.8, refresh_preview)
     return refresh

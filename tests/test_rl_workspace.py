@@ -667,3 +667,38 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
     assert load_recorded_policy("trial")[1]["schema"] == 2
     (root / "step-000000004/manifest.json").write_bytes(b"broken")
     assert list_runs()[0] == [] and "체크섬" in list_runs()[1][0]
+
+
+def test_statistics_button_and_progress(tmp_path, monkeypatch):
+    from ai_backend.rebalancing.date_split import load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(rl_workspace, "available", lambda: True)
+    slot = TrainingJob()
+    publish_date_split(tmp_path, load_registered_split("seoul"))
+
+    def prepare(root, request, report, stop, **kwargs):
+        report(normalization="캐시 사용 가능 · 로컬 저장 · Drive 저장")
+
+    monkeypatch.setattr(rl_training, "train_region", prepare)
+
+    def page():
+        rl_workspace.rl_workspace(slot, lambda: tmp_path, lambda: True)
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("일치하는 캐시 없음", retries=60)
+            [share] = user.find(marker="rl-cache-share").elements
+            assert not share.value
+            with user:
+                share.set_value(True)
+            user.find(marker="rl-precompute").click()
+            await user.should_see("표준화 통계 준비 완료", retries=60)
+            await user.should_see("캐시 사용 가능")
+            assert slot.policy.status.request.precompute_only
+            assert slot.policy.status.request.share_statistics
+            assert not slot.policy.status.saved
+
+    asyncio.run(check())
