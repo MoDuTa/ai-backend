@@ -21,6 +21,7 @@ from ..engine.core import STEP
 from ..engine.inventory import cumulative_net
 from ..engine.rewards import REWARD_WEIGHTS
 from .dispatch import schedule_visits
+from .seoul_payments import SeoulPayments
 
 STEPS = timedelta(days=1) // STEP
 
@@ -150,6 +151,11 @@ def run_day(
     mileage = {kind: Counter() for kind in responses}
     limited_by = Counter()
     opening_budget = engine.budget
+    seoul = (
+        SeoulPayments(start.at, opening_budget)
+        if engine.mileage_assumptions.get("seoul")
+        else None
+    )
     stopped_at = start.at if opening_budget and not opening_budget.can_offer else None
     # 노출 차단(잔액 부족)과 정확히 0P가 된 시각은 다르다. 시작부터 0P면 관측 시작 시각이다.
     exhausted_at = (
@@ -238,6 +244,8 @@ def run_day(
             counts["aware"] += int(opportunity.aware)
             counts["candidates"] += int(opportunity.candidate)
         for payment in result.payments:
+            if seoul:
+                seoul.payment(payment)
             responses[payment.kind][payment.route + "_paid"] += payment.approved
             mileage[payment.kind]["potential_points"] += payment.potential
             if budget and payment.approved:
@@ -363,6 +371,9 @@ def run_day(
         before = perf_counter()
         closing_day = engine.settle_day()
         settlement = closing_day.summary(weights)
+        if seoul:
+            for payment in closing_day.payments:
+                seoul.payment(payment)
         reward_steps[-1] = reward_steps[-1].with_settlement(closing_day.reward)
         extra_points = closing_day.reward.seoul.approved_points
         # 월이 바뀌면 원장 누계가 초기화되므로 정산 사건에서 직접 합산한다.
@@ -430,6 +441,7 @@ def run_day(
             "settlement_potential": settlement_potential,
             "episode_potential_points": potential_points + settlement_potential,
             "budget": budget_report,
+            **({"seoul_thresholds": seoul.times} if seoul else {}),
             "limited_by": dict(limited_by),
             **{
                 kind.name.lower(): {

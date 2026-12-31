@@ -15,16 +15,23 @@ class SeoulMileage:
     pool_size: int = 50_000
     frequent: bool = False
     history: str = "U0"
+    late: str = "L0"
 
     def __post_init__(self):
         if (
             type(self.pool_size) is not int
             or self.pool_size < 1
             or type(self.frequent) is not bool
+            or self.late not in ("L0", "L1", "L2")
             or self.history not in ("U0", "U1", "U2", "U3")
             or ((self.frequent or self.history == "U3") and self.pool_size < 5)
         ):
             raise ValueError("서울 가상 이용자 규모와 반복 배정 조건을 확인하세요.")
+
+    def assumed_late(self, duration):
+        # 실제 이용권·유예시간이 없는 모의 대조만 적용한다.
+        minutes = {"L0": None, "L1": 120, "L2": 60}[self.late]
+        return minutes is not None and duration.total_seconds() > minutes * 60
 
     def rider(self, seed: int, trip_id: str) -> str:
         key = f"{seed}/seoul/rider/{trip_id}"

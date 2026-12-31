@@ -330,6 +330,7 @@ def _budget_evidence(report):
         "opening_remaining": budget["opening_remaining"],
         "remaining_after_settlement": budget["opening_remaining"] - approved,
         "exhausted_at": budget["exhausted_at"],
+        **mileage.get("seoul_thresholds", {}),
     }
 
 

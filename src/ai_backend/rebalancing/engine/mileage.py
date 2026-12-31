@@ -423,7 +423,11 @@ class MileageLedger:
             ),
             "opening_city_monthly": self._city,
             "opening_city_source": "elapsed_days" if synthetic else "provided",
-            "eligibility": "normal_member_on_time_assumed",
+            "eligibility": (
+                f"simulated_{seoul.late}"
+                if seoul and seoul.late != "L0"
+                else "normal_member_on_time_assumed"
+            ),
         }
 
     def _validate_opening(self):
@@ -717,6 +721,10 @@ class MileageLedger:
         reason = claim.status if claim.status != "normal" else None
         if last.at - first.at < timedelta(minutes=5):
             reason = "short_trip"
+        elif (
+            self._seoul and not reason and self._seoul.assumed_late(last.at - first.at)
+        ):
+            reason = "late"
         # 개인은 반납일 기준, 지자체는 처리월 기준이다.
         date = last.at.date().isoformat()
         today = self.at.date().isoformat()

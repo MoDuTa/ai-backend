@@ -131,3 +131,73 @@ def test_calibration_seoul_only_rounds_opening_to_100():
     )
     with pytest.raises(ValueError):
         budget_evidence(AT.date(), data)
+
+
+@pytest.mark.parametrize(
+    ("late", "duration", "paid"),
+    [
+        ("L0", 7201, 200),
+        ("L1", 7200, 200),
+        ("L1", 7201, 0),
+        ("L2", 3600, 200),
+        ("L2", 3601, 0),
+        ("L2", 299, 0),
+        ("L2", 300, 200),
+    ],
+)
+def test_seoul_eligibility(late, duration, paid):
+    from ai_backend.rebalancing.engine import EventKind, EventResult, Outcome
+
+    ledger = MileageLedger(AT, ["ride"], seoul=SeoulMileage(late=late))
+    ledger.settle(
+        EventResult(AT, EventKind.RENTAL, "ride", "A", 1, 0, Outcome.APPLIED), 100
+    )
+    payments = ledger.settle(
+        EventResult(
+            AT + timedelta(seconds=duration),
+            EventKind.RETURN,
+            "ride",
+            "B",
+            0,
+            1,
+            Outcome.APPLIED,
+        ),
+        100,
+    )
+    assert (
+        sum(p.approved for p in payments) == sum(p.potential for p in payments) == paid
+    )
+
+
+def test_exhaustion_boundaries():
+    from types import SimpleNamespace
+
+    from ai_backend.rebalancing.contracts import CityBudget
+    from ai_backend.rebalancing.evaluation.seoul_payments import SeoulPayments
+
+    audit = SeoulPayments(AT, CityBudget(300, 200))
+    assert not any(audit.times.values())
+    for i, amount in enumerate((100, 90, 3, 7), 1):
+        at = AT + timedelta(minutes=i)
+        audit.payment(SimpleNamespace(at=at, approved=amount))
+        assert sum(v is not None for v in audit.times.values()) == i
+    assert audit.times["below_10_at"] == (AT + timedelta(minutes=3)).isoformat()
+    opening = SeoulPayments(AT, CityBudget(307, 7))
+    opening.payment(SimpleNamespace(at=AT.replace(month=10), approved=7))
+    assert (
+        opening.times["below_10_at"] == AT.isoformat()
+        and opening.times["zero_at"] is None
+    )
+
+
+def test_java_reference_uses_previous_station_counts_and_floors_estimates():
+    from ai_backend.rebalancing.evaluation.seoul_payments import backend_seoul_share
+
+    stations = {"seoul": 10, "new": 1}
+    assert backend_seoul_share(1100, stations, {}) == 1000
+    assert backend_seoul_share(1100, stations, {"seoul": (3, 0)}) == 1000
+    # 신규 1곳의 추정 잠재액은 (10+10)/(3+3)의 내림값 3이다.
+    assert (
+        backend_seoul_share(1100, stations, {"seoul": (3, 10), "gone": (3, 10)})
+        == 100 + 9900 // 13
+    )
