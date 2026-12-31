@@ -748,6 +748,7 @@ def compare_independent(
     truck: dict | None = None,
     sweep: str = "selected",
     evaluation_seed: int | None = None,
+    episode_days: int | None = None,
     progress=lambda message: None,
 ):
     """검증일을 임의로 교체하지 않는다. 마지막 시험 구간은 열지 않는다."""
@@ -765,6 +766,12 @@ def compare_independent(
         )
     area = get_region(region)
     days = validation_days(region)
+    if episode_days is not None:
+        from . import seoul_episodes
+
+        if region != SEOUL or stress or resources is not None or sweep != "selected":
+            raise ValueError("서울 연속 진단은 기본 편성에서만 실행하세요.")
+        days = tuple(d for group in seoul_episodes.blocks(episode_days) for d in group)
     model, record = load_recorded_policy(
         run_id, step=steps, region=region, purpose=purpose
     )
@@ -881,6 +888,22 @@ def compare_independent(
                 data = audit.load_day(inputs, drive, day, area.directory("cache"))
                 audit.inspect(data, selected=forecast)
                 originals.add(day, data, forecast)
+        if episode_days is not None:
+            seoul_episodes.evaluate(
+                episode_days,
+                drive,
+                area,
+                originals,
+                experiment,
+                dispatch,
+                model,
+                joint.variants() if truck else {},
+                {**meta, "split": split.identity()},
+                spec["holidays"],
+                progress,
+            )
+            audit.published = True
+            return batch_id
         if truck is not None:
             rows, fixed = _matrix(
                 originals,

@@ -524,6 +524,7 @@ def _execute(
     resources=None,
     truck=None,
     sweep="selected",
+    episode_days=None,
 ):
     from ai_backend.rebalancing.evaluation.independent_comparison import (
         compare_independent,
@@ -549,6 +550,7 @@ def _execute(
             resources=resources,
             truck=truck,
             sweep=sweep,
+            **({"episode_days": episode_days} if episode_days else {}),
             progress=progress,
         )
     finally:
@@ -588,6 +590,8 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         queue = SimpleQueue()
         models.clear()
         trucks.clear()
+        if episode is not None:
+            episode.set_value(0)
         sweep.set_value("selected")
         truck.set_options({"": "T 제외"}, value="")
         resource.set_value("standard")
@@ -607,6 +611,8 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         ):
             ui.notify("기록과 동일한 모델과 단계를 불러온 뒤 다시 시도하세요.")
             return
+        if episode is not None:
+            episode.set_value(0)
         truck.set_value("")
         model.set_value(saved.run_id)
         stress.set_value(False)
@@ -614,6 +620,18 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         status.set_text(
             "기록의 모델과 실험 설정을 복사했습니다. 입력 자료는 실행 시 다시 확인합니다."
         )
+
+    def listings():
+        from ai_backend.rebalancing.evaluation.independent_comparison import (
+            list_batches,
+        )
+
+        results = list_batches(region)
+        if region == SEOUL:
+            from ai_backend.rebalancing.evaluation.seoul_episodes import list_reports
+
+            results.update(list_reports())
+        return results
 
     async def action(kind):
         nonlocal busy, queue
@@ -629,14 +647,13 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         cancel.set_visibility(kind == "run")
         try:
             from ai_backend.rebalancing.evaluation.independent_comparison import (
-                list_batches,
                 read_batch,
             )
 
             if kind == "refresh":
                 status.set_text("지역별 E0-A 기록 확인 중")
                 runs, errors = await run.io_bound(list_runs, region)
-                batches = await run.io_bound(list_batches, region)
+                batches = await run.io_bound(listings)
                 if version != current:
                     return
                 models.clear()
@@ -683,6 +700,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                         "steps": saved.steps,
                         "checksum": saved.checksum,
                     }
+                length = episode.value if episode is not None else 0
                 status.set_text("월 예산표와 검증일 확인 중")
                 key = await run.io_bound(
                     _execute,
@@ -696,10 +714,13 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                     None if resource.value == "standard" else choices[resource.value],
                     reference,
                     sweep.value if truck.value else "selected",
+                    length or None,
                 )
+                if key and length:
+                    key = "episode-" + key
                 if current != version or not key:
                     return
-                batches = await run.io_bound(list_batches, region)
+                batches = await run.io_bound(listings)
                 if current != version:
                     return
                 history.set_options(batches, value=key)
@@ -708,6 +729,17 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                 key = history.value
                 if not key:
                     raise ValueError("비교 기록을 선택하세요.")
+            if region == SEOUL and key.startswith("episode-"):
+                from ai_backend.rebalancing.evaluation.seoul_episodes import read
+
+                batch = await run.io_bound(read, key.removeprefix("episode-"))
+                if current == version:
+                    tick()
+                    output.clear()
+                    with output:
+                        _episodes_report(batch)
+                    status.set_text("서울 자정 이월 진단 완료")
+                return
             batch = await run.io_bound(read_batch, region, key)
             if current == version:
                 tick()
@@ -801,7 +833,33 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         sweep.set_visibility(False)
         estimate = ui.label().classes("subtle")
 
+        episode = None
+        if region == SEOUL:
+            episode = ui.select(
+                {
+                    0: "기존 14일 비교",
+                    3: "각 주 첫 3일 · 독립일과 물리 연속 비교",
+                    7: "각 주 7일 · 독립일과 물리 연속 비교",
+                },
+                value=0,
+                label="서울 검증 방식",
+            ).classes("w-full")
+
         def change_condition():
+            length = episode.value if episode is not None else 0
+            if episode is not None:
+                execute.set_text("자정 이월 진단 시작" if length else "14일 비교 시작")
+            if length:
+                stress.set_value(False)
+                resource.set_value("standard")
+                sweep.set_value("selected")
+                for control in (resource, stress, sweep):
+                    control.set_visibility(False)
+                count = length * 4 * (6 if truck.value else 3)
+                estimate.set_text(
+                    f"두 주간을 따로 시작합니다. 기본 편성 · 총 {count}건 · 진단 전용 · 지도 재생 및 채택 판정 제외"
+                )
+                return
             standard = resource.value == "standard"
             if not standard or truck.value:
                 stress.set_value(False)
@@ -840,6 +898,8 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
             )
             cancel = ui.button("비교 중단", on_click=stop.set)
             cancel.set_visibility(False)
+        if episode is not None:
+            episode.on_value_change(change_condition)
         status = ui.label("저장 모델 또는 과거 결과를 불러오세요.").classes("subtle")
         history = ui.select({}, label="저장된 독립형 비교 기록").classes("w-full")
         history.on_value_change(lambda: output.clear())
@@ -855,6 +915,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
             stress,
             refresh,
             resource,
+            *((episode,) if episode is not None else ()),
         )
         ui.timer(0.5, tick)
     return reset
@@ -1040,4 +1101,81 @@ def _matrix_report(batch):
                 pairs_csv(analysis).encode("utf-8-sig"),
                 f"pairs-{batch['batch_id']}.csv",
             ),
+        )
+
+
+def _episodes_report(batch):
+    ui.label(
+        f"서울 자정 이월 진단 · 각 주 {batch['length']}일 · {batch['model_id']} · 시드 {batch['seed']}"
+    ).classes("text-lg font-semibold")
+    ui.label(
+        "V0는 매일 초기화하고 V2는 주간 첫날에만 초기화합니다. 다음 아침은 첫날을 제외한 07~09시 원 요청입니다. 모든 행에서 같은 날짜의 공통 표본을 사용합니다."
+    ).classes("subtle")
+    rows = []
+    for r in batch["summary"]:
+        rows.append(
+            {
+                "id": r["policy"] + " · " + r["mode"],
+                "attempts": r["rental_attempts"],
+                "fail": _rate(r["rental_rate"]),
+                "quit": _rate(r["abandonment_rate"]),
+                "morning": _rate(r["morning"]["rental_rate"]),
+                "cost": r["daily_approved"],
+                "km": round(r["daily_distance_m"] / 1000, 1),
+                "active": _rate(r["activation_rate"]),
+                "empty": round(r["daily_empty"]),
+                "excess": round(r["daily_excess"]),
+            }
+        )
+    _table(
+        {
+            "id": "정책 · 방식",
+            "attempts": "대여 시도",
+            "fail": "첫 대여 실패",
+            "quit": "포기",
+            "morning": "다음 아침 실패",
+            "cost": "당일 승인 합계(P)",
+            "km": "당일 km",
+            "active": "지급 가능 제안 비율",
+            "empty": "고갈(분)",
+            "excess": "과잉(분)",
+        },
+        sorted(rows, key=lambda r: r["id"]),
+        "id",
+    )
+    ui.label(
+        "지급 가능 제안은 10분 시작 잔액으로 감당할 수 있는 제안이 한 곳 이상인 회차입니다. 개인별 실제 승인과 구분합니다. V0는 매일, V2는 각 주 마지막 날에만 종료 정산합니다."
+    ).classes("subtle")
+    with ui.expansion("일별 원장과 자정 수량 검산").classes("w-full"):
+        details = []
+        for r in batch["rows"]:
+            b = r["budget"]
+            change = r["boundary_change"]
+            details.append(
+                {
+                    "id": f"{r['day']} · {r['policy']} · {r['mode']}",
+                    "open": b["opening_remaining"],
+                    "potential": b["potential_points"],
+                    "paid": r["approved_points"],
+                    "low": b["below_100_at"] or "—",
+                    "stop": b["zero_at"] or "—",
+                    "reset": change["reset_delta"] if change else "—",
+                    "error": r["boundary"]["day"]["error"],
+                    "pending": r["pending_trips"],
+                }
+            )
+        _table(
+            {
+                "id": "날짜 · 정책 · 방식",
+                "open": "시작(P)",
+                "potential": "잠재(P)",
+                "paid": "정산 포함 승인(P)",
+                "low": "100P 미만",
+                "stop": "0P",
+                "reset": "초기화 증감(대)",
+                "error": "보존 오차(대)",
+                "pending": "자정 미결",
+            },
+            details,
+            "id",
         )

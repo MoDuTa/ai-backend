@@ -118,3 +118,46 @@ def test_seoul_midnight_transfers_the_simulated_stock(monkeypatch, tmp_path):
         assert nxt.snapshot.by_station["1"].inventory == 7
         with pytest.raises(ValueError, match="미정산"):
             SeoulContinuation(nxt)
+
+
+def test_seoul_validation_blocks(tmp_path, monkeypatch):
+    from test_independent_training import (
+        Event,
+        fixture_inputs,
+        read_latest,
+        train_region,
+    )
+
+    from ai_backend.rebalancing.evaluation import seoul_episodes as episodes
+    from ai_backend.rebalancing.evaluation.independent_comparison import (
+        compare_independent,
+    )
+    from ai_backend.rebalancing.regions import get_region
+
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    monkeypatch.chdir(tmp_path)
+    req = fixture_inputs(monkeypatch, tmp_path, "seoul")
+    train_region(tmp_path, req, lambda **kw: None, Event())
+    saved = read_latest(get_region("seoul").run_path(req.run_id), region="seoul")
+    key = compare_independent(
+        tmp_path,
+        "seoul",
+        req.run_id,
+        req.steps,
+        saved.checksum,
+        purpose="development",
+        episode_days=3,
+    )
+    batch = episodes.read(key)
+    assert len(batch["rows"]) == 36
+    assert len(batch["summary"]) == 6
+    for row in batch["rows"]:
+        assert row["terminal"] == (row["mode"] == "V0" or row["index"] == 3)
+        assert (row["boundary_change"] is None) == (row["index"] == 1)
+        assert row["boundary"]["day"]["error"] == 0
+        assert row["rental_attempts"] == 1
+    path = episodes.folder() / key / "summary.json"
+    path.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="파일 변경"):
+        episodes.read(key)
