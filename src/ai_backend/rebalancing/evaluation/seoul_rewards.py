@@ -34,10 +34,73 @@ class SeoulRewardAudit:
         self.centers = defaultdict(Counter)
 
         self.exposure = Counter()
+        self.paid = defaultdict(Counter)
 
     def observe(self, step, actual):
+        self.payments(step.payments)
         self.decisions(step.plan)
         self.inventory(actual, step.snapshot.at, step.events)
+
+    def payments(self, payments):
+        for payment in payments:
+            counts = self.paid[payment.kind.name.lower()]
+            counts["approved_count"] += int(payment.approved > 0)
+            counts["approved_points"] += payment.approved
+            counts["diverted_points"] += (
+                payment.approved if payment.route == "diverted" else 0
+            )
+
+    def execution(self, report):
+        # 제안은 대여소·회차, 시민 반응은 거래, 승인은 정산 시점 기준이다.
+        actions = report["seoul_reward"]["actions"]
+        checks = report["dispatch"].get("fieldops_checks", {})
+        result = {}
+        for direction, amount in (
+            ("rental", "rental_points"),
+            ("return", "return_points"),
+        ):
+            citizens = report["citizens"][direction]
+            paid = self.paid[direction]
+            result[direction] = {
+                "proposal_slots": sum(
+                    actions["offers"][m.value] for m in Mileage if getattr(m, amount)
+                ),
+                **{
+                    key: citizens[key]
+                    for key in (
+                        "offers",
+                        "accepted",
+                        "completed",
+                        "failed",
+                        "unknown",
+                        "pending",
+                    )
+                },
+                **{
+                    key: paid[key]
+                    for key in ("approved_count", "approved_points", "diverted_points")
+                },
+            }
+        if (
+            sum(r["approved_points"] for r in result.values())
+            != report["mileage"]["episode_approved_points"]
+        ):
+            raise ValueError("정산 포함 방향별 승인 합계가 다릅니다.")
+        result["truck"] = {
+            "intervention_slots": actions["truck_actions"],
+            **{
+                direction: {
+                    "requested_at_checks": checks.get("requested_" + direction, 0),
+                    "newly_assigned": report["dispatch"].get("assigned_" + direction),
+                    "completed": report["dispatch"][done],
+                }
+                for direction, done in (
+                    ("pickup", "picked_up"),
+                    ("delivery", "delivered"),
+                )
+            },
+        }
+        return result
 
     def inventory(self, actual, stop, events):
         # 마감 관측과 별개로 적용 구간의 시작 재고와 실제 사건 시각을 쓴다.

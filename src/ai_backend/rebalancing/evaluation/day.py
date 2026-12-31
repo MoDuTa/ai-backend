@@ -377,6 +377,7 @@ def run_day(
         settlement = closing_day.summary(weights)
         if seoul:
             seoul.record(closing_day.events, closing_day.payments)
+            audit.payments(closing_day.payments)
         reward_steps[-1] = reward_steps[-1].with_settlement(closing_day.reward)
         extra_points = closing_day.reward.seoul.approved_points
         # 월이 바뀌면 원장 누계가 초기화되므로 정산 사건에서 직접 합산한다.
@@ -396,7 +397,7 @@ def run_day(
         )
     elapsed = perf_counter() - begin
     reward_report = _reward_report(reward_steps, station_failures, mock, weights)
-    return {
+    report = {
         "settlement": settlement,
         "scenario": "mock_dispatch" if mock else "no_truck",
         "lead_minutes": engine.lead_minutes,
@@ -492,6 +493,9 @@ def run_day(
         - balance.net_inflow
         + initial.net_inflow,
     }
+    if audit:
+        report["seoul_reward"]["execution"] = audit.execution(report)
+    return report
 
 
 def score_hourly(

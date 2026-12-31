@@ -221,6 +221,20 @@ def measure(data, forecast, plan, limits, seed, cases, *, audits=None, cadence="
             **report["seoul_reward"]["sensitivity"],
             "equal_weight_vs_B": crossing(reference, terms),
             **report["seoul_reward"]["actions"]["offers"],
+            **{
+                direction + "_" + key: val
+                for direction, fields in report["seoul_reward"]["execution"].items()
+                if direction in ("rental", "return")
+                for key, val in fields.items()
+            },
+            **{
+                direction + "_" + key: val
+                for direction, fields in report["seoul_reward"]["execution"][
+                    "truck"
+                ].items()
+                if direction in ("delivery", "pickup")
+                for key, val in fields.items()
+            },
             "opposite_offers": report["seoul_reward"]["actions"]["opposite_offers"],
             "balance_error": report["balance_error"],
         }
