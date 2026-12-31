@@ -4,6 +4,7 @@ import argparse
 import gzip
 import json
 import re
+from datetime import date
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -50,7 +51,7 @@ WEATHER_SCHEMA = pa.schema(
 )
 
 
-def convert(root, source, month, output):
+def convert(root, source, month, output, *, inventory_dates=None):
     if source not in SOURCES or not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", month):
         raise ValueError("지원하는 자료 종류와 YYYY-MM을 지정하세요")
     paths = sorted((root / source).glob(f"{month}-*/*.json.gz"))
@@ -58,6 +59,13 @@ def convert(root, source, month, output):
         paths = sorted((root / source).glob(f"{month}-*/*/*.json.gz"))
     elif source.endswith("/station_info"):
         paths = sorted((root / source).glob(f"{month}-*.json.gz"))
+    if inventory_dates is not None:
+        if source not in {"seoul/inventory", "daejeon/inventory"}:
+            raise ValueError(
+                "날짜 범위는 10분 실시간 재고 원본에만 적용할 수 있습니다."
+            )
+        start, end = inventory_dates
+        paths = [p for p in paths if start <= date.fromisoformat(p.parent.name) <= end]
     if not paths:
         raise ValueError(f"{source} {month} 원본이 없습니다")
     schema = WEATHER_SCHEMA if source.startswith("weather/") else BIKE_SCHEMA

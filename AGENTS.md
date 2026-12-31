@@ -58,6 +58,7 @@
 - **저장과 재개**는 [ModelArtifacts](src/ai_backend/training/model_artifacts.py)를 사용합니다. 새 설정이 모델 결과에 영향을 주면 재개 조건에 포함하고, 완료 기록과 체크섬 검증을 유지합니다. 임시 폴더는 게시하지 않습니다. 경로는 `horizon.dataset_root`로 결정하고 대전은 그 아래 지역 경로를 사용합니다. 새 120분 학습셋은 `horizon-120m-v2/`, 대전의 120분 정답 원본은 `model_c_recorded_v1_120m-v2/`에 둡니다. 60~120분은 10분 실적 6칸이 모두 유효해야 합니다. 이전 8개 모델 데이터를 새 경로로 옮기지 않습니다. 예측 시간을 늘릴 때 `tests/test_prediction_horizons.py`, `test_extended_workflow.py`, `test_drive_worker.py`, `test_daejeon_monthly_dc.py`를 함께 확인합니다.
 - **실행 경로**는 [NiceGUI 대시보드](src/ai_backend/ui/dashboard.py)에서 확인합니다. 학습 탭의 일반 학습은 `train_model_c`를 호출합니다. 월별 통합 실행과 튜닝은 [Prefect 흐름](src/ai_backend/flows)에서 순서와 재시도를 관리합니다. 공통 계산과 검증은 Python 모듈에 두고 화면과 CLI에서 재사용합니다.
 - **자동 수집 현황**은 실시간 원본 확보 여부를 확인하는 기능입니다. 수집 완료와 월별 학습 입력 준비 여부는 별도로 판정합니다. [서울 시뮬레이션](src/ai_backend/simulation)은 운행 이력 재생과 정책 비교를 담당하며, 모의 정책 효과와 실측 예측 오차를 구분합니다.
+- **실시간 재고 제한 평가**는 [전용 입력 생성기](src/ai_backend/features/realtime_holdout.py)와 [실측 재고 채점기](src/ai_backend/training/realtime_inventory.py)를 사용합니다. 지역·재고 판본·월·피처 조합을 맞추고 과거에 확보하지 못한 이용량은 결측으로 유지합니다. 재고 변화로 대여·반납 정답을 만들지 않습니다. 제한 평가 점수는 일반 독립 시험과 분리하고 같은 표본의 재고 유지 기준선, 채점률과 누락 입력을 함께 보고합니다.
 
 ## 변경 범위 확인
 
