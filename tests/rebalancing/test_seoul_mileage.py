@@ -201,3 +201,66 @@ def test_java_reference_uses_previous_station_counts_and_floors_estimates():
         backend_seoul_share(1100, stations, {"seoul": (3, 10), "gone": (3, 10)})
         == 100 + 9900 // 13
     )
+
+
+def test_pairs_exclude_unknown_and_no_saving():
+    from ai_backend.rebalancing.evaluation.seoul_mileage import paired
+
+    first = {"a": True, "b": True}
+    other = {"b": False, "c": True}
+    assert paired(first, other, 400) == {
+        "common_rentals": 1,
+        "avoided_first_failures": 1,
+        "points_per_avoided": 400,
+    }
+    assert paired(other, first, 400)["points_per_avoided"] is None
+    assert paired({}, first, 0)["points_per_avoided"] is None
+
+
+def test_seoul_episode_costs_include_closing_and_unpaid_diversion():
+    from types import SimpleNamespace as Item
+
+    from ai_backend.rebalancing.engine.events import Outcome
+    from ai_backend.rebalancing.evaluation.seoul_payments import SeoulPayments
+
+    audit = SeoulPayments(AT, None)
+    for route, paid, reason in [
+        ("original", 100, "approved"),
+        ("retry", 50, "daily"),
+        ("diverted", 0, "monthly"),
+    ]:
+        audit.record(
+            [
+                Item(
+                    diverted=route == "diverted",
+                    retry=route == "retry",
+                    outcome=Outcome.APPLIED,
+                )
+            ],
+            [Item(route=route, requested=100, approved=paid, reason=reason, at=AT)],
+        )
+    result = audit.efficiency(150)
+    assert result["paid_original"] == 100 and result["paid_retry"] == 50
+    assert result["paid_diverted"] == 0 and result["diverted_completed"] == 1
+    assert result["points_per_diversion"] == 150
+    assert result["reduced_daily"] == 50 and result["reduced_monthly"] == 100
+    with pytest.raises(ValueError, match="경로별"):
+        audit.efficiency(151)
+
+
+def test_seoul_scaled_limits_leave_published_values_intact():
+    from ai_backend.rebalancing.engine.mileage import PlannedLimits
+    from ai_backend.rebalancing.evaluation.seoul_mileage import scenario_limits
+
+    plan = PlannedLimits(
+        region="seoul",
+        month="2025-09",
+        schedule=(("2025-09", 201, "digest"), ("2025-10", 300, "next")),
+        city_monthly=201,
+    )
+    half = scenario_limits(plan, "B50")
+    assert half.city_monthly == 100 and half.for_month("2025-10").city_monthly == 150
+    assert scenario_limits(plan, "B0").city_monthly == 0
+    assert scenario_limits(plan, "B200").city_monthly == 402
+    assert scenario_limits(plan, "unlimited").city_monthly is None
+    assert plan.city_monthly == 201

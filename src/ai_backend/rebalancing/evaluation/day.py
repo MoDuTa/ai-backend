@@ -243,9 +243,9 @@ def run_day(
             counts["carry_in"] += int(opportunity.carry_in)
             counts["aware"] += int(opportunity.aware)
             counts["candidates"] += int(opportunity.candidate)
+        if seoul:
+            seoul.record(result.events, result.payments)
         for payment in result.payments:
-            if seoul:
-                seoul.payment(payment)
             responses[payment.kind][payment.route + "_paid"] += payment.approved
             mileage[payment.kind]["potential_points"] += payment.potential
             if budget and payment.approved:
@@ -372,8 +372,7 @@ def run_day(
         closing_day = engine.settle_day()
         settlement = closing_day.summary(weights)
         if seoul:
-            for payment in closing_day.payments:
-                seoul.payment(payment)
+            seoul.record(closing_day.events, closing_day.payments)
         reward_steps[-1] = reward_steps[-1].with_settlement(closing_day.reward)
         extra_points = closing_day.reward.seoul.approved_points
         # 월이 바뀌면 원장 누계가 초기화되므로 정산 사건에서 직접 합산한다.
@@ -441,7 +440,16 @@ def run_day(
             "settlement_potential": settlement_potential,
             "episode_potential_points": potential_points + settlement_potential,
             "budget": budget_report,
-            **({"seoul_thresholds": seoul.times} if seoul else {}),
+            **(
+                {
+                    "seoul_thresholds": seoul.times,
+                    "seoul_efficiency": seoul.efficiency(
+                        approved_points + extra_points
+                    ),
+                }
+                if seoul
+                else {}
+            ),
             "limited_by": dict(limited_by),
             **{
                 kind.name.lower(): {

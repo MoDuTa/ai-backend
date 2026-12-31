@@ -1,6 +1,9 @@
 """서울 독립형 정책의 지급 경계와 백엔드 배정식 대조. 공용 배정표는 수정하지 않는다."""
 
+from collections import Counter
+
 from ..contracts.state import _count
+from ..engine.events import Outcome
 
 
 def backend_seoul_share(national_limit, stations, previous):
@@ -35,6 +38,9 @@ class SeoulPayments:
 
     def __init__(self, at, budget):
         self.start = at
+        self.paid = Counter()
+        self.denied = Counter()
+        self.completed = 0
         self.remaining = budget.remaining if budget else None
         self.times = {
             name: None
@@ -58,3 +64,38 @@ class SeoulPayments:
             if self.remaining < 0:
                 raise ValueError("서울 처리월 잔액을 초과한 지급입니다.")
             self._check(p.at)
+
+    def record(self, events, payments):
+        self.completed += sum(
+            event.diverted and not event.retry and event.outcome is Outcome.APPLIED
+            for event in events
+        )
+        for payment in payments:
+            self.payment(payment)
+            self.paid[payment.route] += payment.approved
+            self.denied[payment.reason] += payment.requested - payment.approved
+
+    def efficiency(self, approved):
+        if self.paid.total() != approved:
+            raise ValueError("서울 경로별 지급액과 에피소드 승인액이 다릅니다.")
+        return {
+            **{
+                f"paid_{key}": self.paid[key]
+                for key in ("original", "diverted", "retry")
+            },
+            **{
+                f"reduced_{key}": self.denied[key]
+                for key in (
+                    "trip",
+                    "daily",
+                    "monthly",
+                    "city_monthly",
+                    "short_trip",
+                    "late",
+                )
+            },
+            "diverted_completed": self.completed,
+            "points_per_diversion": approved / self.completed
+            if self.completed
+            else None,
+        }
