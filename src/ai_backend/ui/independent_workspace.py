@@ -2,12 +2,14 @@
 
 import csv
 from io import StringIO
+from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event
 
 from nicegui import run, ui
 
 from ai_backend.rebalancing.engine.citizens import RESPONSE_MULTIPLIERS
+from ai_backend.rebalancing.evaluation.citizen_analysis import citizen_csv
 from ai_backend.rebalancing.evaluation.economics import costs_csv
 from ai_backend.rebalancing.evaluation.independent_metrics import (
     BATCH_SCHEMA,
@@ -21,7 +23,9 @@ from ai_backend.rebalancing.fieldops.dispatch_checkpoint import recorded_dispatc
 from ai_backend.rebalancing.fieldops.supply import STAFFING_PERCENTS
 from ai_backend.rebalancing.regions import SEOUL
 from ai_backend.rebalancing.resource_scenario import (
+    BEHAVIORS,
     RESOURCE_SCHEMA,
+    RETRY_BEHAVIORS,
     ResourceScenario,
     comparison_scenarios,
 )
@@ -72,8 +76,33 @@ HEADINGS = {
 }
 
 
+SEOUL_EXPOSURE = {
+    "empty_minutes": "고갈(대여소·분)",
+    "excess_minutes": "200% 이상(대여소·분)",
+    "above_400_minutes": "400% 이상(대여소·분)",
+}
+
+
+def _exposure(batch, condition, policy):
+    if batch.get("region") != SEOUL:
+        return {}
+    rows = [
+        r
+        for r in batch["rows"]
+        if r["condition"] == condition and r["policy"] == policy
+    ]
+    return {
+        k: round(sum(r[k] for r in rows), 1)
+        if rows and all(r.get(k) is not None for r in rows)
+        else "미기록"
+        for k in SEOUL_EXPOSURE
+    }
+
+
 def _headings(batch):
     headings = HEADINGS
+    if batch.get("region") == SEOUL:
+        headings = headings | SEOUL_EXPOSURE | {"return_failures": "첫 반납 실패(보조)"}
     if "routing_preset" in batch.get("dispatch", {}):
         headings = headings | {
             "routing_preset": "배차 알고리즘",
@@ -87,12 +116,13 @@ def _headings(batch):
             "available_peak": "최대 가용(대)",
             "active_peak": "최대 동시 가동(대)",
             "empty_minutes": "고갈(대여소·분)",
-            "excess_minutes": "과잉(대여소·분)",
+            "excess_minutes": headings.get("excess_minutes", "과잉(대여소·분)"),
         }
     if "resources" in batch:
         return headings | {
             "staffing_percent": "편성 유지율(%)",
             "response_multiplier": "수락 배율",
+            "behavior": "시민 반응 조건",
             "available_peak": "최대 가용(대)",
         }
     return headings
@@ -144,8 +174,93 @@ def _dispatch_label(saved):
     return f"학습·평가 {settings.routing_preset} · {settings.cadence.value}"
 
 
+def _campaign_report(report):
+    days = report["days"]
+    active = [d for d in days if d["source"] != "inactive"]
+    hours = report["summary"][0]["active"]["slots"] / 6
+    ui.label(
+        f"서울시 시민참여 C0 모의 비교 · {len(days)}일 중 활성 {len(active)}일 · {hours:g}시간"
+    ).classes("text-lg font-semibold")
+    ui.label(
+        "2025년 검증일에 2026년 지급 규칙을 적용했습니다. C0는 지자체 월 예산 제한 없이 개인 한도를 적용합니다. "
+        "같은 조건의 모든 정책에서 판정 가능한 원 요청을 비교합니다. 기존 채택 판정과 지도 재생은 그대로 유지합니다."
+    ).classes("subtle")
+    with ui.expansion("C0 대상 명단과 적용일 확인").classes("w-full"):
+        _table(
+            {
+                "day": "날짜",
+                "kind": "대상 선정 방식",
+                "excess": "과다",
+                "shortage": "과소",
+            },
+            [
+                {
+                    **d,
+                    "kind": {
+                        "estimated-prior-year-peak-v1": "전년도 재고 추정",
+                        "supplied-list": "지정 CSV",
+                        "inactive": "미운영",
+                    }[d["source"]],
+                }
+                for d in days
+            ],
+            "day",
+        )
+    for scope, title in (("full", "전체 기간"), ("active", "서울시 정책 활성 시간대")):
+        ui.label(title).classes("font-semibold")
+        if scope == "active":
+            ui.label(
+                "사업 기간 내 평일 07~09시·17~19시, 공휴일 제외. 대상 지정 여부와 관계없이 서울 전역을 집계합니다. 대여와 반납은 각각의 원 시각을 사용합니다."
+            ).classes("subtle")
+            if not hours:
+                ui.label("해당 기간에 활성 시간대가 없어 성능을 산출할 수 없습니다.")
+                continue
+        rows = []
+        for item in report["summary"]:
+            r = item[scope]
+            rows.append(
+                {
+                    "id": f"{item['condition']} · {item['policy']}",
+                    "rentals": r["rental_attempts"],
+                    "rent_fail": _rate(r["rental_rate"]),
+                    "returns": r["return_attempts"],
+                    "return_fail": _rate(r["return_rate"]),
+                    "requests": r["requests"],
+                    "quit": _rate(r["abandonment_rate"]),
+                    "points": f"{r['approved_points']:,}",
+                    "km": round(r["distance_m"] / 1000, 2),
+                    "empty": round(r["empty_minutes"]),
+                    "excess": round(r["excess_minutes"]),
+                }
+            )
+        _table(
+            {
+                "id": "조건 · 정책",
+                "rentals": "대여 시도",
+                "rent_fail": "첫 대여 실패",
+                "returns": "반납 시도",
+                "return_fail": "첫 반납 실패",
+                "requests": "결말 확인 요청",
+                "quit": "최종 포기율",
+                "points": "승인 합계(P)",
+                "km": "총 km",
+                "empty": "고갈(분)",
+                "excess": "과잉(분)",
+            },
+            rows,
+            "id",
+        )
+
+
 def _report(batch, open_saved):
+    if "campaign" in batch:
+        _campaign_report(batch["campaign"])
     uid = batch["batch_id"]
+    if batch.get("region") == SEOUL:
+        ui.label(
+            "서울은 거치대 수를 넘어도 반납을 허용합니다. 첫 반납 실패율은 보조 지표입니다. "
+            "400% 이상 시간은 200% 이상 시간에 포함됩니다. 미기록은 0분과 구분합니다."
+        ).classes("subtle")
     if "matrix" in batch:
         _matrix_report(batch)
         _details(batch, open_saved)
@@ -168,7 +283,11 @@ def _report(batch, open_saved):
             f"{dispatch_label(recorded_dispatch(config))} · OR-Tools {config['ortools_version']}"
         ).classes("subtle")
     if "resources" in batch:
-        scenario = ResourceScenario.restore(batch["region"], batch["resources"])
+        scenario = ResourceScenario.restore(
+            batch["region"],
+            batch["resources"],
+            legacy=batch["schema"] != RESOURCE_SCHEMA,
+        )
         ui.label(f"운영 자원 진단 · {scenario.label} · 공식 채택 제외").classes(
             "font-semibold"
         )
@@ -217,18 +336,25 @@ def _report(batch, open_saved):
         {
             "name": "조건 · 정책",
             "rent": "첫 대여 실패율",
-            "returns": "첫 반납 실패율",
+            **({} if batch.get("region") == SEOUL else {"returns": "첫 반납 실패율"}),
             "quit": "포기율(공통 요청)",
+            **(SEOUL_EXPOSURE if batch.get("region") == SEOUL else {}),
             "potential": "잠재 지급(P)",
             "approved": "승인(P)",
             "exhausted": "잔액 0P 최초 관측(KST)",
             "km": "주행(km)",
             "excluded": "제외 요청",
+            **(
+                {"returns": "첫 반납 실패율(보조)"}
+                if batch.get("region") == SEOUL
+                else {}
+            ),
         },
         [
             {
                 "name": CONDITIONS[condition] + " · " + LABELS[key],
                 "rent": _rate(m["rental_rate"]),
+                **_exposure(batch, condition, key),
                 "returns": _rate(m["return_rate"]),
                 "quit": _rate(m["abandonment_rate"]),
                 "potential": m.get("potential_points", "미기록"),
@@ -248,8 +374,147 @@ def _report(batch, open_saved):
     _details(batch, open_saved)
 
 
+def _citizen_panel(batch):
+    rows = batch["citizen_summary"]
+    with ui.expansion("시민 반응과 마일리지 효율", icon="directions_bike").classes(
+        "w-full"
+    ):
+        ui.label(
+            "변경 성공은 제안을 수락한 뒤 대체 지점에서 거래한 건입니다. "
+            "원지점 승인에는 반대 방향에서 동선을 바꾼 이용자도 포함됩니다."
+        ).classes("subtle")
+        ui.label(
+            "실패 감소는 같은 조건의 규칙 C 대비 공통 첫 시도 기준입니다. T+E0-A는 T와 비교합니다. "
+            "실패가 줄지 않거나 정산이 미결이면 건당 추가 승인액을 표시하지 않습니다. 음수는 절감입니다."
+        ).classes("subtle")
+        shared = {
+            "condition": "조건",
+            "response": "대여/반납 계수 · 선택",
+            "policy": "정책",
+        }
+        _table(
+            {
+                **shared,
+                "completed": "변경 성공",
+                "approved_points": "승인(P)",
+                "original_paid": "원지점(P)",
+                "diverted_paid": "유도 지점(P)",
+                "retry_paid": "재탐색(P)",
+                "original_share": "원지점 비중",
+                "points_per_change": "변경 성공당 P",
+                "base": "대조",
+                "avoided": "실패 감소(건)",
+                "additional_points": "추가 승인(P)",
+                "points_per_avoided": "실패 감소당 추가 P",
+                "closed": "정산",
+            },
+            [
+                {
+                    **r,
+                    "id": i,
+                    "original_share": _rate(r["original_share"]),
+                    "closed": "완료" if r["closed"] else "미결",
+                    **{
+                        key: "미산출" if r[key] is None else round(r[key], 2)
+                        for key in ("points_per_change", "points_per_avoided")
+                    },
+                }
+                for i, r in enumerate(rows)
+                if r["direction"] == "all"
+            ],
+            "id",
+        )
+        ui.label(
+            "인지와 후보 유무는 각각 전체 기회에서 집계합니다. 둘 다 충족해야 제안하며 수락률은 수락 건수 ÷ 제안 건수입니다."
+        ).classes("subtle")
+        _table(
+            {
+                **shared,
+                "direction": "방향",
+                "opportunities": "기회",
+                "aware": "인지",
+                "candidates": "후보 있음",
+                "offers": "제안",
+                "accepted": "수락",
+                "acceptance_rate": "수락률",
+                "completed": "변경 성공",
+                "failed": "변경 실패",
+                "unknown": "재고 미상",
+                "free_moves": "무상 재탐색",
+                "extra_m": "추가 이동(m)",
+                "extra_seconds": "추가 이동(초)",
+                "approved_points": "승인(P)",
+            },
+            [
+                {
+                    **r,
+                    "id": i,
+                    "direction": "대여" if r["direction"] == "rental" else "반납",
+                    "acceptance_rate": _rate(r["acceptance_rate"]),
+                }
+                for i, r in enumerate(rows)
+                if r["direction"] != "all"
+            ],
+            "id",
+        )
+        if rows and "retry_profile" in rows[0]:
+            ui.label(
+                "서울 고갈 재탐색 · 출발률은 전체 첫 고갈, 성공률은 재고가 확인된 재시도 기준입니다. "
+                "보행은 당일 구간만, 최종 포기는 정책 간 결말이 확인된 공통 대여 요청만 셉니다."
+            ).classes("subtle")
+            _table(
+                {
+                    "condition": "조건",
+                    "policy": "정책",
+                    "empty": "첫 고갈",
+                    "retry_started": "재탐색 출발",
+                    "retry_start_rate": "출발률",
+                    "retry_success": "성공",
+                    "retry_failure": "실패",
+                    "retry_unknown": "미확인",
+                    "retry_success_rate": "성공률",
+                    "retry_walk_seconds": "재탐색 보행(초)",
+                    "common_requests": "공통 요청",
+                    "common_abandoned": "최종 포기",
+                    "common_abandonment_rate": "포기율",
+                },
+                [
+                    {
+                        **r,
+                        "id": i,
+                        **{
+                            key: _rate(r[key])
+                            for key in (
+                                "retry_start_rate",
+                                "retry_success_rate",
+                                "common_abandonment_rate",
+                            )
+                        },
+                    }
+                    for i, r in enumerate(rows)
+                    if r["direction"] == "rental"
+                ],
+                "id",
+            )
+        ui.button(
+            "시민 반응 CSV",
+            icon="download",
+            on_click=lambda: ui.download(
+                citizen_csv(rows).encode("utf-8-sig"),
+                f"citizens-{batch['batch_id']}.csv",
+            ),
+        )
+
+
 def _details(batch, open_saved):
     uid = batch["batch_id"]
+    if batch.get("region") == SEOUL:
+        ui.label(
+            "서울은 거치대 수를 넘어도 반납을 허용합니다. 첫 반납 실패율은 보조 지표입니다. "
+            "400% 이상 시간은 200% 이상 시간에 포함됩니다. 미기록은 0분과 구분합니다."
+        ).classes("subtle")
+    if batch.get("citizen_summary"):
+        _citizen_panel(batch)
     if batch["costs"]:
         with ui.expansion("비용 민감도와 손익분기점", icon="calculate").classes(
             "w-full"
@@ -340,6 +605,8 @@ def _execute(
     resources=None,
     truck=None,
     sweep="selected",
+    episode_days=None,
+    campaign_source=None,
 ):
     from ai_backend.rebalancing.evaluation.independent_comparison import (
         compare_independent,
@@ -365,6 +632,8 @@ def _execute(
             resources=resources,
             truck=truck,
             sweep=sweep,
+            **({"campaign_source": campaign_source} if campaign_source else {}),
+            **({"episode_days": episode_days} if episode_days else {}),
             progress=progress,
         )
     finally:
@@ -378,9 +647,11 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
     models = {}
     trucks = {}
     scenarios = [
-        ResourceScenario(region, staffing, multiplier)
+        ResourceScenario(region, staffing, multiplier, behavior)
         for staffing in (STAFFING_PERCENTS if region == SEOUL else (100,))
-        for multiplier in RESPONSE_MULTIPLIERS
+        for behavior in BEHAVIORS
+        if region == SEOUL or behavior not in RETRY_BEHAVIORS
+        for multiplier in (RESPONSE_MULTIPLIERS if behavior == "regional" else (1.0,))
     ]
     choices = {item.label: item for item in scenarios}
     busy = False
@@ -402,6 +673,9 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         queue = SimpleQueue()
         models.clear()
         trucks.clear()
+        if episode is not None:
+            episode.set_value(0)
+            campaign.set_value("estimate")
         sweep.set_value("selected")
         truck.set_options({"": "T 제외"}, value="")
         resource.set_value("standard")
@@ -421,6 +695,9 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         ):
             ui.notify("기록과 동일한 모델과 단계를 불러온 뒤 다시 시도하세요.")
             return
+        if episode is not None:
+            episode.set_value(0)
+            campaign.set_value(batch.get("campaign", {}).get("selection", "off"))
         truck.set_value("")
         model.set_value(saved.run_id)
         stress.set_value(False)
@@ -428,6 +705,18 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         status.set_text(
             "기록의 모델과 실험 설정을 복사했습니다. 입력 자료는 실행 시 다시 확인합니다."
         )
+
+    def listings():
+        from ai_backend.rebalancing.evaluation.independent_comparison import (
+            list_batches,
+        )
+
+        results = list_batches(region)
+        if region == SEOUL:
+            from ai_backend.rebalancing.evaluation.seoul_episodes import list_reports
+
+            results.update(list_reports())
+        return results
 
     async def action(kind):
         nonlocal busy, queue
@@ -443,14 +732,13 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         cancel.set_visibility(kind == "run")
         try:
             from ai_backend.rebalancing.evaluation.independent_comparison import (
-                list_batches,
                 read_batch,
             )
 
             if kind == "refresh":
                 status.set_text("지역별 E0-A 기록 확인 중")
                 runs, errors = await run.io_bound(list_runs, region)
-                batches = await run.io_bound(list_batches, region)
+                batches = await run.io_bound(listings)
                 if version != current:
                     return
                 models.clear()
@@ -497,6 +785,13 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                         "steps": saved.steps,
                         "checksum": saved.checksum,
                     }
+                length = episode.value if episode is not None else 0
+                source = None
+                if campaign is not None:
+                    if campaign.value == "estimate":
+                        source = "estimate"
+                    elif campaign.value == "file":
+                        source = Path(drive) / "config/rebalancing/seoul/c0/targets.csv"
                 status.set_text("월 예산표와 검증일 확인 중")
                 key = await run.io_bound(
                     _execute,
@@ -510,10 +805,14 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                     None if resource.value == "standard" else choices[resource.value],
                     reference,
                     sweep.value if truck.value else "selected",
+                    length or None,
+                    *((source,) if source else ()),
                 )
+                if key and length:
+                    key = "episode-" + key
                 if current != version or not key:
                     return
-                batches = await run.io_bound(list_batches, region)
+                batches = await run.io_bound(listings)
                 if current != version:
                     return
                 history.set_options(batches, value=key)
@@ -522,6 +821,17 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                 key = history.value
                 if not key:
                     raise ValueError("비교 기록을 선택하세요.")
+            if region == SEOUL and key.startswith("episode-"):
+                from ai_backend.rebalancing.evaluation.seoul_episodes import read
+
+                batch = await run.io_bound(read, key.removeprefix("episode-"))
+                if current == version:
+                    tick()
+                    output.clear()
+                    with output:
+                        _episodes_report(batch)
+                    status.set_text("서울 자정 이월 진단 완료")
+                return
             batch = await run.io_bound(read_batch, region, key)
             if current == version:
                 tick()
@@ -570,10 +880,18 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         ).props("outline")
         model = ui.select({}, label="이 지역의 E0-A 모델").classes("w-full")
         truck = ui.select(
-            {"": "T 제외"}, label="트럭 T 모델 · 선택하면 6개 정책 비교", value=""
+            {"": "T 제외"},
+            label="트럭 T 모델 · 선택하면 3개 정책 추가"
+            if region == SEOUL
+            else "트럭 T 모델 · 선택하면 6개 정책 비교",
+            value="",
         ).classes("w-full")
         ui.label(
             "T0는 무지급, T는 규칙 지급, T+E0-A는 학습 지급입니다. 세 조합은 같은 T를 사용합니다."
+        ).classes("subtle")
+        profile = "서울 대여 M0 · 반납 M1" if region == SEOUL else "대전 대여·반납 M0"
+        ui.label(
+            f"{profile} · 기본은 최대 효용입니다. 거리 우선은 진단 전용입니다."
         ).classes("subtle")
         resource = ui.select(
             {"standard": "일반 비교", **{k: "자원 진단 · " + k for k in choices}},
@@ -584,37 +902,92 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
             (
                 "서울은 재배치 업무 비중 80%의 근무표에서 편성을 줄입니다. "
                 if region == SEOUL
-                else "대전은 모의 차량 1대를 유지합니다. "
+                else "대전은 모의 차량 1대를 유지합니다. T 제외 시 자원 진단은 42건입니다. "
             )
-            + "T 제외 시 자원 진단은 42건입니다. 수락 0배에서도 원래 이용에 따른 적립은 유지됩니다."
+            + "수락 0배에서도 원래 이용에 따른 적립은 유지됩니다."
         ).classes("subtle")
         stress = ui.checkbox(
-            "공급 60%·100%, 이동 지연 30% 포함 · 총 126건"
+            "공급 60%·100%, 이동 지연 30% 포함"
             if region == SEOUL
             else "초기 재고 3·7대 포함 · 총 98건"
         )
 
         modes = {
             "selected": "선택 조건과 기본 편성 대조",
+            "sensitivity": "시민 반응 5조건 · 수락 1·0.5·0배 및 대여·반납 계수 비교",
+            "candidate": "선택한 편성에서 최대 효용과 거리 우선 비교 · 수락 1배",
             "response": "선택한 편성에서 수락 1·0.5·0배 일괄 비교",
         }
         if region == SEOUL:
+            modes["retry"] = (
+                "서울 고갈 재탐색 4조건 · 거리별 1배·0.5배·없음·300m 항상 이동"
+            )
             modes["staffing"] = "편성 100·90·80·70% 일괄 비교 · 수락 1배 고정"
-        sweep = ui.select(modes, label="6개 정책 실험 범위", value="selected").classes(
-            "w-full"
-        )
+        sweep = ui.select(
+            modes,
+            label="정책 실험 범위" if region == SEOUL else "6개 정책 실험 범위",
+            value="selected",
+        ).classes("w-full")
         sweep.set_visibility(False)
         estimate = ui.label().classes("subtle")
 
+        episode = None
+        campaign = None
+        if region == SEOUL:
+            campaign = ui.select(
+                {
+                    "estimate": "C0 포함 · 전년도 재고에서 명단 추정",
+                    "file": "C0 포함 · 지정 명단 CSV",
+                    "off": "C0 제외 · 기존 비교",
+                },
+                value="estimate",
+                label="서울시 시민참여 마일리지",
+            ).classes("w-full")
+            ui.label(
+                "추정에는 전년도 재고·거치대 자료가 필요합니다. 지정 명단은 Drive의 config/rebalancing/seoul/c0/targets.csv를 사용합니다."
+            ).classes("subtle")
+            episode = ui.select(
+                {
+                    0: "기존 14일 비교",
+                    3: "각 주 첫 3일 · 독립일과 물리 연속 비교",
+                    7: "각 주 7일 · 독립일과 물리 연속 비교",
+                },
+                value=0,
+                label="서울 검증 방식",
+            ).classes("w-full")
+
         def change_condition():
+            length = episode.value if episode is not None else 0
+            extra = int(campaign is not None and campaign.value != "off")
+            if episode is not None:
+                execute.set_text("자정 이월 진단 시작" if length else "14일 비교 시작")
+            if length:
+                stress.set_value(False)
+                resource.set_value("standard")
+                sweep.set_value("selected")
+                for control in (resource, stress, sweep):
+                    control.set_visibility(False)
+                count = length * 4 * ((6 if truck.value else 3) + extra)
+                estimate.set_text(
+                    f"두 주간을 따로 시작합니다. 기본 편성 · 총 {count}건 · 진단 전용 · 지도 재생 및 채택 판정 제외"
+                )
+                return
             standard = resource.value == "standard"
             if not standard or truck.value:
                 stress.set_value(False)
             stress.set_visibility(standard and not truck.value)
             sweep.set_visibility(bool(truck.value))
             resource.set_visibility(not truck.value or sweep.value != "staffing")
-            if truck.value and sweep.value == "response":
-                resource.set_label("기준 편성 선택 · 수락 배율은 1·0.5·0으로 대체")
+            if truck.value and sweep.value == "sensitivity":
+                resource.set_label(
+                    "편성만 사용 · 지역 기준, 저반응, 무반응, 반납 교체, 양방향 M1"
+                )
+            elif truck.value and sweep.value == "retry":
+                resource.set_label("편성만 사용 · 수락 1배 고정, 대여 재탐색만 변경")
+            elif truck.value and sweep.value == "candidate":
+                resource.set_label("편성만 사용 · 후보 선택 방식 2종 비교")
+            elif truck.value and sweep.value == "response":
+                resource.set_label("편성만 사용 · 지역 기준 계수, 수락 1·0.5·0배")
             else:
                 resource.set_label("운영 자원 실험 조건")
             if truck.value:
@@ -622,8 +995,22 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                     ResourceScenario(region) if standard else choices[resource.value]
                 )
                 count = len(comparison_scenarios(target, sweep.value))
+                if campaign is not None:
+                    estimate.set_text(
+                        f"기본 편성부터 {count}개 조건 · 총 {(84 + 14 * extra) * count}건 · C0는 비교표 전용입니다."
+                        if extra
+                        else f"{count}개 조건 · 총 {84 * count}건"
+                    )
+                    return
                 estimate.set_text(
                     f"기본 편성부터 {count}개 조건 · 총 {84 * count}건의 하루 재생을 저장합니다. 자원 진단은 공식 채택에서 제외됩니다."
+                )
+            elif campaign is not None:
+                count = (126 if stress.value else 42) + (
+                    56 if stress.value else 14
+                ) * extra
+                estimate.set_text(
+                    f"총 {count}건" + (" · C0는 비교표 전용입니다." if extra else "")
                 )
             else:
                 estimate.set_text("")
@@ -637,6 +1024,11 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
             )
             cancel = ui.button("비교 중단", on_click=stop.set)
             cancel.set_visibility(False)
+        if episode is not None:
+            episode.on_value_change(change_condition)
+            campaign.on_value_change(change_condition)
+            stress.on_value_change(change_condition)
+            change_condition()
         status = ui.label("저장 모델 또는 과거 결과를 불러오세요.").classes("subtle")
         history = ui.select({}, label="저장된 독립형 비교 기록").classes("w-full")
         history.on_value_change(lambda: output.clear())
@@ -652,6 +1044,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
             stress,
             refresh,
             resource,
+            *((episode, campaign) if episode is not None else ()),
         )
         ui.timer(0.5, tick)
     return reset
@@ -722,7 +1115,11 @@ def _matrix_report(batch):
             "condition": "조건",
             "policy": "정책",
             "rental_rate": "대여 실패",
-            "return_rate": "반납 실패",
+            **(
+                SEOUL_EXPOSURE
+                if batch["region"] == SEOUL
+                else {"return_rate": "반납 실패"}
+            ),
             "abandonment_rate": "포기율(공통 요청)",
             "requests": "공통 요청",
             "excluded_requests": "제외",
@@ -734,14 +1131,18 @@ def _matrix_report(batch):
             "active_peak": "동시 가동 최고",
             "common_seconds_per_request": "공통 추가 이동(초/건)",
             "seconds_per_request": "전체 추가 이동(초/건)",
-            "empty_minutes": "고갈(분)",
-            "excess_minutes": "과잉(분)",
+            **(
+                {"return_rate": "반납 실패(보조)"}
+                if batch["region"] == SEOUL
+                else {"empty_minutes": "고갈(분)", "excess_minutes": "과잉(분)"}
+            ),
             "first_exhausted_at": "잔액 0P 최초 관측",
         },
         [
             {
                 **r,
                 "id": i,
+                **_exposure(batch, r["condition"], r["policy"]),
                 **{
                     k: _rate(r[k])
                     for k in ("rental_rate", "return_rate", "abandonment_rate")
@@ -829,4 +1230,85 @@ def _matrix_report(batch):
                 pairs_csv(analysis).encode("utf-8-sig"),
                 f"pairs-{batch['batch_id']}.csv",
             ),
+        )
+
+
+def _episodes_report(batch):
+    if "campaign" in batch:
+        _campaign_report(batch["campaign"])
+    ui.label(
+        f"서울 자정 이월 진단 · 각 주 {batch['length']}일 · {batch['model_id']} · 시드 {batch['seed']}"
+    ).classes("text-lg font-semibold")
+    ui.label(
+        "V0는 매일 초기화하고 V2는 주간 첫날에만 초기화합니다. 다음 아침은 첫날을 제외한 07~09시 원 요청입니다. 모든 행에서 같은 날짜의 공통 표본을 사용합니다."
+    ).classes("subtle")
+    rows = []
+    for r in batch["summary"]:
+        rows.append(
+            {
+                "id": r["policy"] + " · " + r["mode"],
+                "attempts": r["rental_attempts"],
+                "fail": _rate(r["rental_rate"]),
+                "quit": _rate(r["abandonment_rate"]),
+                "morning": _rate(r["morning"]["rental_rate"]),
+                "cost": r["daily_approved"],
+                "km": round(r["daily_distance_m"] / 1000, 1),
+                "active": _rate(r["activation_rate"]),
+                "empty": round(r["daily_empty"]),
+                "excess": round(r["daily_excess"]),
+            }
+        )
+    _table(
+        {
+            "id": "정책 · 방식",
+            "attempts": "대여 시도",
+            "fail": "첫 대여 실패",
+            "quit": "포기",
+            "morning": "다음 아침 실패",
+            "cost": "당일 승인 합계(P)",
+            "km": "당일 km",
+            "active": "지급 가능 제안 비율",
+            "empty": "고갈(분)",
+            "excess": "과잉(분)",
+        },
+        sorted(rows, key=lambda r: r["id"]),
+        "id",
+    )
+    ui.label(
+        "지급 가능 제안은 10분 시작 잔액으로 감당할 수 있는 제안이 한 곳 이상인 회차입니다. 개인별 실제 승인과 구분합니다. V0는 매일, V2는 각 주 마지막 날에만 종료 정산합니다."
+    ).classes("subtle")
+    with ui.expansion("일별 원장과 자정 수량 검산").classes("w-full"):
+        details = []
+        for r in batch["rows"]:
+            b = r["budget"]
+            change = r["boundary_change"]
+            details.append(
+                {
+                    "id": f"{r['day']} · {r['policy']} · {r['mode']}",
+                    "open": "지자체 제한 없음"
+                    if r["policy"] == "C0"
+                    else b["opening_remaining"],
+                    "potential": b["potential_points"],
+                    "paid": r["approved_points"],
+                    "low": b["below_100_at"] or "—",
+                    "stop": b["zero_at"] or "—",
+                    "reset": change["reset_delta"] if change else "—",
+                    "error": r["boundary"]["day"]["error"],
+                    "pending": r["pending_trips"],
+                }
+            )
+        _table(
+            {
+                "id": "날짜 · 정책 · 방식",
+                "open": "시작(P)",
+                "potential": "잠재(P)",
+                "paid": "정산 포함 승인(P)",
+                "low": "100P 미만",
+                "stop": "0P",
+                "reset": "초기화 증감(대)",
+                "error": "보존 오차(대)",
+                "pending": "자정 미결",
+            },
+            details,
+            "id",
         )

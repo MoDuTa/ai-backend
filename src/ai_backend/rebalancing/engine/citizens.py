@@ -14,6 +14,9 @@ from .network import Interval, ReturnLimit
 
 SECONDS_PER_METER = 0.75  # 100m에 1.25분
 RADIUS_M = 300
+# Vélib 설문 표 1의 양 끝점 평균. 100m 단위 (하한, 상한] 구간이며 서울 실측값은 아니다.
+EMPTY_RETRY_BANDS = (0.965, 0.89, 0.74, 0.535, 0.35)
+EMPTY_RETRY_RADIUS_M = 100 * len(EMPTY_RETRY_BANDS)
 MAX_OPTIONS = 3
 BIKE_SECONDS_PER_METER = 3.6 / 15
 # 화면과 저장 설정은 기존 절편 키를 유지한다. R0은 절편을 사용하지 않는다.
@@ -117,7 +120,7 @@ class CitizenChoice:
 
     @property
     def retry(self) -> bool:
-        """무상 재탐색에는 난수를 쓰지 않는다."""
+        """무상 이동은 마일리지 수락 추첨과 구분해 실제 출발한 건만 기록한다."""
         return self.draw is None
 
     @property
@@ -192,6 +195,8 @@ class CitizenResponse:
     return_sensitivity: Sensitivity = M0
     maximize_utility: bool = False
     response_multiplier: float = 1.0
+    # 독립형 서울만 명시적으로 사용한다. 기존 재현 및 타 지역은 설정을 유지한다.
+    retry_profile: str | None = None
 
     def __post_init__(self):
         if (
@@ -199,6 +204,11 @@ class CitizenResponse:
             or self.response_multiplier not in RESPONSE_MULTIPLIERS
         ):
             raise ValueError("시민 반응 배율은 0·0.5·1 중 하나입니다.")
+        if self.retry_profile is not None and (
+            self.region != "seoul"
+            or self.retry_profile not in ("nearby", "distance_v1", "half_v1", "off")
+        ):
+            raise ValueError("서울 대여 재탐색 조건을 확인하세요.")
         if type(self.seed) is not int or (
             self.intercept is not None and not isfinite(self.intercept)
         ):
@@ -224,12 +234,24 @@ class CitizenResponse:
             "rental": asdict(self.rental_sensitivity),
             "return": asdict(self.return_sensitivity),
             "maximize_utility": self.maximize_utility,
+            **({"retry_profile": self.retry_profile} if self.retry_profile else {}),
             **(
                 {"response_multiplier": float(self.response_multiplier)}
                 if self.response_multiplier != 1
                 else {}
             ),
         }
+
+    def empty_retry_probability(self, meters: float) -> float:
+        """첫 고갈 이후 가장 가까운 한 곳에 갈 확률. 두 번째 후보로 다시 추첨하지 않는다."""
+        if self.retry_profile == "off":
+            return 0.0
+        if self.retry_profile == "nearby":
+            return float(meters <= RADIUS_M)
+        for band, probability in enumerate(EMPTY_RETRY_BANDS, 1):
+            if meters <= 100 * band:
+                return probability * (0.5 if self.retry_profile == "half_v1" else 1.0)
+        return 0.0
 
     def _utility(self, delta_points, distance_m, kind):
         coefficients = (
@@ -341,6 +363,22 @@ class CitizenResponse:
                 if interval.operating(option.station_no) and available(
                     option.station_no
                 ):
+                    probability = 1.0
+                    if self.retry_profile is not None:
+                        if rental:
+                            probability = self.empty_retry_probability(option.meters)
+                            if (
+                                self.draw(
+                                    trip.requested_at or trip.start,
+                                    trip.trip_id,
+                                    kind,
+                                    "empty_retry",
+                                )
+                                >= probability
+                            ):
+                                return None
+                        elif option.meters > RADIUS_M:
+                            return None
                     return CitizenChoice(
                         at,
                         trip.trip_id,
@@ -349,7 +387,7 @@ class CitizenResponse:
                         option.travel(kind),
                         0,
                         0,
-                        0,
+                        probability if self.retry_profile else 0,
                         None,
                     )
             return None

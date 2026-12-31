@@ -121,7 +121,9 @@ class PolicyJob:
             self.report(stage=stage, running=False, diagnostic_fraction=None)
         except Exception as exc:
             logger.exception("%s 정책 학습 실패", request.region)
-            self.report(stage=f"학습 실패 · {exc}", running=False, diagnostic_fraction=None)
+            self.report(
+                stage=f"학습 실패 · {exc}", running=False, diagnostic_fraction=None
+            )
         else:
             # 자식 종료와 부모의 완료 표시 사이에 수락한 중단도 같은 잠금에서 반영한다.
             with self._lock:
@@ -240,7 +242,9 @@ def _prepare(drive, request, report, region, inputs, store, audit):
         )
 
 
-def train_region(drive, request, report, stop, *, queued_at=None, check_precompute=None):
+def train_region(
+    drive, request, report, stop, *, queued_at=None, check_precompute=None
+):
     """입력 준비 실패, 일시 중단, 정상 완료 때 모두 이번 실행의 캐시를 해제한다."""
     from ai_backend.rebalancing.day_cache import DayCache
 
@@ -284,7 +288,7 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
     measure = timing.measure if timing else nullcontext
     days = request.days
     saved = None
-    settings = PPOSettings()
+    settings = PPOSettings(seoul_balanced_t=request.seoul_balanced_t)
     if request.completed:
         with measure("resume_manifest"):
             saved = read_latest(region.run_path(request.run_id), region=region.id)
@@ -441,7 +445,9 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
                 report(stage="저장된 B·C 검산 기록 확인")
             else:
                 # 등록 콜백은 첫 하루가 끝난 뒤에만 온다. 시작은 소요 시간 표본에서 제외한다.
-                total = 2 * (len(diagnostic_days(days)) if request.purpose == "main" else 1)
+                total = 2 * (
+                    len(diagnostic_days(days)) if request.purpose == "main" else 1
+                )
                 report(stage=f"B·C 학습일 보상 검산 0/{total}")
             with measure("baseline_registration"):
                 checkpoint = replace(
@@ -581,7 +587,9 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
             if request.policy == "E0-A"
             else ActionSpace(request.policy),
             fixed_mileage=partner,
-            state_width=state_width_for(request.purpose, request.policy),
+            state_width=state_width_for(
+                request.purpose, request.policy, history=request.mileage_history
+            ),
             holidays=prepared.holidays if independent else (),
             experiment=request.experiment,
         ) as env:

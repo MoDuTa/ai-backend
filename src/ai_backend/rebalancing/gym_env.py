@@ -1,15 +1,17 @@
 """선택 의존성 rl 전용. 서울 전역의 한 시각을 Gymnasium 한 단계로 실행한다."""
 
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable, Collection
 from dataclasses import asdict, replace
 from datetime import date, timedelta
+from operator import attrgetter
 
 import gymnasium as gym
 import numpy as np
 
 from .city_value import CITY_COLUMNS, CITY_MASKS, CITY_TRANSFORMS, CITY_VALID_IF
-from .contracts.independent import MileageView, SeparateDecision
+from .contracts.independent import HistoricalMileageView, MileageView, SeparateDecision
 from .engine import SimulationEngine
 from .engine.core import STEP
 from .experiment_settings import DEFAULT_EXPERIMENT, Experiment
@@ -17,7 +19,8 @@ from .fieldops.workload import TruckWork
 from .joint_policy import ActionSpace
 from .observations import (
     CENTER_COLUMNS,
-    E0A_WIDTH,
+    HISTORY_WIDTH,
+    MILEAGE_WIDTHS,
     STATION_COLUMNS,
     TRUCK_WIDTH,
     CityObservation,
@@ -50,11 +53,22 @@ def policy_spec(layout: SlotLayout, space: ActionSpace, state_width: int = 56) -
             "center_ids": list(layout.center_ids),
             "critic": {"pool": "active_station_mean", "masks": ["any_active"]},
         }
-    if state_width == E0A_WIDTH:
+    if state_width in MILEAGE_WIDTHS:
         if space != ActionSpace.MILEAGE:
             raise ValueError("E0-A 관측은 마일리지 행동만 지원합니다.")
         return {
-            "version": 7,
+            "version": 8 if state_width == HISTORY_WIDTH else 7,
+            **(
+                {
+                    "history": {
+                        "windows": [[0, 30], [30, 60]],
+                        "missing": -1,
+                        "transform": "log1p",
+                    }
+                }
+                if state_width == HISTORY_WIDTH
+                else {}
+            ),
             "policy": "E0-A",
             "actions_per_station": space.width,
             "columns": list(columns),
@@ -186,13 +200,20 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         return self.space.masks(self.current)
 
     def _observe(self, engine: SimulationEngine) -> CityObservation:
-        if self.state_width == E0A_WIDTH:
+        state = engine.observe()
+        self.observation_region = state.region
+        if self.state_width in MILEAGE_WIDTHS:
             if engine.lead_minutes != 2:
                 raise ValueError("E0-A는 적용 2분 전 마감이 필요합니다.")
-            view = MileageView.from_input(engine.observe())
+            view_type = (
+                HistoricalMileageView
+                if self.state_width == HISTORY_WIDTH
+                else MileageView
+            )
+            view = view_type.from_input(state)
             return encode_mileage(view, self.layout, holidays=self.holidays)
         return encode_observation(
-            engine.observe(),
+            state,
             layout=self.layout,
             holidays=self.holidays,
             state_width=self.state_width,
@@ -320,6 +341,16 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         self.last_monthly_remaining = (
             result.closing_budget.remaining if result.closing_budget else None
         )
+        if self.observation_region == "seoul" and self.state_width in (
+            *MILEAGE_WIDTHS,
+            TRUCK_WIDTH,
+        ):
+            trips = self._engine.input_trips
+            end = result.snapshot.at
+            start_key = attrgetter("start")
+            info["seoul_requests"] = bisect_left(
+                trips, end, key=start_key
+            ) - bisect_left(trips, end - STEP, key=start_key)
         info["decision_active"] = int(current.active.sum())
         if self.space is ActionSpace.TRUCK:
             free = (

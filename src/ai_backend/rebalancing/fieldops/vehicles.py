@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from time import perf_counter
 
-from ..contracts import PolicyDecision, TruckTask
+from ..contracts import CenterState, PolicyDecision, TruckTask
 from ..contracts.state import PendingWork
 from ..engine import EventResult, Outcome, TruckCompletion
 from ..engine.dispatch_history import DispatchHistory
@@ -228,6 +228,29 @@ class VehicleFleet:
                 else len(group)
             )
         return result
+
+    def working_centers(self, at: datetime) -> tuple[CenterState, ...]:
+        """마감 직전 근무조와 잔여 작업·복귀 중인 차량만 집계한다."""
+        centers = []
+        for key, group in self.groups.items():
+            shift = self._center_shifts.get(key, self.schedule)
+            roster = shift.roster(at, [t.truck_id for t in group]) if shift else None
+            working = [
+                t
+                for t in group
+                if roster is None or t.truck_id in roster or t.route or t.returning
+            ]
+            centers.append(
+                CenterState(
+                    key,
+                    len(working),
+                    sum(t.normal for t in working),
+                    sum(t.damaged for t in working),
+                    sum(t.space for t in working),
+                    operations_at=at,
+                )
+            )
+        return tuple(centers)
 
     def _staff(self, at: datetime):
         """보유 차량·적재 합계는 그대로 두고 신규 작업을 받을 기사만 고른다."""
@@ -545,6 +568,10 @@ class VehicleFleet:
                 if v.visit_id in retained
                 and t.skipped_until.get(v.station_no, at) <= at
             )
+        if self.fleet_plan and self.fleet_plan.region == "seoul":
+            # 실제 탐색에 진입한 차량·회차 합계. 미래 관측이나 정책 입력으로 사용하지 않는다.
+            self.metrics["eligible_truck_slots"] += len(available)
+            self.metrics["eligible_free_slots"] += sum(t.space for t in available)
         pending = candidates(center, items, at, available, self.settings)
         # 건너뛴 방문 잔량은 같은 센터의 다른 차량이 가져갈 수 있다.
         kept_ids = {v.visit_id for route in previous.values() for v in route}
@@ -734,7 +761,7 @@ class VehicleFleet:
                 service = (
                     t.service_left
                     if t.service_left is not None
-                    else self.settings.service_seconds
+                    else self.settings.first_unit(visit)
                 )
             self.metrics["overtime_seconds"] += min(remaining, travel + service)
         if self.activity_observer is not None:
@@ -742,7 +769,7 @@ class VehicleFleet:
                 (
                     t.service_left
                     if t.service_left is not None
-                    else self.settings.service_seconds
+                    else self.settings.first_unit(visit)
                 )
                 if visit
                 else 0
@@ -769,7 +796,7 @@ class VehicleFleet:
             return
         if t.service_left is None:
             # 도착만으로는 착수하지 않는다. 첫 상하차 성공이 보호 시작점이다.
-            t.service_left = self.settings.service_seconds
+            t.service_left = self.settings.first_unit(visit)
         finish = arrival + timedelta(seconds=t.service_left)
         if finish >= self._stop:
             # 진행분은 성공 또는 실제 10분 경계에서 한 번만 반영한다.
@@ -833,6 +860,12 @@ class VehicleFleet:
         )
         t.leg_m = 0
         t.service_left = None
+        if (
+            self.settings.setup_seconds
+            and t.route
+            and t.route[0].station_no == v.station_no
+        ):
+            t.service_left = self.settings.service_seconds
         self._advance(t, event.at)
 
     def finish(self, interval: Interval):
@@ -888,6 +921,12 @@ class VehicleFleet:
                     )
                 # 고장 수거 자체는 정상 잔량에서 빼되 뒤 방문의 ETA에는 포함한다.
                 service = truck.service_left if index == 0 else None
-                clock += timedelta(seconds=self.settings.service_time(visit, service))
+                clock += timedelta(
+                    seconds=self.settings.service_time(
+                        visit,
+                        service,
+                        truck.route[index - 1].station_no if index else None,
+                    )
+                )
                 position = destination
         return pending

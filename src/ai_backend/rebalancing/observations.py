@@ -9,7 +9,7 @@ from math import cos, sin, tau
 import numpy as np
 
 from .contracts import NetworkSnapshot, PolicyInput, StationState
-from .contracts.independent import MileageStation, MileageView
+from .contracts.independent import HistoricalMileageView, MileageStation, MileageView
 from .contracts.state import _identifier
 from .fieldops.shifts import EMERGENCY_PERCENT, REGIONAL_SHIFTS
 from .neighborhood import aggregate, valid_range
@@ -229,6 +229,14 @@ E0A_COLUMNS = (
     "nearby_return_30m",
 )
 E0A_WIDTH = len(E0A_COLUMNS)
+HISTORY_COLUMNS = (
+    "avg_rental_0_30",
+    "avg_return_0_30",
+    "avg_rental_30_60",
+    "avg_return_30_60",
+)
+HISTORY_WIDTH = E0A_WIDTH + len(HISTORY_COLUMNS)
+MILEAGE_WIDTHS = (E0A_WIDTH, HISTORY_WIDTH)
 E0A_VALID_IF = {
     **{c: WINDOW_COLUMNS[7 + i // 2] for i, c in enumerate(WINDOW_COLUMNS[:6])},
     **dict.fromkeys(E0A_COLUMNS[19:24], "nearby_station_count"),
@@ -239,6 +247,14 @@ E0A_VALID_IF = {
 def state_schema(width: int):
     if type(width) is not int:
         raise ValueError("관측 열 수는 정수여야 합니다.")
+    if width == HISTORY_WIDTH:
+        columns, transforms, valid = state_schema(E0A_WIDTH)
+        # log1p된 실적과 결측 표지 -1은 추가 표준화 없이 전달한다.
+        return (
+            (*columns, *HISTORY_COLUMNS),
+            (*transforms, *("raw",) * 4),
+            (*valid, *("capacity",) * 4),
+        )
     if width == E0A_WIDTH:
         transforms = tuple(
             "log1p_z"
@@ -316,6 +332,7 @@ class CityObservation:
     training_rows: np.ndarray | None = None
     missing_location: np.ndarray | None = None
     truck_delegate: np.ndarray | None = None
+    truck_half_duplicate: np.ndarray | None = None
 
     @property
     def width(self) -> int:
@@ -485,7 +502,7 @@ def encode_observation(
 ) -> CityObservation:
     """모든 지점은 한 스냅샷을 사용한다. 학습 묶음에서는 날짜 합집합을 layout으로 넘긴다."""
     state_schema(state_width)
-    if state_width == E0A_WIDTH:
+    if state_width in MILEAGE_WIDTHS:
         raise ValueError("E0-A는 마일리지 전용 독립 관측으로 변환하세요.")
     snapshot = observation.snapshot
     at = snapshot.at
@@ -552,6 +569,11 @@ def encode_observation(
         reasons.append(reason)
         if reason is None:
             stations[i] = _station_row(station, observation, emergency)
+            if state_width == TRUCK_WIDTH and observation.region == "seoul":
+                # currentPlan에는 최초 L−U가 없다. 새 계획을 계산하는 회차에서만 노출한다.
+                plan = observation.range_plans.get(key)
+                if plan is None or plan.calculated_at != at:
+                    stations[i, TRUCK_COLUMNS.index("imbalance_flag")] = 0
             active[i] = True
             at_target[i] = station.inventory == observation.ranges[key].target
     if not np.isfinite(stations).all() or not np.isfinite(centers).all():
@@ -583,6 +605,21 @@ def encode_observation(
         delegate = (rows[:, -1] == 0) | (not operating or not observation.dispatch_due)
         for name in ("is_empty", "is_emergency_overflow", "has_pending_task"):
             delegate |= rows[:, TRUCK_COLUMNS.index(name)] > 0
+        duplicate = None
+        if observation.region == "seoul":
+            # 근무 시작 시각에도 마감 당시 0대이면 T 대신 규칙으로 처리한다.
+            delegate |= rows[:, TRUCK_COLUMNS.index("active_trucks")] == 0
+            stock = rows[:, TRUCK_COLUMNS.index("inventory")]
+            goal = rows[:, TRUCK_COLUMNS.index("target_inventory")]
+            lower = rows[:, TRUCK_COLUMNS.index("min_inventory")]
+            upper = rows[:, TRUCK_COLUMNS.index("max_inventory")]
+            # 50% 올림 또는 경계 보정이 목표까지 도달하면 100%와 같다.
+            duplicate = (
+                (np.abs(stock - goal) == 1)
+                | ((stock < goal) & (lower == goal))
+                | ((stock > goal) & (upper == goal))
+            )
+            duplicate.setflags(write=False)
         delegate.setflags(write=False)
         rows.setflags(write=False)
         return CityObservation(
@@ -601,6 +638,7 @@ def encode_observation(
             np.empty(0, dtype=np.float32),
             training_rows=rows,
             truck_delegate=delegate,
+            truck_half_duplicate=duplicate,
         )
     stats, nearby, supply = aggregate(
         observation,
@@ -695,7 +733,12 @@ def encode_mileage(
         raise ValueError("학습 슬롯에 없는 대여소가 있습니다.")
     centers = {key: i for i, key in enumerate(layout.center_ids)}
     n = len(layout.station_ids)
-    rows = np.zeros((n, E0A_WIDTH), np.float32)
+    history = None
+    if isinstance(view, HistoricalMileageView):
+        if view.region != "seoul":
+            raise ValueError("과거 평균 28열은 서울 전용입니다.")
+        history = dict(view.averages)
+    rows = np.zeros((n, E0A_WIDTH if history is None else HISTORY_WIDTH), np.float32)
     center_index = np.full(n, -1, dtype=np.int64)
     active = np.zeros(n, dtype=bool)
     recent = np.zeros((n, 6), np.float32)
@@ -746,6 +789,8 @@ def encode_mileage(
                 rows[i, 10 + j] = 1
         rows[i, 13:18] = calendar
         rows[i, 18:24] = _neighbors(s, by_id)
+        if history is not None:
+            rows[i, E0A_WIDTH:] = np.log1p(history[key]) if key in history else -1
     if not np.isfinite(rows).all():
         raise ValueError("E0-A 관측에 유한하지 않은 값이 있습니다.")
     windows = valid.reshape(n, 3, 2).all(axis=2)

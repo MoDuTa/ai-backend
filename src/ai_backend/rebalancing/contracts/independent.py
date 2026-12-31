@@ -59,6 +59,34 @@ class MileageView:
 
 
 @dataclass(frozen=True, slots=True)
+class HistoricalMileageView(MileageView):
+    """서울 28열 실험. 배차용 과거 평균에서 앞 두 구간의 이용량만 복사한다."""
+
+    averages: tuple[tuple[str, tuple[float, float, float, float]], ...]
+
+    @classmethod
+    def from_input(cls, state: PolicyInput):
+        if state.region != "seoul":
+            raise ValueError("과거 평균 28열은 서울 전용입니다.")
+        base = MileageView.from_input(state)
+        rows = ()
+        if base.cutoff.month == base.at.month:
+            rows = tuple(
+                (
+                    key,
+                    (
+                        f.first_30m.rentals,
+                        f.first_30m.returns,
+                        f.next_30m.rentals,
+                        f.next_30m.returns,
+                    ),
+                )
+                for key, f in state.forecasts.items()
+            )
+        return cls(base.region, base.at, base.cutoff, base.stations, rows)
+
+
+@dataclass(frozen=True, slots=True)
 class SeparateDecision:
     """지급 보류는 지급 맵에서 생략한다. 명시적인 미지급·개입 0%는 보존한다."""
 

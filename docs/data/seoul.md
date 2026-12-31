@@ -1,6 +1,6 @@
 # 서울 따릉이 데이터 및 피처 명세서
 
-[문서 목차](../README.md)
+[문서 목차](../README.md) · [근거 기록 규칙](../README.md#근거-기록-규칙)
 
 정각 재고는 검증용입니다. T01과 추정 0건을 포함하는 T02를 비교할 때는 Q04에서 평가 표본을 고정합니다. [공통 학습셋과 정답 선택](../models/supervised.md) · [실행 가이드](../platform/guide.md) · [평가 근거](../experiments/reports/seoul-supervised.md)
 

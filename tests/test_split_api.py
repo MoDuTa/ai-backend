@@ -566,3 +566,183 @@ def test_t4_isolates_bad_history_from_forecasts_and_neighbors(configured, case):
         assert second["forecast"]["reason"] == (
             "INVENTORY_UNAVAILABLE" if case == "expired" else "FORECAST_UNAVAILABLE"
         )
+
+
+def test_seoul_training_and_split_api_use_same_cutoff_rows_and_targets():
+    """07:58 정각 거래는 다음 회차로 넘기고, 08:10은 기존 I02 계획으로 갱신한다."""
+    from dataclasses import replace
+    from datetime import timedelta
+
+    import numpy as np
+
+    from ai_backend.api.independent_runtime import _forecast
+    from ai_backend.inference.split import Stations, TruckRequest, mileage_results
+    from ai_backend.inference.split_truck import roster, truck_results
+    from ai_backend.rebalancing.contracts import (
+        CenterState,
+        Demand,
+        Mileage,
+        NetworkSnapshot,
+        PolicyDecision,
+        StationAction,
+        StationForecast,
+        StationState,
+        TruckIntervention,
+    )
+    from ai_backend.rebalancing.contracts.independent import MileageView
+    from ai_backend.rebalancing.engine import Opening, SimulationEngine, Trip
+    from ai_backend.rebalancing.engine.inventory import independent_inventory
+    from ai_backend.rebalancing.fieldops.goals import policy_goals
+    from ai_backend.rebalancing.fieldops.routing import Truck
+    from ai_backend.rebalancing.fieldops.vehicles import VehicleFleet
+    from ai_backend.rebalancing.joint_policy import ActionSpace
+    from ai_backend.rebalancing.observations import (
+        TRUCK_WIDTH,
+        SlotLayout,
+        encode_mileage,
+        encode_observation,
+    )
+    from ai_backend.rebalancing.predictors import FixedDemandPredictor
+
+    point = (37.5, 127)
+    layout = SlotLayout(("101",), ("이수",))
+    count = roster("seoul", AT, {"이수"})["이수"]
+    fleet = VehicleFleet(
+        [Truck(str(i), "이수", point) for i in range(count)],
+        {"이수": point},
+        {"101": point},
+    )
+    snapshot = NetworkSnapshot(
+        AT - timedelta(minutes=10),
+        (StationState("101", "이수", 10, 5, True),),
+        (CenterState("이수", count, 0, 0, count * 15),),
+    )
+    forecast = FixedDemandPredictor(
+        StationForecast(Demand(8, 0), Demand(0, 12), Demand(0, 0))
+    )
+    cutoff = AT - timedelta(minutes=2)
+    rides = [
+        Trip(
+            str(i), cutoff + timedelta(seconds=i), AT + timedelta(hours=1), "101", "101"
+        )
+        for i in (-1, 0)
+    ]
+    engine = SimulationEngine(
+        snapshot,
+        rides,
+        vehicles=fleet,
+        predictor=forecast,
+        lead_minutes=2,
+        opening=Opening(covered=frozenset({"101"})),
+        seoul_working_loads=True,
+        **independent_inventory("seoul"),
+    )
+    engine.step()
+    assert engine.snapshot.by_station["101"].inventory == 3
+
+    seen = []
+
+    def choose(state):
+        seen.append(state)
+        return {"101": TruckIntervention.HALF}
+
+    bundle = replace(
+        deployed("001"), truck=choose, average=forecast, center_map={"center": "이수"}
+    )
+    previous = None
+    for i in range(2):
+        state = engine.observe()
+        at = state.snapshot.at
+        closed = state.snapshot.observation_cutoff
+        assert state.snapshot.by_station["101"].inventory == 4 - i
+        body = payload("truck", at=at, seq=i + 1, targets=bool(i))
+        body["stations"][0].update(
+            snapshotAt=closed.isoformat(),
+            normalInventory=4 - i,
+            rentals=[1, 1 + i, 1 + i],
+            returns=[0, 0, 0],
+        )
+        center = body["centers"][0]
+        # 센터는 마감 미만의 마지막 표현 가능한 시각을 합성한다.
+        stamp = (closed - timedelta(microseconds=1)).isoformat()
+        center.update(
+            activeTruckCount=count,
+            normalLoad=0,
+            freeCapacity=count * 15,
+            snapshotAt=stamp,
+            receivedAt=stamp,
+        )
+        center["stations"][0].update(
+            pendingDeliveryQty=0, inProgress=False, arrivalProtected=False, nextEta=None
+        )
+        if i:
+            center["currentPlan"] = {
+                "planId": previous["planId"],
+                "validFrom": previous["planFrom"].isoformat(),
+                "validUntil": previous["planUntil"].isoformat(),
+                "stations": [
+                    {
+                        "stationId": "service-1",
+                        **{
+                            k: v for k, v in previous.items() if k.endswith("Inventory")
+                        },
+                    }
+                ],
+            }
+        req = TruckRequest.model_validate(body)
+        _, _, work, plan = truck_results(req, bundle, req.bind_runtime(bundle))[
+            "service-1"
+        ]
+        assert len(seen) == i + 1
+        actual = seen[-1]
+        common, error = _forecast(
+            req.bind_runtime(bundle), forecast, not i, bundle, historical=True
+        )
+        assert error is None
+        assert common.rostered_trucks == state.rostered_trucks == actual.rostered_trucks
+        assert state.ranges == actual.ranges
+        train = encode_observation(state, layout=layout, state_width=TRUCK_WIDTH)
+        served = encode_observation(
+            actual, layout=layout, state_width=TRUCK_WIDTH, inference=True
+        )
+        np.testing.assert_allclose(train.joined(), served.joined(), atol=1e-7, rtol=0)
+        np.testing.assert_array_equal(
+            ActionSpace.TRUCK.masks(train), ActionSpace.TRUCK.masks(served)
+        )
+        actions = ActionSpace.TRUCK.decode(train, [1])
+        goal = policy_goals(PolicyDecision(state, actions))["101"]
+        assert work.truck_target_inventory == goal.target == 6
+        assert work.intervention_percent == 50
+        if i:
+            assert plan is None and work.plan_id == previous["planId"]
+        else:
+            previous = plan
+        # 마일리지 요청에는 센터 작업 정보를 싣지 않는다.
+        mileage = Stations.model_validate(
+            {k: v for k, v in body.items() if k not in ("centers", "planType")}
+        )
+        proposals = mileage_results(bundle, mileage.bind_runtime(bundle))
+        assert proposals["service-1"][2].return_mileage == 100
+        view = bundle.mileage.offers.call_args.args[0]
+        train_e = encode_mileage(MileageView.from_input(state), layout)
+        served_e = encode_mileage(view, layout, inference=True)
+        np.testing.assert_array_equal(train_e.joined(), served_e.joined())
+        np.testing.assert_array_equal(train_e.active, served_e.active)
+        if not i:
+            engine.step({"101": StationAction(Mileage.NONE, TruckIntervention.NONE)})
+
+
+def test_seoul_history_reads_only_first_hour_of_past_profile(configured):
+    bundle = deployed("001")
+    bundle.mileage.width = 28
+    with TestClient(
+        create_split_app(lambda _: bundle, clock=lambda: AT), headers=headers()
+    ) as c:
+        result = c.post(ROOT + "mileage", json=payload("mileage"))
+        assert result.status_code == 200
+        assert result.json()["stations"][0]["mileage"]["policy"] == "E0-A"
+    view = bundle.mileage.offers.call_args.args[0]
+    assert view.averages == (("101", (1, 1, 1, 1)),)
+    assert not hasattr(view, "budget") and not hasattr(view, "rostered_trucks")
+    assert bundle.average.predict.call_args.kwargs == {"full_plan": False}
+    bundle.forecast.predict.assert_not_called()

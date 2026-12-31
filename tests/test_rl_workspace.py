@@ -289,12 +289,19 @@ def test_start_truck_with_rule_mileage(tmp_path, monkeypatch, region):
                 kind=ui.select, content="T 학습 중 마일리지 정책"
             ).elements
             assert partner.value == "rule"
+            if region == "seoul":
+                [balance] = user.find(marker="rl-seoul-balanced").elements
+                assert balance.visible and not balance.value
+                with user:
+                    balance.set_value(True)
             user.find(kind=ui.button, content="새 정책 학습").click()
             await user.should_see("학습 완료", retries=50)
             request = slot.policy.status.request
             assert request.region == region and request.policy == "T"
             assert request.experiment == TRUCK_EXPERIMENT
             assert request.dispatch == DispatchSettings("R10", "R2")
+            if region == "seoul":
+                assert request.seoul_balanced_t
             assert request.mileage_partner is None and request.model_id is None
 
     asyncio.run(check())
@@ -362,7 +369,13 @@ def test_new_tab_rejoins_baseline_without_restarting(
     monkeypatch.chdir(tmp_path)
     slot = TrainingJob()
     request = RunRequest(
-        "reconnect", "E0-A", DAY, DAY, 37, 288, region=region,
+        "reconnect",
+        "E0-A",
+        DAY,
+        DAY,
+        37,
+        288,
+        region=region,
         dispatch=DispatchSettings("R01", "R1"),
         experiment=Experiment(lead_minutes=2),
         precompute_only=precompute,

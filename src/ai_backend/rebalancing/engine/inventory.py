@@ -22,6 +22,13 @@ from .citizens import OfferNetwork
 RangeProvider = Callable[[NetworkSnapshot], Mapping[str, InventoryRange]]
 
 
+def independent_inventory(region: str) -> dict[str, bool]:
+    """독립 정책에만 적용한다. 다른 지역은 각각의 기존 실행 경로를 유지한다."""
+    if region == "seoul":
+        return {"shorten_ranges": False, "seoul_compromise": True}
+    return {}
+
+
 def planning_period(at: datetime) -> datetime:
     """정규 갱신은 자정부터 짝수 시각마다 진행한다."""
     return at.replace(hour=at.hour // 2 * 2, minute=0, second=0, microsecond=0)
@@ -49,6 +56,21 @@ def net_changes(*segments: Demand | None) -> tuple[float, ...]:
     return tuple(net)
 
 
+def compromise_range(capacity: int, lower: int, upper: int) -> InventoryRange:
+    """서울 I02. 대여 가능 1대를 남기며 최악의 위반을 최소화한다.
+
+    정수 동률이면 작은 쪽을 택한다. 최적값보다 위반이 1대 이내로
+    늘어나는 범위만 허용해 부분 개입과 전량 개입을 구분한다.
+    """
+    if capacity < 1 or lower <= upper:
+        raise ValueError("양의 거치대 수와 역전된 재고 기준이 필요합니다.")
+    target = min(capacity, max(1, (lower + upper) // 2))
+    tolerance = max(lower - target, target - upper) + 1
+    return InventoryRange(
+        max(1, lower - tolerance), target, min(capacity, upper + tolerance)
+    )
+
+
 class InventoryPlanner:
     """엔진 한 실행의 전체 계획을 보관한다. 예측기와 달리 시나리오 간 공유하지 않는다."""
 
@@ -59,6 +81,7 @@ class InventoryPlanner:
         operating_ranges: RangeProvider | None,
         *,
         shorten_ranges: bool = False,
+        seoul_compromise: bool = False,
     ) -> None:
         _count(safety_stock)
         _count(spare_capacity)
@@ -66,6 +89,9 @@ class InventoryPlanner:
         self.spare_capacity = spare_capacity
         self.operating_ranges = operating_ranges
         # 외부 API의 2시간 기준은 그대로 두고 모의 환경에서만 단축을 허용한다.
+        if shorten_ranges and seoul_compromise:
+            raise ValueError("재고 단축과 서울 절충을 함께 쓸 수 없습니다.")
+        self.seoul_compromise = seoul_compromise
         self.shorten_ranges = shorten_ranges
         self._ranges: dict[str, InventoryRange] = {}
         self._status: dict[str, RangeStatus] = {}
@@ -116,6 +142,12 @@ class InventoryPlanner:
                     conflict = lower - upper
                     self.stats["inverted_120m"] += 1
                     self.stats["conflict_bikes"] += conflict
+                    if self.seoul_compromise:
+                        self._ranges[number] = compromise_range(capacity, lower, upper)
+                        self._plans[number] = RangePlan(at, end, 120, conflict)
+                        self._status[number] = RangeStatus.COMPROMISE
+                        self.stats["compromise"] += 1
+                        return
                 continue
             expires = min(end, at + timedelta(minutes=minutes))
             if expires < end:
@@ -145,6 +177,8 @@ class InventoryPlanner:
         rostered_trucks: Mapping[str, int] | None = None,
         offer_network: OfferNetwork | None = None,
     ) -> PolicyInput:
+        if self.seoul_compromise and region != "seoul":
+            raise ValueError("재고 절충은 서울에만 적용합니다.")
         operating = (
             self.operating_ranges(snapshot) if self.operating_ranges is not None else {}
         )

@@ -567,3 +567,30 @@ def test_documented_independent_contract():
         doc = (folder / f"{name}-v2.json").read_text(encoding="utf8")
         assert TOKEN not in doc
         assert json.loads(doc) == expected
+
+
+def test_seoul_full_plan_compromise_is_bounded_and_does_not_replace_current_plan():
+    rt = runtime()
+    rt.average.predict.return_value = {
+        "101": StationForecast(Demand(8, 0), Demand(0, 12), Demand(0, 0))
+    }
+    with client_for(rt) as client:
+        work = first(client, body())["truck"]["value"]
+    # L=10, U=4. 양쪽 최대 위반 3대, 완화 폭 1대.
+    assert (work["minInventory"], work["targetInventory"], work["maxInventory"]) == (
+        6,
+        7,
+        8,
+    )
+    with client_for(rt, AT + SLOT) as client:
+        work = first(client, body(at=AT + SLOT, targets=True))["truck"]["value"]
+    assert (work["minInventory"], work["targetInventory"], work["maxInventory"]) == (
+        1,
+        4,
+        7,
+    )
+    rt.average.predict.return_value = {
+        "101": StationForecast(Demand(8, 0), Demand(0, 12))
+    }
+    with client_for(rt) as client:
+        assert first(client, body())["truck"]["reason"] == "RANGE_UNAVAILABLE"

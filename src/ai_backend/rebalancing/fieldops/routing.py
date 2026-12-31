@@ -9,7 +9,7 @@ from ortools.constraint_solver import pywrapcp, routing_enums_pb2
 
 from ..contracts.state import _count, _identifier
 from .planning import StationWork, Visit
-from .routing_settings import CAPACITY, Point, RoutingSettings, units
+from .routing_settings import CAPACITY, Point, RoutingSettings, SeoulRouting, units
 
 
 def search_parameters(settings: RoutingSettings, *, full: bool):
@@ -109,7 +109,9 @@ def within_shift(
             if i == 0 and truck.route and visit.visit_id == truck.route[0].visit_id
             else None
         )
-        seconds += settings.service_time(visit, left_on_first)
+        seconds += settings.service_time(
+            visit, left_on_first, visits[i - 1].station_no if i else None
+        )
         home = settings.travel(settings.distance(destination, depot))
         if seconds + home > left:
             return visits[:i]
@@ -277,6 +279,19 @@ def solve(
         [settings.travel(d) + services[i] for d in row]
         for i, row in enumerate(distance)
     ]
+    if settings.setup_seconds:
+        # 준비시간은 방문 노드가 아닌 지점으로 진입하는 간선에 더한다.
+        for i, row in enumerate(durations):
+            for j, v in enumerate(nodes):
+                if i < len(nodes) and nodes[i].station_no == v.station_no:
+                    continue
+                if (
+                    i in starts
+                    and trucks[i - len(nodes)].service_left is not None
+                    and locked.get(i - len(nodes)) == v
+                ):
+                    continue
+                row[j] += settings.first_unit(v) - settings.service_seconds
     model.AddDimension(model.RegisterTransitMatrix(durations), 0, 7200, True, "seconds")
     # 종점은 소속 센터다. 같은 센터 안에서도 기사마다 복귀 시한이 다르다.
     seconds = model.GetDimensionOrDie("seconds")
@@ -322,6 +337,8 @@ def solve(
             == routing_enums_pb2.RoutingSearchStatus.ROUTING_FAIL_TIMEOUT
             else "no_solution"
         )
+    if stats is not None and isinstance(settings, SeoulRouting):
+        stats["objective"] = solution.ObjectiveValue()
     result = {}
     for k, truck in enumerate(trucks):
         route = []

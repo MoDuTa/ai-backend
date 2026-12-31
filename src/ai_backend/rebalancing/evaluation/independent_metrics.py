@@ -28,7 +28,7 @@ from .request_samples import (
 
 POLICIES = ("B", "C", "E0-A")
 MATRIX_POLICIES = (*POLICIES, "T0", "T", "T+E0-A")
-BATCH_SCHEMA = 10
+BATCH_SCHEMA = 11
 # 실행 코드에서 검증할 항목과 별도 민감도·시민 부담 검토가 필요한 항목이다.
 SAFETY_CHECKS = (
     "registration",
@@ -246,7 +246,10 @@ class SampleCollector:
             day != self.start.date().isoformat()
             or type(seed) is not int
             or seed != self.inputs["citizen_seed"]
-            or policy not in MATRIX_POLICIES
+            or (
+                policy not in MATRIX_POLICIES
+                and not (policy == "C0" and self.inputs.get("seoul_campaign"))
+            )
         ):
             raise ValueError("입력과 보고서 날짜·시드·정책을 확인하세요.")
         if self.steps != STEPS or report["steps"] != STEPS or report["balance_error"]:

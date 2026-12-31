@@ -45,6 +45,25 @@ def _event_version(current, recorded):
         return current
     environment = recorded.get("environment_version")
     if (
+        current.get("region") == "seoul"
+        and current["policy"] in ("E0-A", "T")
+        and environment == "seoul-independent-i02-v1"
+    ):
+        return {**current, "environment_version": environment}
+    if (
+        current.get("region") == "seoul"
+        and current["policy"] in ("E0-A", "T")
+        and environment == "independent-city-v1"
+    ):
+        # 이미 기록된 서울 단축 계획은 재생만 허용한다.
+        prior = {**current, "environment_version": environment}
+        if current["policy"] == "T":
+            prior.update(
+                observation_schema_version="truck-57-v1",
+                mask_version="truck-dispatch-v2",
+            )
+        return prior
+    if (
         current["policy"] in ("E", "F")
         and recorded.get("policy_version") == "shared-mlp-v2"
     ):
@@ -198,6 +217,9 @@ def read_manifest(key, region=SEOUL):
         meta.get("purpose"),
         f"model-c:{forecast['model']}" if "model" in forecast else forecast["version"],
         kind,
+        history=kind == "E0-A"
+        and (meta.get("execution") or {}).get("observation_schema_version")
+        == "seoul-mileage-28-v1",
     )
     expected = _event_version(expected, meta.get("execution"))
     if meta["execution"] != expected:

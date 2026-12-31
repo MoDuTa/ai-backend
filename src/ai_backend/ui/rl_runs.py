@@ -54,11 +54,21 @@ class RunRequest:
     dispatch: DispatchSettings = DEFAULT_DISPATCH
     precompute_only: bool = False
     share_statistics: bool = False
+    mileage_history: bool = False
+    seoul_balanced_t: bool = False
 
     def __post_init__(self):
         if self.completed and (self.precompute_only or self.share_statistics):
             raise ValueError("재개 시에는 체크포인트의 통계를 사용합니다.")
+        if type(self.seoul_balanced_t) is not bool or (
+            self.seoul_balanced_t and (self.policy != "T" or self.region != SEOUL)
+        ):
+            raise ValueError("균등 분배는 서울 T 전용입니다.")
         check_purpose(self.purpose)
+        if type(self.mileage_history) is not bool or (
+            self.mileage_history and (self.policy != "E0-A" or self.region != SEOUL)
+        ):
+            raise ValueError("과거 평균 28열은 서울 E0-A 전용입니다.")
         check_split_version(self.split_version)
         if self.split_id is not None and not re.fullmatch(
             r"[0-9a-f]{64}", self.split_id
@@ -154,6 +164,8 @@ class RunRequest:
             "budget": self.budget,
             "dispatch": asdict(self.dispatch),
         }
+        if self.mileage_history:
+            selection["mileage_history"] = True
         key = sha256(json.dumps(selection, sort_keys=True).encode()).hexdigest()
         return NormalizationCache(
             get_region(self.region).directory("cache") / "normalization" / self.policy,
@@ -305,6 +317,9 @@ class SavedRun:
             selected_days=days,
             split_id=split.get("split_id"),
             dispatch=self.dispatch,
+            seoul_balanced_t=self.spec.get("ppo", {}).get("seoul_balanced_t", False),
+            mileage_history=self.policy == "E0-A"
+            and self.spec["policy"].get("version") == 8,
             mileage_partner=MileageReference.parse(self.spec["mileage_partner"])
             if self.policy == "T"
             else None,

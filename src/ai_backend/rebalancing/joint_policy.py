@@ -13,7 +13,7 @@ from .contracts import (
     StationAction,
     TruckIntervention,
 )
-from .contracts.independent import MileageView, SeparateDecision
+from .contracts.independent import HistoricalMileageView, MileageView, SeparateDecision
 from .observations import (
     TRUCK_COLUMNS,
     TRUCK_WIDTH,
@@ -57,7 +57,8 @@ class ActionSpace(StrEnum):
                 city.stations[:, TRUCK_COLUMNS.index("inventory")]
                 - city.stations[:, TRUCK_COLUMNS.index("target_inventory")]
             )
-            mask[np.abs(gap) == 1, 1] = False
+            duplicate = city.truck_half_duplicate
+            mask[np.abs(gap) == 1 if duplicate is None else duplicate, 1] = False
         if self is ActionSpace.JOINT:
             # 근무 외에는 트럭 개입 0%만 허용한다. 지급 다섯 단계는 유지한다.
             restricted = city.at_target if city.truck_operating else city.active
@@ -176,9 +177,22 @@ class IndependentPolicy:
     truck: Callable[[PolicyInput], Mapping[str, TruckIntervention]] | None = None
     allow_partial: bool = False
     truck_first: bool = False
+    historical_mileage: bool = False
+
+    @classmethod
+    def from_model(cls, model, truck=None, **kwargs):
+        from .observations import HISTORY_WIDTH
+
+        return cls(
+            model.offers,
+            truck,
+            historical_mileage=model.width == HISTORY_WIDTH,
+            **kwargs,
+        )
 
     def evaluate(self, state: PolicyInput) -> SeparateDecision:
-        view = MileageView.from_input(state)
+        view_type = HistoricalMileageView if self.historical_mileage else MileageView
+        view = view_type.from_input(state)
         valid = {
             s.station_no
             for s in view.stations

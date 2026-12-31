@@ -132,6 +132,15 @@ def seoul_supply(
     return result
 
 
+def seoul_roster(at, centers):
+    """기본 공급표에서 적용 시각의 근무 대수를 조회한다. 실시간 운행 합계와 구별한다."""
+    return {
+        key: len(row.schedule().roster(at, [str(i) for i in range(row.owned)]))
+        for key, row in seoul_supply(at.date()).items()
+        if key in centers
+    }
+
+
 def _digest(value) -> str:
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, allow_nan=False).encode()

@@ -14,19 +14,14 @@ from ai_backend.rebalancing.contracts import (
 )
 from ai_backend.rebalancing.fieldops.goals import policy_goals
 from ai_backend.rebalancing.fieldops.shifts import REGIONAL_SHIFTS
-from ai_backend.rebalancing.fieldops.supply import seoul_supply
+from ai_backend.rebalancing.fieldops.supply import seoul_roster
 from ai_backend.rebalancing.observations import TRUCK_WIDTH
 
 
 def roster(region, at, centers):
     """학습기의 공급표를 적용 시각에 조회한다. 관측 차량 수로 편성을 추정하지 않는다."""
     if region == "seoul":
-        supply = seoul_supply(at.date())
-        return {
-            key: len(row.schedule().roster(at, [str(i) for i in range(row.owned)]))
-            for key, row in supply.items()
-            if key in centers
-        }
+        return seoul_roster(at, centers)
     # 대전 학습의 단일 모의 센터는 별도의 교대 제한이 없다.
     return {"mock-1": 1} if "mock-1" in centers else {}
 
@@ -49,8 +44,10 @@ def truck_results(request, runtime, inputs):
     state, _ = _forecast(inputs, runtime.average, full, runtime, historical=True)
     at = request.base_time
     keys = {c.center_id for c in state.snapshot.centers}
-    counts = roster(runtime.region, at, keys)
-    state = replace(state, rostered_trucks={k: counts.get(k, 0) for k in keys})
+    counts = state.rostered_trucks
+    if counts is None:
+        counts = roster(runtime.region, at, keys)
+        state = replace(state, rostered_trucks={k: counts.get(k, 0) for k in keys})
     schedule = REGIONAL_SHIFTS[runtime.region]
     use = runtime.truck is not None and (not schedule or schedule.operating(at))
     actions = {}
@@ -100,3 +97,20 @@ def truck_results(request, runtime, inputs):
             }
         results[inputs.service_ids[key]] = (policy, reason, work, plan)
     return results
+
+
+def scheduled_truck(interventions, spec):
+    """서울 학습 때와 같은 배차 마스크를 사용한다. 중간 회차의 긴급 작업은 규칙에 위임한다."""
+    from ai_backend.rebalancing.fieldops.dispatch_checkpoint import saved_dispatch
+
+    settings = saved_dispatch(spec)
+    if settings is None:
+        raise ValueError("서울 T의 학습 배차 조건이 없습니다.")
+    schedule = REGIONAL_SHIFTS["seoul"]
+
+    def predict(state):
+        at = state.snapshot.at
+        due = settings.cadence.due(at, schedule.opens(at))
+        return interventions(replace(state, dispatch_due=due))
+
+    return predict

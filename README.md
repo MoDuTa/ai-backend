@@ -4,7 +4,7 @@
 
 10분 간격의 기준 시각마다 대여소별 수요를 예측합니다. 현재 재고를 알면 **30분·60분·120분 뒤**의 재고도 추정할 수 있습니다. 시뮬레이션에서는 같은 날의 이용 요청에 서로 다른 정책을 적용해 대여·반납 실패가 얼마나 줄고 마일리지와 차량 운행 비용이 얼마나 드는지 비교합니다.
 
-[기술 문서 목차](docs/README.md) · [빠른 시작](#빠른-시작) · [서울 학습](docs/platform/guide.md#서울-따릉이-첫-실행) · [대전 학습](docs/platform/guide.md#대전-타슈-첫-실행) · [재배치 실험](docs/simulation/rebalancing.md) · [OR-Tools 배차 비교와 재개](docs/simulation/rebalancing.md#배차-전략-비교와-재개) · [기존 API 계약](docs/inference/api.md) · [분리 추론 서버와 Docker 실행](docs/inference/prediction-v2.md)
+[기술 문서 목차](docs/README.md) · [근거 기록 규칙](docs/README.md#근거-기록-규칙) · [빠른 시작](#빠른-시작) · [서울 학습](docs/platform/guide.md#서울-따릉이-첫-실행) · [대전 학습](docs/platform/guide.md#대전-타슈-첫-실행) · [재배치 실험](docs/simulation/rebalancing.md) · [OR-Tools 배차 비교와 재개](docs/simulation/rebalancing.md#배차-전략-비교와-재개) · [기존 API 계약](docs/inference/api.md) · [분리 추론 서버와 Docker 실행](docs/inference/prediction-v2.md)
 
 서울·대전의 **강화학습** 탭에서 [마일리지 E0-A](docs/platform/guide.md#독립-마일리지-실행)와 [트럭 T](docs/platform/guide.md#독립-트럭-t-학습)를 각각 학습할 수 있습니다. E0-A는 24열을 입력받아 마일리지를 제안합니다. 구 26열 모델은 새로 학습해야 합니다. [표준화 통계 사전 계산과 Drive 공유](docs/platform/guide.md#강화학습-표준화-통계-재사용)를 사용하면 같은 학습일과 입력으로 다시 실험할 때 통계 계산을 건너뜁니다. T는 정기 배차 시점에 개입률을 선택하고 FieldOps가 차량과 경로를 정합니다.
 

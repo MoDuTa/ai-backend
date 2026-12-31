@@ -76,7 +76,11 @@ def measure(case, routes, status, stats, elapsed_ms):
             duration += cfg.travel(meters)
             if v:
                 carry = i == 0 and truck.route and v.visit_id == truck.route[0].visit_id
-                duration += cfg.service_time(v, truck.service_left if carry else None)
+                duration += cfg.service_time(
+                    v,
+                    truck.service_left if carry else None,
+                    route[i - 1].station_no if i else None,
+                )
             previous = destination
         durations.append(duration)
     for kind in ("urgent", "damaged", "normal"):

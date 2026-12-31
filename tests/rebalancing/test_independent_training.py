@@ -153,7 +153,15 @@ def test_independent_training_and_baselines_share_dispatch(
         assert routes["routing"]["candidate_limit"] == 144
         for baseline in ("B", "C"):
             engine, fleet, _ = prepared.build(day, req.seed, baseline)
-            assert engine.input_signature()["routes"] == routes
+            signature = engine.input_signature()
+            assert signature["routes"] == routes
+            if region == "seoul":
+                assert signature["seoul_inventory"] == "I02-v1"
+                assert not signature["shorten_ranges"]
+            else:
+                assert (
+                    "seoul_inventory" not in signature and signature["shorten_ranges"]
+                )
             for _ in range(144):
                 engine.step()
             assert fleet.dispatch_rounds["scheduled"] == (
@@ -239,7 +247,8 @@ def test_e0a_training_from_calendar(tmp_path, monkeypatch, region):
     assert stages.index("B·C 학습일 보상 검산 1/2") > ready + 1
     for policy in ("B", "C"):
         rows = [
-            r for r in history
+            r
+            for r in history
             if r.get("stage", "").startswith(f"정책 {policy} 검산") and "at" in r
         ]
         assert [r["diagnostic_fraction"] for r in rows] == [i / 144 for i in range(144)]
@@ -342,6 +351,7 @@ def check_matrix(tmp_path, monkeypatch, region, ref, truck):
     assert key in compare.list_batches(region)
     analysis = batch["analysis"]
     assert len(analysis["summary"]) == 6 * len(batch["matrix"])
+    assert len(batch["citizen_summary"]) == 18 * len(batch["matrix"])
     if count < 14:
         assert all(p["screen"] == "보류" for p in analysis["pairs"])
     assert any(
@@ -375,6 +385,53 @@ def check_matrix(tmp_path, monkeypatch, region, ref, truck):
             assert record["policy"]["checksum"] == truck.checksum
         assert row["active_peak"] >= 0
     check_matrix_screen(batch)
+    if count < 14 and region == "seoul":
+        monkeypatch.setattr(compare, "validation_days", lambda area: days[:1])
+        retry_key = compare.compare_independent(
+            tmp_path,
+            region,
+            ref.run_id,
+            ref.steps,
+            ref.checksum,
+            purpose="development",
+            sweep="retry",
+            truck={
+                "run_id": truck.run_id,
+                "steps": truck.steps,
+                "checksum": truck.checksum,
+            },
+        )
+        retry_batch = compare.read_batch(region, retry_key)
+        assert len(retry_batch["rows"]) == 24
+        assert {r["retry_profile"] for r in retry_batch["citizen_summary"]} == {
+            "distance_v1",
+            "off",
+            "half_v1",
+            "nearby",
+        }
+        monkeypatch.setattr(compare, "validation_days", lambda area: days[:count])
+    if count < 14 and region == "daejeon":
+        # 실제 가중치를 다시 쓰되 기울기와 수락 배율만 바꿔 기록·재열기까지 확인한다.
+        monkeypatch.setattr(compare, "validation_days", lambda area: days[:1])
+        extra = compare.compare_independent(
+            tmp_path,
+            region,
+            ref.run_id,
+            ref.steps,
+            ref.checksum,
+            purpose="development",
+            sweep="sensitivity",
+            truck={
+                "run_id": truck.run_id,
+                "steps": truck.steps,
+                "checksum": truck.checksum,
+            },
+        )
+        alternate = compare.read_batch(region, extra)
+        assert len(alternate["rows"]) == 30
+        assert len(alternate["citizen_summary"]) == 90
+        assert len({r["response"] for r in alternate["citizen_summary"]}) == 3
+        monkeypatch.setattr(compare, "validation_days", lambda area: days[:count])
     path = compare._root(compare.get_region(region)) / key / "pairs.csv"
     path.write_bytes(b"bad")
     with pytest.raises(ValueError, match="정책 차이 CSV"):
@@ -398,6 +455,7 @@ def check_matrix_screen(batch):
         async with user_simulation(lambda: _report(batch, open_saved)) as user:
             await user.open("/")
             await user.should_see("6개 정책 성능 분석")
+            await user.should_see("시민 반응과 마일리지 효율")
             await user.should_see("학습·평가 배차 R10 · R1")
             await user.should_see("기본 편성의 규칙 C 대비 T+E0-A")
             user.find(kind=ui.button, content="선택한 하루 지도 재생").click()
@@ -408,12 +466,22 @@ def check_matrix_screen(batch):
     assert "최대 동시 가동" in daily_csv(batch)
     assert "정기 배차 회차" in daily_csv(batch)
     assert "T+E0-A" in daily_csv(batch)
+    if batch["region"] == "seoul":
+        assert "400% 이상(대여소·분)" in daily_csv(batch)
+        assert all(
+            0 <= r["above_400_minutes"] <= r["excess_minutes"] + 1e-6
+            for r in batch["rows"]
+        )
 
 
 def check_legacy_truck(record, region):
     from ai_backend.rebalancing.version import check_checkpoint
 
     record["spec"]["execution"]["mask_version"] = "truck-dispatch-v1"
+    if region == "seoul":
+        with pytest.raises(ValueError, match="판본"):
+            check_checkpoint(record, region)
+        return
     check_checkpoint(record, region)  # 구판 R1은 매번 배차하므로 동일
     with pytest.raises(ValueError, match="날짜별 학습 입력"):
         check_checkpoint({**record, "spec": {**record["spec"], "inputs": {}}}, region)
@@ -599,6 +667,10 @@ def test_independent_comparison_and_replay(tmp_path, monkeypatch, region):
     batch = compare.read_batch(region, key)
     assert batch["dispatch"] == saved.spec["dispatch"]
     assert batch["minutes"] == 120
+    for totals in batch["citizen_summary"]:
+        if totals["direction"] == "all":
+            metric = batch["reports"][totals["condition"]]["metrics"][totals["policy"]]
+            assert totals["approved_points"] == metric["approved_points"]
     assert "R06 · R5" in compare.list_batches(region)[key]
     assert len(batch["rows"]) == (
         {"seoul": 126, "daejeon": 98}[region] if extended else 6
@@ -720,6 +792,8 @@ def test_resource_comparison_replays_identical_conditions(
     assert batch["dispatch"] == saved.spec["dispatch"]
     assert batch["dispatch"]["routing_preset"] == "R10"
     assert batch["resources"] == asdict(scenario)
+    assert len(batch["citizen_summary"]) == 9
+    assert all(r["condition"] == scenario.label for r in batch["citizen_summary"])
     assert len(batch["rows"]) == len(days) * 3
     assert all(item["response_multiplier"] == 0.5 for item in batch["costs"])
     with pytest.raises(ValueError, match="공식 채택"):
@@ -857,6 +931,7 @@ def check_table(batch, region, *, scheduled):
             user.find(kind=ui.button, content="비교표 열기").click()
             await user.should_see("선택한 하루 지도 재생", retries=60)
             await user.should_see(batch["batch_id"])
+            await user.should_see("시민 반응과 마일리지 효율")
             await user.should_see(
                 f"배차 알고리즘 {batch['dispatch']['routing_preset']} · 배차 주기 {batch['dispatch']['cadence']}"
             )
@@ -1021,6 +1096,7 @@ def test_truck_sweeps_and_selector(tmp_path, monkeypatch):
 
     def capture(*args, **kwargs):
         assert kwargs["truck"] == {"run_id": "T", "steps": 144, "checksum": "a" * 64}
+        assert kwargs["campaign_source"] == "estimate"
         assert kwargs["sweep"] == "staffing" and not kwargs["stress"]
         raise ValueError("일괄 설정 전달 완료")
 
@@ -1039,11 +1115,20 @@ def test_truck_sweeps_and_selector(tmp_path, monkeypatch):
             with user:
                 model.set_value("E0-A")
                 truck.set_value("T")
+            await user.should_see("총 98건")
+            [campaign] = user.find(
+                kind=ui.select, content="서울시 시민참여 마일리지"
+            ).elements
+            with user:
+                campaign.set_value("off")
             await user.should_see("총 84건")
-            [sweep] = user.find(kind=ui.select, content="6개 정책 실험 범위").elements
+            [sweep] = user.find(kind=ui.select, content="정책 실험 범위").elements
             with user:
                 sweep.set_value("staffing")
             await user.should_see("총 336건")
+            with user:
+                campaign.set_value("estimate")
+            await user.should_see("총 392건")
             user.find(kind=ui.button, content="14일 비교 시작").click()
             await user.should_see("학습 배차 알고리즘·주기를 맞추세요.")
             runs[1].dispatch = runs[0].dispatch
@@ -1126,7 +1211,9 @@ def test_precompute_stop_in_spawned_worker(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("stage", ["관측 통계 준비", "표준화 통계 계산"])
-def test_precompute_stop_before_cache_or_during_calibration(tmp_path, monkeypatch, stage):
+def test_precompute_stop_before_cache_or_during_calibration(
+    tmp_path, monkeypatch, stage
+):
     pytest.importorskip("torch")
     pytest.importorskip("gymnasium")
     from ai_backend.ui.rl_worker import TrainingPaused
@@ -1204,3 +1291,23 @@ def test_calibrate_then_train_from_drive_and_local(
             read_latest(get_region(region).run_path(trial.run_id), region=region).steps
             == 4
         )
+
+
+def test_seoul_overflow_display_keeps_unknown_separate_from_zero():
+    from ai_backend.ui.independent_workspace import _exposure
+
+    row = {
+        "condition": "baseline",
+        "policy": "C",
+        "empty_minutes": 1,
+        "excess_minutes": 4,
+    }
+    batch = {"region": "seoul", "rows": [row, dict(row, above_400_minutes=0)]}
+    assert _exposure(batch, "baseline", "C")["above_400_minutes"] == "미기록"
+    row["above_400_minutes"] = 0
+    assert _exposure(batch, "baseline", "C") == {
+        "empty_minutes": 2,
+        "excess_minutes": 8,
+        "above_400_minutes": 0,
+    }
+    assert not _exposure(dict(batch, region="daejeon"), "baseline", "C")

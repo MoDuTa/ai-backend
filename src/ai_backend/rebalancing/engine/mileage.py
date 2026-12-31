@@ -12,6 +12,7 @@ from ..contracts import CityBudget, StationAction
 from ..contracts.state import _count, _identifier
 from .budget import BudgetPlan
 from .events import EventKind, EventResult, Outcome, _check_time
+from .seoul_mileage import SeoulMileage
 
 DEFAULT_MONTHLY_BUDGET = 900_000  # 실험용 고정 월액. 이전 30,000P × 30일
 MIN_POINTS = 10
@@ -218,10 +219,12 @@ class MileageState:
     history: Mapping[str, dict[str, int]] = field(default_factory=dict)
     region: str | None = None
     limits: MileageLimits | None = None
+    seoul: SeoulMileage | None = None
 
     def to_dict(self) -> dict:
         return {
             "version": 2,
+            **({"seoul": asdict(self.seoul)} if self.seoul else {}),
             "at": self.at.isoformat(),
             "monthly": dict(self.monthly),
             "daily": dict(self.daily),
@@ -286,6 +289,7 @@ class MileageState:
             data["history"],
             data["region"],
             _restore_limits(data["limits"]) if data["limits"] else None,
+            SeoulMileage(**data["seoul"]) if "seoul" in data else None,
         )
 
 
@@ -306,9 +310,19 @@ class MileageLedger:
         opening: MileageState | None = None,
         seed: int = 0,
         pool_size: int = 50_000,
+        seoul: SeoulMileage | None = None,
         region: str = "seoul",
     ):
         _check_time(at)
+        if seoul is not None:
+            if region != "seoul" or rider_ids is not None:
+                raise ValueError(
+                    "서울 모의 원장은 서울 자동 이용자 배정에서만 사용합니다."
+                )
+            pool_size = seoul.pool_size
+        if opening is not None and opening.seoul != seoul:
+            raise ValueError("서울 모의 원장 복원 설정이 다릅니다.")
+        self._seoul = seoul
         if type(seed) is not int or type(pool_size) is not int or pool_size < 1:
             raise ValueError("합성 이용자 시드와 인원 수를 확인하세요.")
         self.at = at
@@ -321,7 +335,9 @@ class MileageLedger:
         self._synthetic = (seed, pool_size) if rider_ids is None else None
         self._riders = {}
         for trip_id in trip_ids:
-            if rider_ids is None:
+            if seoul is not None:
+                rider = seoul.rider(seed, trip_id)
+            elif rider_ids is None:
                 rider = f"sim-{_bucket(f'{seed}/{region}/rider/{trip_id}', pool_size)}"
             else:
                 if trip_id not in rider_ids:
@@ -332,6 +348,8 @@ class MileageLedger:
 
         upper = min((at.day - 1) * limits.daily, limits.monthly) // 100
         synthetic = opening is None
+        history = "synthetic_uniform_100" if synthetic else "restored"
+        remainder = 0
         if opening is None:
             # 독립일은 전날까지의 월 집행액을 경과일에 비례해 가정한다.
             spent = (
@@ -339,15 +357,25 @@ class MileageLedger:
                 * (at.day - 1)
                 // monthrange(at.year, at.month)[1]
             )
-            opening = MileageState(
-                at,
-                {
+            if seoul:
+                history = seoul.history
+            if history == "U0":
+                monthly = {}
+            elif history in ("U2", "U3"):
+                if limits.city_monthly is None:
+                    raise ValueError("서울 U2·U3에 월 배정액이 필요합니다.")
+                remainder = spent % 100
+                spent -= remainder
+                monthly = seoul.opening(seed, at, spent, upper)
+            else:
+                monthly = {
                     rider: 100
                     * _bucket(f"{seed}/{region}/{at:%Y-%m}/{rider}", upper + 1)
                     for rider in set(self._riders.values())
-                },
-                city_spent=spent,
-            )
+                }
+            opening = MileageState(at, monthly, city_spent=spent, seoul=seoul)
+        elif seoul:
+            history = "U4"
         _check_time(opening.at)
         if opening.at != at or opening.region not in (None, region):
             raise ValueError("원장 지역 또는 기준 시각이 다릅니다.")
@@ -373,9 +401,18 @@ class MileageLedger:
             "limits": _limits_data(limits),
             "region": region,
             "riders": "synthetic_hash" if rider_ids is None else "provided",
+            **({"seoul": asdict(seoul)} if seoul else {}),
             "pool_size": pool_size if rider_ids is None else None,
             "seed": seed if rider_ids is None or synthetic else None,
-            "history": "synthetic_uniform_100" if synthetic else "restored",
+            "history": history,
+            **(
+                {
+                    "opening_rounding_points": remainder,
+                    "opening_personal_total": sum(opening.monthly.values()),
+                }
+                if seoul
+                else {}
+            ),
             "synthetic_max": upper * 100 if synthetic else None,
             "opening_monthly_histogram": dict(
                 sorted(
@@ -386,7 +423,11 @@ class MileageLedger:
             ),
             "opening_city_monthly": self._city,
             "opening_city_source": "elapsed_days" if synthetic else "provided",
-            "eligibility": "normal_member_on_time_assumed",
+            "eligibility": (
+                f"simulated_{seoul.late}"
+                if seoul and seoul.late != "L0"
+                else "normal_member_on_time_assumed"
+            ),
         }
 
     def _validate_opening(self):
@@ -525,6 +566,7 @@ class MileageLedger:
             {k: dict(v) for k, v in self._history.items()},
             self.region,
             self.limits,
+            self._seoul,
         )
 
     def quote(
@@ -666,7 +708,16 @@ class MileageLedger:
         self._finished.add(key)
         return True
 
+    def release_before(self, stop: datetime) -> tuple[Payment, ...]:
+        """추가 관찰이 필요한 정책만 구간 종료 전에 보류 건을 심사한다."""
+        return ()
+
     def _review(self, key):
+        return self._approve(key)
+
+    def _approve(
+        self, key, *, minimum_minutes=5, exclusion=None, annual_remaining=None
+    ):
         claim = self._pending[key]
         first, last = claim.rental, claim.returned
         assert last is not None
@@ -676,9 +727,13 @@ class MileageLedger:
             or None in (first.operating, last.operating)
         ):
             return ()
-        reason = claim.status if claim.status != "normal" else None
-        if last.at - first.at < timedelta(minutes=5):
+        reason = claim.status if claim.status != "normal" else exclusion
+        if last.at - first.at < timedelta(minutes=minimum_minutes):
             reason = "short_trip"
+        elif (
+            self._seoul and not reason and self._seoul.assumed_late(last.at - first.at)
+        ):
+            reason = "late"
         # 개인은 반납일 기준, 지자체는 처리월 기준이다.
         date = last.at.date().isoformat()
         today = self.at.date().isoformat()
@@ -703,6 +758,8 @@ class MileageLedger:
                     "daily": self.limits.daily - daily[rider],
                     "monthly": self.limits.monthly - monthly[rider],
                 }
+                if annual_remaining is not None:
+                    available["annual"] = annual_remaining - approved
                 why = min(available, key=available.get)
                 award = min(amount, available[why])
                 if award == amount:

@@ -28,7 +28,7 @@ PAIRS = (
 DIRECTIONS = ("rental", "return")
 
 
-def _evidence(metrics, rows, criteria, expected):
+def _evidence(metrics, rows, criteria, expected, *, full_movement=False):
     if len(expected) != 14 or not weekly_boundaries_match(rows, expected):
         return "검증 14일·마감 경계 확인 필요"
     if any(settlement_status(r) not in ("정산 완료", "이월") for r in rows):
@@ -54,9 +54,26 @@ def _evidence(metrics, rows, criteria, expected):
         criteria.min_coverage * metrics["full"]["rental"]["original"],
     ):
         return "공통 표본 부족"
-    if metrics["common_seconds_per_request"] is None:
+    if (
+        metrics[
+            "seconds_per_request" if full_movement else "common_seconds_per_request"
+        ]
+        is None
+    ):
         return "공통 요청 이동 시간 확인 필요"
     for name, group in metrics["by_center"].items():
+        if full_movement:
+            # 서울 3정책 기록은 공통 시도만 권역별로 저장한다. 표본 없는 방향은 보류한다.
+            if name == "unknown":
+                if group["rental_attempts"] or group["return_attempts"]:
+                    return "원 요청 권역 확인 필요"
+            elif not (
+                group["rental_attempts"]
+                and group["return_attempts"]
+                and group["requests"]
+            ):
+                return f"권역 {name} 공통 표본 없음"
+            continue
         if name == "unknown" and (group["rental_original"] or group["return_original"]):
             return "원 요청 권역 확인 필요"
         for direction, label in (("rental", "대여"), ("return", "반납")):
@@ -67,7 +84,7 @@ def _evidence(metrics, rows, criteria, expected):
     return None
 
 
-def _compare(base, other, left, right, criteria, expected):
+def _compare(base, other, left, right, criteria, expected, *, full_movement=False):
     for a, b in zip(left, right, strict=True):
 
         def denominators(row):
@@ -113,17 +130,13 @@ def _compare(base, other, left, right, criteria, expected):
         for a, b in zip(left, right, strict=True)
         if a["rental_attempts"]
     ]
+    key = "seconds_per_request" if full_movement else "common_seconds_per_request"
     movement = None
-    if (
-        base["common_seconds_per_request"] is not None
-        and other["common_seconds_per_request"] is not None
-    ):
-        movement = (
-            other["common_seconds_per_request"] - base["common_seconds_per_request"]
-        )
-    missing = _evidence(base, left, criteria, expected) or _evidence(
-        other, right, criteria, expected
-    )
+    if base[key] is not None and other[key] is not None:
+        movement = other[key] - base[key]
+    missing = _evidence(
+        base, left, criteria, expected, full_movement=full_movement
+    ) or _evidence(other, right, criteria, expected, full_movement=full_movement)
     if worst[0] is None or any(peak[d + "_rate_pp"] is None for d in DIRECTIONS):
         missing = missing or "피크·권역 표본 부족"
     issues = []
@@ -246,6 +259,8 @@ def analyze(batch, reports, criteria, expected):
                 and p["policy"] == name
                 and p["screen"] == "허용 범위"
                 and batch["matrix"][p["condition"]]["response_multiplier"] == 1
+                and batch["matrix"][p["condition"]].get("behavior", "regional")
+                == "regional"
             ]
             staffing[name] = min(passed, default=None)
     return {"summary": summary, "pairs": pairs, "min_tested_staffing": staffing}

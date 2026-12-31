@@ -323,13 +323,15 @@ class Fleet:
             ):
                 self.riding.pop(event.trip_id)
             if result.outcome is not Outcome.APPLIED:
-                retry = (
-                    None
-                    if result.retry
-                    else self.response.choose(
+                # 재고 미확인·미운영은 확인된 고갈/만차가 아니다.
+                retry = None
+                if not result.retry and (
+                    self.response.retry_profile is None
+                    or result.outcome in (Outcome.EMPTY, Outcome.FULL)
+                ):
+                    retry = self.response.choose(
                         event, kind, interval, self.options, actions, retry=True
                     )
-                )
                 if retry is not None:
                     choices.append(retry)
                     origin = (

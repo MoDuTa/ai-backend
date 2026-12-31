@@ -72,6 +72,7 @@ class InventoryProjection:
 class RangeStatus(StrEnum):
     OPERATING = "operating"
     COMPUTED = "computed"
+    COMPROMISE = "compromise"
     SHORTENED = "shortened"
     UNAVAILABLE = "unavailable"
     WAITING_FOR_PLAN = "waiting_for_plan"

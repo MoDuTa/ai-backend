@@ -1,7 +1,7 @@
 """A13 · 기동 시 검증하는 CPU 전용 지자체별 독립 정책 묶음.
 
 서비스 수요 예측에는 인코딩을 완료한 마감 전 피처만 사용한다. 배차 규칙용
-평균은 서비스 모델 C와 분리하고 E0-A에는 두 결과 모두 전달하지 않는다.
+평균은 서비스 모델 C와 분리하고 서울 28열은 과거 평균의 앞 두 구간만 받는다.
 """
 
 import csv
@@ -27,7 +27,7 @@ from ai_backend.rebalancing.engine.citizens import OfferNetwork
 from ai_backend.rebalancing.gym_env import policy_spec
 from ai_backend.rebalancing.joint_policy import ActionSpace
 from ai_backend.rebalancing.mileage_model import MileageModel
-from ai_backend.rebalancing.observations import E0A_WIDTH, SlotLayout
+from ai_backend.rebalancing.observations import HISTORY_WIDTH, SlotLayout
 from ai_backend.rebalancing.policy_checkpoints import _restore_policy
 from ai_backend.rebalancing.predictors import HistoricalAveragePredictor
 from ai_backend.rebalancing.version import check_checkpoint
@@ -149,6 +149,13 @@ def verify_offer(model, release: Release, stations):
         ref.source_id, ref.center_id, True, 1, ref.capacity, (Usage(0, 0),) * 3, ()
     )
     view = MileageView(release.region, probe.at, probe.at - LEAD, (row,))
+    if model.width == HISTORY_WIDTH:
+        from ai_backend.rebalancing.contracts.independent import HistoricalMileageView
+
+        # 저장본 검산용 단일 지점에는 과거 평균을 주지 않는다. 실요청은 월별 표를 읽는다.
+        view = HistoricalMileageView(
+            view.region, view.at, view.cutoff, view.stations, ()
+        )
     if model.offers(view)[ref.source_id].value != probe.expected:
         raise ValueError("배포 전 로컬 추론 결과와 다릅니다.")
 
@@ -198,10 +205,12 @@ def _mileage(read: Reader, release: Release, stations):
         _verified(read, root + "/manifest.json", ref.sha256, 16 * MIB)
     )
     split = release.format == "split-v2"
-    width = E0A_WIDTH
     check_checkpoint(manifest, release.region, "main")
     spec = manifest["spec"]
     policy = spec["policy"]
+    width = len(policy["columns"])
+    if policy["policy"] != "E0-A" or (width == HISTORY_WIDTH and not split):
+        raise ValueError("서울 과거 평균 관측은 분리 API에서만 지원합니다.")
     layout = SlotLayout(tuple(policy["station_ids"]), tuple(policy["center_ids"]))
     if (
         manifest.get("local_only") is not False
@@ -453,7 +462,12 @@ def _truck_policy(read, release):
         manifest,
         torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True),
     )
-    return model.eval().requires_grad_(False).interventions
+    interventions = model.eval().requires_grad_(False).interventions
+    if release.region == "seoul":
+        from ai_backend.inference.split_truck import scheduled_truck
+
+        return scheduled_truck(interventions, manifest["spec"])
+    return interventions
 
 
 def load_release(read: Reader, tenant: str, release: Release, *, slot: datetime):

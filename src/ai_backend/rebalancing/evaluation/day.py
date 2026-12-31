@@ -21,6 +21,8 @@ from ..engine.core import STEP
 from ..engine.inventory import cumulative_net
 from ..engine.rewards import REWARD_WEIGHTS
 from .dispatch import schedule_visits
+from .seoul_payments import SeoulPayments
+from .seoul_rewards import SeoulRewardAudit
 
 STEPS = timedelta(days=1) // STEP
 
@@ -34,6 +36,8 @@ def _travel(counts, choice, start, stop):
     option = choice.alternative
     duration = min(choice.at + option.delay, stop) - max(start, choice.at)
     mode = "walk" if choice.kind is EventKind.RENTAL else "ride"
+    if choice.retry and choice.kind is EventKind.RENTAL:
+        counts["retry_walk_seconds"] += duration.total_seconds()
     counts[mode + "_seconds"] += duration.total_seconds()
     counts[mode + "_m"] += option.meters * (duration / option.delay)
 
@@ -148,6 +152,12 @@ def run_day(
     mileage = {kind: Counter() for kind in responses}
     limited_by = Counter()
     opening_budget = engine.budget
+    seoul = (
+        SeoulPayments(start.at, opening_budget)
+        if engine.mileage_assumptions.get("seoul")
+        else None
+    )
+    audit = SeoulRewardAudit() if seoul else None
     stopped_at = start.at if opening_budget and not opening_budget.can_offer else None
     # 노출 차단(잔액 부족)과 정확히 0P가 된 시각은 다르다. 시작부터 0P면 관측 시작 시각이다.
     exhausted_at = (
@@ -204,6 +214,8 @@ def run_day(
                 controls["assigned_delivery"] += task.delivery
         if on_step is not None:
             on_step(result)
+        if audit:
+            audit.observe(result, actual)
         reward_steps.append(result.reward)
         planning += planned - before
         execution += perf_counter() - planned
@@ -235,6 +247,8 @@ def run_day(
             counts["carry_in"] += int(opportunity.carry_in)
             counts["aware"] += int(opportunity.aware)
             counts["candidates"] += int(opportunity.candidate)
+        if seoul:
+            seoul.record(result.events, result.payments)
         for payment in result.payments:
             responses[payment.kind][payment.route + "_paid"] += payment.approved
             mileage[payment.kind]["potential_points"] += payment.potential
@@ -361,6 +375,9 @@ def run_day(
         before = perf_counter()
         closing_day = engine.settle_day()
         settlement = closing_day.summary(weights)
+        if seoul:
+            seoul.record(closing_day.events, closing_day.payments)
+            audit.payments(closing_day.payments)
         reward_steps[-1] = reward_steps[-1].with_settlement(closing_day.reward)
         extra_points = closing_day.reward.seoul.approved_points
         # 월이 바뀌면 원장 누계가 초기화되므로 정산 사건에서 직접 합산한다.
@@ -379,13 +396,15 @@ def run_day(
             exhausted_at.isoformat() if exhausted_at else None
         )
     elapsed = perf_counter() - begin
-    return {
+    reward_report = _reward_report(reward_steps, station_failures, mock, weights)
+    report = {
         "settlement": settlement,
         "scenario": "mock_dispatch" if mock else "no_truck",
         "lead_minutes": engine.lead_minutes,
         **({"station_attempts": attempts} if include_stations else {}),
         "steps": STEPS,
-        "reward": _reward_report(reward_steps, station_failures, mock, weights),
+        "reward": reward_report,
+        **({"seoul_reward": audit.summary(reward_report)} if audit else {}),
         "excess_percent": engine.excess_percent,
         "stations": len(start.stations),
         "centers": len(start.centers),
@@ -428,6 +447,16 @@ def run_day(
             "settlement_potential": settlement_potential,
             "episode_potential_points": potential_points + settlement_potential,
             "budget": budget_report,
+            **(
+                {
+                    "seoul_thresholds": seoul.times,
+                    "seoul_efficiency": seoul.efficiency(
+                        approved_points + extra_points
+                    ),
+                }
+                if seoul
+                else {}
+            ),
             "limited_by": dict(limited_by),
             **{
                 kind.name.lower(): {
@@ -447,6 +476,11 @@ def run_day(
         "citizens": {
             kind.name.lower(): {
                 **_citizen_stats(counts),
+                **(
+                    {"retry_walk_seconds": counts["retry_walk_seconds"]}
+                    if kind is EventKind.RENTAL and engine.retry_profile is not None
+                    else {}
+                ),
                 "pending": pending[kind],
             }
             for kind, counts in responses.items()
@@ -459,6 +493,19 @@ def run_day(
         - balance.net_inflow
         + initial.net_inflow,
     }
+    if audit:
+        from .seoul_boundary import midnight_audit
+
+        closing_state = (
+            engine.settlement.midnight
+            if terminal
+            else engine._closing_state(engine.mileage_state)
+        )
+        report["seoul_boundary"] = midnight_audit(
+            initial, closing_state, engine.settlement
+        )
+        report["seoul_reward"]["execution"] = audit.execution(report)
+    return report
 
 
 def score_hourly(

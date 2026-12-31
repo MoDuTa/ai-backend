@@ -85,6 +85,23 @@ class Interval:
         self.returns: Counter[str] = Counter()
         self.truck_change = 0
 
+    def transfer_normal(self, center_id: str, delta: int) -> None:
+        """센터 내부 이동은 대여소 유출입 합계에 넣지 않는다. 양수는 차량 상차다."""
+        c = self._centers[center_id]
+        if (
+            type(delta) is not int
+            or delta == 0
+            or delta < -c.bikes_on_trucks
+            or delta > min(c.free_slots, c.depot_bikes)
+        ):
+            raise ValueError("차량 또는 센터 정상 재고 범위를 벗어났습니다.")
+        self._centers[center_id] = replace(
+            c,
+            bikes_on_trucks=c.bikes_on_trucks + delta,
+            depot_bikes=c.depot_bikes - delta,
+            free_slots=c.free_slots - delta,
+        )
+
     def unload_damaged(self, center_id: str, count: int) -> None:
         """같은 센터의 차량 적재에서 고장 보관으로만 이동한다."""
         center = self._centers[center_id]

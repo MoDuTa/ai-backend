@@ -1,6 +1,6 @@
 # 대전 타슈 데이터 및 피처 명세서
 
-[문서 목차](../README.md)
+[문서 목차](../README.md) · [근거 기록 규칙](../README.md#근거-기록-규칙)
 
 대여소 기준판의 적용 월을 확인합니다. 정답 정책 A·B·C를 구분하고 대여·반납 및 순유입량을 평가합니다. 모의 초기 재고를 실측으로 간주하지 않습니다. [공통 학습셋과 정답 선택](../models/supervised.md) · [실행 가이드](../platform/guide.md) · [평가 근거](../experiments/reports/daejeon-supervised.md)
 
