@@ -208,6 +208,7 @@ def measure(data, forecast, plan, limits, seed, cases):
             **mileage["seoul_efficiency"],
             "distance_km": report["reward"]["seoul"]["distance_km"],
             **rescore(terms),
+            **report["seoul_reward"]["sensitivity"],
             "equal_weight_vs_B": crossing(reference, terms),
             **report["seoul_reward"]["actions"]["offers"],
             "opposite_offers": report["seoul_reward"]["actions"]["opposite_offers"],

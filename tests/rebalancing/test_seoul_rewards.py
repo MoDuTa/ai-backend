@@ -23,17 +23,18 @@ def test_offers_ignore_withheld():
         },
     )
     audit = SeoulRewardAudit()
-    audit.observe(
-        Item(plan=Item(decision=decision, independent=Item(offers={"a", "b", "c"}))),
-        None,
-    )
+    from dataclasses import asdict
+
+    from ai_backend.rebalancing.engine.rewards import RewardTerms
+
+    audit.decisions(Item(decision=decision, independent=Item(offers={"a", "b", "c"})))
     report = audit.summary(
         {
             "by_center": [
                 {"center_id": "1", "failures": 1},
                 {"center_id": "2", "failures": 0},
             ],
-            "seoul": {"failures": 1},
+            "seoul": asdict(RewardTerms(failures=1)),
             "weights": {"failures": 1},
         }
     )
@@ -64,3 +65,37 @@ def test_reward_replays_do_not_change_terms_or_weights():
     )
     with pytest.raises(ValueError):
         rescore(dict(terms, distance_km=float("nan")))
+
+
+def test_interval_severity_and_retry_are_separate():
+    from dataclasses import asdict
+    from datetime import datetime, timedelta
+
+    from ai_backend.rebalancing.engine.events import Outcome
+    from ai_backend.rebalancing.engine.rewards import RewardTerms
+
+    start = datetime(2025, 1, 1)
+    s = Item(station_no="a", capacity=10, operating=True, inventory=20)
+    actual = Item(at=start, stations=[s], by_station={"a": s})
+
+    def change(m, before, after):
+        return Item(
+            at=start + timedelta(minutes=m),
+            station_no="a",
+            outcome=Outcome.APPLIED,
+            before=before,
+            after=after,
+        )
+
+    audit = SeoulRewardAudit()
+    audit.inventory(
+        actual,
+        start + timedelta(minutes=10),
+        [change(2, 20, 30), change(5, 30, 40), change(9, 40, 19)],
+    )
+    terms = RewardTerms(excess_minutes=9, retry_minutes=3)
+    d = audit.sensitivity(asdict(terms))
+    assert [d[f"above_{k}00_minutes"] for k in (2, 3, 4)] == [9, 7, 4]
+    assert d["excess_bike_minutes"] == 110
+    assert d["with_severity"] == pytest.approx(terms.score() - 0.0055)
+    assert d["with_retry"] == pytest.approx(terms.score() - 0.03)

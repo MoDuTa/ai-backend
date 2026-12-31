@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from math import fsum, isfinite
 
 from ..contracts import Mileage
+from ..engine.events import Outcome
 from ..engine.rewards import REWARD_WEIGHTS
 
 
@@ -32,10 +33,60 @@ class SeoulRewardAudit:
     def __init__(self):
         self.centers = defaultdict(Counter)
 
+        self.exposure = Counter()
+
     def observe(self, step, actual):
-        decision = step.plan.decision
+        self.decisions(step.plan)
+        self.inventory(actual, step.snapshot.at, step.events)
+
+    def inventory(self, actual, stop, events):
+        # 마감 관측과 별개로 적용 구간의 시작 재고와 실제 사건 시각을 쓴다.
+        last = {}
+        for event in events:
+            if event.outcome is Outcome.APPLIED and event.before != event.after:
+                key = event.station_no
+                station = actual.by_station[key]
+                since, _ = last.get(key, (actual.at, station.inventory))
+                self._add(station, event.before, (event.at - since).total_seconds())
+                last[key] = (event.at, event.after)
+        for station in actual.stations:
+            since, stock = last.get(station.station_no, (actual.at, station.inventory))
+            self._add(station, stock, (stop - since).total_seconds())
+
+    def _add(self, station, stock, seconds):
+        if seconds < 0:
+            raise ValueError("재고 사건 시각이 서울 집계 구간과 맞지 않습니다.")
+        cap = station.capacity
+        if (
+            not station.operating
+            or station.inventory is None
+            or not cap
+            or stock < 2 * cap
+        ):
+            return
+        self.exposure[2] += seconds
+        self.exposure[3] += seconds * (stock >= 3 * cap)
+        self.exposure[4] += seconds * (stock >= 4 * cap)
+        self.exposure["excess"] += seconds * (stock - 2 * cap)
+
+    def sensitivity(self, terms):
+        minutes = {f"above_{k}00_minutes": self.exposure[k] / 60 for k in (2, 3, 4)}
+        base = rescore(terms)["W4"]
+        return {
+            **minutes,
+            "excess_bike_minutes": self.exposure["excess"] / 60,
+            "with_severity": base
+            - REWARD_WEIGHTS["excess_minutes"]
+            * (self.exposure[3] + self.exposure[4])
+            / 60,
+            "with_retry": base
+            - REWARD_WEIGHTS["detour_minutes"] * terms["retry_minutes"],
+        }
+
+    def decisions(self, plan):
+        decision = plan.decision
         stations = decision.observation.snapshot.by_station
-        split = step.plan.independent
+        split = plan.independent
         for key, action in decision.actions.items():
             s = stations[key]
             counts = self.centers[s.center_id]
@@ -66,6 +117,7 @@ class SeoulRewardAudit:
             )
         return {
             "actions": distribution(total),
+            "sensitivity": self.sensitivity(reward["seoul"]),
             "centers": centers,
             "loss_share": shares(reward["seoul"], reward["weights"]),
         }
