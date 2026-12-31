@@ -118,7 +118,12 @@ def test_requires_a_month_after_training_and_tuning():
     )
 
 
-def test_reads_and_scores_a_saved_lightgbm_model(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "policy",
+    [{}, {"local_only": True}, {"tuning_origin": {"local_only": True}}],
+    ids=["shareable", "local-model", "local-study"],
+)
+def test_reads_and_scores_a_saved_lightgbm_model(tmp_path, monkeypatch, policy):
     from ai_backend import local_job
 
     monkeypatch.setattr(local_job, "_lock_folder", lambda: tmp_path)
@@ -147,6 +152,7 @@ def test_reads_and_scores_a_saved_lightgbm_model(tmp_path, monkeypatch):
         json.dumps(
             {
                 "run_id": "run-model",
+                **policy,
                 "profile": "legacy",
                 "algorithm": "lightgbm",
                 "feature_columns": columns,
@@ -209,6 +215,17 @@ def test_reads_and_scores_a_saved_lightgbm_model(tmp_path, monkeypatch):
     (limited / "manifest.json").write_text(json.dumps(info))
     saved = limited / "features.parquet"
     saved.write_bytes(features.read_bytes())
+    if policy:
+        assert not rt.limited_choices(drive, model, meta)
+        with pytest.raises(ValueError, match="공유 가능한"):
+            rt.publish_features(drive, model, meta["id"], [])
+        with pytest.raises(ValueError, match="공유 가능한"):
+            evaluate_realtime(model, drive, meta["id"], saved)
+        with pytest.raises(ValueError, match="공유 가능한"):
+            rt.publish_shared_score(drive, model, meta, saved, report)
+        assert not list(drive.rglob("metrics-*.json"))
+        assert not list(drive.rglob(".score-*"))
+        return
     scored = evaluate_realtime(model, drive, meta["id"], saved)
     assert scored["evaluation_kind"] == "limited_retrospective"
     assert scored["metrics"] == report["metrics"]

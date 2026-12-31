@@ -335,8 +335,10 @@ def evaluate_realtime(
                 from ai_backend.features.realtime_holdout import (
                     check_limited_features,
                     limited_choices,
+                    require_shareable_model,
                 )
 
+                require_shareable_model(model)
                 if (
                     not limited
                     or info.get("features_sha256") != before
@@ -366,6 +368,9 @@ def evaluate_realtime(
             ):
                 raise ValueError("평가 피처가 준비 중에 변경됐습니다.")
             saved = snapshot_model(model, work / "model")
+            if limited:
+                # 목록을 연 뒤에 모델의 공유 정책이 변경됐을 수도 있다.
+                require_shareable_model(saved)
             progress("저장 모델로 30·60·120분 재고 채점")
             predictions, _ = cache_predictions(
                 db,

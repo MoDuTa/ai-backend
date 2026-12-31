@@ -27,7 +27,11 @@ from ai_backend.features.monthly_inputs import (
     pressure_sql,
     station_query,
 )
-from ai_backend.features.sharing_policy import restricted, srtm_local_only
+from ai_backend.features.sharing_policy import (
+    restricted,
+    run_local_only,
+    srtm_local_only,
+)
 from ai_backend.local_job import local_job
 from ai_backend.preprocessing.publication import commit_directory
 from ai_backend.preprocessing.realtime_month import WEATHER_SCHEMA
@@ -291,8 +295,15 @@ def feature_id(info):
     return "rf-" + sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()[:20]
 
 
+def require_shareable_model(model):
+    """이전 모델도 원본 Study가 로컬 전용이면 제한 평가 자료를 공유할 수 없다."""
+    if model.region not in (SEOUL, DAEJEON) or run_local_only(model.manifest):
+        raise ValueError("공유 가능한 서울·대전 모델을 선택하세요.")
+
+
 def check_limited_features(model, path, month, info):
     """제한 평가는 공통 학습셋의 부분집합이므로 저장 모델의 실제 입력 전부와 대조한다."""
+    require_shareable_model(model)
     if (
         info.get("schema") != SCHEMA
         or info.get("evaluation_kind") != "limited_retrospective"
@@ -302,15 +313,14 @@ def check_limited_features(model, path, month, info):
         or info.get("feature_columns") != list(model.columns)
         or info.get("feature_groups", []) != list(model.training_features or ())
         or feature_columns([path]) != tuple(model.columns)
-        or model.manifest.get("local_only")
-        or restricted(model.profile)
-        or any(restricted(k) for k in model.columns)
     ):
         raise ValueError("제한 평가의 지역·월·모델 피처 조합이 다릅니다.")
 
 
 def limited_choices(drive, model, meta):
     """같은 재고 판본과 모델 입력 계약을 쓰는 제한 평가만 별도로 노출한다."""
+    if run_local_only(model.manifest):
+        return {}
     root = feature_root(drive, model.region)
     result = {}
     month = meta["start"][:7]
@@ -394,6 +404,7 @@ def shared_score(drive, model, meta, path):
 
 def publish_shared_score(drive, model, meta, path, report):
     """완성된 제한 평가만 게시하고, 동시 실행 시에도 먼저 게시된 결과를 보존한다."""
+    require_shareable_model(model)
     score, expected = _score_context(drive, model, meta, path)
     _checked_score(report, expected)
     with TemporaryDirectory(dir=score.parent, prefix=".score-") as temp:
@@ -418,12 +429,7 @@ def publish_shared_score(drive, model, meta, path, report):
 def publish_features(
     drive, model, set_id, archives, *, daily_weather=None, reference=None
 ):
-    if (
-        model.region not in (SEOUL, DAEJEON)
-        or model.manifest.get("local_only")
-        or restricted(model.profile)
-    ):
-        raise ValueError("공유 가능한 서울·대전 모델을 선택하세요.")
+    require_shareable_model(model)
     meta = list_sets(drive, model.region)[set_id]
     month = evaluation_month(model, meta)
     start = date.fromisoformat(meta["start"])

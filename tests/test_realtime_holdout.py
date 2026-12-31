@@ -89,7 +89,9 @@ def test_limited_rows_use_only_received_weather_and_keep_missing_flows(
 
 
 def test_limited_selection_matches_stock_region_and_model(tmp_path):
-    model = SimpleNamespace(region="seoul", profile="test", columns=("station_no",))
+    model = SimpleNamespace(
+        region="seoul", profile="test", columns=("station_no",), manifest={}
+    )
     meta = {"id": "rt-1", "start": "2026-12-10", "end": "2026-12-13"}
     info = {
         "start": meta["start"],
