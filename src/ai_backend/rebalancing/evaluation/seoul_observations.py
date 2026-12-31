@@ -75,6 +75,7 @@ class SeoulObservations:
             for scope in ("active", "choice")
         }
         self.slots = Counter()
+        self.neighborhood = Neighborhood()
 
     def collect(self, state):
         if state.region != "seoul":
@@ -82,6 +83,7 @@ class SeoulObservations:
         layout = SlotLayout.union([state.snapshot])
         view = MileageView.from_input(state)
         mileage = encode_mileage(view, layout, holidays=self.holidays)
+        self.neighborhood.collect(state.snapshot)
         truck = encode_observation(
             state, layout=layout, state_width=TRUCK_WIDTH, holidays=self.holidays
         )
@@ -99,3 +101,56 @@ class SeoulObservations:
         for (policy, scope), stats in self.groups.items():
             for row in stats.rows():
                 yield dict(policy=policy, scope=scope, slots=self.slots[policy], **row)
+
+
+class Neighborhood:
+    """시민 후보와 독립적인 반경 진단. 슬롯별로 재고가 확인되는 지점만 센다."""
+
+    radii = (200, 300, 500)
+
+    def __init__(self):
+        self.options = None
+        self.missing = 0
+        self.hist = {r: Counter() for r in self.radii}
+
+    def collect(self, snapshot):
+        if self.options is None:
+            return
+        active = {
+            s.station_no
+            for s in snapshot.stations
+            if s.operating and s.inventory is not None and s.capacity > 0
+        }
+        for key in active:
+            if key not in self.options:
+                self.missing += 1
+                continue
+            counts = [0, 0, 0]
+            for other in self.options[key]:
+                if (
+                    other.station_no in active
+                    and other.station_no != key
+                    and other.meters <= 500
+                ):
+                    counts[0] += other.meters <= 200
+                    counts[1] += other.meters <= 300
+                    counts[2] += 1
+            for r, n in zip(self.radii, counts, strict=True):
+                self.hist[r][n] += 1
+
+    def rows(self):
+        for radius, hist in self.hist.items():
+            n = hist.total()
+            for limit in (3, 5):
+                yield {
+                    "radius_m": radius,
+                    "limit": limit,
+                    "known_location_slots": n,
+                    "missing_location_slots": self.missing,
+                    "no_peer_slots": hist[0],
+                    "no_peer_rate": hist[0] / n if n else None,
+                    "truncated_slots": sum(v for k, v in hist.items() if k > limit),
+                    "mean_selected": sum(min(k, limit) * v for k, v in hist.items()) / n
+                    if n
+                    else None,
+                }

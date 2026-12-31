@@ -141,6 +141,12 @@ def measure(data, forecast, plan, limits, seed, cases, *, audits=None, cadence="
         raise ValueError("서울 진단의 지역 또는 처리월이 다릅니다.")
     if not cases or len(set(cases)) != len(cases) or set(cases) - CASES.keys():
         raise ValueError("서울 지급 비교 조건을 확인하세요.")
+    if audits:
+        from ..adapters.base import return_options
+
+        options = return_options(data.locations, 500)
+        for audit in audits.values():
+            audit.neighborhood.options = options
     baseline = {}
     reference = None
     for case in ("B", *cases):
@@ -291,6 +297,14 @@ def main():
                 dict(case=k, cadence=args.cadence, seed=args.seed, **row)
                 for k, a in audits.items()
                 for row in a.rows()
+            ],
+        )
+        write_rows(
+            args.out / "neighbors.csv",
+            [
+                dict(case=k, cadence=args.cadence, seed=args.seed, **row)
+                for k, a in audits.items()
+                for row in a.neighborhood.rows()
             ],
         )
     if effects:
