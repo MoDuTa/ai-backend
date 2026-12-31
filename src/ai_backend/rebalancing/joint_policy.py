@@ -57,7 +57,8 @@ class ActionSpace(StrEnum):
                 city.stations[:, TRUCK_COLUMNS.index("inventory")]
                 - city.stations[:, TRUCK_COLUMNS.index("target_inventory")]
             )
-            mask[np.abs(gap) == 1, 1] = False
+            duplicate = city.truck_half_duplicate
+            mask[np.abs(gap) == 1 if duplicate is None else duplicate, 1] = False
         if self is ActionSpace.JOINT:
             # 근무 외에는 트럭 개입 0%만 허용한다. 지급 다섯 단계는 유지한다.
             restricted = city.at_target if city.truck_operating else city.active

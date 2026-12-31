@@ -472,6 +472,10 @@ def check_legacy_truck(record, region):
     from ai_backend.rebalancing.version import check_checkpoint
 
     record["spec"]["execution"]["mask_version"] = "truck-dispatch-v1"
+    if region == "seoul":
+        with pytest.raises(ValueError, match="판본"):
+            check_checkpoint(record, region)
+        return
     check_checkpoint(record, region)  # 구판 R1은 매번 배차하므로 동일
     with pytest.raises(ValueError, match="날짜별 학습 입력"):
         check_checkpoint({**record, "spec": {**record["spec"], "inputs": {}}}, region)

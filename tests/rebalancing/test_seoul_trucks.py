@@ -372,3 +372,72 @@ def test_depot_transfer_never_uses_damaged_bikes():
         interval.transfer_normal(c.center_id, -2)
     interval.transfer_normal(c.center_id, -1)
     assert interval.finish(AT + timedelta(minutes=10)).centers[0] == c
+
+
+def test_seoul_cutoff_working_loads_are_distinct_from_owned_and_idle():
+    from ai_backend.rebalancing.experiment_settings import Experiment
+
+    data = city()
+    engine, fleet = routed_engine(
+        data,
+        None,
+        fleet_plan=FleetPlan.synthetic(data),
+        seoul_working_loads=True,
+        experiment=Experiment(lead_minutes=2),
+    )
+    for _ in range(42):
+        engine.step()
+    opening = engine.observe()
+    assert opening.snapshot.at.hour == 7
+    assert sum(c.active_trucks for c in opening.snapshot.centers) == 0
+    assert sum(opening.rostered_trucks.values()) == 51
+    assert sum(c.active_trucks for c in engine.snapshot.centers) == 137
+    engine.step()
+    cut = engine.observe().snapshot
+    assert sum(c.active_trucks for c in cut.centers) == 51
+    assert sum(c.free_slots for c in cut.centers) == 51 * 15
+    assert all(c.operations_at == cut.observation_cutoff for c in cut.centers)
+    assert fleet.metrics["eligible_truck_slots"] == 51
+    assert engine.balance.total == 55
+    # 같은 센터의 비근무 차량 적재가 다음 정책에 새어 들어가지 않는다.
+    key, trucks = next(iter(fleet.groups.items()))
+    trucks[-1].normal = 9
+    trucks[0].normal = 2
+    trucks[0].damaged = 1
+    row = next(
+        c for c in fleet.working_centers(cut.observation_cutoff) if c.center_id == key
+    )
+    assert (row.bikes_on_trucks, row.damaged_on_trucks, row.free_slots) == (
+        2,
+        1,
+        15 * row.active_trucks - 3,
+    )
+    assert sum(c.bikes_on_trucks for c in cut.centers) == 0
+
+
+def test_intervention_audit_separates_requested_units_from_completions():
+    from ai_backend.rebalancing.contracts import (
+        Mileage,
+        StationAction,
+        TruckIntervention,
+    )
+    from ai_backend.rebalancing.evaluation.seoul_trucks import SeoulInterventionAudit
+
+    data = city()
+    engine, fleet = routed_engine(
+        data,
+        None,
+        fleet_plan=FleetPlan.synthetic(data),
+        operating_ranges=lambda _: {"0": InventoryRange(1, 3, 3)},
+    )
+    for _ in range(43):
+        engine.step()
+    step = engine.step({"0": StationAction(Mileage.NONE, TruckIntervention.FULL)})
+    audit = SeoulInterventionAudit()
+    audit.observe(step)
+    report = audit.summary(fleet, {"picked_up": 1, "delivered": 0})
+    assert report["completed_pickup"] == 1
+    assert report["duplicate_half_targets"] == report["comparable"] == 1
+    row = report["by_percent"]["100"]
+    assert row["decisions"] == 1 and row["duplicate_half_selected"] == 0
+    assert row["proposed_units"] == row["requested_quantity"] == 2

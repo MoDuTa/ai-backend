@@ -240,3 +240,41 @@ def test_truck_loss_charges_service_and_actual_work():
         assert info["truck_loss_terms"]["distance_km"] == pytest.approx(
             info["seoul"]["distance_km"] * 0.04
         )
+
+
+@pytest.mark.parametrize(
+    ("stock", "band"), [(1, InventoryRange(7, 7, 10)), (10, InventoryRange(1, 3, 3))]
+)
+def test_seoul_clamped_half_does_not_duplicate_full_action(stock, band):
+    obs = replace(state(stock), ranges={"a": band})
+    city = encode(obs)
+    assert T.masks(city).tolist() == [True, False, True]
+    with pytest.raises(ValueError, match="선택"):
+        T.decode(city, [1])
+    assert T.decode(city, [2])["a"].intervention.value == 100
+
+
+def test_seoul_zero_observed_trucks_is_a_delegation_even_at_shift_open():
+    obs = state()
+    snap = replace(obs.snapshot, centers=(CenterState("c", 0, 0, 0, 0),))
+    city = encode(replace(obs, snapshot=snap))
+    assert T.decode(city, [0]) == {}
+
+
+def test_seoul_previous_execution_can_only_replay_recorded_events():
+    from ai_backend.rebalancing.evaluation.recording import _event_version
+    from ai_backend.rebalancing.version import execution_version
+
+    for name in ("E0-A", "T"):
+        now = execution_version("seoul", "main", "historical", name)
+        previous = {**now, "environment_version": "independent-city-v1"}
+        if name == "T":
+            previous.update(
+                observation_schema_version="truck-57-v1",
+                mask_version="truck-dispatch-v2",
+            )
+        assert _event_version(now, previous) == previous != now
+        assert _event_version(now, {**previous, "region": "other"}) != {
+            **previous,
+            "region": "other",
+        }

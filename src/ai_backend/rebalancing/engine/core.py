@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from ..fieldops.workload import DispatchCheck
 
 from ..contracts import (
+    CenterState,
     CityBudget,
     DemandPredictor,
     DispatchPolicy,
@@ -77,6 +78,8 @@ class VehicleOperations(Protocol):
     def dispatch_due(self, at: datetime) -> bool: ...
 
     def rostered_trucks(self, at: datetime) -> dict[str, int]: ...
+
+    def working_centers(self, at: datetime) -> tuple[CenterState, ...]: ...
 
     def pending_work(self, at: datetime) -> dict[str, PendingWork]: ...
 
@@ -154,6 +157,7 @@ class SimulationEngine:
         spare_capacity: int = 2,
         shorten_ranges: bool = True,
         seoul_compromise: bool = False,
+        seoul_working_loads: bool = False,
         operating_ranges: RangeProvider | None = None,
         policy: MileagePolicy | None = None,
         independent_policy: SplitPolicy | None = None,
@@ -333,6 +337,11 @@ class SimulationEngine:
         self._dispatcher = dispatcher
         # 실행 시간은 관측·행동·체크포인트 입력과 분리한다.
         self.measure: Callable = nullcontext
+        if seoul_working_loads and (
+            self._region != "seoul" or vehicles is None or self._window is None
+        ):
+            raise ValueError("서울 근무 차량 집계에 2분 마감과 배차기가 필요합니다.")
+        self._seoul_working_loads = seoul_working_loads
         self._vehicles = vehicles
         self._visit_trace: dict[datetime, tuple[tuple[str, TruckTask], ...]] | None = (
             None
@@ -468,6 +477,11 @@ class SimulationEngine:
             "initial_ranges_sha256": digest(sorted(observation.ranges.items())),
             "inventory": [self._planner.safety_stock, self._planner.spare_capacity],
             "shorten_ranges": self._planner.shorten_ranges,
+            **(
+                {"seoul_operations": "working-loads-v1"}
+                if self._seoul_working_loads
+                else {}
+            ),
             **({"seoul_inventory": "I02-v1"} if self._planner.seoul_compromise else {}),
             "return_limit": self.return_limit.value,
             "citizen_intercept": self._fleet.response.intercept,
@@ -497,6 +511,13 @@ class SimulationEngine:
     def _capture_cutoff(self, interval: Interval, stop: datetime) -> None:
         assert self._window is not None
         self._window.capture(interval, stop)
+        if self._seoul_working_loads:
+            # 실제 잔고·실행 가능성 검사는 계속 전체 보유 차량으로 한다.
+            assert self._vehicles is not None
+            self._window.snapshot = replace(
+                self._window.snapshot,
+                centers=self._vehicles.working_centers(stop - LEAD),
+            )
         self._trace_pending(stop - LEAD)
         self._cutoff_budget = (
             self.budget

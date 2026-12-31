@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from time import perf_counter
 
-from ..contracts import PolicyDecision, TruckTask
+from ..contracts import CenterState, PolicyDecision, TruckTask
 from ..contracts.state import PendingWork
 from ..engine import EventResult, Outcome, TruckCompletion
 from ..engine.dispatch_history import DispatchHistory
@@ -228,6 +228,29 @@ class VehicleFleet:
                 else len(group)
             )
         return result
+
+    def working_centers(self, at: datetime) -> tuple[CenterState, ...]:
+        """마감 직전 근무조와 잔여 작업·복귀 중인 차량만 집계한다."""
+        centers = []
+        for key, group in self.groups.items():
+            shift = self._center_shifts.get(key, self.schedule)
+            roster = shift.roster(at, [t.truck_id for t in group]) if shift else None
+            working = [
+                t
+                for t in group
+                if roster is None or t.truck_id in roster or t.route or t.returning
+            ]
+            centers.append(
+                CenterState(
+                    key,
+                    len(working),
+                    sum(t.normal for t in working),
+                    sum(t.damaged for t in working),
+                    sum(t.space for t in working),
+                    operations_at=at,
+                )
+            )
+        return tuple(centers)
 
     def _staff(self, at: datetime):
         """보유 차량·적재 합계는 그대로 두고 신규 작업을 받을 기사만 고른다."""
@@ -545,6 +568,10 @@ class VehicleFleet:
                 if v.visit_id in retained
                 and t.skipped_until.get(v.station_no, at) <= at
             )
+        if self.fleet_plan and self.fleet_plan.region == "seoul":
+            # 실제 탐색에 진입한 차량·회차 합계. 미래 관측이나 정책 입력으로 사용하지 않는다.
+            self.metrics["eligible_truck_slots"] += len(available)
+            self.metrics["eligible_free_slots"] += sum(t.space for t in available)
         pending = candidates(center, items, at, available, self.settings)
         # 건너뛴 방문 잔량은 같은 센터의 다른 차량이 가져갈 수 있다.
         kept_ids = {v.visit_id for route in previous.values() for v in route}

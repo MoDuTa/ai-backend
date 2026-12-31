@@ -45,6 +45,19 @@ def _event_version(current, recorded):
         return current
     environment = recorded.get("environment_version")
     if (
+        current.get("region") == "seoul"
+        and current["policy"] in ("E0-A", "T")
+        and environment == "independent-city-v1"
+    ):
+        # 이미 기록된 서울 단축 계획은 재생만 허용한다.
+        prior = {**current, "environment_version": environment}
+        if current["policy"] == "T":
+            prior.update(
+                observation_schema_version="truck-57-v1",
+                mask_version="truck-dispatch-v2",
+            )
+        return prior
+    if (
         current["policy"] in ("E", "F")
         and recorded.get("policy_version") == "shared-mlp-v2"
     ):

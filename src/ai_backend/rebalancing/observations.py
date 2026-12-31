@@ -316,6 +316,7 @@ class CityObservation:
     training_rows: np.ndarray | None = None
     missing_location: np.ndarray | None = None
     truck_delegate: np.ndarray | None = None
+    truck_half_duplicate: np.ndarray | None = None
 
     @property
     def width(self) -> int:
@@ -588,6 +589,21 @@ def encode_observation(
         delegate = (rows[:, -1] == 0) | (not operating or not observation.dispatch_due)
         for name in ("is_empty", "is_emergency_overflow", "has_pending_task"):
             delegate |= rows[:, TRUCK_COLUMNS.index(name)] > 0
+        duplicate = None
+        if observation.region == "seoul":
+            # 근무 시작 시각에도 마감 당시 0대이면 T 대신 규칙으로 처리한다.
+            delegate |= rows[:, TRUCK_COLUMNS.index("active_trucks")] == 0
+            stock = rows[:, TRUCK_COLUMNS.index("inventory")]
+            goal = rows[:, TRUCK_COLUMNS.index("target_inventory")]
+            lower = rows[:, TRUCK_COLUMNS.index("min_inventory")]
+            upper = rows[:, TRUCK_COLUMNS.index("max_inventory")]
+            # 50% 올림 또는 경계 보정이 목표까지 도달하면 100%와 같다.
+            duplicate = (
+                (np.abs(stock - goal) == 1)
+                | ((stock < goal) & (lower == goal))
+                | ((stock > goal) & (upper == goal))
+            )
+            duplicate.setflags(write=False)
         delegate.setflags(write=False)
         rows.setflags(write=False)
         return CityObservation(
@@ -606,6 +622,7 @@ def encode_observation(
             np.empty(0, dtype=np.float32),
             training_rows=rows,
             truck_delegate=delegate,
+            truck_half_duplicate=duplicate,
         )
     stats, nearby, supply = aggregate(
         observation,

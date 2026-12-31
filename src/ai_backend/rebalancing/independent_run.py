@@ -122,6 +122,8 @@ class IndependentDays:
     def build(self, day, seed, policy, *, model=None, carry=None):
         data, forecast = self.store.get(day)
         options = independent_inventory(self.area.id)
+        if self.area.id == SEOUL:
+            options["seoul_working_loads"] = True
         if carry is not None:
             ledger, walks, rides = carry
             data = replace(data, carry_in=rides)

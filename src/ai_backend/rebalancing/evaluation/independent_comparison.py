@@ -228,7 +228,15 @@ def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
                     (w.trip.trip_id, w.trip) for w in carry[1].rentals
                 )
 
+            audit = None
+            if prepared.area.id == "seoul" and "truck_model" in meta:
+                from .seoul_trucks import SeoulInterventionAudit
+
+                audit = SeoulInterventionAudit()
+
             def step(result):
+                if audit is not None:
+                    audit.observe(result)
                 collector.on_step(result)
                 overlap.on_step(result)
                 recorder(result)
@@ -241,6 +249,10 @@ def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
                 terminal=terminal,
                 progress=progress,
                 weights=prepared.experiment.weights,
+            )
+        if audit is not None:
+            report["dispatch"]["seoul_interventions"] = audit.summary(
+                fleet, report["dispatch"]
             )
         report.update(
             citizen_activity=citizen_evidence(

@@ -91,10 +91,14 @@ def execution_version(region: str, purpose: str, predictor: str, kind: str) -> d
             **result,
             "policy_version": "independent-truck-v1",
             "environment_version": independent_city,
-            "observation_schema_version": "truck-57-v1",
+            "observation_schema_version": "seoul-truck-57-v2"
+            if region == "seoul"
+            else "truck-57-v1",
             "action_schema_version": "truck-intervention-v1",
             "normalization_version": "independent-valid-v1",
-            "mask_version": "truck-dispatch-v2",
+            "mask_version": "seoul-truck-dispatch-v3"
+            if region == "seoul"
+            else "truck-dispatch-v2",
             "reward_version": "truck-service-work-v1",
             "dispatch": "regional-supply-v1",
             "truck_intervention_options": options,
@@ -188,10 +192,15 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
     predictor = spec["predictor_version"]
     expected = execution_version(region, spec.get("purpose"), predictor, kind)
     actual = spec.get("execution")
-    legacy_truck = kind == "T" and actual == {
-        **expected,
-        "mask_version": "truck-dispatch-v1",
-    }
+    legacy_truck = (
+        region != "seoul"
+        and kind == "T"
+        and actual
+        == {
+            **expected,
+            "mask_version": "truck-dispatch-v1",
+        }
+    )
     if actual != expected and not legacy_truck:
         raise ValueError("실행 판본 또는 행동 번호표가 현재 환경과 다릅니다.")
     inputs = spec.get("inputs")

@@ -109,3 +109,61 @@ class SeoulTruckAudit:
             "closing_normal": sum(r["normal"] for r in rows),
             "closing_depot": self.timeline[-1]["depot_normal"],
         }
+
+
+class SeoulInterventionAudit:
+    """결정 당시의 목표·배차 시점의 작업량과 QR 실적을 분리한다."""
+
+    def __init__(self):
+        self.actions = {level: Counter() for level in (0, 50, 100)}
+        self.duplicates = 0
+        self.comparable = 0
+
+    def observe(self, result):
+        obs = result.plan.decision.observation
+        for check in result.dispatch_checks:
+            if check.selected_action is None:
+                continue
+            counts = self.actions[check.selected_action]
+            counts["decisions"] += 1
+            key = check.station_no
+            station = obs.snapshot.by_station[key]
+            stock = station.inventory
+            if stock is not None and key in obs.ranges:
+                band = obs.ranges[key]
+                if stock != band.target:
+                    self.comparable += 1
+                    half = (abs(stock - band.target) + 1) // 2
+                    target = (
+                        max(stock + half, band.minimum)
+                        if stock < band.target
+                        else min(stock - half, band.maximum)
+                    )
+                    self.duplicates += int(target == band.target)
+                    counts["duplicate_half_selected"] += int(
+                        target == band.target and check.selected_action == 50
+                    )
+                if check.goal is not None and check.goal.target is not None:
+                    counts["proposed_units"] += abs(stock - check.goal.target)
+            for field in (
+                "requested_quantity",
+                "assigned_quantity",
+                "retained_quantity",
+                "unassigned_quantity",
+                "cancelled_quantity",
+            ):
+                counts[field] += getattr(check, field)
+
+    def summary(self, fleet, dispatch):
+        # 기배정분은 다음 회차로 이월되므로 해당 시점의 행동에 완료량을 귀속하지 않는다.
+        return {
+            "by_percent": {
+                str(level): dict(counts) for level, counts in self.actions.items()
+            },
+            "comparable": self.comparable,
+            "duplicate_half_targets": self.duplicates,
+            "eligible_truck_slots": fleet.metrics["eligible_truck_slots"],
+            "eligible_free_slots": fleet.metrics["eligible_free_slots"],
+            "completed_pickup": dispatch["picked_up"],
+            "completed_delivery": dispatch["delivered"],
+        }
