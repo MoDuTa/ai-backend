@@ -8,12 +8,13 @@ import pytest
 
 from ai_backend.rebalancing.contracts import Demand, NetworkSnapshot, StationState
 from ai_backend.rebalancing.engine import (
-    CitizenResponse,
+    EventKind,
     Opening,
     SimulationEngine,
     Trip,
 )
 from ai_backend.rebalancing.engine.budget import KST, allocate_month
+from ai_backend.rebalancing.engine.citizens import M0, M1, CitizenResponse
 from ai_backend.rebalancing.engine.mileage import planned_limits
 from ai_backend.rebalancing.evaluation.independent_preflight import (
     _check_inputs,
@@ -24,6 +25,7 @@ from ai_backend.rebalancing.evaluation.independent_preflight import (
 from ai_backend.rebalancing.evaluation.p68 import Criteria
 from ai_backend.rebalancing.policies import ForecastMileage, NoMileage
 from ai_backend.rebalancing.predictors import HistoricalAveragePredictor
+from ai_backend.rebalancing.resource_scenario import ResourceScenario
 
 CRITERIA = Criteria(1, 0.9, 0.9, 0.9, 30, 1, 10000, 300)
 DAY = date(2025, 1, 2)
@@ -105,7 +107,7 @@ def build(
         trips,
         lead_minutes=2 if opening else 0,
         opening=opening,
-        response=CitizenResponse(region=region, seed=seed),
+        response=ResourceScenario(region).response(seed),
         mileage_limits=planned_limits(region, at, plans) if plan else None,
         predictor=predictor,
         policy=NoMileage() if policy == "B" else ForecastMileage(),
@@ -350,3 +352,23 @@ def test_no_publication_on_missing_or_mismatched_evidence(tmp_path, change, reas
             factory, [DAY], 0, region="seoul", criteria=CRITERIA, registration=path
         )
     assert not path.exists()
+
+
+def test_region_response_is_direction_specific_and_preflight_checks_both():
+    seoul = ResourceScenario("seoul").response(17)
+    daejeon = ResourceScenario("daejeon").response(17)
+    assert seoul.rental_sensitivity == daejeon.rental_sensitivity == M0
+    assert seoul.return_sensitivity == M1
+    assert daejeon.return_sensitivity == M0
+    assert seoul.probability(100, 100, EventKind.RETURN) == pytest.approx(
+        0.154465, abs=1e-6
+    )
+    assert seoul.probability(100, 100) == pytest.approx(0.214165, abs=1e-6)
+    assert seoul.awareness_rate == daejeon.awareness_rate == 0.3
+    assert CitizenResponse().return_sensitivity == M0
+    wrong = {
+        "citizen_seed": 17,
+        "citizen_response": CitizenResponse(seed=17).settings(),
+    }
+    with pytest.raises(ValueError, match="지역별 R2"):
+        _check_inputs(wrong, "seoul", DAY, 17, False)

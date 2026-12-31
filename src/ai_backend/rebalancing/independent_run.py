@@ -5,7 +5,6 @@ from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 
-from .engine import CitizenResponse
 from .engine.budget import load_plan
 from .engine.mileage import TRAINING_BUDGET_MODE, TrainingLimits, planned_limits
 from .evaluation.day_conditions import _holidays
@@ -151,13 +150,7 @@ class IndependentDays:
             experiment=self.experiment,
             dispatch=self.dispatch,
             fleet_plan=self.fleets[day],
-            response=CitizenResponse(
-                seed=seed,
-                region=self.area.id,
-                response_multiplier=self.resources.response_multiplier
-                if self.resources
-                else 1.0,
-            ),
+            response=(self.resources or ResourceScenario(self.area.id)).response(seed),
             mileage_seed=seed,
             mileage_limits=TrainingLimits(
                 region=self.area.id, month=day.strftime("%Y-%m")

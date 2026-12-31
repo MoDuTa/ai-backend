@@ -11,12 +11,13 @@ from pathlib import Path
 from statistics import pstdev
 
 from ..date_split import load_registered_split
-from ..engine import CitizenResponse, EventKind, Outcome, SimulationEngine
+from ..engine import EventKind, Outcome, SimulationEngine
 from ..engine.budget import KST, _encoded, _publish_once
 from ..engine.cutoff import HISTORICAL_OPENING, LEAD, opening_issues
 from ..engine.mileage import TRAINING_BUDGET_MODE, TrainingLimits
 from ..engine.rewards import REWARD_WEIGHTS
 from ..policies import ForecastMileage, NoMileage
+from ..resource_scenario import ResourceScenario
 from .day import STEPS, run_day
 from .p68 import Criteria
 
@@ -53,9 +54,11 @@ def _check_inputs(data, region, day, seed, main, *, historical=False):
     if (
         data["citizen_seed"] != seed
         or data["citizen_response"]
-        != CitizenResponse(region=region, seed=seed).settings()
+        != ResourceScenario(region).response(seed).settings()
     ):
-        raise ValueError("지역별 R2 시민 반응과 시드를 확인하세요.")
+        raise ValueError(
+            "지역별 R2 시민 반응과 시드를 확인하세요. 구판과 다르면 B/C 진단부터 다시 실행하세요."
+        )
     limits = data["limits"]
     if limits.get("budget_mode") == TRAINING_BUDGET_MODE:
         if limits != asdict(TrainingLimits(region=region, month=day.strftime("%Y-%m"))):

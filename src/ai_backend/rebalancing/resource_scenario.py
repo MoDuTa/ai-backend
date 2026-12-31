@@ -5,7 +5,7 @@ from datetime import date
 
 from ai_backend.features.regions import DAEJEON, SEOUL
 
-from .engine.citizens import RESPONSE_MULTIPLIERS
+from .engine.citizens import M0, M1, RESPONSE_MULTIPLIERS, CitizenResponse
 from .fieldops.supply import STAFFING_PERCENTS, seoul_supply
 
 RESOURCE_SCHEMA = "resource-v2"
@@ -32,6 +32,16 @@ class ResourceScenario:
             or self.response_multiplier not in RESPONSE_MULTIPLIERS
         ):
             raise ValueError("시민 반응 배율은 0·0.5·1 중 하나입니다.")
+
+    def response(self, seed: int) -> CitizenResponse:
+        """독립형 B/C 진단, 학습, 평가에서 같은 지역별 R2 조건을 사용한다."""
+        return CitizenResponse(
+            seed=seed,
+            region=self.region,
+            rental_sensitivity=M0,
+            return_sensitivity=M1 if self.region == SEOUL else M0,
+            response_multiplier=self.response_multiplier,
+        )
 
     @property
     def label(self):
