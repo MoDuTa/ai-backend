@@ -17,7 +17,7 @@
 
 ## 설계 결정표
 
-**서울 독립형 재고 판본** · [I02](../simulation/rebalancing.md#서울-독립형-재고-i02)로 서울 독립 정책의 학습·평가와 과거 평균 기반 추론을 통일한다. 서울 E0-A/T 실행 판본은 `seoul-independent-i02-v1`이며 구판 가중치를 이 환경의 학습 재개에 사용하지 않는다. 아래 구판 단축·판단 보류 기록은 이전 조건이다. E0-A 24열·지급 5종과 T 57열·개입 3종을 유지한다.
+**서울 독립형 재고 판본** · `[설계결정]` [I02](../simulation/rebalancing.md#서울-독립형-재고-i02)로 서울 독립 정책의 학습·평가와 과거 평균 기반 추론을 통일한다. 서울 E0-A/T 실행 판본은 `seoul-independent-i02-v1`이며 구판 가중치를 이 환경의 학습 재개에 사용하지 않는다. 아래 구판 단축·판단 보류 기록은 이전 조건이다. E0-A 24열·지급 5종과 T 57열·개입 3종을 유지한다.
 
 첫 질문은 **같은 배차 규칙과 예산에서 지급 위치와 금액을 바꾸면 이용 실패나 운영 부담이 줄어드는가**다. 다음 질문은 **선정한 지급 정책에서 트럭 개입률까지 학습할 이유가 있는가**다. 앞 질문의 답을 얻는 데 T는 필요하지 않다.
 
@@ -263,7 +263,7 @@ F는 독립형 T와 E0-A의 출력을 조합하는 방식과 구별한다. 기�
 | 03·22·25 대전 F (후속) | [지역 등록](../../src/ai_backend/rebalancing/regions.py)의 `mileage_only=True`는 기존 E/F의 지역 제한이다. 독립형 E0-A·T는 별도 경로를 사용한다. [시나리오](../../src/ai_backend/rebalancing/evaluation/scenarios.py)는 대전에 A·B·C·E만 준다. 이 플래그는 UI 기본 날짜·선택지에도 쓰인다. | 지역 식별, 모의 정책 허용, 추론 권한을 분리한다. 대전 기준선의 기호 C를 유지하되 예측기 판본을 명시한다. 개발은 같은 평균, 본 실험은 같은 대전 모델이다. `test_regional_rl.py`와 지역 화면·재생 검사에 잘못된 지역 거절을 추가한다. |
 | 15·23 평가 | [일괄 평가](../../src/ai_backend/rebalancing/experiments.py)는 E 명세를 읽고 `run_cases`는 E와 F를 모두 요구한다. P68 (`99c6252e`의 `src/ai_backend/rebalancing/evaluation/p68.py`)은 서울 기록과 D를 사용한다. 기존 전체 비교로는 E 없이 두 쌍을 등록하기 어렵다. | `evaluation/validation.py`의 일별 실행·기존 요청 대조를 재사용한다. F만 로드하고 기준·후보·요청 키·지역을 명시한다. `evaluation/replay_comparison.py`와 `ui/scenario_workspace.py`까지 확인한다. `test_request_samples.py`·`test_experiments.py`·`test_replay_comparison.py` |
 | 04~06 관측과 예측 | [선행 관측](../simulation/rebalancing.md#관측-마감과-정책-적용)은 개발용 0분과 2분 경로가 있다. 독립형 E0-A·T의 과거 본 실험은 거래 발생 시 수신을 가정하고 자정 결정을 보류한다. `ui/rl_training.py`는 모델 C 경로에서 `dynamic=True`를 전달한다. | 실제 23:58 관측과 과거 재생을 구별한다. 대전 F의 00:58 첫 관측은 별도로 검증한다. 정적 열만 캐시하고 실적 의존 모델은 동적 경로를 보존한다. `test_recent_history.py`·`test_cutoff.py`·`test_dynamic.py`·`test_preflight.py` |
-| 07 재고 | [엔진](../../src/ai_backend/rebalancing/engine/core.py)과 `evaluation/fleet.py`에서 `shorten_ranges=True`가 기본이다. 120분 충돌을 60·30분으로 복구하면 적용률이 달라진다. | 훈련·평가·재생 모두 자동 단축을 끄고 만료·충돌을 기록한다. 구판 단축과 운영 기준 경로를 유지한다. `test_inventory.py` |
+| 07 재고 (서울 독립형은 [I02](../simulation/rebalancing.md#서울-독립형-재고-i02) 우선) | [엔진](../../src/ai_backend/rebalancing/engine/core.py)과 `evaluation/fleet.py`에서 `shorten_ranges=True`가 기본이다. 120분 충돌을 60·30분으로 복구하면 적용률이 달라진다. | 훈련·평가·재생 모두 자동 단축을 끄고 만료·충돌을 기록한다. 구판 단축과 운영 기준 경로를 유지한다. `test_inventory.py` |
 | 08~10 시민·원장 | `engine/citizens.py`의 M0·R2와 [방향별 승인](../../src/ai_backend/rebalancing/engine/mileage.py)을 쓸 수 있다. `experiment_limits`는 지자체 월 예산과 개인 일·월 한도를 유지한다. 독립일 기초 잔액과 개인 여유가 자동 보장되지는 않는다. | [대전 04 첫 비교](../simulation/rebalancing.md#04-대전-개인별-마일리지-지급-한도)와 개인 누계 검증을 분리하고 두 정책의 기초값과 승인액을 대조한다. 잔여 한도 가정을 재현할 수 없으면 원장 판본을 분리한다. 일 30,000P 승계·운영 한도 변경 금지. `test_citizens.py`·`test_mileage.py` |
 | 11·12 자원 | 근무 설정 (`99c6252e`의 `src/ai_backend/rebalancing/fieldops/shifts.py`)은 서울 07~16·13~22시, 대전은 `None`(24시간 모의)이다. 두 지역 모두 [긴급 수거 기준](../simulation/rebalancing.md#긴급-수거-기준과-기존-명세의-차이)을 거치율 400% 이상으로 통일했다. `experiment_settings.py`는 센터당 차량 1대가 기본이다. | [대전 운영시간](../simulation/rebalancing.md#대전-운영시간과-배차-경계)을 반영하고 지역별 가용 대수·센터 보관·초기 적재를 고정한다. 기본값을 실측으로 인용하지 않는다. `test_shifts.py`·`test_vehicle_routing.py`·`test_fieldops_contract.py` |
 | 13·14 보상과 종료 | [8항](../../src/ai_backend/rebalancing/engine/rewards.py)과 `engine/settlement.py`의 기본 120분 마감이 있다. 6항으로 바꾸면 목적함수와 복원 판본이 달라진다. | 8항·공통 120분을 우선 재사용하고 대전 F 비교에서는 기존 대전 감점 100%를 200%로 바꿔 두 정책의 원항목과 마지막 전이를 대조한다. `test_rewards.py`·`test_settlement.py`·`test_balance.py` |
@@ -503,7 +503,7 @@ F는 독립형 T와 E0-A의 출력을 조합하는 방식과 구별한다. 기�
 #### 전망의 기준 시각과 정보 유출 방지
 
 - t에 이용할 수 있는 같은 버전의 6개 모델이 0~30·30~60·60~120분의 대여 R과 반납 B를 예측한다. Pₖ = S + Σⱼ₌₁…ₖ(Bⱼ−Rⱼ)다. S=3, 반납 1, 대여 8이면 순전망 −4, 표시 재고 0, 부족 4대다. 30대/10칸의 비율 3.0도 유지한다. 실제 미래 반납과 배정 잔량을 중복 합산하지 않는다.
-- V30·V60·V120은 같은 기준 시각부터 해당 시한까지 모든 구간이 유효할 때 1이다. 위험은 유효한 P만 사용하며 하나도 없으면 V 무효다. 최소 권장량 L에서 수요를 다시 빼지 않는다. 안전 재고 초기 2대와 지역별 운영 과다선을 사용한다. 양 지역 긴급 수거 기준 400%는 시민 반납 상한과 분리한다. L>U이면 [신규 판단을 보류](../simulation/rebalancing.md#수요-불균형과-fieldops-협의)한다. 자동 단축은 후속 후보로 둔다.
+- V30·V60·V120은 같은 기준 시각부터 해당 시한까지 모든 구간이 유효할 때 1이다. 위험은 유효한 P만 사용하며 하나도 없으면 V 무효다. 최소 권장량 L에서 수요를 다시 빼지 않는다. 안전 재고 초기 2대와 지역별 운영 과다선을 사용한다. 양 지역 긴급 수거 기준 400%는 시민 반납 상한과 분리한다. 서울 독립형에서는 L>U이면 [I02로 절충](../simulation/rebalancing.md#서울-독립형-재고-i02)한다. 기존 보류 방식에서는 L>U이면 [신규 판단을 보류](../simulation/rebalancing.md#수요-불균형과-fieldops-협의)한다. 자동 단축은 후속 후보로 둔다.
 - **잠정 주기** · 내부 30·60·120분은 10분마다 갱신하고 적정 기준은 기본 2시간마다 갱신한다. 외부 120분은 FULL_PLAN에만 제공한다. TRUCK_TARGETS는 30·60분만 전달한다. 이전 08시 전망의 원 만료가 10시면 09:30에 잔여 30분이다. 최신 120분 열로 재사용하지 않는다. 예측 나이와 잔여 시간은 신선도 진단에도 남긴다.
 - [기존 측정](../experiments/reports/seoul-rl.md#p07-예측-비용과-저장공간)에서 2,766행의 LightGBM 6개 합산 점수 계산은 평균 8.54ms였다. 정적 피처 배치에서 측정했다. 동적 전처리부터 정책 결정까지 P07·P31에서 다시 잰다.
 
