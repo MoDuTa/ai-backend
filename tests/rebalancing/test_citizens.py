@@ -799,3 +799,83 @@ def test_seoul_unverified_or_closed_does_not_move_nearby_stock(kind, reason):
     assert sim.snapshot.by_station["C"].inventory == 1
     assert sim.snapshot.by_station["D"].inventory == 0
     assert sim.balance.held == int(not rental)
+
+
+@pytest.mark.parametrize(
+    "meters,expected",
+    [
+        (0, 0.965),
+        (100, 0.965),
+        (100.01, 0.89),
+        (200, 0.89),
+        (250, 0.74),
+        (300, 0.74),
+        (400, 0.535),
+        (500, 0.35),
+        (500.01, 0),
+    ],
+)
+def test_seoul_empty_retry_distance_bands(meters, expected):
+    from ai_backend.rebalancing.resource_scenario import ResourceScenario
+
+    response = ResourceScenario("seoul").response(42)
+    assert response.empty_retry_probability(meters) == expected
+
+
+def test_seoul_500m_is_rental_retry_only(monkeypatch):
+    from ai_backend.rebalancing.resource_scenario import ResourceScenario
+
+    draws = []
+
+    def draw(self, at, trip_id, kind, decision="accept", attempt=0):
+        draws.append(decision)
+        return 0.0
+
+    monkeypatch.setattr(CitizenResponse, "draw", draw)
+    day = SeoulDay(
+        "2024-12",
+        city(A=0, B=3),
+        {"A": (37.5, 127), "C": (37.504, 127), "B": (37.6, 127), "D": (37.604, 127)},
+        (RIDE,),
+        (),
+        frozenset(),
+        {},
+        {},
+        0,
+        (),
+    )
+    response = ResourceScenario("seoul").response(42)
+    sim = day.engine(response=response)
+    assert not sim.snapshot.by_station["A"].neighbor_ids
+    result = sim.step({"C": RENT})
+    (move,) = result.choices
+    assert move.retry and move.probability == 0.35
+    assert result.events[1].at == AT + move.alternative.delay
+    assert result.events[1].retry and result.events[1].outcome is Outcome.APPLIED
+    assert draws.count("empty_retry") == 1
+    # 반납 목적지까지 약 445m인 대안과 300m 밖 제안은 여전히 제외한다.
+    assert sim.step().events[-1].outcome is Outcome.FULL
+    assert sim.balance.held == 1
+    normal = replace(day, initial=city()).engine(response=response)
+    assert not normal.step({"C": RENT}).choices
+
+
+def test_seoul_rejected_retry_does_not_draw_again(monkeypatch):
+    from ai_backend.rebalancing.resource_scenario import ResourceScenario
+
+    draws = []
+
+    def draw(self, at, trip_id, kind, decision="accept", attempt=0):
+        draws.append(decision)
+        return 0.74
+
+    monkeypatch.setattr(CitizenResponse, "draw", draw)
+    options = {
+        "A": [ReturnOption.from_meters("C", 299), ReturnOption.from_meters("D", 300)]
+    }
+    result = engine(
+        A=0, D=1, response=ResourceScenario("seoul").response(1), options=options
+    ).step()
+    assert draws.count("empty_retry") == 1
+    assert not result.choices and len(result.events) == 1
+    assert result.events[0].outcome is Outcome.EMPTY

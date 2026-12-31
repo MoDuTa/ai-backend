@@ -8,7 +8,7 @@ from sklearn.neighbors import BallTree
 
 from ..contracts import NetworkSnapshot
 from ..engine import Opening, ReturnLimit, ReturnOption, SimulationEngine, Trip
-from ..engine.citizens import RADIUS_M, CitizenResponse
+from ..engine.citizens import EMPTY_RETRY_RADIUS_M, RADIUS_M, CitizenResponse
 
 EARTH_RADIUS_M = 6_371_000
 
@@ -34,17 +34,25 @@ class CityDay:
     region: str = "seoul"
 
     def engine(
-        self, *, radius_m: float = 300, neighbor_radius_m: float = 300, **components
+        self,
+        *,
+        radius_m: float | None = None,
+        neighbor_radius_m: float = 300,
+        **components,
     ) -> SimulationEngine:
         # 이웃 관측, 무상 재탐색, 마일리지 제안은 서로 독립적이다. 같은 반경이면 계산을 공유한다.
+        response = components.pop("response", None) or CitizenResponse()
+        if radius_m is None:
+            radius_m = EMPTY_RETRY_RADIUS_M if response.retry_profile else RADIUS_M
         options = return_options(self.locations, radius_m)
         nearby = (
             options
             if neighbor_radius_m == radius_m
             else return_options(self.locations, neighbor_radius_m)
         )
-        offers = None  # 재탐색 후보가 300m를 포함하면 엔진에서 거리를 제한한다.
-        if radius_m < RADIUS_M:
+        offers = None
+        # 500m 후보를 마일리지 제안망과 이웃 관측까지 확장하지 않는다.
+        if radius_m < RADIUS_M or (response.retry_profile and radius_m != RADIUS_M):
             offers = (
                 nearby
                 if neighbor_radius_m == RADIUS_M
@@ -59,7 +67,6 @@ class CityDay:
             )
             for station in self.initial.stations
         )
-        response = components.pop("response", None) or CitizenResponse()
         return SimulationEngine(
             replace(self.initial, stations=stations),
             self.trips,
