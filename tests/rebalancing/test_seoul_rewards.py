@@ -227,3 +227,91 @@ def test_frozen_policy_dispersion(monkeypatch):
     b["fixed"] = {"plans": "different"}
     with pytest.raises(ValueError, match="조건"):
         diag.repeated([a, b])
+
+
+def test_seoul_train_once_compare_twice(tmp_path, monkeypatch):
+    """작은 서울 합성망에서 모델 동결, 검증·게시, 재조회와 재채점까지 확인한다."""
+    import json
+    import sys
+    from threading import Event
+
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    from test_independent_training import fixture_inputs, read_latest, train_region
+
+    from ai_backend.rebalancing.evaluation import independent_comparison as compare
+    from ai_backend.rebalancing.evaluation import seoul_policy_report as diag
+    from ai_backend.rebalancing.evaluation.seoul_rewards import replay_scores
+    from ai_backend.rebalancing.regions import get_region
+
+    monkeypatch.chdir(tmp_path)
+    req = fixture_inputs(monkeypatch, tmp_path, "seoul")
+    train_region(tmp_path, req, lambda **row: None, Event())
+    saved = read_latest(get_region("seoul").run_path(req.run_id), region="seoul")
+    days = compare.validation_days("seoul")[:2]
+    for module in (compare, diag):
+        monkeypatch.setattr(module, "validation_days", lambda region: days)
+    keys = [
+        compare.compare_independent(
+            tmp_path,
+            "seoul",
+            req.run_id,
+            req.steps,
+            saved.checksum,
+            purpose="development",
+            evaluation_seed=seed,
+        )
+        for seed in (101, 202)
+    ]
+    batch = compare.read_batch("seoul", keys[0])
+    assert batch["training_seed"] == req.seed and batch["evaluation_seed"] == 101
+    scores = replay_scores(batch["rows"][0]["replay_id"])
+    assert scores["W0"] == scores["W4"]
+    monkeypatch.setattr(sys, "argv", ["diag", *keys, "--out", "check.json"])
+    diag.main()
+    result = json.loads((tmp_path / "check.json").read_text(encoding="utf-8"))
+    assert [run["evaluation_seed"] for run in result["runs"]] == [101, 202]
+    assert all(pair["held"] == 2 for pair in result["by_evaluation_seed"])
+    with pytest.raises(FileExistsError):
+        diag.main()
+
+
+def test_seoul_fourteen_day_matrix_preserves_paired_denominators():
+    from copy import deepcopy
+    from dataclasses import asdict
+
+    from test_independent_metrics import CRITERIA, _day, _expected_dates
+
+    from ai_backend.rebalancing.evaluation.independent_metrics import (
+        MATRIX_POLICIES,
+        common_matrix,
+    )
+    from ai_backend.rebalancing.evaluation.seoul_policy_report import comparisons
+    from ai_backend.rebalancing.resource_scenario import ResourceScenario
+
+    scenario = ResourceScenario("seoul")
+    samples = [_day(name, region="seoul", stock=3) for name in MATRIX_POLICIES]
+    templates = list(common_matrix({scenario.label: samples}))
+    rows = []
+    for i, (day, seed) in enumerate(_expected_dates("seoul")):
+        for template in templates:
+            row = deepcopy(template)
+            row.update(
+                day=day, seed=seed, terminal=i % 7 == 6, operations_measured=True
+            )
+            rows.append(row)
+    batch = {
+        "region": "seoul",
+        "phase": "validation",
+        "criteria": asdict(CRITERIA),
+        "seed": 1,
+        "matrix": {scenario.label: asdict(scenario)},
+        "rows": rows,
+    }
+    pairs = comparisons(batch)
+    assert len(pairs) == 12
+    assert all(p["movement_basis"] == "common" for p in pairs)
+    assert any(p["base"] == "T0" and p["policy"] == "T+E0-A" for p in pairs)
+    rows.pop()
+    with pytest.raises(ValueError):
+        comparisons(batch)
