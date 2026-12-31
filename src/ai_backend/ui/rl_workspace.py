@@ -303,6 +303,8 @@ def rl_workspace(
             predictor.value,
             partner.value,
             status.attempt_id if status else None,
+            # 로컬 저장 직후 중단되면 통계 메시지가 바뀌지 않아도 다시 조회한다.
+            status.running if status else None,
             status.normalization if status else None,
         )
 

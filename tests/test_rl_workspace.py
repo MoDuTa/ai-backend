@@ -822,6 +822,87 @@ def test_statistics_button_and_progress(tmp_path, monkeypatch):
     asyncio.run(check())
 
 
+def test_cache_preview_refreshes_after_stop_between_local_and_drive(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("torch")
+    from ai_backend.rebalancing.date_split import load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+    from ai_backend.rebalancing.mileage_model import MileageModel
+    from ai_backend.rebalancing.normalization_cache import NormalizationCache
+    from ai_backend.rebalancing.observations import SlotLayout
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(rl_workspace, "available", lambda: True)
+    publish_date_split(tmp_path, load_registered_split("seoul"))
+    slot = TrainingJob()
+    model = MileageModel(SlotLayout(("1",), ("c",)))
+    model.valid_count.fill_(3)
+    allow_save = Event()
+    candidates = NormalizationCache.candidates
+
+    def preview(cache):
+        message = candidates(cache)
+        status = slot.policy.status
+        if status and status.running:
+            return f"계산 중 · {message}"
+        return message
+
+    def prepare(root, request, report, stop, **kwargs):
+        cache = request.statistics_cache(root, report)
+
+        def check_stop():
+            if list(cache.local.rglob("*.json")):
+                report(stage="로컬 저장 직후")
+                if not stop.wait(15):
+                    raise RuntimeError("중단 요청 누락")
+                raise rl_training._Paused
+
+        if not allow_save.wait(15):
+            raise RuntimeError("실행 중 캐시 조회 누락")
+        replace(cache, check_stop=check_stop).prepare(
+            model, {"torch": "2.16"}, lambda: None
+        )
+
+    monkeypatch.setattr(NormalizationCache, "candidates", preview)
+    monkeypatch.setattr(rl_training, "run_worker", prepare)
+
+    def page():
+        rl_workspace.rl_workspace(slot, lambda: tmp_path, lambda: True)
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("일치하는 캐시 없음", retries=60)
+            [share] = user.find(marker="rl-cache-share").elements
+            with user:
+                share.set_value(True)
+            user.find(marker="rl-precompute").click()
+            try:
+                await user.should_see("계산 중 · 일치하는 캐시 없음", retries=60)
+                allow_save.set()
+                await user.should_see("로컬 저장 직후", retries=60)
+                user.find(kind=ui.button, content="사전 계산 중단").click()
+                await user.should_see(
+                    kind=ui.label, content="사전 계산 중단", retries=60
+                )
+                await user.should_see(
+                    marker="rl-cache-status", content="로컬 캐시 후보 있음", retries=60
+                )
+                status = slot.policy.status
+                assert status.stage == "사전 계산 중단" and not status.normalization
+                assert status.request.share_statistics
+                cache = status.request.statistics_cache(tmp_path, None)
+                assert "로컬" in cache.candidates()
+                assert not cache.drive.exists()
+            finally:
+                allow_save.set()
+                if slot.policy.status:
+                    slot.policy.request_stop(slot.policy.status.attempt_id)
+
+    asyncio.run(check())
+
+
 def test_stop_accepted_while_precompute_worker_exits(monkeypatch, tmp_path):
     job = rl_training.PolicyJob()
     request = RunRequest("latest", "E", DAY, DAY, 42, 288, precompute_only=True)
