@@ -264,3 +264,45 @@ def test_seoul_scaled_limits_leave_published_values_intact():
     assert scenario_limits(plan, "B200").city_monthly == 402
     assert scenario_limits(plan, "unlimited").city_monthly is None
     assert plan.city_monthly == 201
+
+
+def test_seoul_diagnostic_matrix_on_synthetic_network(tmp_path, monkeypatch):
+    from test_independent_training import fixture_inputs
+
+    from ai_backend.rebalancing.evaluation import seoul_mileage as audit
+
+    monkeypatch.chdir(tmp_path)
+    day = fixture_inputs(monkeypatch, tmp_path, "seoul").days[0]
+    adapter = audit.get_region("seoul").inputs()
+    data = adapter.load_day(tmp_path, day, tmp_path)
+    plan = audit.FleetPlan.synthetic(data)
+    limits = audit.planned_limits(
+        "seoul",
+        data.initial.at,
+        [audit.load_plan(tmp_path / "config/rebalancing/budgets", "2025-01")],
+    )
+    rows = list(
+        audit.measure(
+            data,
+            adapter.load_average(tmp_path, day),
+            plan,
+            limits,
+            101,
+            list(audit.CASES),
+        )
+    )
+    assert [row["case"] for row in rows] == ["B", *audit.CASES]
+    assert all(row["balance_error"] == 0 and row["common_rentals"] == 1 for row in rows)
+    assert all(
+        row["opening_spent"] == row["opening_personal"]
+        for row in rows
+        if row["history"] in ("U2", "U3")
+    )
+    assert (
+        next(row for row in rows if row["case"] == "B0")["zero_at"]
+        == data.initial.at.isoformat()
+    )
+    assert rows[-1]["monthly"] is None and rows[-1]["zero_at"] is None
+    audit.write_rows(tmp_path / "effects.csv", rows)
+    with pytest.raises(FileExistsError):
+        audit.write_rows(tmp_path / "effects.csv", rows)

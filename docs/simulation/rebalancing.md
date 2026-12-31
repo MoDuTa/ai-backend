@@ -1943,3 +1943,15 @@ uv run --locked python -m ai_backend.rebalancing.benchmark --region seoul --date
 `[설계결정]` 서울 독립형 E0-A 학습과 그 학습용 B·C는 U0(개인 기초 0P·지자체 한도 해제), T 학습과 제한 평가의 최초 독립일은 U2다. U0도 운행 300P·하루 600P·월 6,000P를 검사하지만 하루 독립일에서는 월 한도에 도달하지 않는다. U1은 과거 개인별 균등 분포를 재현하는 대조군이다.
 
 `[가정]` U2는 월액 × 경과일 / 당월 일수를 100P 단위로 내린 뒤 전체 가상 풀의 적립 가능 칸(개인당 경과일 × 600P와 6,000P 중 작은 값)을 시드·월별 비복원 추첨한다. 100P 미만은 미집행 잔액으로 남긴다. U3는 P4와 같은 상위 그룹에 절반을 우선 배분하고 용량 부족 시 다른 그룹에 넘긴다. U2·U3는 기초 개인 누계 합과 집행액을 맞추고, 개인별 기초가 없는 이용자는 0P다. U4는 연속일에 전날 실제 모의 마감 원장을 이어받는 상태다. 중간에 다시 추첨하지 않으며 새 달은 개인·지자체 누계와 계획을 전환한다.
+
+#### 서울 지급 모형의 근거와 한계
+
+`[공식자료]` 서울시의회 [자전거이용 활성화 조례 검토자료 5쪽](https://mas.smc.seoul.kr/attach/record/SEOUL/appendix/a11/A0069293.pdf?time=20260626050227#page=5)의 2025년 5~6월 110,049건과 11,045천 원은 따릉이 앱만 집계했다. 서울시설공단 [제333회 업무보고 73쪽 ②](https://mas.smc.seoul.kr/attach/record/SEOUL/appendix/a11/A0069857.pdf?time=20260622062847#page=73)의 2025년 5~9월 약 6만 명·29만 건은 기간이 겹친다. 두 문서의 정확한 작성일과 후자의 중복 제거 기준은 미확인이다. 단순 비율 약 4.83건/명은 사업 참여 규모만 설명한다. 일·월 순이용자 수, 개인별 승인액 분포, 실제 행동 변경률을 추정하는 데 쓰지 않는다.
+
+`[공식자료]` [서울시 2025-11-12 보도자료의 3시간권 도입](https://news.seoul.go.kr/traffic/archives/515711)은 이용권에 따라 기본 이용 시간이 다름을 보여준다. 2025년 1·9월 운행에 11월 출시 조건을 소급하지 않는다. [서울시설공단 2026-05-04 시민참여 안내의 적립 제외 조건](https://www.sisul.or.kr/open_content/publicity/bbs/bbsMsgDetail.do?bcd=pub_news&msg_seq=970) 중 반납 후 5분 이내 재대여와 모두타의 운행 5분 미만은 별개다.
+
+`[설계결정]` [모두타 Mileage 명세의 적립 조건](https://github.com/MoDuTa/backend/blob/e1dd462c9250123b805ac3273a7b41c0d2b0441a/docs/mileage/Mileage_기능명세서.md#L152-L161)과 [월 배정 계산 코드](https://github.com/MoDuTa/backend/blob/e1dd462c9250123b805ac3273a7b41c0d2b0441a/services/mileage/src/main/java/com/moduta/mileage/application/budget/MonthlyAllocationCalculator.java#L35-L97)를 기준으로 지급과 배정 검사를 분리했다. 300초 미만은 양쪽 미지급, 300초부터는 나머지 조건을 검사한다. 개인 누계는 반납일, 지자체 잔액은 승인 처리월로 계산한다. 권종별 이용 비율, 실제 연체와 적립 한도 도달률, 사용·소멸률은 미확인이다. 보상에는 실제 모의 승인 P 전액을 비용으로 넣는다. 시의 현금 지출 절감으로 해석하지 않는다.
+
+`[논문]` Singla 외(2015), [Incentivizing Users for Balancing Bike Sharing Systems, 그림 5](https://las.inf.ethz.ch/files/singla15incentivizing.pdf#page=6)의 독일 마인츠 30일 시험에서 다수는 5회 이하, 일부는 50회 넘게 보상을 받았다. 참여자로 한정된 관측이라 서울의 모든 이용자에게 동일한 집중도를 부여할 근거는 부족하다. Ban·Hyun(2019), [Designing a User Participation-Based Bike Rebalancing Service, 그림 5a](https://www.mdpi.com/2071-1050/11/8/2396)는 서울대 인근 학생·주민 등 174명이 참여한 조사에서 200m 추가 이동에 평균 896.4원의 희망 보상을 보고했다. 희망액으로 모두타 100·200P의 수락률을 결정하지 않는다. 두 연구는 편중 대조와 경로별 승인액 분리의 근거로만 사용했다.
+
+[진단 절차와 비용 산식](../experiments/plan.md#승인액과-효과-비교) · [서울 실자료 결과](../experiments/reports/seoul-rl.md#서울-마일리지-지급-검산)
