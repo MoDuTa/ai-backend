@@ -239,6 +239,8 @@ class CheckpointRun:
             "holidays": sorted(d.isoformat() for d in env.holidays),
             "inputs": env.training_inputs(),
         }
+        if not spec["ppo"].get("seoul_balanced_t"):
+            spec["ppo"].pop("seoul_balanced_t", None)
         spec["dispatch"] = dispatch_record(spec["inputs"]["days"], self.dispatch)
         if kind in ("E0-A", "T"):
             spec["independent"] = self.independent or {}
@@ -268,7 +270,14 @@ class CheckpointRun:
             "device": model.mean.device.type,
             "device_label": device_label(model.mean.device.type),
             "normalization": _stats(model),
-            "updates": [asdict(r) for r in reports],
+            "updates": [
+                {
+                    k: v
+                    for k, v in asdict(r).items()
+                    if k != "seoul_ppo" or v is not None
+                }
+                for r in reports
+            ],
             "date_schedule": env.episode_schedule if prefix else env.date_schedule(),
             "observation_sha256": _observation(env) if prefix else None,
         }

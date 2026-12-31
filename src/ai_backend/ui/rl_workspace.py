@@ -100,6 +100,15 @@ def _details(saved: SavedRun):
         if saved.policy == "E0-A" and spec["policy"].get("version") == 8:
             ui.label("서울 28열 실험 · 과거 평균 대여·반납 포함").classes("subtle")
         if saved.policy == "T":
+            if spec.get("region") == "seoul":
+                ui.label(
+                    "서울 T 미니배치 · "
+                    + (
+                        "유효 시각 균등 분배"
+                        if spec["ppo"].get("seoul_balanced_t")
+                        else "무작위"
+                    )
+                ).classes("subtle")
             ref = MileageReference.parse(spec["mileage_partner"])
             counterpart = (
                 f"고정 E0-A · {ref.run_id} · {ref.steps:,}단계"
@@ -273,6 +282,9 @@ def rl_workspace(
             models_dir=models_dir,
             intercept=-1.5 if independent else RESPONSE_INTERCEPT[response.value],
             mileage_partner=reference,
+            seoul_balanced_t=region == "seoul"
+            and policy.value == "T"
+            and bool(balanced_t.value),
             mileage_history=region == "seoul"
             and policy.value == "E0-A"
             and bool(mileage_history.value),
@@ -455,6 +467,8 @@ def rl_workspace(
             policy.value == "E0-A" and get_region_id() == "seoul"
         )
         mileage_history.set_enabled(not running)
+        balanced_t.set_visibility(policy.value == "T" and get_region_id() == "seoul")
+        balanced_t.set_enabled(not running)
         for elem in (predictor, load_models):
             elem.set_enabled(not running and not independent)
         dates.set_enabled(not running)
@@ -552,6 +566,7 @@ def rl_workspace(
                 ),
             )
             mileage_history.set_value(False)
+            balanced_t.set_value(False)
             policy.set_options(
                 {k: POLICIES[k] for k in ("E", "E0-A", "T")}
                 if area.mileage_only
@@ -664,7 +679,8 @@ def rl_workspace(
                 ("28열 실험 · " if request.mileage_history else "")
                 + "개인 한도 적용 · 지자체 예산 제한 없음"
                 if request.policy == "E0-A"
-                else "월 예산표"
+                else ("유효 시각 균등 분배 · " if request.seoul_balanced_t else "")
+                + "월 예산표"
                 if request.policy == "T"
                 else f"월 예산 {request.budget:,}P"
             )
@@ -672,7 +688,9 @@ def rl_workspace(
         cache_result.set_text(status.normalization)
         if status.diagnostic_fraction is not None:
             progress.set_value(status.diagnostic_fraction)
-            count.set_text(f"검산 하루 진행률 {status.diagnostic_fraction:.1%} · PPO 학습 전")
+            count.set_text(
+                f"검산 하루 진행률 {status.diagnostic_fraction:.1%} · PPO 학습 전"
+            )
         elif request.precompute_only or status.stage == "표준화 통계 계산":
             total = len(request.days) * 144
             complete = status.stage == "표준화 통계 준비 완료"
@@ -798,6 +816,14 @@ def rl_workspace(
                     ).classes("w-full")
                 with ui.column().classes("w-full") as panel_box:
                     panel = ExperimentPanel()
+                balanced_t = (
+                    ui.checkbox(
+                        "서울 T 실험 · 선택 가능한 시각을 미니배치에 균등 분배 (새 학습)"
+                    )
+                    .props("dense")
+                    .mark("rl-seoul-balanced")
+                )
+                balanced_t.set_visibility(False)
                 mileage_history = ui.checkbox(
                     "서울 28열 실험 · 0~30분과 30~60분 과거 평균 대여·반납 4열 추가 (새 학습)"
                 ).props("dense")

@@ -55,10 +55,15 @@ class RunRequest:
     precompute_only: bool = False
     share_statistics: bool = False
     mileage_history: bool = False
+    seoul_balanced_t: bool = False
 
     def __post_init__(self):
         if self.completed and (self.precompute_only or self.share_statistics):
             raise ValueError("재개 시에는 체크포인트의 통계를 사용합니다.")
+        if type(self.seoul_balanced_t) is not bool or (
+            self.seoul_balanced_t and (self.policy != "T" or self.region != SEOUL)
+        ):
+            raise ValueError("균등 분배는 서울 T 전용입니다.")
         check_purpose(self.purpose)
         if type(self.mileage_history) is not bool or (
             self.mileage_history and (self.policy != "E0-A" or self.region != SEOUL)
@@ -312,6 +317,7 @@ class SavedRun:
             selected_days=days,
             split_id=split.get("split_id"),
             dispatch=self.dispatch,
+            seoul_balanced_t=self.spec.get("ppo", {}).get("seoul_balanced_t", False),
             mileage_history=self.policy == "E0-A"
             and self.spec["policy"].get("version") == 8,
             mileage_partner=MileageReference.parse(self.spec["mileage_partner"])

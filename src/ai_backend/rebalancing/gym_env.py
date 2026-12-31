@@ -198,6 +198,8 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         return self.space.masks(self.current)
 
     def _observe(self, engine: SimulationEngine) -> CityObservation:
+        state = engine.observe()
+        self.observation_region = state.region
         if self.state_width in MILEAGE_WIDTHS:
             if engine.lead_minutes != 2:
                 raise ValueError("E0-A는 적용 2분 전 마감이 필요합니다.")
@@ -206,10 +208,10 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
                 if self.state_width == HISTORY_WIDTH
                 else MileageView
             )
-            view = view_type.from_input(engine.observe())
+            view = view_type.from_input(state)
             return encode_mileage(view, self.layout, holidays=self.holidays)
         return encode_observation(
-            engine.observe(),
+            state,
             layout=self.layout,
             holidays=self.holidays,
             state_width=self.state_width,

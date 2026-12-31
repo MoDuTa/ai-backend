@@ -21,7 +21,7 @@ from .mileage_model import (
     TruckModel,
 )
 from .normalization_cache import NormalizationCache
-from .observations import SlotLayout
+from .observations import MILEAGE_WIDTHS, TRUCK_WIDTH, SlotLayout
 from .policy_checkpoints import CheckpointRun
 from .ppo_objective import (
     AdvantageStats,
@@ -47,8 +47,11 @@ class PPOSettings:
     clip: float = 0.2
     entropy_coef: float = 0.0
     target_kl: float | None = None
+    seoul_balanced_t: bool = False
 
     def __post_init__(self):
+        if type(self.seoul_balanced_t) is not bool:
+            raise ValueError("서울 T 균등 분배 설정을 확인하세요.")
         for size in (self.rollout_steps, self.batch_size, self.epochs):
             if type(size) is not int or size < 1:
                 raise ValueError(
@@ -87,6 +90,7 @@ class Update:
     policy_epochs: tuple[PolicyEpoch, ...]
     terminated: int
     truncated: int
+    seoul_ppo: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -107,6 +111,7 @@ class _Step:
     boundary_value: float | None
     terms: RewardTerms
     truck_work: TruckWork
+    seoul_independent: bool = False
 
 
 def _normalization(model: StationPolicy) -> Tensor:
@@ -246,6 +251,8 @@ def _collect(
         value=value,
         reward=reward / model.reward_scale.item(),
         boundary_value=boundary,
+        seoul_independent=model.width in (*MILEAGE_WIDTHS, TRUCK_WIDTH)
+        and env.observation_region == "seoul",
         terms=RewardTerms(**info["seoul"]),
         truck_work=TruckWork(**info["truck_work"]),
     )
@@ -326,6 +333,22 @@ def _policy_epoch(
     return summarize_kl(divergences, centers, operating, model.layout.center_ids)
 
 
+def _epoch_order(sizes: list[int], rng: torch.Generator, balanced: bool) -> list[int]:
+    """유효 시각을 균등 간격에 배치한다. 시각별 대여소와 센터 묶음은 그대로 둔다."""
+    n = len(sizes)
+    order = torch.randperm(n, generator=rng).tolist()
+    if not balanced:
+        return order
+    choices = [i for i in order if sizes[i]]
+    count = len(choices)
+    if count == 0 or count == n:
+        return order
+    # 마지막 짧은 배치도 길이에 비례하도록 등분한 구간의 중앙에 하나씩 넣는다.
+    other = iter(i for i in order if not sizes[i])
+    positions = {(2 * j + 1) * n // (2 * count): i for j, i in enumerate(choices)}
+    return [positions[j] if j in positions else next(other) for j in range(n)]
+
+
 def _update(
     model: StationPolicy,
     optimizer: torch.optim.Optimizer,
@@ -334,6 +357,9 @@ def _update(
     settings: PPOSettings,
     rng: torch.Generator,
 ) -> Update:
+    seoul = all(s.seoul_independent for s in steps)
+    if settings.seoul_balanced_t and (not seoul or model.width != TRUCK_WIDTH):
+        raise ValueError("균등 분배는 서울 T 전용입니다.")
     masks = _selection_masks(model, steps)
     sizes = [int(mask.sum()) for mask in masks]
     indices = [i for i, size in enumerate(sizes) if size]
@@ -346,15 +372,22 @@ def _update(
     epochs = []
     update_actor = bool(indices)
     clipped = limited = 0
+    actor_batches = empty_batches = skipped_batches = 0
     counts = torch.bincount(
         torch.cat([s.actions for s in steps]), minlength=model.space.width
     )
     for _ in range(settings.epochs):
-        order = torch.randperm(len(steps), generator=rng).tolist()
+        order = _epoch_order(sizes, rng, settings.seoul_balanced_t)
         for start in range(0, len(order), settings.batch_size):
             # 센터 문맥과 도시 가치는 강제 선택 행도 사용한다. 행동 비교 직전에만 거른다.
             actor, critic, entropy = [], [], []
-            for i in order[start : start + settings.batch_size]:
+            batch = order[start : start + settings.batch_size]
+            if seoul:
+                if not any(sizes[i] for i in batch):
+                    empty_batches += 1
+                elif not update_actor:
+                    skipped_batches += 1
+            for i in batch:
                 step = steps[i]
                 critic.append((model.value(step.rows) - targets[i]).square())
                 if not update_actor or not sizes[i]:
@@ -391,6 +424,7 @@ def _update(
                 model.parameters(), 0.5, error_if_nonfinite=True
             )
             optimizer.step()
+            actor_batches += int(bool(actor))
         if update_actor:
             epoch = _policy_epoch(model, steps, masks, indices)
             epochs.append(epoch)
@@ -409,6 +443,15 @@ def _update(
         joint_log_ratio_max=max(joint, default=0.0),
         truck_work=TruckWork.total(s.truck_work for s in steps),
         forced_actions=int(counts.sum()) - sum(sizes),
+        seoul_ppo={
+            "actor_batches": actor_batches,
+            "empty_batches": empty_batches,
+            "kl_skipped_batches": skipped_batches,
+            "choice_times": len(indices),
+            "station_choices": sum(sizes),
+        }
+        if seoul
+        else None,
         effective_clip_fraction=limited / comparisons,
         entropy=float(np.mean(entropies)) if entropies else None,
         advantages=stats,
@@ -524,6 +567,10 @@ def _train[T: StationPolicy](
 ) -> tuple[T, list[Update]]:
     if type(steps) is not int or steps < 1 or type(seed) is not int or seed < 0:
         raise ValueError("학습 단계는 양의 정수, 시드는 음이 아닌 정수여야 합니다.")
+    if settings.seoul_balanced_t and (
+        model_type is not TruckModel or (checkpoint and checkpoint.region != "seoul")
+    ):
+        raise ValueError("균등 분배는 서울 T 전용입니다.")
     device = resolve_device(device)
     rng = torch.Generator().manual_seed(seed)
     with torch.random.fork_rng(devices=[]):
