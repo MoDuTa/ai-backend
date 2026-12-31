@@ -187,8 +187,16 @@ def test_comparison_tables():
     from ai_backend.ui.independent_workspace import _campaign_report
 
     active = dict.fromkeys((*KEYS, *SERVICE), 0)
-    active.update(slots=24, rental_attempts=2, rental_failures=1)
-    full = dict(active, slots=144, rental_attempts=4)
+    # 첫 시도는 확인됐지만 자정 재탐색으로 결말을 모르는 요청은 포기율에서 제외한다.
+    active.update(slots=24, rental_attempts=2, rental_failures=1, requests=1)
+    full = dict(
+        active,
+        slots=144,
+        rental_attempts=5,
+        rental_failures=2,
+        requests=4,
+        abandonments=1,
+    )
     report = {
         "days": [
             {
@@ -208,12 +216,20 @@ def test_comparison_tables():
             await user.open("/")
             await user.should_see("서울시 정책 활성 시간대")
             await user.should_see("전체 기간")
-            rows = [
-                table.rows[0]
+            tables = [
+                table
                 for table in user.find(kind=ui.table).elements
                 if "rent_fail" in table.rows[0]
             ]
-            assert {r["rent_fail"] for r in rows} == {"25.00%", "50.00%"}
+            assert len(tables) == 2
+            for table in tables:
+                labels = {c["field"]: c["label"] for c in table.columns}
+                assert labels["requests"] == "결말 확인 요청"
+                assert labels["quit"] == "최종 포기율"
+            rows = [table.rows[0] for table in tables]
+            assert {
+                (r["rentals"], r["rent_fail"], r["requests"], r["quit"]) for r in rows
+            } == {(5, "40.00%", 4, "25.00%"), (2, "50.00%", 1, "0.00%")}
             assert all(r["return_fail"] == "미산출" for r in rows)
 
     asyncio.run(check())
