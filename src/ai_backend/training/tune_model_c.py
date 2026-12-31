@@ -29,7 +29,7 @@ from ai_backend.local_job import local_job
 from ai_backend.training.daejeon_policy import metadata as policy_metadata
 from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
 from ai_backend.training.experiment_metadata import experiment_metadata
-from ai_backend.training.feature_selection import training_groups
+from ai_backend.training.feature_selection import GRID_COLUMNS, training_groups
 from ai_backend.training.lightgbm_early_stopping import EarlyStoppingSpec, RoundSummary
 from ai_backend.training.model_c_metrics import (
     SELECTION_METRICS,
@@ -364,6 +364,7 @@ def tune_model_c(
                     policy=selection.policy,
                     seoul_weight=selection.seoul_weight,
                     training_features=groups,
+                    keep_legacy_grid=bool(GRID_COLUMNS.intersection(saved.get("feature_columns", ()))),
                     horizon=horizon,
                 )
             )

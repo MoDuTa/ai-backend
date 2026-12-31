@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from ai_backend.features.monthly_quality import read_report
 from ai_backend.features.unified import read_coverage_snapshot
+from ai_backend.training.feature_selection import SEOUL_WEATHER
 
 
 @dataclass(frozen=True)
@@ -67,8 +68,28 @@ class PeriodReport:
         return tuple(k for k, c in self.groups.items() if c.training.valid)
 
     def check(self, groups):
-        if blocked := set(groups) - set(self.selectable):
+        if blocked := set(groups) - set(self.selectable) - set(self.weather_options()):
             raise ValueError("학습 불가 · 유효값 없음 · " + ", ".join(sorted(blocked)))
+
+    def weather_options(self, *, automatic=False):
+        """공통 학습셋의 기존 열별 품질 기록을 사용해 서울의 세부 선택을 만든다."""
+        return tuple(
+            key for key, parts in SEOUL_WEATHER.items()
+            if all(
+                (group := self.groups.get(source)) is not None
+                and (rates := group.columns.get(name)) is not None
+                and (all(r.valid and r.valid == r.rows for r in rates) if automatic else rates[0].valid)
+                for source, columns in parts.items() for name in columns
+            )
+        )
+
+    def has_validation(self, key):
+        if key in SEOUL_WEATHER:
+            return all(
+                self.groups[source].columns[name][1].valid
+                for source, columns in SEOUL_WEATHER[key].items() for name in columns
+            )
+        return self.groups[key].validation.valid
 
 
 def period_report(folder, training, validation, policy=None):
@@ -140,9 +161,12 @@ def check_target_samples(db, files, targets, groups, schema):
 
     checks = []
     for key in groups:
-        predicate = " OR ".join(
-            f"{identifier(n)} IS NOT NULL" for n in schema["groups"][key]
-        )
+        if parts := SEOUL_WEATHER.get(key):
+            predicate = " AND ".join(
+                f"{identifier(n)} IS NOT NULL" for names in parts.values() for n in names
+            )
+        else:
+            predicate = " OR ".join(f"{identifier(n)} IS NOT NULL" for n in schema["groups"][key])
         for target in targets:
             checks.append(
                 (

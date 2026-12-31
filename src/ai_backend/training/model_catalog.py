@@ -25,7 +25,11 @@ from ai_backend.training.evaluation_context import (
     comparison_context_from_references,
 )
 from ai_backend.training.experiment_metadata import experiment_metadata
-from ai_backend.training.feature_selection import training_columns, training_groups
+from ai_backend.training.feature_selection import (
+    GRID_COLUMNS,
+    training_columns,
+    training_groups,
+)
 from ai_backend.training.inventory_benchmarks import METHODS, PERIODS
 from ai_backend.training.model_c_data import manifest_target_basis, parse_months
 from ai_backend.training.model_c_metrics import (
@@ -134,7 +138,10 @@ class ModelRun:
         if groups is not None:
             if artifact_region(info) != self.region or info.get("month", month) != month:
                 raise ValueError(f"{month} 평가 피처의 지역 또는 월이 저장 모델과 다릅니다.")
-            available = training_columns(available, info, groups, month)
+            available = training_columns(
+                available, info, groups, month,
+                keep_legacy_grid=bool(GRID_COLUMNS.intersection(self.columns)),
+            )
         if set(available) != set(self.columns):
             raise ValueError(f"{month} 선택한 학습셋의 피처 컬럼이 저장된 모델과 다릅니다.")
 

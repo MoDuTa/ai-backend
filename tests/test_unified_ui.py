@@ -66,9 +66,14 @@ def test_dashboard_common(city, monthly, tmp_path):
                 assert target.value == "A" and set(target.options) == {"A"}
             set_field("training-feature-mode", "subset")
             [groups] = user.find(marker="training-features").elements
-            assert "weather" in groups.options and "weather" not in groups.value
+            weather_key = "weather_temperature" if city == "seoul" else "weather"
+            assert weather_key in groups.options and weather_key not in groups.value
             assert "month" in groups.value and "dc" not in groups.options
-            set_field("training-features", ["weather"])
+            set_field("training-features", [weather_key])
+            if city == "seoul":
+                assert {"weather_temperature", "weather_humidity", "weather_wind"} <= set(groups.options)
+                assert not {"weather", "precipitation", "weather_precipitation", "nx", "ny"} & set(groups.options)
+                await user.should_see("기상 격자 번호(nx, ny)를 입력에 자동으로 포함합니다.")
             user.find(kind=ui.tab, content="워크플로우").click()
             await user.should_see(marker="workflow-check")
             set_field("workflow-horizon", 60)

@@ -426,12 +426,14 @@ def test_legacy_optional_groups_follow_training_and_validation_months(
             with user:
                 mode.set_value("subset")
             [groups] = user.find(marker="training-features").elements
-            assert set(groups.options) == {"holidays", "weather"}
+            assert set(groups.options) == {
+                "holidays", "weather_temperature", "weather_humidity", "weather_wind",
+            }
             with user:
                 groups.set_value(["holidays"])
             user.find(kind=ui.checkbox, content="2024-01").click()
             if missing_month == "2024-01":
-                assert "precipitation" in groups.options
+                assert groups.options["weather_precipitation"] == "강수량 및 강수형태"
             assert groups.value == ["holidays"]
 
     asyncio.run(exercise())

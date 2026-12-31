@@ -149,6 +149,7 @@ def prepare_model_c_data(
     policy: str | None = None,
     seoul_weight: float = 1.0,
     check_stop: StopCheck | None = None,
+    keep_legacy_grid: bool = False,
 ) -> Iterator[PreparedModelCData]:
     """Join the selected split once; keep all validation features for inventory scoring."""
     if not validation or validation != validation_months(
@@ -241,7 +242,10 @@ def prepare_model_c_data(
                 if coverage and (dataset_id != coverage.datasets[month] or info["max_minutes"] != horizon.max_minutes):
                     raise ValueError(f"{month} 공통 학습셋 또는 예측 시간 판본이 변경됐습니다.")
                 if groups is not None:
-                    selected = training_columns(available_columns, info, groups, month)
+                    selected = training_columns(
+                        available_columns, info, groups, month,
+                        keep_legacy_grid=keep_legacy_grid,
+                    )
                     if inputs and selected != columns:
                         raise ValueError(f"{month} 월별 학습 피처 구성이 다릅니다.")
                     columns = selected
