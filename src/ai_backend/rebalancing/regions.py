@@ -14,6 +14,13 @@ if TYPE_CHECKING:
     from .contracts import DemandPredictor
 
 
+def validate_run_id(run_id: str) -> None:
+    if not isinstance(run_id, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", run_id
+    ):
+        raise ValueError("실행 ID에는 영문, 숫자, 밑줄과 하이픈을 사용하세요.")
+
+
 @dataclass(frozen=True)
 class RegionalInputs:
     load_day: Callable[[Path, date, Path], "CityDay"]
@@ -97,8 +104,7 @@ class Region:
         return path
 
     def run_path(self, run_id: str) -> Path:
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", run_id):
-            raise ValueError("실행 ID에는 영문, 숫자, 밑줄과 하이픈을 사용하세요.")
+        validate_run_id(run_id)
         path = self.directory("runs") / run_id
         if path.resolve() != path:
             raise ValueError("체크포인트 경로에 외부 연결을 사용할 수 없습니다.")

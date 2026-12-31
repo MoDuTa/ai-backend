@@ -6,7 +6,9 @@ from collections.abc import Callable
 from nicegui import ui
 
 from ai_backend.features.regions import DAEJEON
+from ai_backend.features.registry import DAEJEON_LABELS
 from ai_backend.training import daejeon_policy
+from ai_backend.training.feature_selection import SEOUL_TRAINING_LABELS
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
 from ai_backend.training.period_evidence import optuna_period_evidence
 from ai_backend.training.prediction_horizons import (
@@ -454,12 +456,13 @@ class TuningResults:
                 f" · 정답 정책 {daejeon_policy.label(summary.get('target_basis'))}"
                 if summary.get("region") == DAEJEON else weight_label(summary)
             )
+            labels = DAEJEON_LABELS if summary.get("region") == DAEJEON else SEOUL_TRAINING_LABELS
             self.split.set_text(
                 f"{summary['profile']} · 학습 {', '.join(months)} · 검증 {validation[0]} ~ {validation[-1]}"
                 + policy
                 + (
                     " · 학습 피처 "
-                    + (", ".join(summary["training_features"]) or "필수 입력만")
+                    + (", ".join(labels.get(k, k) for k in summary["training_features"]) or "필수 입력만")
                     if "training_features" in summary
                     else ""
                 )

@@ -1,4 +1,4 @@
-"""지역별 E·F 학습을 NiceGUI 이벤트 루프 밖에서 실행하고 최근 상태만 보관한다."""
+"""지역별 정책 학습을 별도 프로세스로 실행하고 대시보드에 최근 상태를 보관한다."""
 
 import logging
 from contextlib import nullcontext
@@ -16,6 +16,8 @@ from nicegui import run
 from ai_backend.rebalancing.regions import get_region
 
 from .rl_runs import RunRequest, prediction_models, read_latest
+from .rl_worker import TrainingPaused as _Paused
+from .rl_worker import run_in_process
 
 INSTALL = "uv run --locked --group rl python -m ai_backend.ui.dashboard"
 logger = logging.getLogger(__name__)
@@ -31,6 +33,7 @@ def available():
 class Status:
     request: RunRequest
     stage: str = "실행 준비"
+    diagnostic_fraction: float | None = None
     running: bool = True
     collected: int = 0
     saved: int = 0
@@ -53,8 +56,8 @@ class Status:
     stopping: bool = False
 
 
-class _Paused(Exception):
-    pass
+def run_worker(drive, request, report, stop, **options):
+    run_in_process(train_region, drive, request, report, stop, **options)
 
 
 class PolicyJob:
@@ -106,22 +109,72 @@ class PolicyJob:
     def _execute(self, drive, request, queued_at=None):
         try:
             timing = {"queued_at": queued_at} if request.policy in ("E0-A", "T") else {}
-            train_region(drive, request, self.report, self._stop, **timing)
+            self.report(stage="학습 프로세스 시작")
+            run_worker(drive, request, self.report, self._stop, **timing)
         except _Paused:
-            self.report(
-                stage="사전 계산 중단" if request.precompute_only else "저장 후 중단",
-                running=False,
-            )
+            if request.precompute_only:
+                stage = "사전 계산 중단"
+            elif self.status.saved > request.completed:
+                stage = "저장 후 중단"
+            else:
+                stage = "학습 준비 중 중단"
+            self.report(stage=stage, running=False, diagnostic_fraction=None)
         except Exception as exc:
             logger.exception("%s 정책 학습 실패", request.region)
-            self.report(stage=f"학습 실패 · {exc}", running=False)
+            self.report(stage=f"학습 실패 · {exc}", running=False, diagnostic_fraction=None)
         else:
             self.report(
                 stage="표준화 통계 준비 완료"
                 if request.precompute_only
                 else "학습 완료",
                 running=False,
+                diagnostic_fraction=None,
             )
+
+
+def _watch_baseline(engine, fleet, policy, report, stop):
+    """하루 검산의 10분 구간과 센터 탐색을 관찰한다. PPO 단계에는 합산하지 않는다."""
+    from weakref import proxy
+
+    from ai_backend.rebalancing.evaluation.day import STEPS
+
+    city = proxy(engine)
+    original = engine.measure
+    centers = len(fleet.groups)
+    finished = 0
+
+    def measure(phase):
+        nonlocal finished
+        if phase == "dispatch":
+            if stop.is_set():
+                raise _Paused
+            finished = 0
+            at = city.snapshot.at
+            step = (at.hour * 60 + at.minute) // 10
+            report(
+                at=f"{at:%Y-%m-%d %H:%M}",
+                stage=f"정책 {policy} 검산 · {step + 1}/{STEPS}회차 · 배차 확인",
+                diagnostic_fraction=step / STEPS,
+            )
+        elif phase == "settlement":
+            report(stage=f"정책 {policy} 검산 · 하루 정산", diagnostic_fraction=1.0)
+        return original(phase)
+
+    def solved(case, *_):
+        nonlocal finished
+        if stop.is_set():
+            raise _Paused
+        finished += 1
+        step = (case.at.hour * 60 + case.at.minute) // 10
+        report(
+            stage=(
+                f"정책 {policy} 검산 · {step + 1}/{STEPS}회차 · "
+                f"센터 {centers}곳 중 {finished}곳 탐색 완료 · {case.center}"
+            )
+        )
+
+    engine.measure = measure
+    fleet.measure = solved
 
 
 def _inputs(drive, days, report, region, inputs, store, audit, model_c=None):
@@ -303,14 +356,25 @@ def _train(drive, request, report, stop, store, timing=None):
                 check_unused,
                 record_usage,
             )
-            from ai_backend.rebalancing.independent_run import IndependentDays
+            from ai_backend.rebalancing.independent_run import (
+                IndependentDays,
+                diagnostic_days,
+            )
             from ai_backend.simulation.archive_batch import archive_batch
 
             check_unused(days, region.id)
             audit.policy([d.isoformat() for d in days], [request.seed])
             report(stage="학습용 원장과 공휴일 확인")
+
+            class TrainingDays(IndependentDays):
+                def engine(self, day, seed, policy=None):
+                    engine, fleet, _ = self.build(day, seed, policy)
+                    if policy in ("B", "C"):
+                        _watch_baseline(engine, fleet, policy, report, stop)
+                    return engine
+
             with measure("budget_and_calendar"):
-                prepared = IndependentDays(
+                prepared = TrainingDays(
                     drive,
                     region,
                     days,
@@ -357,11 +421,23 @@ def _train(drive, request, report, stop, store, timing=None):
             def diagnostic(done, total):
                 nonlocal before
                 timing.baseline_day(done, perf_counter() - before)
-                report(stage=f"B·C 학습일 보상 검산 {done}/{total}")
+                report(
+                    stage=f"B·C 학습일 보상 검산 {done}/{total}",
+                    diagnostic_fraction=None,
+                    at="",
+                )
                 if stop.is_set():
                     raise _Paused
                 before = perf_counter()
 
+            if stop.is_set():
+                raise _Paused
+            if saved:
+                report(stage="저장된 B·C 검산 기록 확인")
+            else:
+                # 등록 콜백은 첫 하루가 끝난 뒤에만 온다. 시작은 소요 시간 표본에서 제외한다.
+                total = 2 * (len(diagnostic_days(days)) if request.purpose == "main" else 1)
+                report(stage=f"B·C 학습일 보상 검산 0/{total}")
             with measure("baseline_registration"):
                 checkpoint = replace(
                     checkpoint,

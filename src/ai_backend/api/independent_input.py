@@ -76,6 +76,7 @@ class Inputs:
     bands: Mapping[str, InventoryRange]
     plans: Mapping[str, CurrentPlan]
     service_ids: Mapping[str, str]
+    held: Mapping[str, str] | None = None
 
 
 def _request_schema(schema: dict) -> None:
@@ -128,7 +129,13 @@ class IndependentRequest(Round):
             raise ValueError("입력 마감이 허용 범위를 벗어납니다.") from exc
         return self
 
-    def bind(self, refs: Mapping[str, StationRef]) -> Inputs:
+    def bind(
+        self,
+        refs: Mapping[str, StationRef],
+        *,
+        split=False,
+        center_map: Mapping[str, str] | None = None,
+    ) -> Inputs:
         """같은 서비스 ID라도 지역을 넘나들지 않는다. 마감 뒤 재고는 0 대신 결측이다."""
 
         def station_ref(key: str, center: str):
@@ -138,7 +145,25 @@ class IndependentRequest(Round):
             return ref
 
         service_ids = {}
+        held = {}
+        if split:
+            # 호출 지역의 CSV에 매핑된 지점만 계산하고 센터는 현행 요청값으로 대체한다.
+            valid_refs = {}
+            for row in self.stations:
+                key = row.station_id
+                ref = refs.get(key)
+                if ref is None:
+                    held[key] = "STATION_NOT_FOUND"
+                elif ref.capacity != row.capacity:
+                    held[key] = "CAPACITY_MISMATCH"
+                else:
+                    valid_refs[key] = StationRef(
+                        ref.source_id, row.center_id, row.capacity
+                    )
+            refs = valid_refs
         for row in self.stations:
+            if row.station_id in held:
+                continue
             ref = station_ref(row.station_id, row.center_id)
             if ref.capacity != row.capacity:
                 raise ValueError("거치대 수가 기준판과 다릅니다.")
@@ -148,10 +173,19 @@ class IndependentRequest(Round):
         bands = {}
         plans = {}
         center_ids = {ref.center_id for ref in refs.values()}
-        centers = {row.center_id: CenterState(row.center_id) for row in self.stations}
+        # 소속은 원래 요청 번호로 검증하고, 보류 지점을 제외한 뒤 학습 번호로 변환한다.
+        mapping = center_map or {}
+        names = {key: mapping.get(key, key) for key in center_ids}
+        if len(set(names.values())) != len(names):
+            raise ValueError("센터 매핑이 중복됩니다.")
+        centers = {
+            names[row.center_id]: CenterState(names[row.center_id])
+            for row in self.stations
+            if row.station_id not in held
+        }
         for center in self.centers:
             name = center.center_id
-            if name not in center_ids:
+            if not split and name not in center_ids:
                 raise ValueError("지역 기준판에 없는 센터입니다.")
             plan = center.current_plan
             if plan is not None:
@@ -160,9 +194,11 @@ class IndependentRequest(Round):
                     and self.base_time < plan.valid_until
                     and plan.valid_until == next_boundary(plan.valid_from)
                 )
-                if valid:
-                    plans[name] = plan
+                if valid and name in names:
+                    plans[names[name]] = plan
                 for band in plan.stations:
+                    if split and band.station_id not in refs:
+                        continue
                     ref = station_ref(band.station_id, name)
                     if band.max_inventory > ref.capacity:
                         raise ValueError("재고 상한이 거치대 수보다 큽니다.")
@@ -176,12 +212,14 @@ class IndependentRequest(Round):
                 continue
             valid = _fresh(center.snapshot_at, center.received_at, self.cutoff)
             for work in center.stations:
+                if split and work.station_id not in refs:
+                    continue
                 ref = station_ref(work.station_id, name)
                 if valid:
                     pending[ref.source_id] = work
-            if valid:
-                centers[name] = CenterState(
-                    name,
+            if valid and name in names:
+                centers[names[name]] = CenterState(
+                    names[name],
                     center.active_truck_count,
                     center.normal_load,
                     center.damaged_load,
@@ -191,8 +229,14 @@ class IndependentRequest(Round):
 
         stations = []
         for row in self.stations:
+            if row.station_id in held:
+                continue
             key = refs[row.station_id].source_id
-            valid = _fresh(row.snapshot_at, row.received_at, self.cutoff)
+            valid = (
+                self.cutoff - SLOT < row.snapshot_at <= self.cutoff
+                if split
+                else _fresh(row.snapshot_at, row.received_at, self.cutoff)
+            )
             work = pending.get(key)
             usage = tuple(
                 Usage(a, b) if valid else Usage()
@@ -201,7 +245,7 @@ class IndependentRequest(Round):
             stations.append(
                 StationState(
                     key,
-                    row.center_id,
+                    names[row.center_id],
                     row.capacity,
                     row.normal_inventory if valid else None,
                     row.operating,
@@ -219,4 +263,4 @@ class IndependentRequest(Round):
             tuple(centers[key] for key in sorted(centers)),
             lead_minutes=2,
         )
-        return Inputs(snapshot, bands, plans, service_ids)
+        return Inputs(snapshot, bands, plans, service_ids, held)

@@ -69,7 +69,8 @@ class Probe(WireModel):
 
 
 class Release(WireModel):
-    format: Literal["independent-v1"]
+    format: Literal["independent-v1", "split-v2"]
+    synthetic: bool = False
     approved: Literal[True]
     tenant_id: Identifier
     region: Literal["seoul", "daejeon"]
@@ -82,7 +83,8 @@ class Release(WireModel):
         default_factory=dict, max_length=4
     )
     forecast: Ref | None = None
-    truck: Literal["RULE"] = "RULE"
+    truck: Literal["RULE"] | Ref = "RULE"
+    center_map: dict[Identifier, Identifier] = Field(default_factory=dict)
 
 
 def _verified(
@@ -109,11 +111,16 @@ def _stations(read: Reader, release: Release, cutoff: datetime):
     stations, locations = {}, {}
     latest_change = None
     for row in table:
-        service, source = row["stationId"], row["sourceStationId"]
+        service, source = (
+            row["stationId"],
+            row["stationNo"]
+            if release.format == "split-v2" or "stationNo" in row
+            else row["sourceStationId"],
+        )
         lat, lon = float(row["latitude"]), float(row["longitude"])
         changed = datetime.fromisoformat(row["changedAt"])
         if (
-            row["tenantId"] != release.tenant_id
+            row.get("tenantId", release.tenant_id) != release.tenant_id
             or service in stations
             or source in locations
             or not -90 <= lat <= 90
@@ -123,7 +130,11 @@ def _stations(read: Reader, release: Release, cutoff: datetime):
             or changed.astimezone(release.probe.at.tzinfo).date() > release.stations.day
         ):
             raise ValueError("대여소 기준판의 소속·번호·좌표·시각을 확인하세요.")
-        stations[service] = StationRef(source, row["centerId"], int(row["capacity"]))
+        stations[service] = StationRef(
+            source,
+            release.center_map.get(row["centerId"], row["centerId"]),
+            int(row["capacity"]),
+        )
         if latest_change is None or changed > latest_change:
             latest_change = changed
         locations[source] = (lat, lon)
@@ -186,6 +197,8 @@ def _mileage(read: Reader, release: Release, stations):
     manifest = json.loads(
         _verified(read, root + "/manifest.json", ref.sha256, 16 * MIB)
     )
+    split = release.format == "split-v2"
+    width = E0A_WIDTH
     check_checkpoint(manifest, release.region, "main")
     spec = manifest["spec"]
     policy = spec["policy"]
@@ -193,9 +206,12 @@ def _mileage(read: Reader, release: Release, stations):
     if (
         manifest.get("local_only") is not False
         or manifest["steps"] <= 0
-        or policy_spec(layout, ActionSpace.MILEAGE, E0A_WIDTH) != policy
+        or policy_spec(layout, ActionSpace.MILEAGE, width) != policy
         or not {s.source_id for s in stations.values()} <= set(layout.station_ids)
-        or not {s.center_id for s in stations.values()} <= set(layout.center_ids)
+        or (
+            not split
+            and not {s.center_id for s in stations.values()} <= set(layout.center_ids)
+        )
     ):
         raise ValueError("E0-A 본 실험과 대여소·관측·행동 판본이 다릅니다.")
     raw = _verified(read, root + "/policy.pt", manifest["sha256"]["policy.pt"], 8 * MIB)
@@ -204,7 +220,7 @@ def _mileage(read: Reader, release: Release, stations):
         model = MileageModel(
             layout,
             [date.fromisoformat(day) for day in spec["holidays"]],
-            state_width=E0A_WIDTH,
+            state_width=width,
         )
     _restore_policy(model, manifest, state)
     model.eval()
@@ -307,7 +323,8 @@ class _Forecast:
         columns = manifest["feature_columns"]
         if (
             manifest["region"] != release.region
-            or manifest["format"] != "lightgbm-encoded-120m-v1"
+            or manifest["format"]
+            not in ("lightgbm-encoded-120m-v1", "lightgbm-live-120m-v2")
             or manifest["run_id"] != ref.version
             or not columns
             or len(columns) != len(set(columns))
@@ -337,9 +354,21 @@ class _Forecast:
             table[key].to_pylist()
             for key in ("sourceStationId", "predictionAt", "availableAt")
         ]
-        self.data = np.column_stack([table[col].to_numpy() for col in columns]).astype(
-            np.float64, copy=False
-        )
+        self.dynamic = None
+        if manifest["format"] == "lightgbm-live-120m-v2":
+            from ai_backend.inference.split_features import LiveColumns
+
+            self.dynamic = LiveColumns(
+                release.region, columns, manifest.get("neighbors", {}), table
+            )
+        self.data = np.column_stack(
+            [
+                np.full(len(ids), np.nan)
+                if self.dynamic and col in self.dynamic.selected
+                else table[col].to_numpy()
+                for col in columns
+            ]
+        ).astype(np.float64, copy=False)
         if np.isinf(self.data).any():
             raise ValueError("무한대 피처를 사용할 수 없습니다.")
         self.rows = {}
@@ -371,11 +400,17 @@ class _Forecast:
         keys = [
             s.station_no
             for s in snapshot.stations
-            if s.operating and s.inventory is not None and s.station_no in items
+            if s.operating
+            and s.inventory is not None
+            and s.station_no in items
+            and (self.dynamic is None or self.dynamic.matches(s, items[s.station_no]))
         ]
         if not keys:
             return {}
+        # 정적 인코딩 행은 공유하되 요청마다 별도 사본에 이번 회차 실적을 쓴다.
         data = self.data[[items[key] for key in keys]]
+        if self.dynamic:
+            self.dynamic.fill(snapshot, keys, items, data)
         values = zip(
             *(m.predict(data, num_threads=1) for m in self.models), strict=True
         )
@@ -390,7 +425,53 @@ class _Forecast:
         return output
 
 
+def _truck_policy(read, release):
+    if release.truck == "RULE":
+        return None
+    from ai_backend.inference.split_truck import truck_model, truck_spec
+
+    ref = release.truck
+    root = f"models/{release.region}/policy/truck/{ref.version}"
+    manifest = json.loads(
+        _verified(read, root + "/manifest.json", ref.sha256, 16 * MIB)
+    )
+    check_checkpoint(manifest, release.region, "main")
+    policy = manifest["spec"]["policy"]
+    layout = SlotLayout(tuple(policy["station_ids"]), tuple(policy["center_ids"]))
+    if (
+        policy != truck_spec(layout)
+        or manifest.get("local_only") is not False
+        or manifest["steps"] <= 0
+        or not any(sum(r["actions"]) > r["forced_actions"] for r in manifest["updates"])
+    ):
+        raise ValueError("트럭 정책 판본·학습 이력·게시 조건을 확인하세요.")
+    raw = _verified(read, root + "/policy.pt", manifest["sha256"]["policy.pt"], 8 * MIB)
+    with torch.device("cpu"):
+        model = truck_model(layout, _calendar(read, release))
+    _restore_policy(
+        model,
+        manifest,
+        torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True),
+    )
+    return model.eval().requires_grad_(False).interventions
+
+
 def load_release(read: Reader, tenant: str, release: Release, *, slot: datetime):
+    versions = {
+        "MODEL_C": release.forecast.version if release.forecast else None,
+        "E0-A": release.mileage.version,
+        "T": release.truck.version if release.truck != "RULE" else None,
+        "RULE": "fieldops-v1",
+        "C": "forecast-five-level-v4",
+    }
+    if release.format == "split-v2" and any(
+        v and len(v) > 40 for v in [release.version, *versions.values()]
+    ):
+        raise ValueError("분리 API 판본은 40자 이하여야 합니다.")
+    if release.format != "split-v2" and (release.truck != "RULE" or release.center_map):
+        raise ValueError("분리 계약 전용 설정입니다.")
+    if len(set(release.center_map.values())) != len(release.center_map):
+        raise ValueError("센터 대응은 일대일이어야 합니다.")
     if release.tenant_id != tenant or release.region != REGIONS[tenant]:
         raise ValueError("지자체와 추론 묶음이 다릅니다.")
     if release.stations.day > (slot - LEAD).date():
@@ -410,10 +491,13 @@ def load_release(read: Reader, tenant: str, release: Release, *, slot: datetime)
     return IndependentRuntime(
         region=release.region,
         version=release.version,
+        versions=versions,
         stations=stations,
         station_day=release.stations.day,
         stations_changed_at=latest_change,
         mileage=_mileage(read, release, stations),
+        center_map=release.center_map,
+        truck=_truck_policy(read, release),
         calendar_years=frozenset(map(int, release.calendars)),
         offer_network=network,
         average=average,

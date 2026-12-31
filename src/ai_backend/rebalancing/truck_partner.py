@@ -4,6 +4,7 @@ import re
 from dataclasses import asdict, dataclass
 
 from .joint_policy import IndependentPolicy
+from .regions import validate_run_id
 
 
 @dataclass(frozen=True)
@@ -13,10 +14,9 @@ class MileageReference:
     checksum: str
 
     def __post_init__(self):
+        validate_run_id(self.run_id)
         if (
-            not isinstance(self.run_id, str)
-            or not self.run_id
-            or type(self.steps) is not int
+            type(self.steps) is not int
             or self.steps <= 0
             or not isinstance(self.checksum, str)
             or not re.fullmatch("[0-9a-f]{64}", self.checksum)

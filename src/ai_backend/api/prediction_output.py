@@ -13,6 +13,7 @@ from .prediction_input import (
     Kst,
     PredictRequest,
     Round,
+    StoredId,
     WireModel,
     next_boundary,
     unique,
@@ -93,7 +94,7 @@ class FullTask(TargetsTask, Band):
 
 class PlanResult(WireModel):
     center_id: Identifier
-    plan_id: Identifier
+    plan_id: StoredId
 
 
 class FullCenter(PlanResult):
@@ -107,7 +108,7 @@ class TargetsCenter(PlanResult):
 
 
 class PolicyResult(Round):
-    policy_id: Identifier
+    policy_id: StoredId
     policy_version: Identifier | None
     forecast_version: Identifier | None
     policy_until: Kst

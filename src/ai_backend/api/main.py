@@ -6,11 +6,12 @@ from datetime import timedelta
 from hashlib import sha256
 from typing import Literal
 
-from fastapi import FastAPI
+from fastapi import APIRouter, FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.types import Lifespan
 
-from .prediction_input import PredictRequest, WireModel
+from .prediction_input import PredictRequest, StationInput, WireModel
 from .prediction_output import PredictResponse, checked_response
 
 logger = logging.getLogger(__name__)
@@ -64,6 +65,17 @@ def _field(location):
     return path or None
 
 
+def unsupported_station(station: StationInput) -> dict:
+    return {
+        "stationId": station.station_id,
+        "centerId": station.center_id,
+        "predictionAvailable": False,
+        "rlAvailable": False,
+        "predictions": None,
+        "mileage": None,
+    }
+
+
 def unsupported(request: PredictRequest) -> dict:
     """모델 미등록 상태에서도 수신한 모든 지점에 지원 불가를 명시한다."""
     identity = sha256(request.model_dump_json(by_alias=True).encode()).hexdigest()
@@ -71,27 +83,24 @@ def unsupported(request: PredictRequest) -> dict:
         **request.model_dump(
             by_alias=True, mode="json", exclude={"stations", "centers"}
         ),
-        "policyId": f"unsupported-{identity}",
+        "policyId": f"na-{identity[:32]}",
         "policyVersion": None,
         "forecastVersion": None,
         "policyUntil": (request.base_time + timedelta(minutes=10)).isoformat(),
-        "stations": [
-            {
-                "stationId": s.station_id,
-                "centerId": s.center_id,
-                "predictionAvailable": False,
-                "rlAvailable": False,
-                "predictions": None,
-                "mileage": None,
-            }
-            for s in request.stations
-        ],
+        "stations": [unsupported_station(s) for s in request.stations],
         "centers": [],
     }
 
 
-def create_app(predict: Callable[[PredictRequest], dict] = unsupported) -> FastAPI:
-    app = FastAPI(title="모두타 AI 추론 API", version="1.0")
+def create_app(
+    predict: Callable[[PredictRequest], dict] = unsupported,
+    *,
+    lifespan: Lifespan[FastAPI] | None = None,
+    prediction_router: APIRouter | None = None,
+    on_validated: Callable[[PredictResponse], None] | None = None,
+) -> FastAPI:
+    """계약 검증과 운영 서버가 같은 요청·응답 검사를 사용한다."""
+    app = FastAPI(title="모두타 AI 추론 API", version="1.0", lifespan=lifespan)
 
     @app.exception_handler(400)
     async def unreadable_body(_, exc):
@@ -112,7 +121,9 @@ def create_app(predict: Callable[[PredictRequest], dict] = unsupported) -> FastA
             message = error["msg"].removeprefix("Value error, ")
         return _error(422, key if isinstance(key, str) else None, message, field)
 
-    @app.post(
+    router = prediction_router if prediction_router is not None else app.router
+
+    @router.post(
         "/api/v1/tenants/{tenantId}/predict",
         operation_id="predictTenant",
         response_model=PredictResponse,
@@ -128,15 +139,21 @@ def create_app(predict: Callable[[PredictRequest], dict] = unsupported) -> FastA
             )
         try:
             payload = predict(request.model_copy(deep=True))
-            return checked_response(request, payload)
+            response = checked_response(request, payload)
+            if on_validated is not None:
+                on_validated(response)
+            return response
         except ServiceUnavailable:
             return _error(
                 503, request.request_id, "추론 서비스를 일시적으로 사용할 수 없습니다."
             )
-        except Exception:
-            logger.exception("지자체 추론 또는 응답 검증 실패")
+        except Exception as exc:  # noqa: BLE001 - HTTP 경계에서 내부 오류를 500으로 변환
+            # 검증 예외에는 요청 내용이나 내부 모델 출력이 포함될 수 있다.
+            logger.error("지자체 추론 또는 응답 검증 실패 error=%s", type(exc).__name__)
             return _error(500, request.request_id, "추론 결과를 제공할 수 없습니다.")
 
+    if prediction_router is not None:
+        app.include_router(prediction_router)
     return app
 
 

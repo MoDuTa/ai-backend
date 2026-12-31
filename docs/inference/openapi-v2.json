@@ -395,6 +395,7 @@
         "properties": {
           "planId": {
             "type": "string",
+            "maxLength": 40,
             "minLength": 1,
             "pattern": "^\\S(?:.*\\S)?$",
             "title": "Planid"

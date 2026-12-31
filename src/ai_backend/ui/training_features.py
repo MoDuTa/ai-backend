@@ -6,9 +6,15 @@ from pathlib import Path
 
 from nicegui import ui
 
-from ai_backend.features.regions import DAEJEON
+from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.features.registry import DAEJEON_LABELS, FEATURE_LABELS
-from ai_backend.training.feature_selection import training_groups
+from ai_backend.training.feature_selection import (
+    SEOUL_TRAINING_LABELS,
+    SEOUL_WEATHER,
+    WEATHER_DATA_GROUPS,
+    seoul_weather_selected,
+    training_groups,
+)
 from ai_backend.ui.rl_compatibility import preview
 from ai_backend.ui.training_settings_state import CopiedSettings, TrainingSettingsState
 
@@ -81,6 +87,8 @@ class TrainingFeaturePicker:
         self.error = ""
         self._updating = False
         self._labels = {}
+        self._automatic: tuple[str, ...] = ()
+        self._legacy_weather: tuple[str, ...] = ()
         with ui.element("section").classes("dashboard-card") as self.card:
             with ui.row().classes("panel-heading w-full items-center justify-between"):
                 ui.html("<h2>학습 피처</h2>")
@@ -165,6 +173,34 @@ class TrainingFeaturePicker:
             return
         if coverage:
             available = coverage.selectable
+        automatic = coverage.automatic if coverage else ()
+        self._legacy_weather = ()
+        if region == SEOUL:
+            self._legacy_weather = tuple(key for key in available if key in WEATHER_DATA_GROUPS)
+            # 이전 모델과 저장한 화면이 사용했던 날씨 묶음도 복원할 수 있게 한다.
+            prior = set(copied_draft.training_features or ()) if copied_draft else set()
+            if isinstance(restored, (CopiedFeatureDraft, SharedFeatureDraft)):
+                prior.update(restored.groups or ())
+            elif isinstance(restored, (list, tuple)):
+                prior.update(key for key in restored if isinstance(key, str))
+            if self._scope == scope and self.draft is not None:
+                prior.update(self.draft)
+            weather = (
+                coverage.weather_options() if coverage else tuple(
+                    key for key, parts in SEOUL_WEATHER.items()
+                    if set(parts).issubset(available)
+                )
+            )
+            available = (
+                *(key for key in available if key not in WEATHER_DATA_GROUPS or key in prior),
+                *weather,
+            )
+            if coverage:
+                automatic = (
+                    *(key for key in automatic if key not in WEATHER_DATA_GROUPS),
+                    *coverage.weather_options(automatic=True),
+                )
+        self._automatic = automatic
         try:
             training_groups(available, region)
         except ValueError:
@@ -219,15 +255,15 @@ class TrainingFeaturePicker:
                     )
                 self.mode.set_value("all" if selected is None else "subset")
                 values = list(
-                    (coverage.automatic if coverage else available)
+                    (automatic if coverage else available)
                     if selected is None
                     else selected
                 )
             elif coverage and self.mode.value == "all":
-                values = list(coverage.automatic)
+                values = list(automatic)
             else:
                 values = list(self.groups.value or [])
-            self._labels = DAEJEON_LABELS if region == DAEJEON else FEATURE_LABELS
+            self._labels = DAEJEON_LABELS if region == DAEJEON else SEOUL_TRAINING_LABELS
             self.relabel(labels, available, values)
         finally:
             self._updating = False
@@ -277,24 +313,28 @@ class TrainingFeaturePicker:
 
     def _apply_draft(self, draft: CopiedFeatureDraft) -> None:
         self._source = draft.source
-        options = self.groups.options
+        # 같은 기간에서 설정만 복사해도 해당 월에 있는 기존 기상 묶음을 복원한다.
+        requested = (draft.groups or ()) + draft.missing
+        options = {
+            **self.groups.options,
+            **{key: self._labels[key] for key in self._legacy_weather if key in requested},
+        }
         self._missing = ()
         if draft.groups is None:
             # 공통 학습셋에서 원본 전체 열(None)은 기간별 자동 선택과 다르다.
             mode = "original" if self.coverage and not draft.automatic else "all"
             values = list(
-                self.coverage.automatic if self.coverage and draft.automatic else options
+                self._automatic if self.coverage and draft.automatic else options
             )
         else:
             mode = "subset"
-            requested = draft.groups + draft.missing
             self._missing = tuple(k for k in requested if k not in options)
             values = [k for k in requested if k in options]
         self._updating = True
         try:
             self._set_modes()
             self.mode.set_value(mode)
-            self.groups.set_value(values)
+            self.groups.set_options(options, value=values)
         finally:
             self._updating = False
 
@@ -312,7 +352,7 @@ class TrainingFeaturePicker:
         if settings.recommendation:
             return settings.training_features
         if self.coverage and self.mode.value == "all":
-            return tuple(sorted(self.coverage.automatic))
+            return tuple(sorted(self._automatic))
         return self.draft
 
     def allowed(self, settings):
@@ -320,7 +360,11 @@ class TrainingFeaturePicker:
             return False
         if self.coverage:
             groups = self.selected(settings)
-            return groups is None or set(groups) <= set(self.coverage.selectable)
+            if groups is not None:
+                try:
+                    self.coverage.check(groups)
+                except ValueError:
+                    return False
         return True
 
     def summarize(self, settings: TrainingSettingsState) -> str | None:
@@ -388,13 +432,18 @@ class TrainingFeaturePicker:
         elif self.coverage and not locked and self.mode.value == "all":
             hint = "학습·검증 모두 사용 가능한 묶음만 자동 선택합니다."
         if self.coverage and groups:
+            covered = set(self.coverage.groups) | set(self.coverage.weather_options())
             warned = [
                 self._labels.get(k, k)
                 for k in groups
-                if k in self.coverage.groups
-                and not self.coverage.groups[k].validation.valid
+                if k in covered and not self.coverage.has_validation(k)
             ]
             if warned:
                 hint += " 검증 자료 없음 · " + ", ".join(warned)
+        if self._scope and self._scope[0] == SEOUL and groups is not None and not self.error:
+            if seoul_weather_selected(groups):
+                hint += " 기상 격자 번호(nx, ny)를 입력에 자동으로 포함합니다."
+            elif not locked:
+                hint += " 기상 피처를 선택하면 기상 격자 번호(nx, ny)도 자동으로 들어갑니다."
         self.hint.set_text(hint)
         return summary

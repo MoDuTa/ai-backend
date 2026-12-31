@@ -96,6 +96,21 @@ inference = [
     { name = "scikit-learn" },
     { name = "uvicorn" },
 ]
+inference-s3 = [
+    { name = "boto3" },
+    { name = "catboost" },
+    { name = "duckdb" },
+    { name = "fastapi" },
+    { name = "lightgbm" },
+    { name = "numpy" },
+    { name = "pandas" },
+    { name = "pyarrow" },
+    { name = "pydantic" },
+    { name = "scikit-learn" },
+    { name = "skops" },
+    { name = "uvicorn" },
+    { name = "xgboost" },
+]
 rl = [
     { name = "gymnasium" },
     { name = "torch", version = "2.16.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'linux' and sys_platform != 'win32' and extra == 'group-10-ai-backend-rl') or (extra == 'group-10-ai-backend-rl' and extra == 'group-10-ai-backend-rl-cuda')" },
@@ -164,6 +179,21 @@ inference = [
     { name = "pydantic", specifier = ">=2.14.4" },
     { name = "scikit-learn", specifier = ">=1.9.1" },
     { name = "uvicorn", specifier = ">=0.54.0" },
+]
+inference-s3 = [
+    { name = "boto3", specifier = ">=1.45.9" },
+    { name = "catboost", specifier = ">=1.2.10" },
+    { name = "duckdb", specifier = ">=2.0.1" },
+    { name = "fastapi", specifier = "==0.150.0" },
+    { name = "lightgbm", specifier = ">=4.7.0" },
+    { name = "numpy", specifier = ">=2.5.5" },
+    { name = "pandas", specifier = ">=3.1.1" },
+    { name = "pyarrow", specifier = ">=26.0.1" },
+    { name = "pydantic", specifier = ">=2.14.4" },
+    { name = "scikit-learn", specifier = ">=1.9.1" },
+    { name = "skops", specifier = ">=0.16.0" },
+    { name = "uvicorn", specifier = ">=0.54.0" },
+    { name = "xgboost", specifier = ">=3.4.1" },
 ]
 rl = [
     { name = "gymnasium", specifier = ">=1.1,<2" },

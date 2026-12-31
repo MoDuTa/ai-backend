@@ -7,11 +7,11 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from threading import Lock
+from threading import RLock
 
 from .independent import KST, IndependentRuntime, active_slot, create_independent_app
 from .independent_artifacts import Reader, Release, load_release
-from .independent_input import REGIONS
+from .independent_input import REGIONS, SLOT
 
 LOG = logging.getLogger(__name__)
 
@@ -71,7 +71,9 @@ def s3_reader(bucket: str, *, client=None) -> Reader:
 
 @dataclass
 class _Region:
-    lock: Lock = field(default_factory=Lock)
+    lock: RLock = field(default_factory=RLock)
+    previous: IndependentRuntime | None = None
+    expires: datetime | None = None
     active: IndependentRuntime | None = None
     versions: dict[str, Release] = field(default_factory=dict)
     slot: datetime | None = None
@@ -111,7 +113,11 @@ def _preserves_coverage(
 class BundleResolver:
     """기준 시각 2분 전 경계에서만 교체한다. 진행 중인 요청은 같은 객체를 유지한다."""
 
-    def __init__(self, read: Reader, *, clock: Callable[[], datetime] | None = None):
+    def __init__(
+        self, read: Reader, *, clock: Callable[[], datetime] | None = None, split=False
+    ):
+        self.split = split
+        self.synthetic = False
         self.read = read
         self.clock = clock or (lambda: datetime.now(KST))
         self.regions = {key: _Region() for key in REGIONS}
@@ -119,15 +125,36 @@ class BundleResolver:
     def _slot(self):
         return active_slot(self.clock())
 
+    def select(self, tenant, version):
+        zone = self.regions[tenant]
+        with zone.lock:
+            active = self(tenant)
+            if active is None or active.version == version:
+                return active
+            if (
+                zone.previous
+                and zone.previous.version == version
+                and self.clock() < zone.expires
+            ):
+                return zone.previous
+            # 호출자가 409와 503을 구분하도록 정상 운영 중인 현재 판본을 넘긴다.
+            return active
+
     def __call__(self, tenant: str) -> IndependentRuntime | None:
         zone = self.regions[tenant]
         with zone.lock:
             slot = self._slot()
+            if zone.previous and self.clock() >= zone.expires:
+                zone.previous = None
             if zone.slot == slot:
                 return zone.active
             key = f"models/{REGIONS[tenant]}/active.json"
             try:
                 candidate = Release.model_validate_json(self.read(key, 65536))
+                if candidate.synthetic != self.synthetic:
+                    raise ValueError("시험 전용 묶음과 운영 묶음은 교환할 수 없습니다.")
+                if candidate.format != ("split-v2" if self.split else "independent-v1"):
+                    raise ValueError("실행 계약과 게시 판본이 다릅니다.")
                 earlier = zone.versions.get(candidate.version)
                 if earlier and earlier != candidate:
                     raise ValueError("게시 완료한 판본 번호를 재사용할 수 없습니다.")
@@ -148,6 +175,9 @@ class BundleResolver:
                             "검사 도중 활성 묶음 또는 회차가 바뀌었습니다."
                         )
                     zone.versions[candidate.version] = candidate
+                    # 과거 판본으로 되돌리는 경우 철회된 직전 판본은 즉시 제외한다.
+                    zone.previous = zone.active if self.split and not earlier else None
+                    zone.expires = self.clock() + SLOT
                     zone.active = prepared
                     LOG.info("활성 지자체 %s 판본 %s", tenant, candidate.version)
                 zone.slot = slot
@@ -159,14 +189,18 @@ class BundleResolver:
             return zone.active
 
 
-def create_app(*, clock=None):
+def create_resolver(*, clock=None, split=False):
     root = os.environ.get("MODUTA_BUNDLE_ROOT")
     bucket = os.environ.get("MODUTA_MODEL_BUCKET")
     if bool(root) == bool(bucket):
         raise ValueError("로컬 검증 루트와 S3 버킷 중 하나만 설정하세요.")
     reader = local_reader(Path(root)) if root else s3_reader(bucket)
+    return BundleResolver(reader, clock=clock, split=split)
+
+
+def create_app(*, clock=None):
     return create_independent_app(
-        BundleResolver(reader, clock=clock),
+        create_resolver(clock=clock),
         token=os.environ["MODUTA_INFERENCE_TOKEN"],
         clock=clock,
     )

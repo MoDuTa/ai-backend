@@ -110,7 +110,7 @@
             "validFrom": "2024-02-29T08:00:00+09:00",
             "validUntil": "2024-02-29T08:10:00+09:00",
             "value": {
-              "planId": "plan-66f9105fdb2c5f3b7207c26220d2f58f7f775467172c8480bd06d5e051975ae1",
+              "planId": "plan-66f9105fdb2c5f3b7207c26220d2f58f",
               "planFrom": "2024-02-29T08:00:00+09:00",
               "planUntil": "2024-02-29T10:00:00+09:00",
               "minInventory": 2,
@@ -370,7 +370,7 @@
             "validFrom": "2024-02-29T08:00:00+09:00",
             "validUntil": "2024-02-29T08:10:00+09:00",
             "value": {
-              "planId": "plan-40d8f816e923f6c5a648d9f4f232753af915271a3166a79fcce4f3813d69fb66",
+              "planId": "plan-40d8f816e923f6c5a648d9f4f232753a",
               "planFrom": "2024-02-29T08:00:00+09:00",
               "planUntil": "2024-02-29T10:00:00+09:00",
               "minInventory": 2,
@@ -680,7 +680,7 @@
             "validFrom": "2024-02-29T08:00:00+09:00",
             "validUntil": "2024-02-29T08:10:00+09:00",
             "value": {
-              "planId": "plan-40d8f816e923f6c5a648d9f4f232753af915271a3166a79fcce4f3813d69fb66",
+              "planId": "plan-40d8f816e923f6c5a648d9f4f232753a",
               "planFrom": "2024-02-29T08:00:00+09:00",
               "planUntil": "2024-02-29T10:00:00+09:00",
               "minInventory": 2,

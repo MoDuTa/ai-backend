@@ -493,8 +493,10 @@ def encode_observation(
     index = {key: i for i, key in enumerate(layout.center_ids)}
     # 추론은 학습 슬롯만 순회해 신규 대여소에는 행동을 내지 않는다.
     # 전체 스냅샷은 그대로 두어 이용 실적과 기본 FieldOps 배차에 같은 지점을 포함한다.
-    if (not inference and snapshot.by_station.keys() - set(layout.station_ids)) or any(
-        c.center_id not in index for c in snapshot.centers
+    allow_new_centers = inference and state_width == TRUCK_WIDTH
+    if (not inference and snapshot.by_station.keys() - set(layout.station_ids)) or (
+        not allow_new_centers
+        and any(c.center_id not in index for c in snapshot.centers)
     ):
         raise ValueError(
             "등록되지 않은 신규 지점 또는 센터가 있습니다. 슬롯 합집합을 갱신하세요."
@@ -513,6 +515,10 @@ def encode_observation(
     centers = np.zeros((len(index), len(CENTER_COLUMNS)), dtype=np.float32)
     ready = set()
     for center in snapshot.centers:
+        # T 추론에서만 미등록 센터를 제외한다. 해당 지점은 missing_center로
+        # 행동을 생략하고 FieldOps는 원래 스냅샷으로 규칙 목표를 계산한다.
+        if center.center_id not in index:
+            continue
         trucks = center_features(center, snapshot)
         if trucks is None:
             continue

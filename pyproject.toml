@@ -53,6 +53,14 @@ inference = [
     "scikit-learn>=1.9.1",
     "uvicorn>=0.54.0",
 ]
+inference-s3 = [
+    { include-group = "inference" },
+    "boto3>=1.45.9",
+    "catboost>=1.2.10",
+    "lightgbm>=4.7.0",
+    "skops>=0.16.0",
+    "xgboost>=3.4.1",
+]
 web = [
     "cachetools>=7.3.4",
     "google-auth>=2.63.1",
