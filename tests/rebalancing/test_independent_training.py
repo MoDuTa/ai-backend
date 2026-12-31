@@ -1053,6 +1053,78 @@ def test_truck_sweeps_and_selector(tmp_path, monkeypatch):
     asyncio.run(check())
 
 
+def _synthetic_precompute_worker(drive, request, report, stop, **options):
+    # spawn에서는 부모가 설정한 지역 입력이 상속되지 않는다. 자료 공급만 교체한다.
+    with pytest.MonkeyPatch.context() as patch:
+        fixture_inputs(patch, drive, request.region)
+        train_region(drive, request, report, stop, **options)
+
+
+def test_precompute_stop_in_spawned_worker(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT
+    from ai_backend.ui import rl_training
+
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    monkeypatch.chdir(tmp_path)
+    req = replace(
+        fixture_inputs(monkeypatch, drive, "daejeon"),
+        policy="T",
+        experiment=TRUCK_EXPERIMENT,
+        precompute_only=True,
+    )
+    monkeypatch.setattr(rl_training, "train_region", _synthetic_precompute_worker)
+
+    def execute(request, *, cancel=False):
+        job = rl_training.PolicyJob()
+        job._status = rl_training.Status(request)
+        progress = []
+        report = job.report
+
+        def capture(**row):
+            report(**row)
+            progress.append(row.get("stage", ""))
+            if cancel and row.get("stage") == "관측 통계 준비":
+                assert job.request_stop(job.status.attempt_id)
+
+        job.report = capture
+        job._execute(drive, request)
+        result = job.status
+        assert not result.running and result.diagnostic_fraction is None
+        assert result.collected == result.saved == 0
+        assert result.stage == ("사전 계산 중단" if cancel else "표준화 통계 준비 완료")
+        assert result.stopping == cancel
+        return result, progress
+
+    first, stages = execute(req)
+    assert first.calibration_steps == 144
+    assert "표준화 통계 계산" in stages
+    for policy in ("B", "C"):
+        assert any(s.startswith(f"정책 {policy} 검산") and "회차" in s for s in stages)
+    assert any("탐색 완료" in s for s in stages)
+    share = replace(req, share_statistics=True)
+    cache = share.statistics_cache(drive, None)
+    [local] = cache.local.rglob("*.json")
+    original = local.read_bytes()
+    execute(share, cancel=True)
+    assert not cache.drive.exists() and local.read_bytes() == original
+
+    reused, _ = execute(share)
+    assert reused.calibration_steps == 0
+    assert "로컬 · Drive 저장" in reused.normalization
+    [shared] = cache.drive.rglob("*.json")
+    assert shared.read_bytes() == original
+
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.chdir(other)
+    execute(share, cancel=True)
+    assert not share.statistics_cache(drive, None).local.exists()
+    assert shared.read_bytes() == original
+
+
 @pytest.mark.parametrize("stage", ["관측 통계 준비", "표준화 통계 계산"])
 def test_precompute_stop_before_cache_or_during_calibration(tmp_path, monkeypatch, stage):
     pytest.importorskip("torch")
