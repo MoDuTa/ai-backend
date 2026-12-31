@@ -348,6 +348,8 @@ class MileageLedger:
 
         upper = min((at.day - 1) * limits.daily, limits.monthly) // 100
         synthetic = opening is None
+        history = "synthetic_uniform_100" if synthetic else "restored"
+        remainder = 0
         if opening is None:
             # 독립일은 전날까지의 월 집행액을 경과일에 비례해 가정한다.
             spent = (
@@ -355,15 +357,25 @@ class MileageLedger:
                 * (at.day - 1)
                 // monthrange(at.year, at.month)[1]
             )
-            opening = MileageState(
-                at,
-                {
+            if seoul:
+                history = seoul.history
+            if history == "U0":
+                monthly = {}
+            elif history in ("U2", "U3"):
+                if limits.city_monthly is None:
+                    raise ValueError("서울 U2·U3에 월 배정액이 필요합니다.")
+                remainder = spent % 100
+                spent -= remainder
+                monthly = seoul.opening(seed, at, spent, upper)
+            else:
+                monthly = {
                     rider: 100
                     * _bucket(f"{seed}/{region}/{at:%Y-%m}/{rider}", upper + 1)
                     for rider in set(self._riders.values())
-                },
-                city_spent=spent,
-            )
+                }
+            opening = MileageState(at, monthly, city_spent=spent, seoul=seoul)
+        elif seoul:
+            history = "U4"
         _check_time(opening.at)
         if opening.at != at or opening.region not in (None, region):
             raise ValueError("원장 지역 또는 기준 시각이 다릅니다.")
@@ -392,7 +404,15 @@ class MileageLedger:
             **({"seoul": asdict(seoul)} if seoul else {}),
             "pool_size": pool_size if rider_ids is None else None,
             "seed": seed if rider_ids is None or synthetic else None,
-            "history": "synthetic_uniform_100" if synthetic else "restored",
+            "history": history,
+            **(
+                {
+                    "opening_rounding_points": remainder,
+                    "opening_personal_total": sum(opening.monthly.values()),
+                }
+                if seoul
+                else {}
+            ),
             "synthetic_max": upper * 100 if synthetic else None,
             "opening_monthly_histogram": dict(
                 sorted(

@@ -66,7 +66,9 @@ def execution_version(region: str, purpose: str, predictor: str, kind: str) -> d
     from .joint_policy import ActionSpace
 
     independent_city = (
-        "seoul-independent-i02-v1" if region == "seoul" else "independent-city-v1"
+        "seoul-independent-i02-mileage-v2"
+        if region == "seoul"
+        else "independent-city-v1"
     )
     if kind == "E0-A":
         if predictor.startswith("model-c:"):

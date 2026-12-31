@@ -8,6 +8,7 @@ from pathlib import Path
 from .engine.budget import load_plan
 from .engine.inventory import independent_inventory
 from .engine.mileage import TRAINING_BUDGET_MODE, TrainingLimits, planned_limits
+from .engine.seoul_mileage import SeoulMileage
 from .evaluation.day_conditions import _holidays
 from .evaluation.fleet import routed_engine
 from .evaluation.independent_preflight import (
@@ -124,6 +125,9 @@ class IndependentDays:
         options = independent_inventory(self.area.id)
         if self.area.id == SEOUL:
             options["seoul_working_loads"] = True
+            options["seoul_mileage"] = SeoulMileage(
+                history="U0" if self.training else "U2"
+            )
         if carry is not None:
             ledger, walks, rides = carry
             data = replace(data, carry_in=rides)

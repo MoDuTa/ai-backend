@@ -47,6 +47,12 @@ def _event_version(current, recorded):
     if (
         current.get("region") == "seoul"
         and current["policy"] in ("E0-A", "T")
+        and environment == "seoul-independent-i02-v1"
+    ):
+        return {**current, "environment_version": environment}
+    if (
+        current.get("region") == "seoul"
+        and current["policy"] in ("E0-A", "T")
         and environment == "independent-city-v1"
     ):
         # 이미 기록된 서울 단축 계획은 재생만 허용한다.

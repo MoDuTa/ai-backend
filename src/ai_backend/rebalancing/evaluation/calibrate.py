@@ -33,14 +33,16 @@ def selected(split):
     return days
 
 
-def budget_evidence(day, budget):
+def budget_evidence(day, budget, *, seoul_u2=False):
     """독립일의 가정과 원장 결과를 검산한다. 공유 판정표 v1의 형식은 보존한다."""
     limit = budget["limit"]
     spent = limit * (day.day - 1) // monthrange(day.year, day.month)[1]
+    if seoul_u2:
+        spent -= spent % 100
     if budget["opening_remaining"] != limit - spent:
         raise ValueError(f"{day} 경과일 비례 기초 잔액과 다릅니다.")
     return {
-        "opening_mode": "elapsed_days",
+        "opening_mode": "elapsed_days_100" if seoul_u2 else "elapsed_days",
         "limit": limit,
         "opening_remaining": budget["opening_remaining"],
         "closing_remaining": budget["closing_remaining"],
@@ -89,7 +91,8 @@ def measure_day(drive, region, day):
             "split": split.identity(),
             "input_sha256": sha256(_encoded(signature)).hexdigest(),
         }
-        folder = area.directory("preflight") / "criteria-c-v1"
+        suffix = "seoul-u2-v1" if region == "seoul" else "v1"
+        folder = area.directory("preflight") / f"criteria-c-{suffix}"
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / f"{day}.json"
         if path.exists():
@@ -104,7 +107,7 @@ def measure_day(drive, region, day):
             print(region, day, "144회 모의 실행 시작", flush=True)
             row = _baseline(engine, "C")
         _check_saved_row(row, signature)
-        evidence = budget_evidence(day, row["budget"])
+        evidence = budget_evidence(day, row["budget"], seoul_u2=region == "seoul")
         _publish_once(
             path,
             _encoded(
@@ -116,7 +119,7 @@ def measure_day(drive, region, day):
             ),
             label="기준선",
         )
-        audit_dir = folder.parent / "criteria-c-budget-v1"
+        audit_dir = folder.parent / f"criteria-c-budget-{suffix}"
         audit_dir.mkdir(exist_ok=True)
         _publish_once(
             audit_dir / path.name,
