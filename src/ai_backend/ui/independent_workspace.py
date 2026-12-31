@@ -24,6 +24,7 @@ from ai_backend.rebalancing.regions import SEOUL
 from ai_backend.rebalancing.resource_scenario import (
     BEHAVIORS,
     RESOURCE_SCHEMA,
+    RETRY_BEHAVIORS,
     ResourceScenario,
     comparison_scenarios,
 )
@@ -338,6 +339,45 @@ def _citizen_panel(batch):
             ],
             "id",
         )
+        if rows and "retry_profile" in rows[0]:
+            ui.label(
+                "서울 고갈 재탐색 · 출발률은 전체 첫 고갈, 성공률은 재고가 확인된 재시도 기준입니다. "
+                "보행은 당일 구간만, 최종 포기는 정책 간 결말이 확인된 공통 대여 요청만 셉니다."
+            ).classes("subtle")
+            _table(
+                {
+                    "condition": "조건",
+                    "policy": "정책",
+                    "empty": "첫 고갈",
+                    "retry_started": "재탐색 출발",
+                    "retry_start_rate": "출발률",
+                    "retry_success": "성공",
+                    "retry_failure": "실패",
+                    "retry_unknown": "미확인",
+                    "retry_success_rate": "성공률",
+                    "retry_walk_seconds": "재탐색 보행(초)",
+                    "common_requests": "공통 요청",
+                    "common_abandoned": "최종 포기",
+                    "common_abandonment_rate": "포기율",
+                },
+                [
+                    {
+                        **r,
+                        "id": i,
+                        **{
+                            key: _rate(r[key])
+                            for key in (
+                                "retry_start_rate",
+                                "retry_success_rate",
+                                "common_abandonment_rate",
+                            )
+                        },
+                    }
+                    for i, r in enumerate(rows)
+                    if r["direction"] == "rental"
+                ],
+                "id",
+            )
         ui.button(
             "시민 반응 CSV",
             icon="download",
@@ -483,6 +523,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         ResourceScenario(region, staffing, multiplier, behavior)
         for staffing in (STAFFING_PERCENTS if region == SEOUL else (100,))
         for behavior in BEHAVIORS
+        if region == SEOUL or behavior not in RETRY_BEHAVIORS
         for multiplier in (RESPONSE_MULTIPLIERS if behavior == "regional" else (1.0,))
     ]
     choices = {item.label: item for item in scenarios}
@@ -708,6 +749,9 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
             "response": "선택한 편성에서 수락 1·0.5·0배 일괄 비교",
         }
         if region == SEOUL:
+            modes["retry"] = (
+                "서울 고갈 재탐색 4조건 · 거리별 1배·0.5배·없음·300m 항상 이동"
+            )
             modes["staffing"] = "편성 100·90·80·70% 일괄 비교 · 수락 1배 고정"
         sweep = ui.select(modes, label="6개 정책 실험 범위", value="selected").classes(
             "w-full"
@@ -726,6 +770,8 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                 resource.set_label(
                     "편성만 사용 · 지역 기준, 저반응, 무반응, 반납 교체, 양방향 M1"
                 )
+            elif truck.value and sweep.value == "retry":
+                resource.set_label("편성만 사용 · 수락 1배 고정, 대여 재탐색만 변경")
             elif truck.value and sweep.value == "candidate":
                 resource.set_label("편성만 사용 · 후보 선택 방식 2종 비교")
             elif truck.value and sweep.value == "response":

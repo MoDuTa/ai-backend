@@ -239,7 +239,8 @@ def test_e0a_training_from_calendar(tmp_path, monkeypatch, region):
     assert stages.index("B·C 학습일 보상 검산 1/2") > ready + 1
     for policy in ("B", "C"):
         rows = [
-            r for r in history
+            r
+            for r in history
             if r.get("stage", "").startswith(f"정책 {policy} 검산") and "at" in r
         ]
         assert [r["diagnostic_fraction"] for r in rows] == [i / 144 for i in range(144)]
@@ -376,6 +377,31 @@ def check_matrix(tmp_path, monkeypatch, region, ref, truck):
             assert record["policy"]["checksum"] == truck.checksum
         assert row["active_peak"] >= 0
     check_matrix_screen(batch)
+    if count < 14 and region == "seoul":
+        monkeypatch.setattr(compare, "validation_days", lambda area: days[:1])
+        retry_key = compare.compare_independent(
+            tmp_path,
+            region,
+            ref.run_id,
+            ref.steps,
+            ref.checksum,
+            purpose="development",
+            sweep="retry",
+            truck={
+                "run_id": truck.run_id,
+                "steps": truck.steps,
+                "checksum": truck.checksum,
+            },
+        )
+        retry_batch = compare.read_batch(region, retry_key)
+        assert len(retry_batch["rows"]) == 24
+        assert {r["retry_profile"] for r in retry_batch["citizen_summary"]} == {
+            "distance_v1",
+            "off",
+            "half_v1",
+            "nearby",
+        }
+        monkeypatch.setattr(compare, "validation_days", lambda area: days[:count])
     if count < 14 and region == "daejeon":
         # 실제 가중치를 다시 쓰되 기울기와 수락 배율만 바꿔 기록·재열기까지 확인한다.
         monkeypatch.setattr(compare, "validation_days", lambda area: days[:1])

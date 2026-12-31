@@ -133,3 +133,52 @@ def test_no_false_efficiency_for_no_improvement_or_open_ledger():
         assert rows[3]["points_per_avoided"] is None
         assert rows[5]["acceptance_rate"] is None
         assert rows[5]["original_share"] is None
+
+
+def test_seoul_retry_sweep_holds_mileage_and_staffing_constant():
+    target = ResourceScenario("seoul", response_multiplier=0.5)
+    cases = comparison_scenarios(target, "retry")
+    assert len({case.label for case in cases}) == 4
+    responses = [case.response(42) for case in cases]
+    assert [r.retry_profile for r in responses] == [
+        "distance_v1",
+        "off",
+        "half_v1",
+        "nearby",
+    ]
+    assert [r.empty_retry_probability(250) for r in responses] == [0.74, 0, 0.37, 1]
+    assert [r.empty_retry_probability(450) for r in responses] == [0.35, 0, 0.175, 0]
+    assert len({r.probability(100, 120) for r in responses}) == 1
+    assert all(
+        r.response_multiplier == 1 and r.return_sensitivity == M1 for r in responses
+    )
+    assert len(comparison_scenarios(ResourceScenario("seoul", 80), "retry")) == 5
+    with pytest.raises(ValueError):
+        comparison_scenarios(ResourceScenario("daejeon"), "retry")
+    with pytest.raises(ValueError):
+        ResourceScenario("daejeon", behavior="retry_half")
+
+
+def test_retry_summary_distinguishes_departures_arrivals_and_common_outcomes():
+    row = _row("C", 5, 100)
+    row.update(requests=8, abandonments=2)
+    row["citizen_activity"]["rental"]["free_moves"] = 3
+    report = {
+        "citizens": row["citizen_activity"],
+        "first_rental": {"outcomes": {"empty": 4, "closed": 1}},
+        "rental_retry": {"attempts": 2, "failures": 1, "unknown_attempts": 1},
+        "mileage": {"episode_approved_points": 100},
+    }
+    report["citizens"]["rental"]["retry_walk_seconds"] = 225
+    row["citizen_activity"] = citizen_evidence(
+        report, None, retry_profile="distance_v1"
+    )
+    rows = summarize({"rows": [row], "region": "seoul"})
+    rental = rows[1]
+    assert rental["retry_start_rate"] == 0.75
+    assert rental["retry_success_rate"] == 0.5
+    assert rental["retry_walk_seconds"] == 225
+    assert rental["retry_unknown"] == 1
+    assert rental["common_abandonment_rate"] == 0.25
+    assert rows[2]["retry_started"] is None
+    assert "retry_success_rate" in citizen_csv(rows)

@@ -391,6 +391,10 @@ class SimulationEngine:
         return self._settlement
 
     @property
+    def retry_profile(self) -> str | None:
+        return self._fleet.response.retry_profile
+
+    @property
     def excess_percent(self) -> int:
         return self._excess_percent
 

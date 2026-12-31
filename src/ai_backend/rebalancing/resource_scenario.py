@@ -9,7 +9,16 @@ from .engine.citizens import M0, M1, RESPONSE_MULTIPLIERS, CitizenResponse
 from .fieldops.supply import STAFFING_PERCENTS, seoul_supply
 
 RESOURCE_SCHEMA = "resource-v3"
+# 수락률·편성을 동시에 변화시키지 않도록 서울 재탐색 대조군은 별도 실험으로 둔다.
+RETRY_BEHAVIORS = {
+    "retry_off": "off",
+    "retry_half": "half_v1",
+    "retry_nearby": "nearby",
+}
 BEHAVIORS = {
+    "retry_off": "고갈 재탐색 없음",
+    "retry_half": "고갈 재탐색 500m · 거리별 0.5배",
+    "retry_nearby": "고갈 재탐색 300m · 항상 이동",
     "regional": "지역 기준 · 최대 효용",
     "nearest": "지역 기준 · 거리 우선",
     "alternate_return": "반납 계수 교체",
@@ -39,6 +48,10 @@ class ResourceScenario:
     def __post_init__(self):
         if not isinstance(self.behavior, str) or self.behavior not in BEHAVIORS:
             raise ValueError("등록된 시민 반응 조건을 선택하세요.")
+        if self.behavior in RETRY_BEHAVIORS and (
+            self.region != SEOUL or self.response_multiplier != 1
+        ):
+            raise ValueError("고갈 재탐색 비교는 서울·마일리지 수락 1배만 지원합니다.")
         if self.region not in (SEOUL, DAEJEON):
             raise ValueError("운영 자원 실험 지역을 확인하세요.")
         if (
@@ -61,7 +74,9 @@ class ResourceScenario:
         return CitizenResponse(
             seed=seed,
             region=self.region,
-            retry_profile="distance_v1" if self.region == SEOUL else None,
+            retry_profile=RETRY_BEHAVIORS.get(self.behavior, "distance_v1")
+            if self.region == SEOUL
+            else None,
             maximize_utility=self.behavior != "nearest",
             rental_sensitivity=rental,
             return_sensitivity=returns,
@@ -144,6 +159,15 @@ def comparison_scenarios(target: ResourceScenario, sweep: str = "selected"):
         cases = (baseline, normal, target)
     elif sweep == "staffing" and region == SEOUL:
         cases = tuple(ResourceScenario(region, n) for n in (100, 90, 80, 70))
+    elif sweep == "retry" and region == SEOUL:
+        cases = (
+            baseline,
+            normal,
+            *(
+                ResourceScenario(region, target.staffing_percent, behavior=key)
+                for key in RETRY_BEHAVIORS
+            ),
+        )
     elif sweep == "sensitivity":
         # 편성을 바꾸지 않고 수락 강도와 기울기를 각각 바꾼다. 대전은 지역 기본이 M0/M0다.
         cases = (

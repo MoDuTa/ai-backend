@@ -34,6 +34,8 @@ def _travel(counts, choice, start, stop):
     option = choice.alternative
     duration = min(choice.at + option.delay, stop) - max(start, choice.at)
     mode = "walk" if choice.kind is EventKind.RENTAL else "ride"
+    if choice.retry and choice.kind is EventKind.RENTAL:
+        counts["retry_walk_seconds"] += duration.total_seconds()
     counts[mode + "_seconds"] += duration.total_seconds()
     counts[mode + "_m"] += option.meters * (duration / option.delay)
 
@@ -447,6 +449,11 @@ def run_day(
         "citizens": {
             kind.name.lower(): {
                 **_citizen_stats(counts),
+                **(
+                    {"retry_walk_seconds": counts["retry_walk_seconds"]}
+                    if kind is EventKind.RENTAL and engine.retry_profile is not None
+                    else {}
+                ),
                 "pending": pending[kind],
             }
             for kind, counts in responses.items()

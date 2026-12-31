@@ -243,7 +243,11 @@ def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
                 weights=prepared.experiment.weights,
             )
         report.update(
-            citizen_activity=citizen_evidence(report, engine.settlement),
+            citizen_activity=citizen_evidence(
+                report,
+                engine.settlement,
+                retry_profile=signature["citizen_response"].get("retry_profile"),
+            ),
             scenario=name,
             shifts=fleet.shift_report(),
             overlap=overlap.summary(),

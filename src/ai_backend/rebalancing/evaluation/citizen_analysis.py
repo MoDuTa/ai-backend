@@ -28,12 +28,24 @@ COUNTS = (
 )
 
 
-def citizen_evidence(report, settlement):
+def citizen_evidence(report, settlement, *, retry_profile=None):
     """주간 마감 구간은 새 제안 없이 실제 도착과 승인만 추가한다."""
     daily = {
         kind: {key: report["citizens"][kind][key] for key in COUNTS}
         for kind in DIRECTIONS
     }
+    if retry_profile is not None:
+        retries = report["rental_retry"]
+        daily["rental"].update(
+            retry_profile=retry_profile,
+            empty=report["first_rental"]["outcomes"].get(Outcome.EMPTY, 0),
+            retry_success=retries["attempts"] - retries["failures"],
+            retry_failure=retries["failures"],
+            retry_unknown=retries["unknown_attempts"],
+            retry_walk_seconds=report["citizens"]["rental"].get(
+                "retry_walk_seconds", 0
+            ),
+        )
     if settlement is not None:
         for payment in settlement.payments:
             daily[payment.kind.name.lower()][payment.route + "_paid"] += (
@@ -81,6 +93,44 @@ def _totals(group, direction):
         "original_share": ratio(counts["original_paid"], paid),
         "extra_m": round(counts["walk_m"] + counts["ride_m"], 3),
         "extra_seconds": round(counts["walk_seconds"] + counts["ride_seconds"], 3),
+    }
+
+
+def _retry_summary(group, direction):
+    """이동은 출발일, 거래는 도착일로 합산한다. 자정 미도착을 포기로 세지 않는다."""
+    rows = [r["citizen_activity"]["rental"] for r in group]
+    profiles = {r.get("retry_profile") for r in rows}
+    if profiles == {None}:
+        return {}
+    if len(profiles) != 1 or None in profiles:
+        raise ValueError("대여 재탐색 조건이 섞였습니다.")
+    keys = (
+        "empty",
+        "retry_success",
+        "retry_failure",
+        "retry_unknown",
+        "retry_walk_seconds",
+    )
+    counts = {key: sum(r[key] for r in rows) for key in keys}
+    started = sum(r["free_moves"] for r in rows)
+    if started > counts["empty"]:
+        raise ValueError("고갈 건수보다 재탐색 출발이 많습니다.")
+    common = sum(r["requests"] for r in group)
+    abandoned = sum(r["abandonments"] for r in group)
+    values = {
+        **counts,
+        "retry_started": started,
+        "retry_start_rate": ratio(started, counts["empty"]),
+        "retry_success_rate": ratio(
+            counts["retry_success"], counts["retry_success"] + counts["retry_failure"]
+        ),
+        "common_requests": common,
+        "common_abandoned": abandoned,
+        "common_abandonment_rate": ratio(abandoned, common),
+    }
+    return {
+        "retry_profile": rows[0]["retry_profile"],
+        **(values if direction != "return" else dict.fromkeys(values)),
     }
 
 
@@ -137,6 +187,7 @@ def summarize(batch):
                     "policy": policy,
                     "direction": direction,
                     **totals,
+                    **_retry_summary(group, direction),
                     "points_per_change": ratio(paid, totals["completed"])
                     if complete
                     else None,

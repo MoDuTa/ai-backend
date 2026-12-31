@@ -206,7 +206,7 @@ class CitizenResponse:
             raise ValueError("시민 반응 배율은 0·0.5·1 중 하나입니다.")
         if self.retry_profile is not None and (
             self.region != "seoul"
-            or self.retry_profile not in ("nearby", "distance_v1")
+            or self.retry_profile not in ("nearby", "distance_v1", "half_v1", "off")
         ):
             raise ValueError("서울 대여 재탐색 조건을 확인하세요.")
         if type(self.seed) is not int or (
@@ -244,11 +244,13 @@ class CitizenResponse:
 
     def empty_retry_probability(self, meters: float) -> float:
         """첫 고갈 이후 가장 가까운 한 곳에 갈 확률. 두 번째 후보로 다시 추첨하지 않는다."""
+        if self.retry_profile == "off":
+            return 0.0
         if self.retry_profile == "nearby":
             return float(meters <= RADIUS_M)
         for band, probability in enumerate(EMPTY_RETRY_BANDS, 1):
             if meters <= 100 * band:
-                return probability
+                return probability * (0.5 if self.retry_profile == "half_v1" else 1.0)
         return 0.0
 
     def _utility(self, delta_points, distance_m, kind):
