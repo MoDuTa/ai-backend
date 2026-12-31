@@ -164,3 +164,88 @@ def test_seoul_saved_diagnostics_panel():
             await user.should_see("최근 3회 연속 EV가 음수입니다.")
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("policy", ["E0-A", "T"])
+def test_seoul_diagnostics_resume_matches_continuous(tmp_path, monkeypatch, policy):
+    """같은 수집 구간 경계에서 재개했을 때 진단과 추론 가중치가 모두 일치해야 한다."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    from test_independent_training import fixture_inputs, read_latest, train_region
+
+    from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
+    from ai_backend.rebalancing.policy_checkpoints import load_recorded_policy
+    from ai_backend.rebalancing.regions import get_region
+
+    monkeypatch.chdir(tmp_path)
+    req = replace(
+        fixture_inputs(monkeypatch, tmp_path, "seoul"),
+        dispatch=DispatchSettings("R10", "R4"),
+    )
+    if policy == "T":
+        req = replace(
+            req, policy=policy, experiment=TRUCK_EXPERIMENT, seoul_balanced_t=True
+        )
+
+    def run(request):
+        train_region(tmp_path, request, lambda **kw: None, Event())
+        return read_latest(get_region("seoul").run_path(request.run_id), region="seoul")
+
+    first = run(replace(req, run_id="split", steps=288))
+    resumed = run(first.request(576, device="cpu"))
+    direct = run(replace(req, run_id="continuous", steps=576))
+    assert resumed.updates == direct.updates
+    assert len(resumed.updates) == 2
+    for update in direct.updates:
+        info = update["seoul_ppo"]
+        assert (
+            info["actor_batches"] + info["empty_batches"] + info["kl_skipped_batches"]
+            == 30
+        )
+        assert info["station_choices"] + update["forced_actions"] == sum(
+            update["actions"]
+        )
+        assert info["choice_times"] == update["advantages"]["times"]
+        if policy == "E0-A":
+            assert info["choice_times"] > 0
+        else:
+            assert 0 < info["choice_times"] <= 14
+            assert info["empty_batches"] == 0
+        dist = info["distribution"]
+        for key in ("greedy", "sampled"):
+            assert sum(dist["all"][key]) == info["station_choices"]
+            assert dist["all"][key] == [
+                sum(ns)
+                for ns in zip(
+                    *(dist[k][key] for k in ("empty", "middle", "excess")), strict=True
+                )
+            ]
+    split, _ = load_recorded_policy("split", region="seoul")
+    continuous, _ = load_recorded_policy("continuous", region="seoul")
+    for name, value in split.state_dict().items():
+        assert torch.equal(value, continuous.state_dict()[name])
+
+
+def test_forced_rows_do_not_change_diagnostic_distribution():
+    from types import SimpleNamespace
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    from ai_backend.rebalancing.mileage_training import _seoul_diagnostics
+
+    model = SimpleNamespace(columns=["inventory_ratio"], space=SimpleNamespace(width=3))
+    step = SimpleNamespace(
+        rows=SimpleNamespace(features=torch.tensor([[0.0], [1.0], [2.0]])),
+        actions=torch.tensor([1, 0, 2]),
+        value=0,
+        old_distribution=torch.tensor(
+            [[0.7, 0.3, 0], [1.0, 0, 0], [0, 0.6, 0.4]]
+        ).log(),
+    )
+    mask = torch.isfinite(step.old_distribution).sum(1) > 1
+    result = _seoul_diagnostics(model, [step], [mask], torch.zeros(1))
+    assert result["explained_variance"] is None
+    dist = result["distribution"]
+    assert dist["all"] == {"sampled": [0, 1, 1], "greedy": [1, 1, 0]}
+    assert dist["middle"]["greedy"] == [0, 0, 0]

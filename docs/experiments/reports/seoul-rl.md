@@ -2,6 +2,8 @@
 
 [문서 목차](../../README.md) · [근거 기록 규칙](../../README.md#근거-기록-규칙)
 
+**서울 PPO 검토** · [선택 기회와 저장·재개 검산](#서울-ppo-학습-연결-검산)
+
 **서울 지급 검토** · [가상 이용자·개인 누계·비용 비교](#서울-마일리지-지급-검산)
 
 **서울 독립 정책 본학습 전 확인** · [재고 기준 충돌](#서울-재고-충돌-검산) → [보류·단축·절충 비교](#서울-규칙-배차-재고-비교) → [실험 입력과 검증 범위](#서울-재고-비교-재현-기록). 무지급·규칙 배차에서 환경을 고른 결과이며, E0-A와 T의 성능은 이후 동일 조건에서 따로 검증한다.
@@ -934,3 +936,30 @@ uv run --locked --group rl python scripts/benchmark_rl.py --drive "$drive" --mod
 ```powershell
 python -m pytest -q -p no:cacheprovider --disable-warnings --tb=short tests/rebalancing tests/test_split_api.py tests/test_split_bundle.py tests/test_independent_api.py tests/test_rl_workspace.py -rs --maxfail=4
 ```
+
+## 서울 PPO 학습 연결 검산
+
+`[실험결과]` 38~41번, 서울 합성 환경. [후보 확대 순서](../plan.md#서울-ppo-학습-안정성-점검) · [PPO 근거](../../models/reinforcement.md#서울-ppo의-안정성-판단-근거) · [재현 테스트](../../../tests/rebalancing/test_seoul_ppo.py)
+
+2025-01-02로 설정한 합성 하루를 반복했다. 11개 지점에 각각 거치대 10개와 재고 5대, 모의 이동 1건과 과거 평균 0건을 넣었다. CPU, 학습 시드 42, 적용 2분 전 마감, R10 알고리즘과 R4 주기, 수집 288시각, 묶음 48시각, 5회 반복이다. T는 균등 분배를 켰다. 표는 `continuous` 실행의 저장 명세 `updates[].seoul_ppo` 집계다. 시각·지점 수는 반복 전 표본, 갱신은 5회 반복을 합친 수치다.
+
+| 정책 | 구간(단계) | 선택 가능한 시각 / 전체 | 지점별 선택 건수 | 정책망 갱신 / 전체 묶음 | 선택 없는 묶음 |
+| --- | --- | --- | --- | --- | --- |
+| E0-A | 1~288 | 286 / 288 | 3,146 | 30 / 30 | 0 |
+| E0-A | 289~576 | 286 / 288 | 3,146 | 30 / 30 | 0 |
+| T | 1~288 | 14 / 288 | 18 | 30 / 30 | 0 |
+| T | 289~576 | 14 / 288 | 19 | 30 / 30 | 0 |
+
+두 정책 모두 288단계 저장 후 576단계까지 재개한 `split`과 576단계 연속 실행에서 모든 가중치와 갱신별 진단이 일치했다. T 두 번째 수집분의 0·50·100% 행동은 추첨 12·0·7건, 같은 관측의 최대 확률 선택 0·0·19건이었다. 이 수치는 선택 가능 지점의 행동이며 실제 트럭 출동 횟수가 아니다. 첫 8단계에 T가 선택할 수 없는 별도 시험에서는 정책망 갱신 0회, 선택 없는 묶음 5회였다.
+
+별도 서울 E0-A 합성 장기 시험에서 288단계 저장 후 1,440단계까지 재개한 가중치가 연속 실행과 일치했다. 이어 5,184단계로 재개했고 288단계 대비 가중치가 바뀌었다. 위 표와 별도 실행이며 기본 배차를 사용했다. 실제 서울 전체의 계산량, 균등 분배의 성능 우위, GPU 재현성, 14일 실자료 검증과 독립 시험은 이 결과로 판정하지 않는다.
+
+프로젝트 가상환경에서 `OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1`로 검사했다. 아래 선택형 장기 시험의 환경 변수는 해당 터미널에서만 사용한다.
+
+```powershell
+python -m pytest -q tests/rebalancing/test_seoul_ppo.py "tests/test_rl_workspace.py::test_start_truck_with_rule_mileage[seoul]"
+$env:MODUTA_EXTENDED_RL_TEST = "1"
+python -m pytest -q -s "tests/rebalancing/test_independent_training.py::test_extended_independent_training[seoul]"
+```
+
+`[실험결과]` 38~41번 회귀 범위는 `tests/rebalancing`, `test_split_api.py`, `test_split_bundle.py`, `test_independent_api.py`, `test_rl_workspace.py`다. 최초 1,380건 통과, Windows 임시 디렉터리 연결 생성 실패 2건, 선택 시험 5건 생략이었다. 샌드박스 밖에서 `test_normalization_cache.py` 9건을 다시 실행해 연결 관련 두 건을 포함해 통과했다. 서울 5,184단계 시험도 별도 통과했다. 중복을 제외하면 총 1,383건 통과, 남은 4건은 CUDA 2건, 대전 장기 1건, 서울 실자료 재생 1건이다. 서울 화면 옵션을 켰을 때 실제 요청에 반영되는 검사와 표본 검사를 보강한 뒤 위 단기 13건을 다시 통과했다. 변경한 Python 파일 12개의 Ruff 검사와 서식 검사를 통과했다.
