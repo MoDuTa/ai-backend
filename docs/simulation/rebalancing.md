@@ -1886,3 +1886,9 @@ uv run --locked python -m ai_backend.rebalancing.benchmark --region seoul --date
 ### 서울 차량 작업 진단
 
 서울 차량 기준판을 사용하는 하루 실행에 `SeoulTruckAudit`을 연결하면 10분마다 운영 대여소 재고, 정상·고장 차량 적재 및 센터 수량을 분리한다. 정상 상하차에 성공한 차량·일만 첫 작업과 평균 방문지의 분모에 넣고 무작업 차량도 원장에 남긴다. 연속 작업은 같은 차량의 같은 지점 정상 작업을 묶는다. 동시 작업은 같은 시각·지점·방향의 차량 수다. [서울시의회 2023년 답변](https://mas.smc.seoul.kr/record/recordView.do?key=1379b8fad04556aeaae2b3dfae2c7f73b52ce16939aea52632c6616f3012d202a8949fb50692efc1)의 직원 기준 약 10곳·120대는 현장의 최대 작업 예시다. 차량별 상하차 합산 건수의 상한으로 쓰지 않는다.
+
+#### 출발 적재와 종료 반환
+
+[공단 현장 기록](https://www.sisul.or.kr/open_content/publicity/bbs/bbsMsgDetail.do?bcd=community&msg_seq=532&pgno=6)은 출발 전 적재와 대표 차량 15대를 확인해 준다. [2022년 시의회](https://mas.smc.seoul.kr/record/recordView.do?key=3c2a9954f2efe78dac6529dad7bdc3dfa59d9875cc5df7f2fdef30301c390d8321b257bad3f927b2)는 답변 당시 차량에 약 1천~2천 대가 실렸다고 설명했다. 자정이나 근무 종료 목표량으로 사용하지 않는다. [Liu 외 §5.2](https://livrepository.liverpool.ac.uk/3192710/1/Accepted_IJPE_Bike_sharing.pdf#page=22)의 센터 보관 방식을 모의한다.
+
+서울 진단 전용 `SeoulDepot`은 대여소 관측값을 유지하고 감축 전 조별 배정 차량당 정상 예비 10대를 센터에 가정한다. 기본 편성이라면 성수기 1,020대, 비수기 650대다. 같은 날 모든 비교군에 같은 총량을 적용한다. 출근 차량별 0·5·10대 중 예비 몫 이내만 적재하고 완료 후 다음 배차부터 출발한다. 종료 반환 조건에서는 근무 종료와 센터 복귀 중 늦은 시각부터 정상 잔량을 한 대씩 하차하고 추가 소요시간을 기록한다. 고장 재고는 기존 원장으로 분리한다. 기존 학습·평가 기본은 예비 0대·빈 차·정상 잔량 유지다. 일별 초기화 실험에서 종료 반환의 다음 날 효과를 주장할 수 없다.

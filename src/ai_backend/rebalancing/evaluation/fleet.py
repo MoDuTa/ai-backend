@@ -18,6 +18,7 @@ from ..fieldops.routing_settings import (
     RoutingSettings,
     units,
 )
+from ..fieldops.seoul_depot import SeoulDepot, SeoulFleet
 from ..fieldops.shifts import EMERGENCY_PERCENT, REGIONAL_SHIFTS
 from ..fieldops.supply import FleetPlan
 from ..fieldops.vehicles import VehicleFleet
@@ -47,6 +48,7 @@ def routed_engine(
     routing_preset: str | None = None,
     routing_override: RoutingSettings | None = None,
     fleet_plan: FleetPlan | None = None,
+    seoul_depot: SeoulDepot | None = None,
     **components,
 ):
     """하루 평가와 학습 환경의 초기 차량·차고지 조건을 동일하게 구성한다."""
@@ -69,7 +71,9 @@ def routed_engine(
         service_seconds=experiment.service_seconds,
         emergency_percent=EMERGENCY_PERCENT[data.region],
     )
-    fleet = VehicleFleet(
+    if seoul_depot is not None:
+        data = seoul_depot.prepare(data, fleet_plan)
+    fleet = (SeoulFleet if seoul_depot is not None else VehicleFleet)(
         trucks,
         depots,
         data.locations,
@@ -77,6 +81,7 @@ def routed_engine(
         schedule=REGIONAL_SHIFTS[data.region],
         cadence=dispatch.cadence,
         fleet_plan=fleet_plan,
+        **({"depot": seoul_depot} if seoul_depot is not None else {}),
     )
     engine = data.engine(
         predictor=predictor,

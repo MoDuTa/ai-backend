@@ -53,3 +53,33 @@ def test_audit_measures_units_not_plans():
     assert len(list(audit.rows())) == 137
     with pytest.raises(ValueError, match="서울"):
         SeoulTruckAudit(routed_engine(data, None)[1])
+
+
+@pytest.mark.parametrize("preload,back", [(0, False), (0, True), (5, True), (10, True)])
+def test_depot_conserves_normal_bikes(preload, back):
+    from ai_backend.rebalancing.experiment_settings import Experiment
+    from ai_backend.rebalancing.fieldops.seoul_depot import SeoulDepot
+
+    data = city(stock=0)
+    plan = FleetPlan.synthetic(data)
+    engine, fleet = routed_engine(
+        data,
+        None,
+        fleet_plan=plan,
+        seoul_depot=SeoulDepot(preload, back),
+        experiment=Experiment(lead_minutes=2),
+        operating_ranges=lambda _: {"0": InventoryRange(5, 6, 8)},
+    )
+    audit = SeoulTruckAudit(fleet)
+    report = run_day(engine, mock=False, on_step=audit)
+    assert report["balance_error"] == 0
+    assert report["initial"]["depots"] == 1020
+    assert fleet.metrics["preloaded"] == 102 * preload
+    assert audit.summary()["closing_normal"] == 0
+    assert audit.timeline[42]["normal"] == 51 * preload
+    assert (audit.summary()["first_delivery"] > 0) == bool(preload)
+    assert audit.summary()["closing_depot"] + audit.timeline[-1]["usable"] == 1020
+    assert (
+        fleet.metrics["returned_normal"]
+        == fleet.metrics["preloaded"] - audit.timeline[-1]["usable"]
+    )
