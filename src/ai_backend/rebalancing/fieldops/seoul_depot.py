@@ -4,14 +4,9 @@ from dataclasses import asdict, dataclass, replace
 from datetime import timedelta
 
 from ..regions import SEOUL
-from .routing_settings import RoutingSettings
+from .routing_settings import SeoulRouting
 from .supply import seoul_supply
 from .vehicles import VehicleFleet
-
-
-@dataclass(frozen=True, slots=True)
-class _SeoulRouting(RoutingSettings):
-    setup_seconds: int = 0
 
 
 @dataclass(frozen=True)
@@ -23,7 +18,7 @@ class SeoulDepot:
     split: int = 5
 
     def routing(self, base):
-        return _SeoulRouting(
+        return SeoulRouting(
             **{**asdict(base), "split": self.split, "setup_seconds": self.setup_seconds}
         )
 
@@ -52,6 +47,8 @@ class SeoulDepot:
             or plan is None
             or plan.region != SEOUL
             or data.initial.at.hour
+            or data.initial.at.second
+            or data.initial.at.microsecond
             or data.initial.at.minute
         ):
             raise ValueError("서울 자정 기준 차량 실험에서만 센터 재고를 적용합니다.")
@@ -110,7 +107,10 @@ class SeoulFleet(VehicleFleet):
         )
         if elapsed <= 0:
             return
+        # 기본 finish가 현장 시간 집계를 끝낸 뒤이므로 구간 보상과 누계에 각각 한 번 더한다.
         self.step_handling_seconds[t.center_id] += elapsed
+        self.metrics["depot_seconds"] += elapsed
+        self.metrics["handling_seconds"] += elapsed
         if direction < 0:
             self.metrics["overtime_seconds"] += elapsed
         done = int((min(end, self._stop) - started).total_seconds()) // unit

@@ -7,7 +7,7 @@ from datetime import datetime
 from .goals import Need
 from .planning import Visit
 from .routing import RoutingFailure, Truck, feasible_prefix, solve, within_shift
-from .routing_settings import Point, RoutingSettings
+from .routing_settings import Point, RoutingSettings, SeoulRouting
 
 
 @dataclass(frozen=True)
@@ -62,6 +62,8 @@ class DispatchInput:
             }
             return Truck(**row)
 
+        config = obj["settings"]
+        cls_settings = SeoulRouting if "setup_seconds" in config else RoutingSettings
         return cls(
             obj["center"],
             datetime.fromisoformat(obj["at"]),
@@ -73,11 +75,16 @@ class DispatchInput:
             {k: tuple(v) for k, v in obj["locations"].items()},
             {k: Need(**v) for k, v in obj["needs"].items()},
             visits(obj["held"]),
-            RoutingSettings(**obj["settings"]),
+            cls_settings(**config),
         )
 
     def strategy(self, settings):
-        return settings.with_operation(self.settings)
+        operation = settings.with_operation(self.settings)
+        if isinstance(self.settings, SeoulRouting):
+            return SeoulRouting(
+                **{**asdict(operation), "setup_seconds": self.settings.setup_seconds}
+            )
+        return operation
 
     def plan(self, settings: RoutingSettings, solver=solve, *, stats=None):
         if not self.trucks:

@@ -204,3 +204,171 @@ def test_sensitivity_writes_complete_results(tmp_path):
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf8"))
     assert manifest["inputs"]["citizen_response"]["retry_profile"] == "distance_v1"
     assert manifest["summary"] == result
+
+
+def test_region_and_day_isolation(tmp_path):
+    from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+    from ai_backend.rebalancing.evaluation.seoul_sensitivity import run
+    from ai_backend.rebalancing.fieldops.seoul_depot import SeoulDepot
+
+    data = city(region="daejeon")
+    plan = FleetPlan.daejeon(data)
+    with pytest.raises(ValueError, match="서울"):
+        routed_engine(data, None, fleet_plan=plan, seoul_depot=SeoulDepot(5, True))
+    before, fleet = routed_engine(data, None, fleet_plan=plan)
+    assert "seoul_depot" not in fleet.input_signature()
+    assert "setup_seconds" not in fleet.settings.input_signature()
+    assert before.balance.depots == 0
+    split = load_registered_split("seoul")
+    other = next(row.day for row in split.days if row.role != DateRole.TRAIN)
+    with pytest.raises(ValueError):
+        run(tmp_path, [other], ["L0"], 1, 101, tmp_path / "blocked")
+    assert not (tmp_path / "blocked").exists()
+
+
+@pytest.mark.parametrize("percent,slots", [(70, 71), (80, 82), (100, 102)])
+def test_staffing_preserves_reserve_and_respects_lower_supply(percent, slots):
+    from ai_backend.rebalancing.fieldops.routing_settings import routing_settings
+    from ai_backend.rebalancing.fieldops.seoul_depot import SeoulDepot
+    from ai_backend.rebalancing.fieldops.snapshot import DispatchInput
+
+    data = city()
+    plan = FleetPlan.synthetic(data, staffing_percent=percent)
+    engine, fleet = routed_engine(
+        data,
+        None,
+        fleet_plan=plan,
+        seoul_depot=SeoulDepot(10, True, 3, 180, 10),
+        operating_ranges=lambda _: {"0": InventoryRange(0, 0, 1)},
+    )
+    assert engine.balance.depots == 306
+    captured = []
+
+    def capture(raw):
+        if not captured:
+            captured.append(raw)
+
+    fleet.capture = capture
+    audit = SeoulTruckAudit(fleet)
+    report = run_day(engine, mock=False, on_step=audit)
+    assert fleet.metrics["preloaded"] == slots * 3
+    assert (
+        fleet.metrics["returned_normal"] == slots * 3 + report["dispatch"]["picked_up"]
+    )
+    assert report["balance_error"] == 0
+    assert audit.summary()["closing_normal"] == 0
+    assert audit.summary()["closing_depot"] == 306 + audit.summary()["net_pickup"]
+    assert fleet.metrics["depot_seconds"] == (slots * 6 + 5) * 60
+    assert (
+        fleet.metrics["handling_seconds"]
+        == fleet.metrics["depot_seconds"] + 5 * 60 + 180
+    )
+    restored = DispatchInput.loads(captured[0])
+    assert restored.dumps() == captured[0]
+    assert restored.strategy(routing_settings("R03")).setup_seconds == 180
+
+
+def test_reject_invalid_seoul_parameters():
+    from ai_backend.rebalancing.fieldops.seoul_depot import SeoulDepot
+
+    for kwargs in (
+        {"preload": 6},
+        {"split": 0},
+        {"setup_seconds": True},
+        {"reserve_per_slot": -1},
+        {"return_normal": 1},
+    ):
+        with pytest.raises(ValueError):
+            SeoulDepot(**kwargs)
+
+
+def test_count_only_successful_citizen_moves():
+    from types import SimpleNamespace
+
+    from ai_backend.rebalancing.engine.events import EventKind, EventResult, Outcome
+    from ai_backend.rebalancing.evaluation.seoul_residuals import Hourly
+
+    series = Hourly()
+    series.observe(
+        SimpleNamespace(
+            snapshot=city().initial,
+            events=(
+                EventResult(AT, EventKind.TRUCK, "visit", "1", 1, 11, Outcome.APPLIED),
+                EventResult(AT, EventKind.RENTAL, "trip", "1", 11, 10, Outcome.APPLIED),
+                EventResult(AT, EventKind.RENTAL, "other", "1", 0, 0, Outcome.EMPTY),
+            ),
+        )
+    )
+    assert series.net["1", 0] == -1
+
+
+def test_history_rejects_duplicate_and_excludes_missing_ten_minutes(
+    monkeypatch, tmp_path
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from ai_backend.rebalancing.evaluation import seoul_residuals as residuals
+
+    monkeypatch.setattr(residuals, "load_hourly_inventory", lambda *_: {})
+    monkeypatch.setattr(residuals, "input_path", lambda *_: tmp_path)
+    start = AT.replace(tzinfo=None)
+    rows = [
+        {
+            "station_no": "001",
+            "bucket_start_kst": start + timedelta(minutes=i * 10),
+            "rental_count": 1,
+            "return_count": 2,
+            "usage_status": "observed",
+        }
+        for i in range(12)
+    ]
+    rows.append({**rows[1], "station_no": "2", "usage_status": "estimated_zero"})
+    rows.pop(6)
+    path = tmp_path / "2025-03.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), path)
+    result = residuals.historical(tmp_path, AT.date())
+    assert 0 not in result.bad_hours and 1 in result.bad_hours
+    assert ("2", 0) in result.missing
+    assert result.net["1", 0] == 6
+    pq.write_table(pa.Table.from_pylist([*rows, {**rows[0], "station_no": "1"}]), path)
+    with pytest.raises(ValueError, match="중복"):
+        residuals.historical(tmp_path, AT.date())
+
+
+def test_no_disappearing_load_without_return():
+    from ai_backend.rebalancing.fieldops.seoul_depot import SeoulDepot
+
+    data = city()
+    engine, fleet = routed_engine(
+        data,
+        None,
+        fleet_plan=FleetPlan.synthetic(data),
+        seoul_depot=SeoulDepot(),
+        operating_ranges=lambda _: {"0": InventoryRange(0, 0, 1)},
+    )
+    audit = SeoulTruckAudit(fleet)
+    run_day(engine, mock=False, on_step=audit)
+    assert audit.summary()["closing_depot"] == 1020
+    assert audit.summary()["closing_normal"] == 5
+    assert fleet.metrics["depot_seconds"] == 0
+
+
+def test_depot_transfer_never_uses_damaged_bikes():
+    from dataclasses import replace
+
+    from ai_backend.rebalancing.engine.network import Interval
+
+    data = city()
+    prepared = FleetPlan.synthetic(data).prepare(data)
+    c = replace(prepared.initial.centers[0], damaged_at_depot=10, depot_bikes=1)
+    interval = Interval(
+        replace(prepared.initial, centers=(c, *prepared.initial.centers[1:]))
+    )
+    with pytest.raises(ValueError, match="정상"):
+        interval.transfer_normal(c.center_id, 2)
+    interval.transfer_normal(c.center_id, 1)
+    with pytest.raises(ValueError, match="정상"):
+        interval.transfer_normal(c.center_id, -2)
+    interval.transfer_normal(c.center_id, -1)
+    assert interval.finish(AT + timedelta(minutes=10)).centers[0] == c

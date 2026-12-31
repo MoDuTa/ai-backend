@@ -15,6 +15,7 @@ class SeoulTruckAudit:
             raise ValueError("서울 차량 기준판이 필요합니다.")
         self.fleet = fleet
         self.timeline = []
+        self.centers = []
         self.by_truck = defaultdict(list)
         self.concurrent = defaultdict(set)
         self.cursor = 0
@@ -37,6 +38,25 @@ class SeoulTruckAudit:
             for c in centers
         ):
             raise ValueError("차량별 적재와 센터 재고가 다릅니다.")
+        for c in centers:
+            group = self.fleet.groups[c.center_id]
+            if (
+                sum(t.damaged for t in group) != c.damaged_on_trucks
+                or sum(t.space for t in group) != c.free_slots
+            ):
+                raise ValueError(
+                    "센터 고장 수량·잔여 적재 공간이 차량 합계와 다릅니다."
+                )
+            self.centers.append(
+                {
+                    "at": step.snapshot.at.isoformat(),
+                    "center": c.center_id,
+                    "normal": c.bikes_on_trucks,
+                    "damaged": c.damaged_on_trucks,
+                    "depot_normal": c.depot_bikes,
+                    "depot_damaged": c.damaged_at_depot,
+                }
+            )
         self.timeline.append(
             dict(
                 at=step.snapshot.at.isoformat(),

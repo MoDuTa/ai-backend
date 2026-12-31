@@ -155,6 +155,22 @@ class RoutingSettings:
         return ceil(3.6 * meters / self.speed_kmh)
 
 
+@dataclass(frozen=True, slots=True)
+class SeoulRouting(RoutingSettings):
+    """서울 방문시간 실험에 한해 별도 설정을 기록한다."""
+
+    setup_seconds: int = 0
+
+    def __post_init__(self):
+        RoutingSettings.__post_init__(self)
+        if type(self.setup_seconds) is not int or self.setup_seconds not in (
+            0,
+            180,
+            300,
+        ):
+            raise ValueError("서울 방문 준비시간은 0·180·300초입니다.")
+
+
 def units(v: Visit) -> int:
     return v.delivery + v.pickup + v.damaged
 

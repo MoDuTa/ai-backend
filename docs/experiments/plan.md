@@ -1352,4 +1352,4 @@ uv run --locked python -m ai_backend.rebalancing.evaluation.seoul_sensitivity "$
 
 무지급 B·R02·R1·시드 101, 2분 선행, 서울 거리별 재탐색, 독립일 144구간이다. L0는 빈 차·잔량 유지, L1은 빈 차·반환, L2·L3는 5·10대 적재·반환이다. 모두 기준 편성당 예비 10대를 둔다. 과거 무예비 기준과 총량을 혼동하지 않는다. L2에서 한 항목씩 준비 분, 분할 대수, 대당 초, 편성 유지율, 이동시간 증가율을 바꾼다. setup5-unit30만 두 항목을 함께 바꾼다.
 
-조건별 manifest.json에 환경·입력과 결과를 기록한다. vehicles.csv, timeline.csv, residuals.csv, searches.csv는 각각 작업·재고·잔차·탐색 기록이다. summary.csv에서 같은 날짜끼리 비교하고 spread.csv에서 반복 범위를 확인한다. [OR-Tools 탐색 제한](https://developers.google.com/optimization/routing/routing_options) 때문에 같은 시드라도 차이가 날 수 있다. 한 번만 실행하면 범위는 비운다. 반복 편차와 비슷한 개선은 감축 근거로 채택하지 않는다.
+조건별 manifest.json에 환경·입력과 결과를 기록한다. vehicles.csv, timeline.csv, centers.csv, residuals.csv, searches.csv는 각각 차량별 작업, 전체 재고, 센터별 정상·고장 재고와 차량 적재, 정각 잔차, 탐색 기록이다. 자정까지 144구간에서 집계를 마치고 이후 사건은 제외한다(`terminal=False`). 작업시간은 `handling_s = field_s + depot_s`로 집계하고 초과시간 `overtime_s`는 별도로 보고한다. summary.csv에서 같은 날짜끼리 비교하고 spread.csv에서 반복 범위를 확인한다. [OR-Tools 탐색 제한](https://developers.google.com/optimization/routing/routing_options) 때문에 같은 시드라도 차이가 날 수 있다. 한 번만 실행하면 범위는 비운다. 반복 편차와 비슷한 개선은 감축 근거로 채택하지 않는다.

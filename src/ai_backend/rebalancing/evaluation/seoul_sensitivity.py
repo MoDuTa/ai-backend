@@ -131,10 +131,16 @@ def measure(data, forecast, plan, observed, case, seed, out, progress=None):
     summary = {
         **audit.summary(),
         **residual,
+        "total_start": report["initial"]["total"],
+        "closing_usable": audit.timeline[-1]["usable"],
+        "pickup": report["dispatch"]["picked_up"],
+        "delivery": report["dispatch"]["delivered"],
         "km": fleet.metrics["distance_m"] / 1000,
         "preloaded": fleet.metrics["preloaded"],
         "returned": fleet.metrics["returned_normal"],
         "handling_s": fleet.metrics["handling_seconds"],
+        "depot_s": fleet.metrics["depot_seconds"],
+        "field_s": fleet.metrics["handling_seconds"] - fleet.metrics["depot_seconds"],
         "overtime_s": fleet.metrics["overtime_seconds"],
         "search_ms": sum(r["search_ms"] or 0 for r in searches),
         "rental_failure": report["first_rental"]["failure_rate"],
@@ -145,6 +151,7 @@ def measure(data, forecast, plan, observed, case, seed, out, progress=None):
     }
     write_csv(out / "vehicles.csv", audit.rows())
     write_csv(out / "timeline.csv", audit.timeline)
+    write_csv(out / "centers.csv", audit.centers)
     write_csv(out / "residuals.csv", rows)
     write_csv(out / "searches.csv", searches)
     (out / "manifest.json").write_text(

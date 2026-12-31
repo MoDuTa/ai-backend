@@ -9,7 +9,7 @@ from ortools.constraint_solver import pywrapcp, routing_enums_pb2
 
 from ..contracts.state import _count, _identifier
 from .planning import StationWork, Visit
-from .routing_settings import CAPACITY, Point, RoutingSettings, units
+from .routing_settings import CAPACITY, Point, RoutingSettings, SeoulRouting, units
 
 
 def search_parameters(settings: RoutingSettings, *, full: bool):
@@ -337,7 +337,7 @@ def solve(
             == routing_enums_pb2.RoutingSearchStatus.ROUTING_FAIL_TIMEOUT
             else "no_solution"
         )
-    if stats is not None:
+    if stats is not None and isinstance(settings, SeoulRouting):
         stats["objective"] = solution.ObjectiveValue()
     result = {}
     for k, truck in enumerate(trucks):
