@@ -454,7 +454,7 @@ def main():
         operator = partial(auth.operator, ui.context.client.request)
         email = operator()
         state = await TabState.read("remote." + sha256(email.encode()).hexdigest())
-        if operator() == email:
+        if not ui.context.client.is_deleted and operator() == email:
             dashboard(
                 service, operator, state=state, allow_submission=state is not None
             )

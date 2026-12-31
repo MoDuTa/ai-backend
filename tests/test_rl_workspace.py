@@ -77,7 +77,7 @@ def test_job_guard_failure_and_retry(monkeypatch, tmp_path):
         report(saved=100)
         raise rl_training._Paused
 
-    monkeypatch.setattr(rl_training, "train_region", train)
+    monkeypatch.setattr(rl_training, "run_worker", train)
 
     async def check():
         async with user_simulation(lambda: ui.label("test")) as user:
@@ -188,9 +188,10 @@ def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
         )
         if not stop.wait(timeout=10):
             raise RuntimeError("중단 요청 누락")
+        report(saved=100)
         raise rl_training._Paused
 
-    monkeypatch.setattr(rl_training, "train_region", train)
+    monkeypatch.setattr(rl_training, "run_worker", train)
 
     def page():
         rl_workspace.rl_workspace(slot, lambda: tmp_path, lambda: True)
@@ -262,7 +263,7 @@ def test_start_truck_with_rule_mileage(tmp_path, monkeypatch, region):
     monkeypatch.setattr(rl_workspace, "available", lambda: True)
     slot = TrainingJob()
     publish_date_split(tmp_path, load_registered_split(region))
-    monkeypatch.setattr(rl_training, "train_region", lambda *a, **kw: None)
+    monkeypatch.setattr(rl_training, "run_worker", lambda *a, **kw: None)
 
     def page():
         rl_workspace.rl_workspace(
@@ -313,9 +314,10 @@ def test_daejeon_job_remains_stoppable_after_drive_disconnect(tmp_path, monkeypa
         report(stage="대전 자료 준비 완료", stations=20, active=17)
         if not stop.wait(timeout=15):
             raise RuntimeError("중단 요청 누락")
+        report(saved=100)
         raise rl_training._Paused
 
-    monkeypatch.setattr(rl_training, "train_region", train)
+    monkeypatch.setattr(rl_training, "run_worker", train)
 
     def page():
         refresh = rl_workspace.rl_workspace(
@@ -345,6 +347,65 @@ def test_daejeon_job_remains_stoppable_after_drive_disconnect(tmp_path, monkeypa
                 await asyncio.sleep(0.05)
             assert not slot.occupied
             assert slot.policy.status.stage == "저장 후 중단"
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_new_tab_rejoins_baseline_without_restarting(tmp_path, monkeypatch, region):
+    """원래 화면이 만료되고 Drive 연결이 없어도 같은 실행을 조회하고 멈춘다."""
+    from ai_backend.rebalancing.experiment_settings import Experiment
+
+    monkeypatch.chdir(tmp_path)
+    slot = TrainingJob()
+    request = RunRequest(
+        "reconnect", "E0-A", DAY, DAY, 37, 288, region=region,
+        dispatch=DispatchSettings("R01", "R1"),
+        experiment=Experiment(lead_minutes=2),
+    )
+    started = []
+
+    def work(drive, request, report, stop, **options):
+        started.append(request.run_id)
+        report(
+            stage="정책 B 검산 · 73/144회차 · 배차 확인",
+            diagnostic_fraction=0.5,
+            at=f"{DAY} 12:00",
+        )
+        if not stop.wait(40):
+            raise RuntimeError("중단 요청 누락")
+        raise rl_training._Paused
+
+    monkeypatch.setattr(rl_training, "run_worker", work)
+
+    def page():
+        rl_workspace.rl_workspace(
+            slot, lambda: None, lambda: True, get_region_id=lambda: region
+        )
+
+    async def check():
+        async with user_simulation(page) as user:
+            first = await user.open("/")
+            task = slot.policy.start(slot, tmp_path, request)
+            attempt = slot.policy.status.attempt_id
+            try:
+                await user.should_see("정책 B 검산 · 73/144회차", retries=60)
+                first.delete()
+                await user.open("/")
+                await user.should_see("검산 하루 진행률 50.0%", retries=60)
+                await user.should_see(f"{DAY} 12:00 KST")
+                await user.should_see("배차 알고리즘 R01 · 배차 주기 R1")
+                await user.should_see("시드 37 · 목표 288단계")
+                assert slot.policy.status.attempt_id == attempt
+                assert slot.policy.start(slot, tmp_path, request) is None
+                user.find(kind=ui.button, content="저장 후 중단").click()
+                await asyncio.wait_for(asyncio.shield(task), 10)
+                await user.should_see("학습 준비 중 중단", retries=60)
+                assert not slot.occupied and started == ["reconnect"]
+                assert slot.policy.status.saved == 0
+            finally:
+                slot.policy.request_stop(attempt)
+                await task
 
     asyncio.run(check())
 
@@ -428,7 +489,7 @@ def test_calendar_previews_roles_and_passes_only_training_days(tmp_path, monkeyp
     def train(drive, request, report, stop):
         captured.append(request)
 
-    monkeypatch.setattr(rl_training, "train_region", train)
+    monkeypatch.setattr(rl_training, "run_worker", train)
 
     def page():
         rl_workspace.rl_workspace(

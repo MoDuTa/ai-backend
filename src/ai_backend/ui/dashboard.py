@@ -1564,6 +1564,8 @@ def main() -> None:
     @ui.page("/", reconnect_timeout=RECONNECT_SECONDS)
     async def page():
         state = await TabState.read("local")
+        if ui.context.client.is_deleted:
+            return
         dashboard(
             drive,
             args.output_dir.resolve(),

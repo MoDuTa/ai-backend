@@ -348,8 +348,12 @@ def rl_workspace(
                 f"이 PC에서 학습 중 · {get_region(request.region).label} · {request.policy} · {request.run_id}"
             ).classes("text-sm font-semibold break-all")
             ui.label(dispatch_label(request.dispatch)).classes("subtle")
+            ui.label(
+                f"실행 중인 설정 · {PURPOSE_LABELS[request.purpose]} · "
+                f"{request.first} ~ {request.last} · 시드 {request.seed} · 목표 {request.steps:,}단계"
+            ).classes("subtle")
             if status.stopping:
-                ui.label("중단 요청을 받았습니다. 이번 갱신을 저장한 뒤 멈춥니다.")
+                ui.label("중단 요청을 받았습니다. 준비 중이면 검사를 멈추고, 학습 중이면 갱신을 저장한 뒤 멈춥니다.")
             else:
                 ui.button(
                     "저장 후 중단",
@@ -512,6 +516,9 @@ def rl_workspace(
             for field in (active, missing, reward, mean):
                 field.set_text("—")
         badge.set_text(f"{area.label} 전역")
+        # 서버의 실행 슬롯은 브라우저보다 오래 산다. Drive 조회를 기다리지 않고
+        # 현재 진행률과 동일 시도의 중단 버튼부터 복원한다.
+        render_status()
         await dates.refresh()
         try:
             result = await run.io_bound(list_runs, region)
@@ -563,20 +570,13 @@ def rl_workspace(
         warning.set_visibility(bool(errors))
         select_run()
 
-    async def sync():
-        nonlocal last_status, last_saved
-        if not visible():
-            return
-        if displayed_region != get_region_id():
-            await refresh()
-            return
-        await dates.refresh()
+    def render_status():
+        nonlocal last_status
+        controls()
         status = local_status()
         if status is None or status is last_status:
-            controls()
             return
         last_status = status
-        controls()
         request = status.request
         phase.set_text(status.stage)
         hardware.set_text(
@@ -594,10 +594,14 @@ def rl_workspace(
                 else f"월 예산 {request.budget:,}P"
             )
         )
-        progress.set_value(status.collected / request.steps)
-        count.set_text(
-            f"{status.collected:,} / {request.steps:,}단계  ·  저장 {status.saved:,}단계"
-        )
+        if status.diagnostic_fraction is not None:
+            progress.set_value(status.diagnostic_fraction)
+            count.set_text(f"검산 하루 진행률 {status.diagnostic_fraction:.1%} · PPO 학습 전")
+        else:
+            progress.set_value(status.collected / request.steps)
+            count.set_text(
+                f"{status.collected:,} / {request.steps:,}단계  ·  저장 {status.saved:,}단계"
+            )
         resources.set_text(
             f"프로세스 메모리 {status.rss_bytes / 2**20:,.0f} MiB · 임시 캐시 {status.cache_bytes / 2**20:,.0f} MiB · 학습 {status.steps_per_second:.2f}단계/초"
             if status.rss_bytes
@@ -625,7 +629,20 @@ def rl_workspace(
         mean.set_text(
             f"{status.mean_reward:,.2f}" if status.mean_reward is not None else "—"
         )
-        key = (request.region, request.run_id, status.saved)
+
+    async def sync():
+        nonlocal last_saved
+        if not visible():
+            return
+        if displayed_region != get_region_id():
+            await refresh()
+            return
+        render_status()
+        await dates.refresh()
+        status = local_status()
+        if not status or displayed_region != get_region_id():
+            return
+        key = (status.request.region, status.request.run_id, status.saved)
         if status.saved and key != last_saved:
             last_saved = key
             await refresh()

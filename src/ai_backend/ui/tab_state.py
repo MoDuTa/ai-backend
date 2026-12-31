@@ -19,9 +19,12 @@ class TabState:
     @classmethod
     async def read(cls, key: str):
         state = cls(key, {})
+        client = ui.context.client
         spinner = ui.spinner()
         try:
-            await ui.context.client.connected()
+            await client.connected()
+            if client.is_deleted:
+                return None
             raw = await ui.run_javascript(
                 f"return sessionStorage.getItem({state.key})", timeout=5.0
             )
@@ -37,7 +40,9 @@ class TabState:
             logger.warning("화면 상태 복원 실패 · 저장 형식 오류")
             return cls(key, {})
         finally:
-            spinner.delete()
+            # 브라우저 응답을 기다리는 동안 만료된 화면은 이미 자식 요소를 정리했다.
+            if not spinner.is_deleted:
+                spinner.delete()
 
     def string(self, key: str, default: str = "") -> str:
         value = self.values.get(key)

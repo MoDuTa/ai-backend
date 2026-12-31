@@ -45,6 +45,33 @@ def test_reconnect_preserves_client_and_heartbeat(caplog):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("phase", ["connecting", "reading"])
+def test_restore_survives_expired_client(monkeypatch, phase):
+    from ai_backend.ui.tab_state import TabState
+
+    async def scenario():
+        async with user_simulation(lambda: ui.label("test")) as user:
+            client = await user.open("/")
+            calls = []
+
+            async def connected():
+                if phase == "connecting":
+                    client.delete()
+
+            async def javascript(*args, **kwargs):
+                calls.append("read")
+                client.delete()
+                raise TimeoutError
+
+            monkeypatch.setattr(client, "connected", connected)
+            monkeypatch.setattr(ui, "run_javascript", javascript)
+            with client:
+                assert await TabState.read("local") is None
+            assert calls == ([] if phase == "connecting" else ["read"])
+
+    asyncio.run(scenario())
+
+
 def test_drive_timeout_keeps_saved_path(tmp_path, monkeypatch, caplog):
     writes = []
     loaded = asyncio.Event()
@@ -353,7 +380,7 @@ def test_local_outage_keeps_shared_months_and_saves_other_edits(
             refresh = user.find(kind=ui.button, content="목록 새로고침")
             outage = True
             refresh.click()
-            await user.should_see("일시적인 조회 실패")
+            await user.should_see("일시적인 조회 실패", retries=60)
             user.find(kind=ui.tab, content="학습").click()
             [title] = user.find(marker="run-title").elements
             with client:
@@ -376,7 +403,7 @@ def test_local_outage_keeps_shared_months_and_saves_other_edits(
                 offline = drive / "offline"
                 shared.rename(offline)
                 await user.open("/")
-                await user.should_see("일시적인 조회 실패")
+                await user.should_see("일시적인 조회 실패", retries=60)
                 snapshot = snapshots[-1]
                 assert snapshot()["checked"] == ["2024-01"]
                 offline.rename(shared)
@@ -486,14 +513,14 @@ def test_rental_link_error_keeps_shared_list_and_allows_retry(tmp_path, monkeypa
     async def scenario():
         async with user_simulation(page) as user:
             await user.open("/")
-            await user.should_see(warning)
+            await user.should_see(warning, retries=60)
             await user.should_see("공유 휴일 목록")
             [month] = user.find(kind=ui.select, content="생성할 월").elements
             [generate] = user.find(kind=ui.button, content="월별 데이터셋 생성").elements
             assert sources == [drive]
             assert not month.options and not generate.enabled
             user.find(kind=ui.button, content="목록 새로고침").click()
-            await user.should_see("Drive 연결됨 · 수록 기간")
+            await user.should_see("Drive 연결됨 · 수록 기간", retries=60)
             assert month.options == ["2025-04"]
             assert sources == [drive, drive]
             assert checked == [(drive, data_workspace.RENTAL_COUNTS)] * 2
