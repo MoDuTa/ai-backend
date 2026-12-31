@@ -42,3 +42,25 @@ def test_offers_ignore_withheld():
     assert report["actions"]["truck_actions"]["0"] == 1
     assert report["centers"][1]["no_offer_rate"] is None
     assert shares({"x": 0}, {"x": 1}) == {"x": None}
+
+
+def test_reward_replays_do_not_change_terms_or_weights():
+    from dataclasses import asdict
+
+    from ai_backend.rebalancing.engine.rewards import REWARD_WEIGHTS, RewardTerms
+    from ai_backend.rebalancing.evaluation.seoul_rewards import crossing, rescore
+
+    baseline = asdict(RewardTerms(failures=10))
+    terms = asdict(RewardTerms(failures=9, approved_points=100000))
+    scores = rescore(terms)
+    assert len(scores) == 9 and scores["W0-B"] == -10
+    assert scores["W4"] == -29 and scores["cost_B"] == -11
+    assert crossing(baseline, terms) == pytest.approx(1e-5)
+    assert crossing(baseline, baseline) is None
+    assert crossing(baseline, dict(terms, failures=11)) is None
+    assert (
+        terms["approved_points"] == 100000
+        and REWARD_WEIGHTS["approved_points"] == 0.0002
+    )
+    with pytest.raises(ValueError):
+        rescore(dict(terms, distance_km=float("nan")))

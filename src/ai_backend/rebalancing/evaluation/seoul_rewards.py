@@ -1,9 +1,10 @@
 """서울 독립형 평가 전용 진단. 정책 입력과 학습 보상은 유지한다."""
 
 from collections import Counter, defaultdict
-from math import fsum
+from math import fsum, isfinite
 
 from ..contracts import Mileage
+from ..engine.rewards import REWARD_WEIGHTS
 
 
 def shares(terms, weights):
@@ -68,3 +69,57 @@ class SeoulRewardAudit:
             "centers": centers,
             "loss_share": shares(reward["seoul"], reward["weights"]),
         }
+
+
+# 후보는 모두 같은 사건 기록에 적용한다. 점수의 절대 크기는 후보 간 비교하지 않는다.
+POINT_WEIGHTS = {
+    "W0": 0,
+    "W0-A": 0.000005,
+    "W0-B": 0.00001,
+    "W1": 0.00002,
+    "W2": 0.00005,
+    "W3": 0.0001,
+    "W4": 0.0002,
+}
+PROFILES = {
+    name: {**REWARD_WEIGHTS, "approved_points": value}
+    for name, value in POINT_WEIGHTS.items()
+}
+for name, point, distance, handling, travel in (
+    ("cost_A", 0.0002, 0.07526, 0.04095, 0.02165),
+    ("cost_B", 0.00002, 0.00753, 0.00410, 0.00216),
+):
+    PROFILES[name] = {
+        **REWARD_WEIGHTS,
+        "approved_points": point,
+        "distance_km": distance,
+        "handling_minutes": handling,
+        "detour_minutes": travel,
+    }
+
+
+def rescore(terms):
+    if any(not isfinite(terms[k]) or terms[k] < 0 for k in REWARD_WEIGHTS):
+        raise ValueError("서울 보상 원항목은 유한한 음이 아닌 값이어야 합니다.")
+    return {
+        name: -fsum(terms[k] * v for k, v in weights.items())
+        for name, weights in PROFILES.items()
+    }
+
+
+def crossing(base, candidate):
+    """지급 비용만 조정할 때의 동점 계수. 음의 해와 평행선은 후보에서 제외한다."""
+    extra = candidate["approved_points"] - base["approved_points"]
+    if not extra:
+        return None
+    value = (rescore(candidate)["W0"] - rescore(base)["W0"]) / extra
+    return value if value >= 0 else None
+
+
+def replay_scores(key):
+    from .recording import read_report
+
+    meta, report = read_report(key, "seoul")
+    if meta["region"] != "seoul" or report["balance_error"]:
+        raise ValueError("서울 수량 보존이 확인된 평가만 재채점합니다.")
+    return rescore(report["reward"]["seoul"])

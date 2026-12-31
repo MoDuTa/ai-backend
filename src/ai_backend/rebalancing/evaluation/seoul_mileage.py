@@ -21,6 +21,7 @@ from ..regions import SEOUL, get_region
 from ..resource_scenario import ResourceScenario
 from .day import run_day
 from .fleet import routed_engine
+from .seoul_rewards import crossing, rescore
 
 
 def summarize_riders(trips, seed, pool_size, *, frequent=False):
@@ -140,6 +141,7 @@ def measure(data, forecast, plan, limits, seed, cases):
     if not cases or len(set(cases)) != len(cases) or set(cases) - CASES.keys():
         raise ValueError("서울 지급 비교 조건을 확인하세요.")
     baseline = {}
+    reference = None
     for case in ("B", *cases):
         profile = CASES.get(case, BASE)
         selected = scenario_limits(limits, case)
@@ -178,8 +180,10 @@ def measure(data, forecast, plan, limits, seed, cases):
             or sum(current.values()) != report["first_rental"]["failures"]
         ):
             raise ValueError("대여 첫 시도와 요청별 집계가 다릅니다.")
+        terms = report["reward"]["seoul"]
         if case == "B":
             baseline = current
+            reference = terms
         mileage = report["mileage"]
         paid = mileage["episode_approved_points"]
         yield {
@@ -203,6 +207,10 @@ def measure(data, forecast, plan, limits, seed, cases):
             **mileage["seoul_thresholds"],
             **mileage["seoul_efficiency"],
             "distance_km": report["reward"]["seoul"]["distance_km"],
+            **rescore(terms),
+            "equal_weight_vs_B": crossing(reference, terms),
+            **report["seoul_reward"]["actions"]["offers"],
+            "opposite_offers": report["seoul_reward"]["actions"]["opposite_offers"],
             "balance_error": report["balance_error"],
         }
 
