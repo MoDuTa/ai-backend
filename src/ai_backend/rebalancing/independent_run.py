@@ -123,7 +123,7 @@ class IndependentDays:
     def engine(self, day, seed, policy=None):
         return self.build(day, seed, policy)[0]
 
-    def build(self, day, seed, policy, *, model=None, carry=None):
+    def build(self, day, seed, policy, *, model=None, carry=None, continuation=None):
         data, forecast = self.store.get(day)
         options = independent_inventory(self.area.id)
         if self.area.id == SEOUL:
@@ -131,6 +131,11 @@ class IndependentDays:
             options["seoul_mileage"] = SeoulMileage(
                 history="U0" if self.training else "U2"
             )
+        if continuation is not None:
+            if self.area.id != SEOUL or self.training or carry is not None:
+                raise ValueError("서울 연속 검증 전용입니다.")
+            carry = continuation.carry
+            options["continuation"] = continuation
         if carry is not None:
             ledger, walks, rides = carry
             data = replace(data, carry_in=rides)

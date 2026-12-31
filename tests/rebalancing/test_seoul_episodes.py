@@ -66,3 +66,55 @@ def test_midnight_mass_accounting():
     assert movement(end, new, rollover=True, registered=4, retired=1)["error"] == 0
     with pytest.raises(ValueError, match="수량"):
         movement(end, new, rollover=True)
+
+
+def test_seoul_midnight_transfers_the_simulated_stock(monkeypatch, tmp_path):
+    from test_independent_training import fixture_inputs
+
+    from ai_backend.rebalancing.day_cache import DayCache
+    from ai_backend.rebalancing.evaluation.day import run_day
+    from ai_backend.rebalancing.evaluation.seoul_continuity import SeoulContinuation
+    from ai_backend.rebalancing.independent_run import IndependentDays
+    from ai_backend.rebalancing.regions import get_region
+
+    monkeypatch.chdir(tmp_path)
+    req = fixture_inputs(monkeypatch, tmp_path, "seoul")
+    area = get_region("seoul")
+    days = (START.date(), END.date())
+    inputs = area.inputs()
+    with DayCache(days) as store:
+        prepared = IndependentDays(
+            tmp_path, area, days, "development", store, req.experiment
+        )
+        for day in days:
+            raw = inputs.load_day(tmp_path, day, tmp_path)
+            if day == days[0]:
+                raw = replace(
+                    raw,
+                    trips=(
+                        Trip(
+                            "night",
+                            END - timedelta(seconds=20),
+                            END + timedelta(minutes=7),
+                            "0",
+                            "1",
+                        ),
+                    ),
+                )
+            prepared.add(day, raw, inputs.load_average(tmp_path, day))
+        prev, _, _ = prepared.build(days[0], 42, "B")
+        run_day(prev, mock=False, terminal=False)
+        assert prev.balance.riding == 1
+        link = SeoulContinuation(prev)
+        nxt, _, _ = prepared.build(days[1], 42, "B", continuation=link)
+        assert nxt.snapshot.by_station["0"].inventory == 4
+        assert nxt._window.snapshot.by_station["0"].inventory == 5
+        assert nxt._window.tail["0"].rentals == 1
+        assert nxt.balance.riding == 1 and nxt.balance.total == 55
+        assert link.audit["error"] == 0
+        report = run_day(nxt, mock=False)
+        assert report["seoul_boundary"]["day"]["error"] == 0
+        assert nxt.balance.riding == 0 and nxt.balance.total == 55
+        assert nxt.snapshot.by_station["1"].inventory == 7
+        with pytest.raises(ValueError, match="미정산"):
+            SeoulContinuation(nxt)

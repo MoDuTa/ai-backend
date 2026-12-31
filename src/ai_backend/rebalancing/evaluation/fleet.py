@@ -49,6 +49,7 @@ def routed_engine(
     routing_override: RoutingSettings | None = None,
     fleet_plan: FleetPlan | None = None,
     seoul_depot: SeoulDepot | None = None,
+    continuation=None,
     **components,
 ):
     """하루 평가와 학습 환경의 초기 차량·차고지 조건을 동일하게 구성한다."""
@@ -84,12 +85,16 @@ def routed_engine(
         fleet_plan=fleet_plan,
         **({"depot": seoul_depot} if seoul_depot is not None else {}),
     )
+    if continuation is not None:
+        data = continuation.prepare(data, fleet)
     engine = data.engine(
         predictor=predictor,
         vehicles=fleet,
         lead_minutes=experiment.lead_minutes,
         **components,
     )
+    if continuation is not None:
+        continuation.restore(engine)
     return engine, fleet
 
 
