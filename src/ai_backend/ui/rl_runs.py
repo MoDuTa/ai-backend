@@ -2,7 +2,7 @@
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -23,6 +23,7 @@ from ai_backend.rebalancing.fieldops.routing_settings import (
     DEFAULT_DISPATCH,
     DispatchSettings,
 )
+from ai_backend.rebalancing.normalization_cache import NormalizationCache
 from ai_backend.rebalancing.regions import SEOUL, get_region
 from ai_backend.rebalancing.training_device import DEVICES
 from ai_backend.rebalancing.truck_partner import MileageReference
@@ -51,8 +52,12 @@ class RunRequest:
     split_id: str | None = None
     mileage_partner: MileageReference | None = None
     dispatch: DispatchSettings = DEFAULT_DISPATCH
+    precompute_only: bool = False
+    share_statistics: bool = False
 
     def __post_init__(self):
+        if self.completed and (self.precompute_only or self.share_statistics):
+            raise ValueError("재개 시에는 체크포인트의 통계를 사용합니다.")
         check_purpose(self.purpose)
         check_split_version(self.split_version)
         if self.split_id is not None and not re.fullmatch(
@@ -125,6 +130,47 @@ class RunRequest:
             raise ValueError(
                 f"누적 목표는 {self.completed:,}단계보다 큰 정수여야 합니다."
             )
+
+    @property
+    def shared_statistics_allowed(self):
+        # 모델 C의 지역별 입력과 로컬 전용 고정 정책은 공유 범위를 보장할 수 없다.
+        return self.model_id is None and self.mileage_partner is None
+
+    def statistics_cache(self, drive: Path, report) -> NormalizationCache:
+        # 화면에서 알 수 있는 설정으로 후보만 좁힌다. 실제 판정은 준비된 일별 입력으로 한다.
+        selection = {
+            "region": self.region,
+            "policy": self.policy,
+            "purpose": self.purpose,
+            "days": [d.isoformat() for d in self.days],
+            "split": self.split_version,
+            "seed": self.seed,
+            "model": self.model_id,
+            "partner": self.mileage_partner.metadata()
+            if self.mileage_partner
+            else None,
+            "experiment": asdict(self.experiment),
+            "intercept": self.intercept,
+            "budget": self.budget,
+            "dispatch": asdict(self.dispatch),
+        }
+        key = sha256(json.dumps(selection, sort_keys=True).encode()).hexdigest()
+        return NormalizationCache(
+            get_region(self.region).directory("cache") / "normalization" / self.policy,
+            # 설정한 Drive 루트만 해석하고 하위 경로의 링크는 캐시에서 검사한다.
+            Path(drive).resolve()
+            / "experiments"
+            / "reinforcement"
+            / self.region
+            / "normalization"
+            / self.policy
+            if self.shared_statistics_allowed
+            else None,
+            key,
+            self.share_statistics,
+            self.precompute_only,
+            report,
+        )
 
     @property
     def days(self):

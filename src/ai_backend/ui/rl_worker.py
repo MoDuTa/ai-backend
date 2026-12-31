@@ -17,6 +17,16 @@ def _worker(send, train, drive, request, stop, options):
         def report(**patch):
             send.send(("progress", patch))
 
+        def check_precompute():
+            # 캐시 적중 시 부모가 직전 진행 메시지를 처리하기 전에 게시할 수 있다.
+            # 캐시 경계에서만 부모의 중단 판정을 기다리고 PPO 단계는 그대로 둔다.
+            send.send(("check_stop", None))
+            if send.recv():
+                raise TrainingPaused
+
+        if request.precompute_only:
+            options["check_precompute"] = check_precompute
+
         try:
             train(drive, request, report, stop, **options)
         except TrainingPaused:
@@ -34,7 +44,7 @@ def run_in_process(train, drive, request, report, stop, **options):
     cancel = ctx.Event()
     if stop.is_set():
         cancel.set()
-    receive, send = ctx.Pipe(duplex=False)
+    receive, send = ctx.Pipe(duplex=request.precompute_only)
     process = ctx.Process(
         target=_worker,
         args=(send, train, drive, request, cancel, options),
@@ -46,7 +56,7 @@ def run_in_process(train, drive, request, report, stop, **options):
         try:
             with send:
                 process.start()
-            # 한쪽만 보내므로 자식이 결과 없이 종료돼도 EOF에서 빠져나온다.
+            # 부모는 사전 계산의 중단 확인 요청에만 응답한다.
             while True:
                 if stop.is_set() and not cancel.is_set():
                     cancel.set()
@@ -58,6 +68,8 @@ def run_in_process(train, drive, request, report, stop, **options):
                     break
                 if kind == "progress":
                     report(**payload)
+                elif kind == "check_stop":
+                    receive.send(stop.is_set())
                 else:
                     terminal = kind, payload
                     break

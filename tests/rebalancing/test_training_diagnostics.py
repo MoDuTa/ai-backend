@@ -115,7 +115,8 @@ def test_optional_sampler_failure_keeps_training(tmp_path, monkeypatch, complete
     def no_thread(self):
         raise RuntimeError("thread unavailable")
 
-    def train(drive, req, report, stop, store, timing):
+    def train(drive, req, report, stop, store, timing, check_precompute=None):
+        assert check_precompute is None
         with timing.measure("collect"):
             pass
 
