@@ -453,7 +453,12 @@ def _truck_policy(read, release):
         manifest,
         torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True),
     )
-    return model.eval().requires_grad_(False).interventions
+    interventions = model.eval().requires_grad_(False).interventions
+    if release.region == "seoul":
+        from ai_backend.inference.split_truck import scheduled_truck
+
+        return scheduled_truck(interventions, manifest["spec"])
+    return interventions
 
 
 def load_release(read: Reader, tenant: str, release: Release, *, slot: datetime):

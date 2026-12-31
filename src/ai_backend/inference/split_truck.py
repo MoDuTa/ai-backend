@@ -97,3 +97,20 @@ def truck_results(request, runtime, inputs):
             }
         results[inputs.service_ids[key]] = (policy, reason, work, plan)
     return results
+
+
+def scheduled_truck(interventions, spec):
+    """서울 학습 때와 같은 배차 마스크를 사용한다. 중간 회차의 긴급 작업은 규칙에 위임한다."""
+    from ai_backend.rebalancing.fieldops.dispatch_checkpoint import saved_dispatch
+
+    settings = saved_dispatch(spec)
+    if settings is None:
+        raise ValueError("서울 T의 학습 배차 조건이 없습니다.")
+    schedule = REGIONAL_SHIFTS["seoul"]
+
+    def predict(state):
+        at = state.snapshot.at
+        due = settings.cadence.due(at, schedule.opens(at))
+        return interventions(replace(state, dispatch_due=due))
+
+    return predict

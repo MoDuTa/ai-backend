@@ -249,3 +249,33 @@ def test_invalid_neighbor_map_rejected_before_serving(neighbors):
 
     with pytest.raises(ValueError):
         LiveColumns("seoul", ["sd_rental_sum_30m"], neighbors, None)
+
+
+@pytest.mark.parametrize(
+    "cadence,minutes", [("R1", 10), ("R2", 30), ("R3", 60), ("R4", 120), ("R5", 120)]
+)
+def test_seoul_t_saved_cadence(cadence, minutes):
+    from dataclasses import replace
+
+    from test_split_api import runtime
+
+    from ai_backend.inference.split import TruckRequest
+    from ai_backend.inference.split_demo import demo_files
+    from ai_backend.inference.split_truck import scheduled_truck
+    from ai_backend.rebalancing.contracts import PolicyInput
+
+    files = demo_files("001", "seoul", AT, with_truck=True)
+    spec = json.loads(files["models/seoul/policy/truck/t/manifest.json"])["spec"]
+    spec["dispatch"]["cadence"] = cadence
+    for day in spec["inputs"]["days"].values():
+        day["routes"]["cadence"] = cadence
+    request = TruckRequest.model_validate(payload("truck"))
+    snapshot = request.bind_runtime(runtime()).snapshot
+    due = scheduled_truck(lambda state: state.dispatch_due, spec)
+    for offset in (420, 480, 490, 510, 540, 600):
+        at = AT.replace(hour=offset // 60, minute=offset % 60)
+        state = PolicyInput(replace(snapshot, at=at), {})
+        assert due(state) == (offset == 420 or offset % minutes == 0)
+    spec["dispatch"]["cadence"] = "R9"
+    with pytest.raises(ValueError, match="배차"):
+        scheduled_truck(None, spec)
