@@ -552,6 +552,11 @@ def encode_observation(
         reasons.append(reason)
         if reason is None:
             stations[i] = _station_row(station, observation, emergency)
+            if state_width == TRUCK_WIDTH and observation.region == "seoul":
+                # currentPlan에는 최초 L−U가 없다. 새 계획을 계산하는 회차에서만 노출한다.
+                plan = observation.range_plans.get(key)
+                if plan is None or plan.calculated_at != at:
+                    stations[i, TRUCK_COLUMNS.index("imbalance_flag")] = 0
             active[i] = True
             at_target[i] = station.inventory == observation.ranges[key].target
     if not np.isfinite(stations).all() or not np.isfinite(centers).all():

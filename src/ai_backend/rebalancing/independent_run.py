@@ -6,6 +6,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from .engine.budget import load_plan
+from .engine.inventory import independent_inventory
 from .engine.mileage import TRAINING_BUDGET_MODE, TrainingLimits, planned_limits
 from .evaluation.day_conditions import _holidays
 from .evaluation.fleet import routed_engine
@@ -120,7 +121,7 @@ class IndependentDays:
 
     def build(self, day, seed, policy, *, model=None, carry=None):
         data, forecast = self.store.get(day)
-        options = {}
+        options = independent_inventory(self.area.id)
         if carry is not None:
             ledger, walks, rides = carry
             data = replace(data, carry_in=rides)

@@ -18,7 +18,10 @@ from ai_backend.rebalancing.contracts import (
 )
 from ai_backend.rebalancing.contracts.independent import MileageView
 from ai_backend.rebalancing.engine.citizens import OfferNetwork
-from ai_backend.rebalancing.engine.inventory import InventoryPlanner
+from ai_backend.rebalancing.engine.inventory import (
+    InventoryPlanner,
+    independent_inventory,
+)
 from ai_backend.rebalancing.fieldops.goals import normal_need, policy_goals
 from ai_backend.rebalancing.fieldops.shifts import REGIONAL_SHIFTS
 from ai_backend.rebalancing.joint_policy import IndependentPolicy
@@ -152,7 +155,9 @@ def _forecast(inputs, model, full, runtime, *, historical=False):
                 if isinstance(value, StationForecast)
                 and (not full or value.last_60m is not None)
             }
-            state = InventoryPlanner(2, 2, provider).observe(
+            # 과거 평균으로 만드는 트럭 계획만 대상이다. 중간 회차는 전달된 계획을 우선한다.
+            settings = independent_inventory(runtime.region) if historical else {}
+            state = InventoryPlanner(2, 2, provider, **settings).observe(
                 snapshot,
                 ready,
                 full_plan=full,

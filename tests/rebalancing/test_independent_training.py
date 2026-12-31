@@ -153,7 +153,15 @@ def test_independent_training_and_baselines_share_dispatch(
         assert routes["routing"]["candidate_limit"] == 144
         for baseline in ("B", "C"):
             engine, fleet, _ = prepared.build(day, req.seed, baseline)
-            assert engine.input_signature()["routes"] == routes
+            signature = engine.input_signature()
+            assert signature["routes"] == routes
+            if region == "seoul":
+                assert signature["seoul_inventory"] == "I02-v1"
+                assert not signature["shorten_ranges"]
+            else:
+                assert (
+                    "seoul_inventory" not in signature and signature["shorten_ranges"]
+                )
             for _ in range(144):
                 engine.step()
             assert fleet.dispatch_rounds["scheduled"] == (

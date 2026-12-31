@@ -65,6 +65,9 @@ def execution_version(region: str, purpose: str, predictor: str, kind: str) -> d
         return {**result, "policy_version": "baseline-v1"}
     from .joint_policy import ActionSpace
 
+    independent_city = (
+        "seoul-independent-i02-v1" if region == "seoul" else "independent-city-v1"
+    )
     if kind == "E0-A":
         if predictor.startswith("model-c:"):
             raise ValueError("E0-A는 배차용 과거 평균을 사용합니다.")
@@ -73,7 +76,7 @@ def execution_version(region: str, purpose: str, predictor: str, kind: str) -> d
             **original,
             "policy": kind,
             "policy_version": "independent-mileage-v2",
-            "environment_version": "independent-city-v1",
+            "environment_version": independent_city,
             "observation_schema_version": "mileage-24-v2",
             "normalization_version": "independent-valid-v1",
             "mask_version": "independent-station-only-v2",
@@ -87,7 +90,7 @@ def execution_version(region: str, purpose: str, predictor: str, kind: str) -> d
         return {
             **result,
             "policy_version": "independent-truck-v1",
-            "environment_version": "independent-city-v1",
+            "environment_version": independent_city,
             "observation_schema_version": "truck-57-v1",
             "action_schema_version": "truck-intervention-v1",
             "normalization_version": "independent-valid-v1",

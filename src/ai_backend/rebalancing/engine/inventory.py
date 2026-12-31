@@ -22,6 +22,13 @@ from .citizens import OfferNetwork
 RangeProvider = Callable[[NetworkSnapshot], Mapping[str, InventoryRange]]
 
 
+def independent_inventory(region: str) -> dict[str, bool]:
+    """독립 정책에만 적용한다. 다른 지역은 각각의 기존 실행 경로를 유지한다."""
+    if region == "seoul":
+        return {"shorten_ranges": False, "seoul_compromise": True}
+    return {}
+
+
 def planning_period(at: datetime) -> datetime:
     """정규 갱신은 자정부터 짝수 시각마다 진행한다."""
     return at.replace(hour=at.hour // 2 * 2, minute=0, second=0, microsecond=0)
