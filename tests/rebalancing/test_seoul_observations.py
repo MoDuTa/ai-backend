@@ -186,3 +186,84 @@ def test_history_checkpoint_and_resume(tmp_path, monkeypatch):
     manifest["spec"]["policy"]["version"] = 7
     with pytest.raises(ValueError, match="판본"):
         check_checkpoint(manifest, "seoul")
+
+
+def test_training_day_cli_runs_both_policies(tmp_path, monkeypatch):
+    import csv
+    import sys
+
+    from test_independent_training import fixture_inputs
+
+    from ai_backend.rebalancing.evaluation import day_conditions
+    from ai_backend.rebalancing.evaluation import seoul_mileage as cli
+
+    monkeypatch.chdir(tmp_path)
+    day = fixture_inputs(monkeypatch, tmp_path, "seoul").first
+    monkeypatch.setattr(cli, "with_opening", lambda data, *_: data)
+    monkeypatch.setattr(cli, "seoul_fleet_path", lambda *_: None)
+    monkeypatch.setattr(
+        cli.FleetPlan, "from_manifest", lambda data, _: cli.FleetPlan.synthetic(data)
+    )
+    monkeypatch.setattr(day_conditions, "_holidays", lambda *_: (set(), True))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "diag",
+            str(tmp_path),
+            "--days",
+            day.isoformat(),
+            "--cases",
+            "C",
+            "--cadence",
+            "R4",
+            "--observations",
+            "--out",
+            "reports",
+        ],
+    )
+    cli.main()
+
+    def rows(name):
+        with (tmp_path / "reports" / name).open(encoding="utf-8-sig") as f:
+            return list(csv.DictReader(f))
+
+    obs = rows("observations.csv")
+    assert len(obs) == 2 * 2 * (24 + 28 + 57)
+    assert all(int(r["slots"]) == 11 * 144 for r in obs)
+    assert len(rows("neighbors.csv")) == 2 * 3 * 2
+    effects = rows("effects.csv")
+    assert [r["case"] for r in effects] == ["B", "C"]
+    for r in effects:
+        assert int(r["rental_approved_points"]) + int(
+            r["return_approved_points"]
+        ) == int(r["approved"])
+        assert r["balance_error"] == "0" and r["cadence"] == "R4"
+
+
+def test_history_replay_version(tmp_path, monkeypatch):
+    from threading import Event
+
+    pytest.importorskip("gymnasium")
+    pytest.importorskip("torch")
+    from test_independent_training import fixture_inputs, read_latest, train_region
+
+    from ai_backend.rebalancing.evaluation import independent_comparison as compare
+    from ai_backend.rebalancing.evaluation.recording import read_report
+    from ai_backend.rebalancing.regions import get_region
+
+    monkeypatch.chdir(tmp_path)
+    req = replace(fixture_inputs(monkeypatch, tmp_path, "seoul"), mileage_history=True)
+    train_region(tmp_path, req, lambda **kw: None, Event())
+    saved = read_latest(get_region("seoul").run_path(req.run_id), region="seoul")
+    dates = compare.validation_days("seoul")[:1]
+    monkeypatch.setattr(compare, "validation_days", lambda _: dates)
+    batch = compare.compare_independent(
+        tmp_path, "seoul", req.run_id, req.steps, saved.checksum, purpose="development"
+    )
+    rows = compare.read_batch("seoul", batch)["rows"]
+    row = next(r for r in rows if r["policy"] == "E0-A")
+    meta, report = read_report(row["replay_id"], "seoul")
+    assert meta["execution"]["observation_schema_version"] == "seoul-mileage-28-v1"
+    assert report["balance_error"] == 0
+    assert "execution" in report["seoul_reward"]

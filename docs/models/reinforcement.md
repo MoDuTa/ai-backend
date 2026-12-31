@@ -17,7 +17,7 @@
 
 ## 설계 결정표
 
-**서울 독립형 재고 판본** · `[설계결정]` [I02](../simulation/rebalancing.md#서울-독립형-재고-i02)로 서울 독립 정책의 학습·평가와 과거 평균 기반 추론을 통일한다. 서울 E0-A/T 실행 판본은 [개인 원장 초기화](../simulation/rebalancing.md#서울-가상-이용자와-지급-이력)를 구분하는 `seoul-independent-i02-mileage-v2`이며 구판 가중치를 이 환경의 학습 재개에 사용하지 않는다. 아래 구판 단축·판단 보류 기록은 이전 조건이다. E0-A 24열·지급 5종과 T 57열·개입 3종을 유지한다.
+**서울 독립형 재고 판본** · `[설계결정]` [I02](../simulation/rebalancing.md#서울-독립형-재고-i02)로 서울 독립 정책의 학습·평가와 과거 평균 기반 추론을 통일한다. 서울 E0-A/T 실행 판본은 [개인 원장 초기화](../simulation/rebalancing.md#서울-가상-이용자와-지급-이력)를 구분하는 `seoul-independent-i02-mileage-v2`이며 구판 가중치를 이 환경의 학습 재개에 사용하지 않는다. 아래 구판 단축·판단 보류 기록은 이전 조건이다. E0-A 기본 24열·지급 5종과 T 57열·개입 3종을 유지한다. 서울의 [28열 선택 실험과 배차 마스크](#서울-관측과-행동의-근거)는 별도로 검증한다.
 
 첫 질문은 **같은 배차 규칙과 예산에서 지급 위치와 금액을 바꾸면 이용 실패나 운영 부담이 줄어드는가**다. 다음 질문은 **선정한 지급 정책에서 트럭 개입률까지 학습할 이유가 있는가**다. 앞 질문의 답을 얻는 데 T는 필요하지 않다.
 
@@ -1395,3 +1395,25 @@ print(work)
 - `[공식자료]` 서울시설공단, [2025년 공공자전거 배송원 채용 공고](https://sdc.50plus.or.kr/upload/im/2025/01/9697586b-edc4-4f53-a800-a54fc90c7a7d.pdf#page=2), 2쪽 근무조건. 통상시간급 약 12,286원으로 작업 1분당 약 204.77원이다. 배차 대기·운전·교대는 이 항목에 합산하지 않는다. 작업 시간이 줄어도 근무 편성이 바뀌지 않으면 실제 인건비 절감을 뜻하지 않는다.
 - `[공식자료]` 서울연구원, [서울시 지방재정 투자사업 평가 가이드라인 제5권](https://simac.si.re.kr/wp-content/uploads/2023/04/5%EA%B6%8C_%EB%8F%84%EB%A1%9C%C2%B7%EC%A3%BC%EC%B0%A8%EC%9E%A5%C2%B7%EB%B3%B4%ED%96%89%EC%8B%9C%EC%84%A4.pdf#page=53), PDF 53쪽 각주 53. 2017년 기준 보행시간가치 6,494원/인·시를 60으로 나누면 약 108.23원/인·분이다. 자전거 우회에도 같은 값을 적용하는 것은 가정이다. 채용 공고와 가이드라인의 정확한 발행일은 미확인이다.
 - `[가정]` 1P를 1원으로 두고 단가에 각각 0.0002 또는 0.00002를 곱해 소수 다섯째 자리까지 반올림했다. 가격 연도·대상이 달라 [경제형 두 조건](../experiments/plan.md#서울-보상-재채점)은 순위 민감도 확인에만 쓴다. [서울 검산 결과](../experiments/reports/seoul-rl.md#서울-보상-진단-검산)를 참고한다.
+
+### 서울 관측과 행동의 근거
+
+`[설계결정]` 2026-12-31, 서울 32~37. 공통 기본값은 E0-A 24열·5행동과 T 57열·3행동이다. 서울만 새 학습에서 28열을 선택할 수 있다. [서울 학습일 4일 검산](../experiments/reports/seoul-rl.md#서울-관측-가능-범위)에서 이용량 확보율이 높았지만 이용 실패가 감소하는지는 아직 모른다. 기존 24열을 기준으로 [같은 14일 검증](../experiments/plan.md#서울-관측과-행동-검증)을 거친다.
+
+| 근거와 범위 | 적용한 판단과 한계 |
+|---|---|
+| `[논문]` Duan·Wu, [A Learning-based Bike Rebalancing Scheme with Adaptive User Incentive](https://cis.temple.edu/~jiewu/research/publications/Publication_files/Bikesharing_Book_Chapter_2020.pdf#page=15), 저자 공개본 2020, 15~16쪽, 실험 자료 절. 뉴욕 거치형 328개소, 상하이 비거치형 자료를 이용했다. | 가까운 이웃과 한 시점의 인센티브 방향 제한을 참고했다. 서울의 지점별 100·200P, 이웃 3개, 예산 제외는 팀 설계다. |
+| `[논문]` Kaltenbrunner 외(2010), [Urban cycles and mobility patterns](https://www.sciencedirect.com/science/article/pii/S1574119210000568), 그림 5. 바르셀로나 Bicing의 대여소별 가용 대수 시계열로 현재값과 같은 요일의 변화 추세를 비교했다. | 최근 실적이 비슷해도 출근 직전 대여소별 패턴이 다를 수 있다. ID 임베딩보다 기존 과거 평균 4열을 먼저 비교한다. 논문은 재고 예측을 평가했으며 서울 PPO 성능 근거로 사용할 수 없다. |
+| `[논문]` Kabra·Belavina·Girotra(2019), [Bike-Share Systems: Accessibility and Availability](https://www.chicagobooth.edu/research/rustandy/social-impact-research/research-papers/2019/bike-share-systems-accessibility-and-availability), 연구 요약. 파리 Vélib’ 이용자의 접근 거리와 이용 가능성 연구. | 300m를 중심으로 200·500m의 정보 손실을 확인한다. 접근 거리와 실패 후 이동, 금전적 유도에 대한 수락은 다른 현상이다. |
+| `[논문]` Huang·Ontañón(2020), [A Closer Look at Invalid Action Masking in Policy Gradient Algorithms](https://arxiv.org/pdf/2006.14171), 마스크 제거 실험. 게임 환경에서 학습 후 행동 제한을 제거하는 조건을 비교했다. | 학습·추론에 같은 허용 행동을 사용한다. 이용량 효과는 이 연구로 추정하지 않는다. |
+| `[논문]` Liang 외(2024), [A Reinforcement Learning Approach for Dynamic Rebalancing in Bike-Sharing Systems, v1](https://arxiv.org/pdf/2402.03589v1#page=19), 19~21쪽. 몬트리올 BIXI의 2019년 5~9월 평일 자료를 바탕으로 60개소 두 모의망에서 각각 150일을 생성했다. | DQN의 10·50·90%는 거치대 대비 목표 재고율이다. 세 단계 비교만 참고한다. 모두타 T의 0·50·100%는 필요량에 대한 개입률로 재고 범위 보정과 중복 행동 제한이 있다. |
+
+#### 서울 과거 평균 28열
+
+`[설계결정]` [지급 입력](../../src/ai_backend/rebalancing/contracts/independent.py)에서 기존 24열 뒤에 `avg_rental_0_30`, `avg_return_0_30`, `avg_rental_30_60`, `avg_return_30_60`을 순서대로 붙인다. 예를 들어 08:30 적용 회차는 08:28 마감에서 이미 알 수 있는 자료로 08:30~09:00과 09:00~09:30의 평소 대여·반납을 구한다. 오른쪽 끝은 제외한다.
+
+- [서울 과거 평균](../../src/ai_backend/rebalancing/adapters/seoul_average.py)은 해당 월 시작 전 최대 56일을 사용한다. [10분 프로필](../../src/ai_backend/rebalancing/adapters/average.py)은 같은 요일, 평일·주말 구분, 전체 요일의 같은 시간 순으로 원래 표본 수를 반영해 보완한다. 월말에도 새 달의 입력을 미리 읽지 않는다.
+- 앞 6칸 중 보완 후에도 빠진 칸이 있거나 월초 첫 2분 마감이 전월이면 4열 전부 −1이다. 0건은 0으로 남는다. 유효량은 `log1p`로 변환하고 추가 표준화하지 않는다. 결측 때문에 지점을 제외하지 않는다. 지급 정책에는 60~120분 평균, 지도학습 예측, 트럭 상태, 적정 재고, 잔여 예산을 넘기지 않는다.
+- [정책 명세](../../src/ai_backend/rebalancing/gym_env.py) 판본 7은 24열, 판본 8은 `seoul-mileage-28-v1`이다. 가치망 입력은 각각 25·29개다. 센터 평균과 가치망에는 강제 행동 지점도 반영될 수 있어 선택 가능 표본에서 일정한 열을 바로 삭제하지 않는다. 정책별 가중치와 정규화 통계를 각각 저장한다.
+- 서울 T는 [저장된 배차 조건](../../src/ai_backend/rebalancing/fieldops/dispatch_checkpoint.py)과 날짜별 배차 입력을 대조한다. R1~R5 주기는 각각 10·30·60·120·120분이고 근무 시작도 정기 회차가 된다. 그때도 관측 차량 수, 보호 작업 등 다른 제약을 적용한다. 중간 회차에는 T가 개입률을 내지 않는다. R5 긴급 처리는 FieldOps에 남는다. 위임 표시와 명시적인 0%를 분리하고 배차 조건을 복원할 수 없는 T는 로딩을 거부한다.
+- `[가정]` 현재 0대에서 대여 제안, 200% 이상에서 반납 제안은 반대 방향 행동으로 집계한다. 마감과 실제 거래 사이에 재고가 변하므로 일괄 차단하지 않는다. 400% 긴급 수거 기준과 시민 지급 승인을 구분한다.

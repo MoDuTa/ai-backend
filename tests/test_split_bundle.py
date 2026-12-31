@@ -279,3 +279,69 @@ def test_seoul_t_saved_cadence(cadence, minutes):
     spec["dispatch"]["cadence"] = "R9"
     with pytest.raises(ValueError, match="배차"):
         scheduled_truck(None, spec)
+
+
+def test_seoul_split_bundle_loads_history_and_gates_intermediate_round():
+    import io
+
+    import torch
+
+    from ai_backend.api.independent_artifacts import Release, load_release
+    from ai_backend.inference.split import Stations, TruckRequest, mileage_results
+    from ai_backend.inference.split_demo import demo_files
+    from ai_backend.inference.split_truck import truck_results
+    from ai_backend.rebalancing.gym_env import policy_spec
+    from ai_backend.rebalancing.joint_policy import ActionSpace
+    from ai_backend.rebalancing.mileage_model import MileageModel
+    from ai_backend.rebalancing.observations import SlotLayout
+    from ai_backend.rebalancing.policy_checkpoints import _stats
+    from ai_backend.rebalancing.version import execution_version
+
+    files = demo_files("001", "seoul", AT, with_truck=True)
+    active = json.loads(files["models/seoul/active.json"])
+    for folder, kind in (("truck/t", "truck"), ("mileage/e", "mileage")):
+        root = f"models/seoul/policy/{folder}/"
+        record = json.loads(files[root + "manifest.json"])
+        spec = record["spec"]
+        if kind == "truck":
+            spec["dispatch"]["cadence"] = "R4"
+            for day in spec["inputs"]["days"].values():
+                day["routes"]["cadence"] = "R4"
+        else:
+            layout = SlotLayout(
+                tuple(spec["policy"]["station_ids"]),
+                tuple(spec["policy"]["center_ids"]),
+            )
+            model = MileageModel(layout, state_width=28)
+            with torch.no_grad():
+                for p in model.parameters():
+                    p.zero_()
+                model.actor[-1].bias[3] = 1
+            buf = io.BytesIO()
+            torch.save(model.state_dict(), buf)
+            files[root + "policy.pt"] = buf.getvalue()
+            record["sha256"]["policy.pt"] = sha256(buf.getvalue()).hexdigest()
+            record["normalization"] = _stats(model)
+            spec["policy"] = policy_spec(layout, ActionSpace.MILEAGE, 28)
+            spec["execution"] = execution_version(
+                "seoul", "main", "historical", "E0-A", history=True
+            )
+        raw = json.dumps(record).encode()
+        files[root + "manifest.json"] = raw
+        active[kind]["sha256"] = sha256(raw).hexdigest()
+    release = Release.model_validate_json(json.dumps(active))
+    bundle = load_release(lambda key, limit: files[key], "001", release, slot=AT)
+    req = Stations.model_validate(sample("001", "mileage"))
+    assert mileage_results(bundle, req.bind_runtime(bundle))["svc-001"][0] == "E0-A"
+    p = sample("001", "truck")
+    req = TruckRequest.model_validate(p)
+    inputs = req.bind_runtime(bundle)
+    assert truck_results(req, bundle, inputs)["svc-001"][0] == "T"
+    from dataclasses import replace
+
+    at = AT + timedelta(minutes=10)
+    later = replace(inputs, snapshot=replace(inputs.snapshot, at=at))
+    result = truck_results(req.model_copy(update={"base_time": at}), bundle, later)[
+        "svc-001"
+    ]
+    assert result[0] == "RULE" and result[2].intervention_percent is None

@@ -8,7 +8,7 @@
 
 1. [설계 결정표와 관측 24열](models/reinforcement.md#설계-결정표)에서 마일리지 E0-A와 선택 확장인 트럭 T의 입력 경계를 확인합니다.
 2. [시뮬레이션 조건](simulation/rebalancing.md#독립형-환경)과 [검증일](experiments/training-strategy.md#독립형-검증일)을 맞춘 뒤 [구현 순서](experiments/plan.md#커밋-순서)와 [비교·채택 기준](experiments/plan.md#독립형-정책-비교)을 확인합니다.
-3. [분리 추론 API](inference/prediction-v2.md)는 24열 E0-A와 57열 T를 사용합니다. [공통 실행기와 판본](inference/architecture.md#분리-api-전환-작업)에서 기존 v1 26열 계약과 구분합니다.
+3. [분리 추론 API](inference/prediction-v2.md)는 기본 24열 E0-A와 57열 T를 사용합니다. [서울 28열 선택 실험](models/reinforcement.md#서울-과거-평균-28열)은 별도 판본입니다. [공통 실행기와 판본](inference/architecture.md#분리-api-전환-작업)에서 기존 v1 26열 계약과 구분합니다.
 
 ## 무엇을 어디에 기록할까
 
