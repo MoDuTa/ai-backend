@@ -78,6 +78,8 @@ Python에서 `WorkflowQueue(root)`는 기본적으로 DB만 준비합니다. 조
 3. [기본 모델 경로](../../src/ai_backend/preprocessing/realtime_daily.py)는 12월 제한 평가에 쓴 서울·대전 120분 LightGBM 실행 폴더입니다. 변경할 때만 Variables에 `SEOUL_DAILY_MODEL`과 `DAEJEON_DAILY_MODEL`을 각각 `bike-ai` 기준의 슬래시 상대 경로로 등록합니다. 선택 모델의 학습·검증·튜닝 마지막 월보다 뒤인 날짜만 허용합니다.
 4. **Actions → 일별 실시간 재고 정제 및 검증 피처 생성 → Run workflow**에서 기본 브랜치와 완료된 날짜를 고릅니다. `dry_run`을 켜면 다운로드와 생성까지만 확인합니다. 실제 쓰기 권한 확인은 꺼서 실행한 뒤 게시 완료 로그와 양쪽 Drive 경로에서 확인합니다. 실패한 날이나 늦게 복구된 원본은 같은 날짜로 다시 실행합니다. 전날 기준 실행이므로 예약이 건너뛴 날도 날짜를 직접 지정합니다.
 
+서울 대여소 기준판과 고도 정제본, 기상 정제본, 지형 원본은 [종류별 경로 선택 순서](../platform/architecture.md#선택-순서와-운영-범위)를 따릅니다. 각각 기존 폴더가 있으면 우선 사용하고, 이전한 항목은 `regions/seoul/` 아래에서 받습니다. 서울 모델은 기존 `models/` 경로를 유지합니다.
+
 | 위치 | 저장 내용 |
 | --- | --- |
 | `MoDuTa-Realtime/processed/daily/YYYY-MM-DD/<판본>/` | 직전 23시를 포함한 격자 실황과 수신 시각, 서울 10분 대여·반납 집계, `quality.json` |

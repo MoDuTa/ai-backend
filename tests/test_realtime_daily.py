@@ -204,6 +204,95 @@ def test_remote_calendar_candidates(tmp_path, base):
 
 
 @pytest.mark.parametrize(
+    "bike, terrain, weather, calendar, both",
+    [
+        ("processed/bike/seoul", "raw/terrain", "processed/weather", "raw", False),
+        (
+            "regions/seoul/processed/bike",
+            "regions/seoul/raw/terrain",
+            "regions/seoul/processed/weather",
+            "common",
+            False,
+        ),
+        (
+            "regions/seoul/processed/bike",
+            "raw/terrain",
+            "processed/weather",
+            "common",
+            False,
+        ),
+        (
+            "processed/bike/seoul",
+            "regions/seoul/raw/terrain",
+            "regions/seoul/processed/weather",
+            "raw",
+            False,
+        ),
+        ("processed/bike/seoul", "raw/terrain", "processed/weather", "raw", True),
+    ],
+)
+def test_daily_reference_layout(monkeypatch, bike, terrain, weather, calendar, both):
+    """모델은 그대로 두고 기준 자료만 옮겨도 수신과 피처 생성 경로가 일치한다."""
+    candidates = {
+        "processed/bike/seoul",
+        "regions/seoul/processed/bike",
+        "raw/terrain",
+        "regions/seoul/raw/terrain",
+        "processed/weather",
+        "regions/seoul/processed/weather",
+    }
+    present = candidates if both else {bike, terrain, weather}
+    paths = {
+        "stations": f"{bike}/station/station_weather_grid_snapshots.csv",
+        "capacity": f"{bike}/station/station_capacity_snapshots.csv",
+        "height": f"{bike}/station_elevation/srtm/station_elevation.parquet",
+        "height_info": f"{bike}/station_elevation/srtm/manifest.json",
+        "raw_info": f"{terrain}/srtm/SRTMGL1.003/manifest.json",
+        "pressure": f"{weather}/sea_level_pressure_hourly/2025.parquet",
+        "holidays": f"{calendar}/calendar/holiday/2025.json",
+    }
+
+    def run(self, command, *args, capture=False):
+        if command == "lsf":
+            assert capture
+            assert all(f"+ /{name}/" in args for name in candidates)
+            return SimpleNamespace(stdout="".join(f"{name}/\n" for name in present))
+        assert command == "copy"
+        patterns = set(args[3::2])
+        assert f"/{terrain}/srtm/SRTMGL1.003/*.hgt.zip" in patterns
+        assert (
+            "/regions/daejeon/processed/bike/station_basics/monthly/monthly.parquet"
+            in patterns
+        )
+        for name in candidates - {bike, terrain, weather}:
+            assert not any(p.startswith(f"/{name}/") for p in patterns)
+        for key in [
+            *paths.values(),
+            *(f"{folder}/manifest.json" for folder in daily.MODELS.values()),
+        ]:
+            assert f"/{key}" in patterns
+            file = args[1] / key
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.touch()
+
+    def prepare(raw, reference, output, day, models):
+        files = rt._inputs(reference, "seoul", day.year)
+        assert files == {key: reference / name for key, name in paths.items()}
+        assert all(path.is_file() for path in files.values())
+        return {
+            "regions": {},
+            "weather": {"missing_hours": []},
+            "seoul_history": {"missing_rental_hours": []},
+        }
+
+    monkeypatch.setattr(remote.Drive, "run", run)
+    monkeypatch.setattr(remote, "prepare_day", prepare)
+    remote.run_daily(
+        Mock(), remote.Drive(Path("config"), "team"), DAY, daily.MODELS, dry_run=True
+    )
+
+
+@pytest.mark.parametrize(
     "listing, expected",
     [
         ("", "evaluation/seoul"),

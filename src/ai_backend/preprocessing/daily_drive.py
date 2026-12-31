@@ -45,32 +45,42 @@ class Drive:
             encoding="utf8" if capture else None,
         )
 
-    def seoul_evaluation(self) -> Path:
-        """원격 폴더의 존재 여부만 재현해 대시보드와 같은 우선순위를 적용한다."""
-        candidates = (
-            "evaluation/seoul",
-            "regions/seoul/evaluation",
-            "regions/seoul/processed",
-        )
-        folders = ("evaluation", "regions", "regions/seoul", *candidates)
-        filters = [arg for name in folders for arg in ("--filter", f"+ /{name}/")]
+    def mirror_directories(self, layout: Path, candidates: tuple[str, ...]):
+        """허용한 경로와 상위 폴더만 조회해 로컬 경로 선택에 필요한 구조를 재현한다."""
+        parts = [name.split("/") for name in candidates]
+        folders = {
+            "/".join(path[:i]) for path in parts for i in range(1, len(path) + 1)
+        }
+        filters = [
+            arg for name in sorted(folders) for arg in ("--filter", f"+ /{name}/")
+        ]
         listing = self.run(
             "lsf",
             "gdrive:",
             "--dirs-only",
             "--recursive",
             "--max-depth",
-            "3",
+            str(max(map(len, parts))),
             *filters,
             "--filter",
             "- **",
             capture=True,
         ).stdout.splitlines()
+        for name in candidates:
+            if f"{name}/" in listing:
+                (layout / name).mkdir(parents=True, exist_ok=True)
+
+    def seoul_evaluation(self) -> Path:
         with TemporaryDirectory() as temp:
             layout = Path(temp)
-            for name in candidates:
-                if f"{name}/" in listing:
-                    (layout / name).mkdir(parents=True)
+            self.mirror_directories(
+                layout,
+                (
+                    "evaluation/seoul",
+                    "regions/seoul/evaluation",
+                    "regions/seoul/processed",
+                ),
+            )
             return RegionPaths(layout).evaluation.relative_to(layout)
 
     def fetch(self, folder, patterns):
@@ -163,6 +173,18 @@ def run_daily(raw_drive, team_drive, day, models, *, dry_run=False):
         reference.mkdir()
         raw.mkdir()
         print(f"{day} · 기준판과 선택 모델 다운로드", flush=True)
+        # 서울 자료는 종류별로 이전할 수 있다. 같은 폴더에서 다운로드와 피처 경로를 결정한다.
+        team_drive.mirror_directories(
+            reference,
+            (
+                "raw/terrain",
+                "regions/seoul/raw/terrain",
+                "processed/bike/seoul",
+                "regions/seoul/processed/bike",
+                "processed/weather",
+                "regions/seoul/processed/weather",
+            ),
+        )
         team_drive.fetch(reference, reference_patterns(reference, day, models))
         for city in MODELS:
             folder = reference / models[city]

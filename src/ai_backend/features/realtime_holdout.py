@@ -33,6 +33,7 @@ from ai_backend.preprocessing.publication import commit_directory
 from ai_backend.preprocessing.realtime_month import WEATHER_SCHEMA
 from ai_backend.scratch import scratch_root
 from ai_backend.storage.filesystem import FileStore
+from ai_backend.storage.inputs import input_key
 from ai_backend.training.model_c_data import feature_columns
 from ai_backend.training.realtime_inventory import evaluation_month, list_sets
 
@@ -138,17 +139,21 @@ def _stations(db, region, start, files):
 
 def _inputs(drive, region, year):
     layout = RegionPaths(drive, region)
-    bike = layout.processed / "bike"
-    if region == SEOUL and layout.processed.parent == drive:
-        bike /= "seoul"
+    if region == SEOUL:
+        bike = drive / input_key(drive, "processed/bike/seoul", layout=layout)
+        weather = drive / input_key(drive, "processed/weather", layout=layout)
+        terrain = drive / input_key(drive, "raw/terrain", layout=layout)
+    else:
+        bike = layout.processed / "bike"
+        weather = layout.processed / "weather"
+        terrain = layout.raw / "terrain"
     height = bike / "station_elevation/srtm/station_elevation.parquet"
     files = {
         "holidays": layout.calendar / f"holiday/{year}.json",
-        "pressure": layout.processed
-        / f"weather/sea_level_pressure_hourly/{year}.parquet",
+        "pressure": weather / f"sea_level_pressure_hourly/{year}.parquet",
         "height": height,
         "height_info": height.with_name("manifest.json"),
-        "raw_info": layout.raw / "terrain/srtm/SRTMGL1.003/manifest.json",
+        "raw_info": terrain / "srtm/SRTMGL1.003/manifest.json",
     }
     if region == SEOUL:
         files.update(
