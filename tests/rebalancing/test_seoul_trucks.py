@@ -83,3 +83,49 @@ def test_depot_conserves_normal_bikes(preload, back):
         fleet.metrics["returned_normal"]
         == fleet.metrics["preloaded"] - audit.timeline[-1]["usable"]
     )
+
+
+@pytest.mark.parametrize("setup", [0, 180, 300])
+def test_setup_once_per_physical_stop(setup):
+    from ai_backend.rebalancing.engine.events import EventQueue
+    from ai_backend.rebalancing.fieldops import Visit
+    from ai_backend.rebalancing.fieldops.routing import within_shift
+    from ai_backend.rebalancing.fieldops.seoul_depot import SeoulDepot
+
+    data = city()
+    _, fleet = routed_engine(
+        data,
+        None,
+        fleet_plan=FleetPlan.synthetic(data),
+        seoul_depot=SeoulDepot(setup_seconds=setup, split=10),
+    )
+    assert fleet.settings.split == 10
+    t = next(iter(fleet.trucks.values()))
+    key = next(iter(data.locations))
+    t.position = data.locations[key]
+    t.route = tuple(Visit(str(i), t.center_id, key, pickup=1) for i in range(2))
+    t.duty_end = AT + timedelta(seconds=setup + 120)
+    assert (
+        within_shift(t, t.route, AT, data.locations, t.position, fleet.settings)
+        == t.route
+    )
+    t.duty_end -= timedelta(seconds=1)
+    assert (
+        len(within_shift(t, t.route, AT, data.locations, t.position, fleet.settings))
+        == 1
+    )
+    t.duty_end = None
+    from types import SimpleNamespace
+
+    from ai_backend.rebalancing.engine.events import Outcome
+    from ai_backend.rebalancing.engine.network import Interval
+
+    queue = EventQueue(())
+    stop = AT + timedelta(minutes=10)
+    fleet.start(queue, AT, stop)
+    times = []
+    for _, event in queue.before(stop):
+        times.append((event.at - AT).total_seconds())
+        fleet.complete(event, SimpleNamespace(outcome=Outcome.APPLIED))
+    fleet.finish(Interval(data.initial))
+    assert times == [setup + 60, setup + 120]

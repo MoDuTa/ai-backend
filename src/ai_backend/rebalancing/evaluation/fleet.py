@@ -73,6 +73,7 @@ def routed_engine(
     )
     if seoul_depot is not None:
         data = seoul_depot.prepare(data, fleet_plan)
+        settings = seoul_depot.routing(settings)
     fleet = (SeoulFleet if seoul_depot is not None else VehicleFleet)(
         trucks,
         depots,

@@ -1892,3 +1892,7 @@ uv run --locked python -m ai_backend.rebalancing.benchmark --region seoul --date
 [공단 현장 기록](https://www.sisul.or.kr/open_content/publicity/bbs/bbsMsgDetail.do?bcd=community&msg_seq=532&pgno=6)은 출발 전 적재와 대표 차량 15대를 확인해 준다. [2022년 시의회](https://mas.smc.seoul.kr/record/recordView.do?key=3c2a9954f2efe78dac6529dad7bdc3dfa59d9875cc5df7f2fdef30301c390d8321b257bad3f927b2)는 답변 당시 차량에 약 1천~2천 대가 실렸다고 설명했다. 자정이나 근무 종료 목표량으로 사용하지 않는다. [Liu 외 §5.2](https://livrepository.liverpool.ac.uk/3192710/1/Accepted_IJPE_Bike_sharing.pdf#page=22)의 센터 보관 방식을 모의한다.
 
 서울 진단 전용 `SeoulDepot`은 대여소 관측값을 유지하고 감축 전 조별 배정 차량당 정상 예비 10대를 센터에 가정한다. 기본 편성이라면 성수기 1,020대, 비수기 650대다. 같은 날 모든 비교군에 같은 총량을 적용한다. 출근 차량별 0·5·10대 중 예비 몫 이내만 적재하고 완료 후 다음 배차부터 출발한다. 종료 반환 조건에서는 근무 종료와 센터 복귀 중 늦은 시각부터 정상 잔량을 한 대씩 하차하고 추가 소요시간을 기록한다. 고장 재고는 기존 원장으로 분리한다. 기존 학습·평가 기본은 예비 0대·빈 차·정상 잔량 유지다. 일별 초기화 실험에서 종료 반환의 다음 날 효과를 주장할 수 없다.
+
+#### 서울 현장 작업시간
+
+기본 방문 준비 0초·분할 5대와 180·300초, 분할 10·15대를 비교할 수 있다. 한 차량이 같은 대여소에서 연속 작업하면 준비는 한 번이다. OR-Tools 시간 제약, 근무 종료 검사, 후속 도착 예정 시각과 실제 첫 QR에 같은 준비시간을 적용한다. [국내 연구 7절](https://www.jkiie.org/_PR/view/?aidx=49738&bidx=4466)은 평균 서비스 5분·대당 0.5분, [Liu 외](https://livrepository.liverpool.ac.uk/3192710/1/Accepted_IJPE_Bike_sharing.pdf#page=33)는 상하차 각 1분을 실험했다. 현장 실측 준비시간은 미확보이며 방문 3분도 민감도 가정이다.

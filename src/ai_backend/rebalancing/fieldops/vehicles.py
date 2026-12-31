@@ -734,7 +734,7 @@ class VehicleFleet:
                 service = (
                     t.service_left
                     if t.service_left is not None
-                    else self.settings.service_seconds
+                    else self.settings.first_unit(visit)
                 )
             self.metrics["overtime_seconds"] += min(remaining, travel + service)
         if self.activity_observer is not None:
@@ -742,7 +742,7 @@ class VehicleFleet:
                 (
                     t.service_left
                     if t.service_left is not None
-                    else self.settings.service_seconds
+                    else self.settings.first_unit(visit)
                 )
                 if visit
                 else 0
@@ -769,7 +769,7 @@ class VehicleFleet:
             return
         if t.service_left is None:
             # 도착만으로는 착수하지 않는다. 첫 상하차 성공이 보호 시작점이다.
-            t.service_left = self.settings.service_seconds
+            t.service_left = self.settings.first_unit(visit)
         finish = arrival + timedelta(seconds=t.service_left)
         if finish >= self._stop:
             # 진행분은 성공 또는 실제 10분 경계에서 한 번만 반영한다.
@@ -833,6 +833,12 @@ class VehicleFleet:
         )
         t.leg_m = 0
         t.service_left = None
+        if (
+            self.settings.setup_seconds
+            and t.route
+            and t.route[0].station_no == v.station_no
+        ):
+            t.service_left = self.settings.service_seconds
         self._advance(t, event.at)
 
     def finish(self, interval: Interval):
@@ -888,6 +894,12 @@ class VehicleFleet:
                     )
                 # 고장 수거 자체는 정상 잔량에서 빼되 뒤 방문의 ETA에는 포함한다.
                 service = truck.service_left if index == 0 else None
-                clock += timedelta(seconds=self.settings.service_time(visit, service))
+                clock += timedelta(
+                    seconds=self.settings.service_time(
+                        visit,
+                        service,
+                        truck.route[index - 1].station_no if index else None,
+                    )
+                )
                 position = destination
         return pending

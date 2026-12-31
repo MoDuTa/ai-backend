@@ -4,8 +4,14 @@ from dataclasses import asdict, dataclass, replace
 from datetime import timedelta
 
 from ..regions import SEOUL
+from .routing_settings import RoutingSettings
 from .supply import seoul_supply
 from .vehicles import VehicleFleet
+
+
+@dataclass(frozen=True, slots=True)
+class _SeoulRouting(RoutingSettings):
+    setup_seconds: int = 0
 
 
 @dataclass(frozen=True)
@@ -13,8 +19,22 @@ class SeoulDepot:
     preload: int = 0
     return_normal: bool = False
     reserve_per_slot: int = 10
+    setup_seconds: int = 0
+    split: int = 5
+
+    def routing(self, base):
+        return _SeoulRouting(
+            **{**asdict(base), "split": self.split, "setup_seconds": self.setup_seconds}
+        )
 
     def __post_init__(self):
+        if (
+            type(self.setup_seconds) is not int
+            or self.setup_seconds not in (0, 180, 300)
+            or type(self.split) is not int
+            or self.split not in (5, 10, 15)
+        ):
+            raise ValueError("방문 준비시간 또는 작업 분할량을 확인하세요.")
         if (
             type(self.preload) is not int
             or self.preload not in (0, 5, 10)

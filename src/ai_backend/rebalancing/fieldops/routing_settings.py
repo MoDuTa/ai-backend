@@ -5,6 +5,7 @@ from datetime import datetime
 from enum import StrEnum
 from math import asin, ceil, cos, isfinite, radians, sin, sqrt
 from types import MappingProxyType
+from typing import ClassVar
 
 from ..contracts.state import _count
 from .planning import Visit
@@ -17,6 +18,8 @@ DEFAULT_ROUTING_PRESET = "R02"
 
 @dataclass(frozen=True, slots=True)
 class RoutingSettings:
+    # 기본 배차의 직렬화와 판본을 보존한다. 서울 진단에서만 인스턴스 값으로 지정한다.
+    setup_seconds: ClassVar[int] = 0
     distance_factor: float = 1.3
     split: int = 5
     protect_m: int = 500
@@ -133,9 +136,16 @@ class RoutingSettings:
     def distance(self, a: Point, b: Point) -> int:
         return round(self.straight_distance(a, b) * self.distance_factor)
 
-    def service_time(self, visit: Visit, first_left: int | None = None) -> int:
+    def first_unit(self, visit: Visit, previous: str | None = None) -> int:
+        if visit.completed_units or previous == visit.station_no:
+            return self.service_seconds
+        return self.service_seconds + self.setup_seconds
+
+    def service_time(
+        self, visit: Visit, first_left: int | None = None, previous: str | None = None
+    ) -> int:
         # 경계에서 이월되는 것은 다음 한 대의 작업시간뿐이다.
-        first = self.service_seconds if first_left is None else first_left
+        first = self.first_unit(visit, previous) if first_left is None else first_left
         return first + (units(visit) - 1) * self.service_seconds
 
     def arc_cost(self, meters: int) -> int:
