@@ -120,7 +120,12 @@ def test_seoul_midnight_transfers_the_simulated_stock(monkeypatch, tmp_path):
             SeoulContinuation(nxt)
 
 
-def test_seoul_validation_blocks(tmp_path, monkeypatch):
+@pytest.mark.parametrize("length", [3, 7])
+def test_seoul_validation_blocks(tmp_path, monkeypatch, length):
+    import os
+
+    if length == 7 and os.getenv("MODUTA_EPISODE_TEST") != "1":
+        pytest.skip("MODUTA_EPISODE_TEST=1로 T 포함 168회 실행")
     from test_independent_training import (
         Event,
         fixture_inputs,
@@ -140,6 +145,26 @@ def test_seoul_validation_blocks(tmp_path, monkeypatch):
     req = fixture_inputs(monkeypatch, tmp_path, "seoul")
     train_region(tmp_path, req, lambda **kw: None, Event())
     saved = read_latest(get_region("seoul").run_path(req.run_id), region="seoul")
+    truck = None
+    if length == 7:
+        from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT
+
+        request = replace(
+            req,
+            policy="T",
+            steps=146,
+            run_id="episode-truck",
+            experiment=TRUCK_EXPERIMENT,
+        )
+        train_region(tmp_path, request, lambda **kw: None, Event())
+        checkpoint = read_latest(
+            get_region("seoul").run_path(request.run_id), region="seoul"
+        )
+        truck = {
+            "run_id": request.run_id,
+            "steps": request.steps,
+            "checksum": checkpoint.checksum,
+        }
     key = compare_independent(
         tmp_path,
         "seoul",
@@ -147,13 +172,22 @@ def test_seoul_validation_blocks(tmp_path, monkeypatch):
         req.steps,
         saved.checksum,
         purpose="development",
-        episode_days=3,
+        episode_days=length,
+        truck=truck,
     )
     batch = episodes.read(key)
-    assert len(batch["rows"]) == 36
-    assert len(batch["summary"]) == 6
+    assert "episode-" + key in episodes.list_reports()
+    assert len(batch["rows"]) == (36 if length == 3 else 168)
+    assert len(batch["summary"]) == (6 if length == 3 else 12)
+    assert all(item["days"] == length * 2 for item in batch["summary"])
+    assert all(item["morning"]["rental_rate"] is None for item in batch["summary"])
     for row in batch["rows"]:
-        assert row["terminal"] == (row["mode"] == "V0" or row["index"] == 3)
+        if row["mode"] == "V2" and row["index"] > 1:
+            assert row["boundary_change"]["error"] == 0
+            assert row["boundary_change"]["reset_delta"] == 0
+
+    for row in batch["rows"]:
+        assert row["terminal"] == (row["mode"] == "V0" or row["index"] == length)
         assert (row["boundary_change"] is None) == (row["index"] == 1)
         assert row["boundary"]["day"]["error"] == 0
         assert row["rental_attempts"] == 1
@@ -161,3 +195,47 @@ def test_seoul_validation_blocks(tmp_path, monkeypatch):
     path.write_bytes(b"{}")
     with pytest.raises(ValueError, match="파일 변경"):
         episodes.read(key)
+
+
+def test_seoul_budget_available_is_not_approval():
+    from ai_backend.rebalancing.contracts import Mileage, StationAction
+    from ai_backend.rebalancing.engine.rewards import RewardTerms
+    from ai_backend.rebalancing.evaluation.seoul_episodes import Activation
+
+    meter = Activation(100)
+    for offer, left in (
+        (Mileage.RETURN_200, 100),
+        (Mileage.RETURN_100, 0),
+        (Mileage.RENTAL_100, 0),
+    ):
+        meter.record(
+            SimpleNamespace(
+                plan=SimpleNamespace(
+                    decision=SimpleNamespace(actions={"a": StationAction(offer)})
+                ),
+                reward=SimpleNamespace(seoul=RewardTerms()),
+                opportunities=(),
+                closing_budget=SimpleNamespace(remaining=left),
+            )
+        )
+    assert meter.counts == {
+        "available_steps": 2,
+        "funded_steps": 1,
+        "proposal_steps": 3,
+        "candidate_steps": 0,
+    }
+
+
+def test_calendar_and_defaults_do_not_extend_training_or_final_test():
+    from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+    from ai_backend.rebalancing.evaluation.independent_comparison import validation_days
+    from ai_backend.rebalancing.evaluation.seoul_episodes import blocks
+
+    calendar = load_registered_split("seoul")
+    days = tuple(d for week in blocks(7) for d in week)
+    assert days == validation_days("seoul")
+    calendar.require_days(days, DateRole.VALIDATION)
+    assert not set(days).intersection(calendar.dates(DateRole.TRAIN))
+    assert blocks(3) == tuple(week[:3] for week in blocks(7))
+    with pytest.raises(ValueError, match="3일"):
+        blocks(14)
