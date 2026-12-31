@@ -75,8 +75,33 @@ HEADINGS = {
 }
 
 
+SEOUL_EXPOSURE = {
+    "empty_minutes": "고갈(대여소·분)",
+    "excess_minutes": "200% 이상(대여소·분)",
+    "above_400_minutes": "400% 이상(대여소·분)",
+}
+
+
+def _exposure(batch, condition, policy):
+    if batch.get("region") != SEOUL:
+        return {}
+    rows = [
+        r
+        for r in batch["rows"]
+        if r["condition"] == condition and r["policy"] == policy
+    ]
+    return {
+        k: round(sum(r[k] for r in rows), 1)
+        if rows and all(r.get(k) is not None for r in rows)
+        else "미기록"
+        for k in SEOUL_EXPOSURE
+    }
+
+
 def _headings(batch):
     headings = HEADINGS
+    if batch.get("region") == SEOUL:
+        headings = headings | SEOUL_EXPOSURE | {"return_failures": "첫 반납 실패(보조)"}
     if "routing_preset" in batch.get("dispatch", {}):
         headings = headings | {
             "routing_preset": "배차 알고리즘",
@@ -90,7 +115,7 @@ def _headings(batch):
             "available_peak": "최대 가용(대)",
             "active_peak": "최대 동시 가동(대)",
             "empty_minutes": "고갈(대여소·분)",
-            "excess_minutes": "과잉(대여소·분)",
+            "excess_minutes": headings.get("excess_minutes", "과잉(대여소·분)"),
         }
     if "resources" in batch:
         return headings | {
@@ -150,6 +175,11 @@ def _dispatch_label(saved):
 
 def _report(batch, open_saved):
     uid = batch["batch_id"]
+    if batch.get("region") == SEOUL:
+        ui.label(
+            "서울은 거치대 수를 넘어도 반납을 허용합니다. 첫 반납 실패율은 보조 지표입니다. "
+            "400% 이상 시간은 200% 이상 시간에 포함됩니다. 미기록은 0분과 구분합니다."
+        ).classes("subtle")
     if "matrix" in batch:
         _matrix_report(batch)
         _details(batch, open_saved)
@@ -225,18 +255,25 @@ def _report(batch, open_saved):
         {
             "name": "조건 · 정책",
             "rent": "첫 대여 실패율",
-            "returns": "첫 반납 실패율",
+            **({} if batch.get("region") == SEOUL else {"returns": "첫 반납 실패율"}),
             "quit": "포기율(공통 요청)",
+            **(SEOUL_EXPOSURE if batch.get("region") == SEOUL else {}),
             "potential": "잠재 지급(P)",
             "approved": "승인(P)",
             "exhausted": "잔액 0P 최초 관측(KST)",
             "km": "주행(km)",
             "excluded": "제외 요청",
+            **(
+                {"returns": "첫 반납 실패율(보조)"}
+                if batch.get("region") == SEOUL
+                else {}
+            ),
         },
         [
             {
                 "name": CONDITIONS[condition] + " · " + LABELS[key],
                 "rent": _rate(m["rental_rate"]),
+                **_exposure(batch, condition, key),
                 "returns": _rate(m["return_rate"]),
                 "quit": _rate(m["abandonment_rate"]),
                 "potential": m.get("potential_points", "미기록"),
@@ -390,6 +427,11 @@ def _citizen_panel(batch):
 
 def _details(batch, open_saved):
     uid = batch["batch_id"]
+    if batch.get("region") == SEOUL:
+        ui.label(
+            "서울은 거치대 수를 넘어도 반납을 허용합니다. 첫 반납 실패율은 보조 지표입니다. "
+            "400% 이상 시간은 200% 이상 시간에 포함됩니다. 미기록은 0분과 구분합니다."
+        ).classes("subtle")
     if batch.get("citizen_summary"):
         _citizen_panel(batch)
     if batch["costs"]:
@@ -883,7 +925,11 @@ def _matrix_report(batch):
             "condition": "조건",
             "policy": "정책",
             "rental_rate": "대여 실패",
-            "return_rate": "반납 실패",
+            **(
+                SEOUL_EXPOSURE
+                if batch["region"] == SEOUL
+                else {"return_rate": "반납 실패"}
+            ),
             "abandonment_rate": "포기율(공통 요청)",
             "requests": "공통 요청",
             "excluded_requests": "제외",
@@ -895,14 +941,18 @@ def _matrix_report(batch):
             "active_peak": "동시 가동 최고",
             "common_seconds_per_request": "공통 추가 이동(초/건)",
             "seconds_per_request": "전체 추가 이동(초/건)",
-            "empty_minutes": "고갈(분)",
-            "excess_minutes": "과잉(분)",
+            **(
+                {"return_rate": "반납 실패(보조)"}
+                if batch["region"] == SEOUL
+                else {"empty_minutes": "고갈(분)", "excess_minutes": "과잉(분)"}
+            ),
             "first_exhausted_at": "잔액 0P 최초 관측",
         },
         [
             {
                 **r,
                 "id": i,
+                **_exposure(batch, r["condition"], r["policy"]),
                 **{
                     k: _rate(r[k])
                     for k in ("rental_rate", "return_rate", "abandonment_rate")

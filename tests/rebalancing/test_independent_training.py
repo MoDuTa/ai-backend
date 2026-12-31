@@ -466,6 +466,12 @@ def check_matrix_screen(batch):
     assert "최대 동시 가동" in daily_csv(batch)
     assert "정기 배차 회차" in daily_csv(batch)
     assert "T+E0-A" in daily_csv(batch)
+    if batch["region"] == "seoul":
+        assert "400% 이상(대여소·분)" in daily_csv(batch)
+        assert all(
+            0 <= r["above_400_minutes"] <= r["excess_minutes"] + 1e-6
+            for r in batch["rows"]
+        )
 
 
 def check_legacy_truck(record, region):
@@ -1195,7 +1201,9 @@ def test_precompute_stop_in_spawned_worker(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("stage", ["관측 통계 준비", "표준화 통계 계산"])
-def test_precompute_stop_before_cache_or_during_calibration(tmp_path, monkeypatch, stage):
+def test_precompute_stop_before_cache_or_during_calibration(
+    tmp_path, monkeypatch, stage
+):
     pytest.importorskip("torch")
     pytest.importorskip("gymnasium")
     from ai_backend.ui.rl_worker import TrainingPaused
@@ -1273,3 +1281,23 @@ def test_calibrate_then_train_from_drive_and_local(
             read_latest(get_region(region).run_path(trial.run_id), region=region).steps
             == 4
         )
+
+
+def test_seoul_overflow_display_keeps_unknown_separate_from_zero():
+    from ai_backend.ui.independent_workspace import _exposure
+
+    row = {
+        "condition": "baseline",
+        "policy": "C",
+        "empty_minutes": 1,
+        "excess_minutes": 4,
+    }
+    batch = {"region": "seoul", "rows": [row, dict(row, above_400_minutes=0)]}
+    assert _exposure(batch, "baseline", "C")["above_400_minutes"] == "미기록"
+    row["above_400_minutes"] = 0
+    assert _exposure(batch, "baseline", "C") == {
+        "empty_minutes": 2,
+        "excess_minutes": 8,
+        "above_400_minutes": 0,
+    }
+    assert not _exposure(dict(batch, region="daejeon"), "baseline", "C")

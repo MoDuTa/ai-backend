@@ -314,12 +314,23 @@ def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
             "source_hash": meta["files"]["report.json"],
             "model_id": policy.get("run_id"),
             **operations,
+            **(_seoul_exposure(report) if prepared.area.id == SEOUL else {}),
             "citizen_activity": report["citizen_activity"],
             "overlap": report["overlap"],
             **_budget_evidence(report),
             "dispatch_rounds": report["dispatch_rounds"],
         },
     )
+
+
+def _seoul_exposure(report):
+    # 기존 사건 시각 적분값을 사용한다. 400% 시간은 200% 시간의 부분집합이다.
+    sensitivity = report["seoul_reward"]["sensitivity"]
+    return {
+        "empty_minutes": report["reward"]["seoul"]["empty_minutes"],
+        "excess_minutes": report["reward"]["seoul"]["excess_minutes"],
+        "above_400_minutes": sensitivity["above_400_minutes"],
+    }
 
 
 def _budget_evidence(report):
@@ -655,6 +666,12 @@ def read_batch(region, key, *, verify=True):
                 raise ValueError("지도 기록과 비교표의 조건이 다릅니다.")
             if current or matrix or batch["schema"] in (9, 10):
                 report = json.loads((replay_dir / "report.json").read_bytes())
+                if (
+                    region == SEOUL
+                    and "above_400_minutes" in row
+                    and any(row.get(k) != v for k, v in _seoul_exposure(report).items())
+                ):
+                    raise ValueError("서울 고갈·과잉 시간과 재생 기록이 다릅니다.")
                 if current and row["citizen_activity"] != report["citizen_activity"]:
                     raise ValueError("재생 기록과 시민 반응 근거가 다릅니다.")
                 if matrix and any(
