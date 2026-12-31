@@ -611,7 +611,7 @@ M1은 표 4-5의 반올림된 기울기 두 개만 옮긴다. 연구의 기준 �
 
 #### 서울 시민참여 마일리지 C0
 
-서울시의 사전 지정 방식과 모두타의 예측 기반 규칙 C를 구별하기 위해 [C0 정책과 심사](../../src/ai_backend/rebalancing/engine/seoul_campaign.py)를 서울 검증일 하루에만 적용한다. C0는 [독립일 실행기](../../src/ai_backend/rebalancing/evaluation/seoul_campaign.py)로 실행한다. 기존 B·C·E0-A·T와 대전 설정, 연속 평가, 학습 및 운영 API의 기본값은 유지한다.
+서울시의 사전 지정 방식과 모두타의 예측 기반 규칙 C를 구별하기 위해 [C0 정책과 심사](../../src/ai_backend/rebalancing/engine/seoul_campaign.py)를 서울 검증에서 사용한다. [하루 실행기](../../src/ai_backend/rebalancing/evaluation/seoul_campaign.py)와 [14일·연속 비교](../../src/ai_backend/rebalancing/evaluation/campaign_comparison.py) 모두 같은 판정 규칙을 사용한다. 학습과 운영 API에는 C0를 추가하지 않는다. [화면 사용법](../platform/guide.md#서울-c0-비교) · [표본과 해석](../experiments/plan.md#서울-c0-비교-기준)
 
 ```powershell
 uv run --locked --group rl python -m ai_backend.rebalancing.evaluation.seoul_campaign --drive-root $env:MODUTA_DRIVE_ROOT --day 2025-08-11 --estimate-seoul-targets
@@ -619,9 +619,9 @@ uv run --locked --group rl python -m ai_backend.rebalancing.evaluation.seoul_cam
 
 - **대상 선정**. [서울시의회 심사보고서 5쪽](https://mas.smc.seoul.kr/attach/record/SEOUL/appendix/a11/A0068953.pdf#page=5)의 2025년 8월 기준은 전년 동기간 거치율 200% 이상·30% 이하, 각 220곳, 3개월마다 재선정이다. 지정 명단은 `--seoul-targets <CSV 경로>`로 입력한다. UTF-8 열 순서는 `valid_from,valid_until,station_no,kind`다. 양 끝 날짜를 포함하고 서울 숫자 번호에 과다 `excess` 또는 부족 `shortage`를 붙인다. 운영일에는 양쪽 명단이 모두 필요하다. 중복·누락된 명단은 자동 추정으로 대체하지 않는다.
 - **모의 명단**. 명단이 없을 때만 `--estimate-seoul-targets`를 명시한다. [추정 모듈](../../src/ai_backend/rebalancing/adapters/seoul_campaign.py)은 5~7월·8~10월·11월로 나눠 전년 같은 기간의 평일 07·08·17·18시 정각 재고와 월별 거치대 수로 평균 거치율을 구한다. 공휴일은 제외하고 관측률 50% 이상인 지점 중 기준을 통과한 곳을 극단값부터 최대 220곳씩 고른다. 동률이면 번호순이다. 재선정 날짜와 집계 방식은 실험 가정이다.
-- **지급**. [서울시설공단 2026년 안내](https://www.sisul.or.kr/open_content/publicity/bbs/bbsMsgDetail.do?bcd=pub_news&msg_seq=970)를 기준으로 5월 4일~11월 30일 평일 중 공휴일을 제외하고 07~09시·17~19시(종료 제외)에 각 거래 시각을 판정한다. 과다 지점 대여와 부족 지점 반납은 각 100M, 합계 최대 200M이다. 일 400M·월 5,000M·연 30,000M 한도를 적용한다. 부족 지점 반납 후 5분 이내 같은 이용자가 다시 대여하면 해당 운행을 제외한다. 운행 자체가 5분 미만이어도 지급 가능하다. 자정 직전 반납의 미결 심사는 종료 정산에서 한 번만 처리한다. 다음 날 01시는 적립 예정 시각으로 기록한다.
+- **지급**. [서울시설공단 2026년 안내](https://www.sisul.or.kr/open_content/publicity/bbs/bbsMsgDetail.do?bcd=pub_news&msg_seq=970)를 기준으로 5월 4일~11월 30일 평일 중 공휴일을 제외하고 07~09시·17~19시(종료 제외)에 각 거래 시각을 판정한다. 과다 지점 대여와 부족 지점 반납은 각 100M, 합계 최대 200M이다. 일 400M·월 5,000M·연 30,000M 한도를 적용한다. 부족 지점 반납 후 5분 이내 같은 이용자가 다시 대여하면 해당 운행을 제외한다. 운행 자체가 5분 미만이어도 지급 가능하다. 주간을 이어갈 때는 자정 직전 반납의 심사 기한과 부족 지점 여부, 그동안의 재대여 여부를 다음 날 원장으로 넘긴다. 독립일 및 주간 마지막 날에는 종료 정산에서 한 번만 처리한다. 다음 날 01시는 적립 예정 시각으로 기록한다.
 - **가정과 한계**. 2025년은 5월 1일~11월 30일에 2026년 규칙을 적용하는 모의 비교다. 실제 두 해의 규칙이 같다고 가정한 결과로 표시한다. 서울 가상 이용자와 월 누계 U1을 사용하고 이전 달까지의 연 누계는 0으로 둔다. 추가요금 미발생이 기본이며 `--pass-minutes 60`, `120`, `180`을 지정하면 이용권 시간 초과를 추가요금으로 간주한다. C0는 모두타 지자체 월 예산 상한을 두지 않는다. C와 비교할 때 개인 누계 초기화와 예산·시간·대상 차이가 함께 작용한다.
-- **실행과 검증**. 공유 날짜표의 서울 검증일, 연간 공휴일, 과거 평균과 2분 선행 입력, 서울 차량 기준판이 필요하다. 기본 시드는 42, 규칙 배차는 R02·10분이다. `--routing`으로 이 브랜치에 등록된 배차 프리셋을 선택한다. `data/rebalancing_experiments/c0/<실행 ID>.json`에 명단 출처와 해시, 조건, 실패율, 지급액과 주행거리를 남긴다. [합성 회귀 검사](../../tests/rebalancing/test_seoul_campaign.py)는 운영 규칙·원장 경계와 하루 144단계 연결을 검증한다. 실자료 효과와 현장 재현성은 별도 검증 대상이다.
+- **하루 실행과 검증**. 공유 날짜표의 서울 검증일, 연간 공휴일, 과거 평균과 2분 선행 입력, 서울 차량 기준판이 필요하다. 기본 시드는 42, 규칙 배차는 R02·10분이다. `--routing`으로 이 브랜치에 등록된 배차 프리셋을 선택한다. `data/rebalancing_experiments/c0/<실행 ID>.json`에 명단 출처와 해시, 조건, 실패율, 지급액과 주행거리를 남긴다. [합성 회귀 검사](../../tests/rebalancing/test_seoul_campaign.py)는 운영 규칙·원장 경계와 하루 144단계 연결을 검증한다. 실자료 효과와 현장 재현성은 별도 검증 대상이다.
 
 #### 마일리지 지급 조건과 승인 정책
 

@@ -1,14 +1,14 @@
-"""서울 시민참여 재배치 C0. 사전 지정 지점과 독립일 적립 심사."""
+"""서울 시민참여 재배치 C0. 사전 지정 지점과 독립일·주간 적립 심사."""
 
 import json
 from collections import Counter, defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import date, datetime, time, timedelta, timezone
 from hashlib import sha256
 
 from ..contracts import Mileage, PolicyInput, StationAction
 from .events import EventKind, Outcome
-from .mileage import MileageLedger, MileageLimits
+from .mileage import MileageLedger, MileageLimits, MileageState
 
 KST = timezone(timedelta(hours=9))
 SEOUL_LIMITS = MileageLimits(per_event=100, per_trip=200, daily=400, monthly=5000)
@@ -89,6 +89,23 @@ class SeoulCampaign:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class CampaignState(MileageState):
+    """정책 비교 중 같은 주의 다음 날에만 전달한다. 심사 ID는 메모리에만 둔다."""
+
+    waiting: tuple[tuple[datetime, str, bool, bool], ...] = ()
+    earlier: tuple[tuple[str, int], ...] = ()
+
+    def to_dict(self):
+        data = MileageState.to_dict(self)
+        data["campaign_waiting"] = [
+            (at.isoformat(), key, eligible, blocked)
+            for at, key, eligible, blocked in self.waiting
+        ]
+        data["campaign_prior"] = self.earlier
+        return data
+
+
 class SeoulLedger(MileageLedger):
     """성공한 다음 대여를 관측할 때까지 유상 운행 심사를 최대 5분 보류한다."""
 
@@ -102,6 +119,10 @@ class SeoulLedger(MileageLedger):
         ):
             raise ValueError("서울 C0 원장의 지역·날짜·한도를 확인하세요.")
         self.campaign = campaign
+        opening = kwargs.get("opening")
+        if isinstance(opening, CampaignState):
+            prior_months = dict(opening.earlier)
+        self._earlier = tuple(sorted((prior_months or {}).items()))
         self._annual = Counter(prior_months or {})
         if any(type(v) is not int or v < 0 for v in self._annual.values()):
             raise ValueError("연간 누적액을 확인하세요.")
@@ -111,12 +132,42 @@ class SeoulLedger(MileageLedger):
         self._waiting = deque()
         self._recent = defaultdict(set)
         self._rerented = set()
+        if isinstance(opening, CampaignState):
+            for deadline, key, recent, blocked in opening.waiting:
+                claim = self._pending[key]
+                if (
+                    not claim.returned
+                    or claim.returned.at + WAIT != deadline
+                    or deadline < self.at
+                ):
+                    raise ValueError("C0 이월 심사 기한 불일치")
+                self._waiting.append((deadline, key))
+                if recent:
+                    self._recent[claim.rider].add(key)
+                if blocked:
+                    self._rerented.add(key)
         self.assumptions.update(
             campaign=campaign.signature(),
             prior_months="provided" if prior_months is not None else "assumed_zero",
             eligibility="duration_proxy"
             if campaign.pass_minutes
             else "normal_member_on_time_assumed",
+        )
+
+    def snapshot(self):
+        state = super().snapshot()
+        return CampaignState(
+            **{f.name: getattr(state, f.name) for f in fields(state)},
+            waiting=tuple(
+                (
+                    deadline,
+                    key,
+                    key in self._recent.get(self._pending[key].rider, ()),
+                    key in self._rerented,
+                )
+                for deadline, key in self._waiting
+            ),
+            earlier=self._earlier,
         )
 
     def settle(self, event, requested, **kwargs):

@@ -999,3 +999,19 @@ python -m pytest -q tests/rebalancing/test_seoul_episodes.py
 ```
 
 `[미확인]` 실자료에서의 검증 주간별 채택 지표, 대규모 입력의 최대 메모리, 월간 연속 집행과 실제 운영 효과는 확인하지 않았다. 비교 화면 조작은 [사용 안내](../../platform/guide.md#서울-3일7일-자정-이월-진단)에 정리했다.
+
+### 서울 C0 통합 검증
+
+`[설계결정]` 기존 선정 기준은 유지한다. [C0 포함 공통 표본 비교](../plan.md#서울-c0-비교-기준)를 별도 집계로 저장해 정책 운영 시간과 전체 기간에서 모두 확인한다. [실행 화면](../../platform/guide.md#서울-c0-비교) · [모의 기준과 공문서](../../simulation/rebalancing.md#서울-시민참여-마일리지-c0)
+
+`[실험결과]` [합성 검증](../../../tests/rebalancing/test_campaign_comparison.py)에 저장한 E0-A·T와 지정 명단 CSV를 사용했다. 14일은 T 제외·포함 각각 56·98회, V0·V2 진단은 각 주 3일 T 제외 48회와 각 주 7일 T 포함 196회의 하루 실행을 확인했다. 1월 활성 0구간, 9월 활성 48·120구간, 09시 제외, 18:50 대여와 19:10 반납 분리, 자정 직전 반납의 5분 재대여 제외와 6분 허용을 검증했다. 화면 합성 자료에서 첫 대여 실패 1건을 각각 전체 4건과 활성 2건으로 나눈 25%와 50%를 확인했다. 반납 표본 0건은 미산출로 표시됐다. 이 수치는 화면 검산 예시다.
+
+```powershell
+$env:MODUTA_C0_EXTENDED = "1"
+$env:MODUTA_EPISODE_TEST = "1"
+python -m pytest -q tests/rebalancing/test_campaign_comparison.py tests/rebalancing/test_seoul_campaign.py tests/rebalancing/test_seoul_episodes.py tests/rebalancing/test_independent_metrics.py tests/rebalancing/test_independent_training.py::test_truck_sweeps_and_selector tests/rebalancing/test_independent_training.py::test_reset_discards_late_comparison_progress
+$env:MODUTA_C0_MATRIX = "1"
+python -m pytest -q tests/rebalancing/test_campaign_comparison.py -k None
+```
+
+`[미확인]` 서울 전역 실자료의 비교 수치와 실제 지정 명단 일치율은 확인하지 않았다. 모의 명단과 지정 명단을 구분하며 서울시 운영 성과로 인용하지 않는다.

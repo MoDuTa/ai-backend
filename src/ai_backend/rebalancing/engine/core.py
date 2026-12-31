@@ -55,7 +55,7 @@ from .rewards import (
     WalkOpening,
     score_interval,
 )
-from .seoul_campaign import SEOUL_LIMITS, SeoulCampaign, SeoulLedger
+from .seoul_campaign import SEOUL_LIMITS, CampaignState, SeoulCampaign, SeoulLedger
 from .seoul_mileage import SeoulMileage
 from .settlement import DEFAULT_SETTLEMENT_MINUTES, ClosingState, DaySettlement
 
@@ -258,8 +258,12 @@ class SimulationEngine:
                         "미결 대여와 일치하는 이월 반납 예약이 필요합니다."
                     )
         campaign = isinstance(policy, SeoulCampaign)
-        if campaign and (mileage_opening is not None or walk_opening is not None):
-            raise ValueError("서울 C0는 독립일만 지원합니다.")
+        if (
+            campaign
+            and (mileage_opening is not None or walk_opening is not None)
+            and not isinstance(mileage_opening, CampaignState)
+        ):
+            raise ValueError("서울 C0 전용 원장만 이어갈 수 있습니다.")
         if mileage_limits is None:
             mileage_limits = SEOUL_LIMITS if campaign else MileageLimits()
         response = response or CitizenResponse()

@@ -52,12 +52,16 @@ class Activation:
         )
 
     def record(self, result):
-        self.counts["available_steps"] += int(self.remaining >= 100)
+        self.counts["available_steps"] += int(
+            self.remaining is None or self.remaining >= 100
+        )
         amounts = {a.mileage.points for a in result.plan.decision.actions.values()} - {
             0
         }
         self.counts["proposal_steps"] += bool(amounts)
-        self.counts["funded_steps"] += any(p <= self.remaining for p in amounts)
+        self.counts["funded_steps"] += any(
+            self.remaining is None or p <= self.remaining for p in amounts
+        )
         self.counts["candidate_steps"] += any(
             o.candidate and o.aware for o in result.opportunities
         )
@@ -67,22 +71,47 @@ class Activation:
             daily_empty=terms.empty_minutes,
             daily_excess=terms.excess_minutes,
         )
-        self.remaining = result.closing_budget.remaining
+        self.remaining = (
+            result.closing_budget.remaining if result.closing_budget else None
+        )
 
 
-def _play(prepared, day, policy, model, meta, progress, link, originals, terminal):
+def _play(
+    prepared,
+    day,
+    policy,
+    model,
+    meta,
+    progress,
+    link,
+    originals,
+    terminal,
+    *,
+    meter=None,
+    weekly=False,
+):
     from .independent_comparison import _budget_evidence, _seoul_exposure
 
     seed = meta["seed"]
-    engine, fleet, _ = prepared.build(day, seed, policy, model=model, continuation=link)
+    engine, fleet, _ = prepared.build(
+        day,
+        seed,
+        policy,
+        model=None if policy == "C0" else model,
+        continuation=None if weekly else link,
+        carry=link if weekly else None,
+        comparison_campaign=meter.today if policy == "C0" else None,
+    )
     signature = engine.input_signature()
     if dispatch_record({str(day): signature}, prepared.dispatch) != meta["dispatch"]:
         raise ValueError("서울 연속 검증 배차 판본 불일치")
     initial = engine.balance
-    activation = Activation(engine.budget.remaining)
+    activation = Activation(engine.budget.remaining if engine.budget else None)
     collector = SampleCollector(engine, signature=signature, originals=originals)
 
     def observe(result):
+        if meter:
+            meter.record(result)
         activation.record(result)
         collector.on_step(result)
 
@@ -95,15 +124,29 @@ def _play(prepared, day, policy, model, meta, progress, link, originals, termina
         weights=prepared.experiment.weights,
     )
     sample = collector.finish(report, day=str(day), seed=seed, policy=policy)
+    if meter and terminal:
+        meter.payments(engine.settlement.payments)
     # 이 진단의 피크는 출근 시간만 사용한다. 다음 날 도착한 전날 요청은 제외한다.
-    morning = sample.peaks[RENT]
+    morning = sample.peaks[RENT].copy()
     morning.fill(False)
     for trip in engine.input_trips:
         if 7 <= trip.start.hour < 9 and trip.start.date() == day:
             morning[sample.sample.source.index[trip.trip_id]] = True
-    budget = _budget_evidence(report)
+    budget = (
+        _budget_evidence(report)
+        if policy != "C0"
+        else {
+            "potential_points": report["mileage"]["episode_potential_points"],
+            "opening_remaining": None,
+            "remaining_after_settlement": None,
+            "below_100_at": None,
+            "zero_at": None,
+        }
+    )
+
     if (
-        budget["remaining_after_settlement"] != engine.budget.remaining
+        budget["remaining_after_settlement"]
+        != (engine.budget.remaining if engine.budget else None)
         or sample.meta["distance_m"] != fleet.metrics["distance_m"]
     ):
         raise ValueError("서울 일별 지급 원장·차량 거리 불일치")
@@ -120,30 +163,44 @@ def _play(prepared, day, policy, model, meta, progress, link, originals, termina
     }
     following = None
     if not terminal:
-        carry = SeoulContinuation(engine)
-        _, walks, rides = carry.carry
+        carry = (
+            (
+                engine.mileage_state,
+                engine.walk_opening,
+                tuple(engine.in_transit.values()),
+            )
+            if weekly
+            else SeoulContinuation(engine)
+        )
+        _, walks, rides = carry if weekly else carry.carry
         following = (carry, collector.next_originals(rides, walks))
     midnight = engine.settlement.midnight.balance if terminal else engine.balance
-    return sample, details, initial, midnight, following
+    return sample, details, initial, midnight, following, morning
 
 
-def _run_block(prepared, days, model, variants, meta, progress):
+def _run_block(prepared, days, model, variants, meta, progress, comparison):
     names = MATRIX_POLICIES if variants else POLICIES
+    if comparison:
+        names = (*names, "C0")
     carry = {}
     prior = {}
     for i, day in enumerate(days):
         samples = []
         extras = {}
+        meters = {}
+        mornings = {}
         for mode in ("V0", "V2"):
             for name in names:
-                key = mode + "-" + name
+                key = mode + ":" + name
+                if comparison:
+                    meters[key] = comparison.meter(day)
                 link, originals = carry.pop(key, (None, None))
 
                 def tick(step, label=f"{day} {key}"):
                     progress(f"{label} · {step}/144")
 
                 tick(0)
-                sample, details, opening, closing, following = _play(
+                sample, details, opening, closing, following, mornings[key] = _play(
                     prepared,
                     day,
                     name,
@@ -153,6 +210,7 @@ def _run_block(prepared, days, model, variants, meta, progress):
                     link,
                     originals,
                     mode == "V0" or i == len(days) - 1,
+                    meter=meters.get(key),
                 )
                 if following:
                     carry[key] = following
@@ -168,10 +226,14 @@ def _run_block(prepared, days, model, variants, meta, progress):
                 prior[key] = closing
                 extras[key] = details
                 samples.append(replace(sample, meta={**sample.meta, "policy": key}))
+        if comparison:
+            comparison.add(day, samples, meters)
+        for sample in samples:
+            sample.peaks[RENT] = mornings[sample.meta["policy"]]
         # 동일 원본에 대해 두 모드와 모든 정책의 판정 가능한 공통 요청만 집계한다.
         for row in _common_rows(samples, tuple(extras)):
             key = row["policy"]
-            mode, name = key.split("-", 1)
+            mode, name = key.split(":", 1)
             morning = row.pop("peak")
             yield {
                 **row,
@@ -252,6 +314,10 @@ def read(key):
         or report["summary"] != summarize(report["rows"])
     ):
         raise ValueError("서울 진단 요약 불일치")
+    if "campaign" in report:
+        from .campaign_comparison import verify_comparison
+
+        verify_comparison(report)
     return report
 
 
@@ -267,6 +333,7 @@ def evaluate(
     meta,
     holidays,
     progress,
+    comparison=None,
 ):
     from .independent_comparison import _fixed
 
@@ -285,7 +352,9 @@ def evaluate(
         rows = [
             row
             for group in groups
-            for row in _run_block(prepared, group, model, variants, meta, progress)
+            for row in _run_block(
+                prepared, group, model, variants, meta, progress, comparison
+            )
         ]
         report = {
             **meta,
@@ -296,6 +365,8 @@ def evaluate(
             "rows": rows,
             "summary": summarize(rows),
         }
+        if comparison:
+            report["campaign"] = comparison.report()
         progress("서울 연속 진단 저장")
         save(report)
 
@@ -309,8 +380,9 @@ def list_reports():
                 continue
             try:
                 batch = read(path.name)
+                suffix = " · C0 포함" if "campaign" in batch else ""
                 labels["episode-" + path.name] = (
-                    f"{batch['created']} · 서울 {batch['length']}일 이월 진단 · {batch['model_id']}"
+                    f"{batch['created']} · 서울 {batch['length']}일 이월 진단 · {batch['model_id']}{suffix}"
                 )
             except (OSError, TypeError, ValueError, KeyError, IndexError):
                 continue

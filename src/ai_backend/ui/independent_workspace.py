@@ -2,6 +2,7 @@
 
 import csv
 from io import StringIO
+from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event
 
@@ -173,7 +174,85 @@ def _dispatch_label(saved):
     return f"학습·평가 {settings.routing_preset} · {settings.cadence.value}"
 
 
+def _campaign_report(report):
+    days = report["days"]
+    active = [d for d in days if d["source"] != "inactive"]
+    hours = report["summary"][0]["active"]["slots"] / 6
+    ui.label(
+        f"서울시 시민참여 C0 모의 비교 · {len(days)}일 중 활성 {len(active)}일 · {hours:g}시간"
+    ).classes("text-lg font-semibold")
+    ui.label(
+        "2025년 검증일에 2026년 지급 규칙을 적용했습니다. C0는 지자체 월 예산 제한 없이 개인 한도를 적용합니다. "
+        "같은 조건의 모든 정책에서 판정 가능한 원 요청을 비교합니다. 기존 채택 판정과 지도 재생은 그대로 유지합니다."
+    ).classes("subtle")
+    with ui.expansion("C0 대상 명단과 적용일 확인").classes("w-full"):
+        _table(
+            {
+                "day": "날짜",
+                "kind": "대상 선정 방식",
+                "excess": "과다",
+                "shortage": "과소",
+            },
+            [
+                {
+                    **d,
+                    "kind": {
+                        "estimated-prior-year-peak-v1": "전년도 재고 추정",
+                        "supplied-list": "지정 CSV",
+                        "inactive": "미운영",
+                    }[d["source"]],
+                }
+                for d in days
+            ],
+            "day",
+        )
+    for scope, title in (("full", "전체 기간"), ("active", "서울시 정책 활성 시간대")):
+        ui.label(title).classes("font-semibold")
+        if scope == "active":
+            ui.label(
+                "사업 기간 내 평일 07~09시·17~19시, 공휴일 제외. 대상 지정 여부와 관계없이 서울 전역을 집계합니다. 대여와 반납은 각각의 원 시각을 사용합니다."
+            ).classes("subtle")
+            if not hours:
+                ui.label("해당 기간에 활성 시간대가 없어 성능을 산출할 수 없습니다.")
+                continue
+        rows = []
+        for item in report["summary"]:
+            r = item[scope]
+            rows.append(
+                {
+                    "id": f"{item['condition']} · {item['policy']}",
+                    "rentals": r["rental_attempts"],
+                    "rent_fail": _rate(r["rental_rate"]),
+                    "returns": r["return_attempts"],
+                    "return_fail": _rate(r["return_rate"]),
+                    "quit": _rate(r["abandonment_rate"]),
+                    "points": f"{r['approved_points']:,}",
+                    "km": round(r["distance_m"] / 1000, 2),
+                    "empty": round(r["empty_minutes"]),
+                    "excess": round(r["excess_minutes"]),
+                }
+            )
+        _table(
+            {
+                "id": "조건 · 정책",
+                "rentals": "대여 시도",
+                "rent_fail": "첫 대여 실패",
+                "returns": "반납 시도",
+                "return_fail": "첫 반납 실패",
+                "quit": "포기",
+                "points": "승인 합계(P)",
+                "km": "총 km",
+                "empty": "고갈(분)",
+                "excess": "과잉(분)",
+            },
+            rows,
+            "id",
+        )
+
+
 def _report(batch, open_saved):
+    if "campaign" in batch:
+        _campaign_report(batch["campaign"])
     uid = batch["batch_id"]
     if batch.get("region") == SEOUL:
         ui.label(
@@ -525,6 +604,7 @@ def _execute(
     truck=None,
     sweep="selected",
     episode_days=None,
+    campaign_source=None,
 ):
     from ai_backend.rebalancing.evaluation.independent_comparison import (
         compare_independent,
@@ -550,6 +630,7 @@ def _execute(
             resources=resources,
             truck=truck,
             sweep=sweep,
+            **({"campaign_source": campaign_source} if campaign_source else {}),
             **({"episode_days": episode_days} if episode_days else {}),
             progress=progress,
         )
@@ -592,6 +673,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         trucks.clear()
         if episode is not None:
             episode.set_value(0)
+            campaign.set_value("estimate")
         sweep.set_value("selected")
         truck.set_options({"": "T 제외"}, value="")
         resource.set_value("standard")
@@ -613,6 +695,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
             return
         if episode is not None:
             episode.set_value(0)
+            campaign.set_value(batch.get("campaign", {}).get("selection", "off"))
         truck.set_value("")
         model.set_value(saved.run_id)
         stress.set_value(False)
@@ -701,6 +784,12 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                         "checksum": saved.checksum,
                     }
                 length = episode.value if episode is not None else 0
+                source = None
+                if campaign is not None:
+                    if campaign.value == "estimate":
+                        source = "estimate"
+                    elif campaign.value == "file":
+                        source = Path(drive) / "config/rebalancing/seoul/c0/targets.csv"
                 status.set_text("월 예산표와 검증일 확인 중")
                 key = await run.io_bound(
                     _execute,
@@ -715,6 +804,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                     reference,
                     sweep.value if truck.value else "selected",
                     length or None,
+                    *((source,) if source else ()),
                 )
                 if key and length:
                     key = "episode-" + key
@@ -788,7 +878,11 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         ).props("outline")
         model = ui.select({}, label="이 지역의 E0-A 모델").classes("w-full")
         truck = ui.select(
-            {"": "T 제외"}, label="트럭 T 모델 · 선택하면 6개 정책 비교", value=""
+            {"": "T 제외"},
+            label="트럭 T 모델 · 선택하면 3개 정책 추가"
+            if region == SEOUL
+            else "트럭 T 모델 · 선택하면 6개 정책 비교",
+            value="",
         ).classes("w-full")
         ui.label(
             "T0는 무지급, T는 규칙 지급, T+E0-A는 학습 지급입니다. 세 조합은 같은 T를 사용합니다."
@@ -806,12 +900,12 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
             (
                 "서울은 재배치 업무 비중 80%의 근무표에서 편성을 줄입니다. "
                 if region == SEOUL
-                else "대전은 모의 차량 1대를 유지합니다. "
+                else "대전은 모의 차량 1대를 유지합니다. T 제외 시 자원 진단은 42건입니다. "
             )
-            + "T 제외 시 자원 진단은 42건입니다. 수락 0배에서도 원래 이용에 따른 적립은 유지됩니다."
+            + "수락 0배에서도 원래 이용에 따른 적립은 유지됩니다."
         ).classes("subtle")
         stress = ui.checkbox(
-            "공급 60%·100%, 이동 지연 30% 포함 · 총 126건"
+            "공급 60%·100%, 이동 지연 30% 포함"
             if region == SEOUL
             else "초기 재고 3·7대 포함 · 총 98건"
         )
@@ -827,14 +921,29 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                 "서울 고갈 재탐색 4조건 · 거리별 1배·0.5배·없음·300m 항상 이동"
             )
             modes["staffing"] = "편성 100·90·80·70% 일괄 비교 · 수락 1배 고정"
-        sweep = ui.select(modes, label="6개 정책 실험 범위", value="selected").classes(
-            "w-full"
-        )
+        sweep = ui.select(
+            modes,
+            label="정책 실험 범위" if region == SEOUL else "6개 정책 실험 범위",
+            value="selected",
+        ).classes("w-full")
         sweep.set_visibility(False)
         estimate = ui.label().classes("subtle")
 
         episode = None
+        campaign = None
         if region == SEOUL:
+            campaign = ui.select(
+                {
+                    "estimate": "C0 포함 · 전년도 재고에서 명단 추정",
+                    "file": "C0 포함 · 지정 명단 CSV",
+                    "off": "C0 제외 · 기존 비교",
+                },
+                value="estimate",
+                label="서울시 시민참여 마일리지",
+            ).classes("w-full")
+            ui.label(
+                "추정에는 전년도 재고·거치대 자료가 필요합니다. 지정 명단은 Drive의 config/rebalancing/seoul/c0/targets.csv를 사용합니다."
+            ).classes("subtle")
             episode = ui.select(
                 {
                     0: "기존 14일 비교",
@@ -847,6 +956,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
 
         def change_condition():
             length = episode.value if episode is not None else 0
+            extra = int(campaign is not None and campaign.value != "off")
             if episode is not None:
                 execute.set_text("자정 이월 진단 시작" if length else "14일 비교 시작")
             if length:
@@ -855,7 +965,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                 sweep.set_value("selected")
                 for control in (resource, stress, sweep):
                     control.set_visibility(False)
-                count = length * 4 * (6 if truck.value else 3)
+                count = length * 4 * ((6 if truck.value else 3) + extra)
                 estimate.set_text(
                     f"두 주간을 따로 시작합니다. 기본 편성 · 총 {count}건 · 진단 전용 · 지도 재생 및 채택 판정 제외"
                 )
@@ -883,8 +993,22 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                     ResourceScenario(region) if standard else choices[resource.value]
                 )
                 count = len(comparison_scenarios(target, sweep.value))
+                if campaign is not None:
+                    estimate.set_text(
+                        f"기본 편성부터 {count}개 조건 · 총 {(84 + 14 * extra) * count}건 · C0는 비교표 전용입니다."
+                        if extra
+                        else f"{count}개 조건 · 총 {84 * count}건"
+                    )
+                    return
                 estimate.set_text(
                     f"기본 편성부터 {count}개 조건 · 총 {84 * count}건의 하루 재생을 저장합니다. 자원 진단은 공식 채택에서 제외됩니다."
+                )
+            elif campaign is not None:
+                count = (126 if stress.value else 42) + (
+                    56 if stress.value else 14
+                ) * extra
+                estimate.set_text(
+                    f"총 {count}건" + (" · C0는 비교표 전용입니다." if extra else "")
                 )
             else:
                 estimate.set_text("")
@@ -900,6 +1024,9 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
             cancel.set_visibility(False)
         if episode is not None:
             episode.on_value_change(change_condition)
+            campaign.on_value_change(change_condition)
+            stress.on_value_change(change_condition)
+            change_condition()
         status = ui.label("저장 모델 또는 과거 결과를 불러오세요.").classes("subtle")
         history = ui.select({}, label="저장된 독립형 비교 기록").classes("w-full")
         history.on_value_change(lambda: output.clear())
@@ -915,7 +1042,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
             stress,
             refresh,
             resource,
-            *((episode,) if episode is not None else ()),
+            *((episode, campaign) if episode is not None else ()),
         )
         ui.timer(0.5, tick)
     return reset
@@ -1105,6 +1232,8 @@ def _matrix_report(batch):
 
 
 def _episodes_report(batch):
+    if "campaign" in batch:
+        _campaign_report(batch["campaign"])
     ui.label(
         f"서울 자정 이월 진단 · 각 주 {batch['length']}일 · {batch['model_id']} · 시드 {batch['seed']}"
     ).classes("text-lg font-semibold")
@@ -1154,7 +1283,9 @@ def _episodes_report(batch):
             details.append(
                 {
                     "id": f"{r['day']} · {r['policy']} · {r['mode']}",
-                    "open": b["opening_remaining"],
+                    "open": "지자체 제한 없음"
+                    if r["policy"] == "C0"
+                    else b["opening_remaining"],
                     "potential": b["potential_points"],
                     "paid": r["approved_points"],
                     "low": b["below_100_at"] or "—",

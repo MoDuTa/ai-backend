@@ -157,7 +157,9 @@ def _costs(rows, expected, region, condition, verdict, pairs=None):
     return results
 
 
-def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
+def _play(
+    prepared, day, seed, name, model, carry, meta, terminal, progress, meter=None
+):
     engine, fleet, data = prepared.build(
         day, seed, name, model=model, carry=carry[:3] if carry else None
     )
@@ -241,6 +243,8 @@ def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
             def step(result):
                 if audit is not None:
                     audit.observe(result)
+                if meter:
+                    meter.record(result)
                 collector.on_step(result)
                 overlap.on_step(result)
                 recorder(result)
@@ -254,6 +258,8 @@ def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
                 progress=progress,
                 weights=prepared.experiment.weights,
             )
+        if meter and terminal:
+            meter.payments(engine.settlement.payments)
         if audit is not None:
             report["dispatch"]["seoul_interventions"] = audit.summary(
                 fleet, report["dispatch"]
@@ -351,9 +357,19 @@ def _budget_evidence(report):
 
 
 def _sample_days(
-    prepared, days, seed, condition, model, meta, progress, names, variants
+    prepared,
+    days,
+    seed,
+    condition,
+    model,
+    meta,
+    progress,
+    names,
+    variants,
+    comparison=None,
 ):
     carry = {}
+    c0_carry = None
     previous = None
     for index, day in enumerate(days):
         terminal = index + 1 == len(days) or days[index + 1] != day + timedelta(days=1)
@@ -362,12 +378,15 @@ def _sample_days(
         items = {}
         samples = []
         common = None
+        meters = {}
         for name in names:
 
             def tick(n, day=day, name=name):
                 progress(f"{condition} · {day} · {name} · {n}/144")
 
             tick(0)
+            if comparison:
+                meters[f"{condition}:{name}"] = comparison.meter(day)
             sample, following, signature, extra = _play(
                 prepared,
                 day,
@@ -378,6 +397,7 @@ def _sample_days(
                 {**meta, "previous_hash": previous},
                 terminal,
                 tick,
+                meters.get(f"{condition}:{name}"),
             )
             current = _common(signature, previous)
             if prepared.resources is not None:
@@ -392,18 +412,51 @@ def _sample_days(
             items[name] = extra
             samples.append(sample)
             carry[name] = following
+        if comparison:
+            from .seoul_episodes import _play as play_c0
+
+            meter = meters[f"{condition}:C0"] = comparison.meter(day)
+            link, originals = c0_carry or (None, None)
+
+            def c0_progress(step, day=day):
+                progress(f"{condition} · {day} · C0 · {step}/144")
+
+            c0_progress(0)
+            c0, _, _, _, c0_carry, _ = play_c0(
+                prepared,
+                day,
+                "C0",
+                None,
+                meta,
+                c0_progress,
+                link,
+                originals,
+                terminal,
+                meter=meter,
+                weekly=True,
+            )
+            comparison.add(
+                day,
+                [
+                    replace(
+                        s, meta={**s.meta, "policy": f"{condition}:{s.meta['policy']}"}
+                    )
+                    for s in [*samples, c0]
+                ],
+                meters,
+            )
         yield samples, items, common
         previous = common
         if terminal:
             carry.clear()
 
 
-def _case(prepared, days, seed, condition, model, meta, progress):
+def _case(prepared, days, seed, condition, model, meta, progress, comparison=None):
     supply, delay, stock = _CASES[prepared.area.id][condition]
     names = POLICIES if condition == "baseline" else POLICIES[1:]
     rows = []
     for samples, items, common in _sample_days(
-        prepared, days, seed, condition, model, meta, progress, names, {}
+        prepared, days, seed, condition, model, meta, progress, names, {}, comparison
     ):
         for row in common_day(samples, policies=names):
             rows.append(
@@ -432,6 +485,7 @@ def _matrix(
     progress,
     *,
     dispatch,
+    comparison=None,
 ):
     """동일한 원본에서 편성과 시민 반응만 바꾸고 정책별 주간 원장은 분리한다."""
     generators = {}
@@ -471,6 +525,7 @@ def _matrix(
                 progress,
                 MATRIX_POLICIES,
                 variants,
+                comparison,
             )
         rows = []
         movement_carry = {}
@@ -683,6 +738,10 @@ def read_batch(region, key, *, verify=True):
                     "episode_approved_points"
                 ] or any(row.get(k) != v for k, v in _budget_evidence(report).items()):
                     raise ValueError("지도 기록과 비교표의 예산 근거가 다릅니다.")
+    if "campaign" in batch:
+        from .campaign_comparison import verify_comparison
+
+        verify_comparison(batch)
     return batch
 
 
@@ -698,13 +757,17 @@ def list_batches(region):
                 labels[path.name] = (
                     f"{batch['created']} · {batch['model_id']} · {len(batch['rows'])}건"
                 )
+                if "campaign" in batch:
+                    labels[path.name] = (
+                        f"{batch['created']} · {batch['model_id']} · {len(batch['campaign']['rows'])}건 · C0 포함"
+                    )
                 if settings := batch.get("dispatch"):
                     labels[path.name] += (
                         f" · {settings.get('routing_preset', settings.get('preset')) or '직접 설정'} · {settings['cadence']}"
                     )
                 if "truck_model" in batch:
                     labels[path.name] += (
-                        f" · 6개 정책 · T {batch['truck_model']['run_id']}"
+                        f" · {7 if 'campaign' in batch else 6}개 정책 · T {batch['truck_model']['run_id']}"
                     )
                 if "resources" in batch:
                     labels[path.name] += (
@@ -749,6 +812,7 @@ def compare_independent(
     sweep: str = "selected",
     evaluation_seed: int | None = None,
     episode_days: int | None = None,
+    campaign_source: str | Path | None = None,
     progress=lambda message: None,
 ):
     """검증일을 임의로 교체하지 않는다. 마지막 시험 구간은 열지 않는다."""
@@ -766,6 +830,8 @@ def compare_independent(
         )
     area = get_region(region)
     days = validation_days(region)
+    if campaign_source is not None and region != SEOUL:
+        raise ValueError("C0 비교는 서울에서만 지원합니다.")
     if episode_days is not None:
         from . import seoul_episodes
 
@@ -809,6 +875,17 @@ def compare_independent(
         raise ValueError("학습과 검증의 과거 평균 판본이 다릅니다.")
     seed = _evaluation_seed(region, purpose, spec["seed"], evaluation_seed)
     experiment = Experiment(**spec["experiment"])
+    comparison = None
+    if campaign_source is not None:
+        from .campaign_comparison import CampaignComparison
+
+        progress("C0 적용 기간 및 대상 대여소 확인")
+        comparison = CampaignComparison(
+            drive,
+            days,
+            {date.fromisoformat(k) for k in spec["holidays"]},
+            campaign_source,
+        )
     batch_id = uuid4().hex
     expected = [(d.isoformat(), seed) for d in days]
     meta = {
@@ -901,6 +978,7 @@ def compare_independent(
                 {**meta, "split": split.identity()},
                 spec["holidays"],
                 progress,
+                comparison,
             )
             audit.published = True
             return batch_id
@@ -916,8 +994,10 @@ def compare_independent(
                 meta,
                 progress,
                 dispatch=dispatch,
+                comparison=comparison,
             )
             batch = {
+                **({"campaign": comparison.report()} if comparison else {}),
                 **meta,
                 "schema": MATRIX_SCHEMA,
                 "batch_id": batch_id,
@@ -966,6 +1046,7 @@ def compare_independent(
                     model,
                     {**meta, "condition": condition},
                     progress,
+                    comparison,
                 )
                 report = aggregate_days(
                     case_rows,
@@ -995,6 +1076,7 @@ def compare_independent(
             "schema": RESOURCE_SCHEMA if resources is not None else BATCH_SCHEMA,
             "batch_id": batch_id,
             "fixed": baseline,
+            **({"campaign": comparison.report()} if comparison else {}),
             "split": split.identity(),
             "criteria": asdict(criteria),
             "rows": rows,

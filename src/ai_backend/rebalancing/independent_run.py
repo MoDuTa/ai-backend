@@ -132,8 +132,31 @@ class IndependentDays:
     def engine(self, day, seed, policy=None):
         return self.build(day, seed, policy)[0]
 
-    def build(self, day, seed, policy, *, model=None, carry=None, continuation=None):
-        if (policy == "C0") != (self.campaign is not None):
+    def build(
+        self,
+        day,
+        seed,
+        policy,
+        *,
+        model=None,
+        carry=None,
+        continuation=None,
+        comparison_campaign=None,
+    ):
+        if comparison_campaign is not None and (
+            self.area.id != SEOUL
+            or self.training
+            or self.campaign is not None
+            or not isinstance(comparison_campaign, SeoulCampaign)
+            or comparison_campaign.day != day
+            or comparison_campaign.holiday != (day in self.holidays)
+            or policy != "C0"
+            or model is not None
+        ):
+            raise ValueError("서울 C0 비교 명단과 검증 조건 불일치")
+        if (policy == "C0") != (
+            self.campaign is not None or comparison_campaign is not None
+        ):
             raise ValueError("C0 독립일 평가에만 서울 지정 명단을 사용하세요.")
         if self.campaign is not None and (
             self.campaign.day != day
@@ -161,7 +184,7 @@ class IndependentDays:
             data = replace(data, carry_in=rides)
             options.update(mileage_opening=ledger, walk_opening=walks)
         if policy == "C0":
-            options["policy"] = self.campaign
+            options["policy"] = comparison_campaign or self.campaign
         elif policy == "E0-A":
             options["independent_policy"] = IndependentPolicy.from_model(model)
         elif policy in ("T0", "T", "T+E0-A"):

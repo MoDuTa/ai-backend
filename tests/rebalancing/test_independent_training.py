@@ -1096,6 +1096,7 @@ def test_truck_sweeps_and_selector(tmp_path, monkeypatch):
 
     def capture(*args, **kwargs):
         assert kwargs["truck"] == {"run_id": "T", "steps": 144, "checksum": "a" * 64}
+        assert kwargs["campaign_source"] == "estimate"
         assert kwargs["sweep"] == "staffing" and not kwargs["stress"]
         raise ValueError("일괄 설정 전달 완료")
 
@@ -1114,11 +1115,20 @@ def test_truck_sweeps_and_selector(tmp_path, monkeypatch):
             with user:
                 model.set_value("E0-A")
                 truck.set_value("T")
+            await user.should_see("총 98건")
+            [campaign] = user.find(
+                kind=ui.select, content="서울시 시민참여 마일리지"
+            ).elements
+            with user:
+                campaign.set_value("off")
             await user.should_see("총 84건")
-            [sweep] = user.find(kind=ui.select, content="6개 정책 실험 범위").elements
+            [sweep] = user.find(kind=ui.select, content="정책 실험 범위").elements
             with user:
                 sweep.set_value("staffing")
             await user.should_see("총 336건")
+            with user:
+                campaign.set_value("estimate")
+            await user.should_see("총 392건")
             user.find(kind=ui.button, content="14일 비교 시작").click()
             await user.should_see("학습 배차 알고리즘·주기를 맞추세요.")
             runs[1].dispatch = runs[0].dispatch

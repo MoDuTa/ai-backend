@@ -246,7 +246,10 @@ class SampleCollector:
             day != self.start.date().isoformat()
             or type(seed) is not int
             or seed != self.inputs["citizen_seed"]
-            or policy not in MATRIX_POLICIES
+            or (
+                policy not in MATRIX_POLICIES
+                and not (policy == "C0" and self.inputs.get("seoul_campaign"))
+            )
         ):
             raise ValueError("입력과 보고서 날짜·시드·정책을 확인하세요.")
         if self.steps != STEPS or report["steps"] != STEPS or report["balance_error"]:
