@@ -8,7 +8,8 @@ from ai_backend.features.regions import DAEJEON, SEOUL
 from .engine.citizens import M0, M1, RESPONSE_MULTIPLIERS, CitizenResponse
 from .fieldops.supply import STAFFING_PERCENTS, seoul_supply
 
-RESOURCE_SCHEMA = "resource-v2"
+RESOURCE_SCHEMA = "resource-v3"
+BEHAVIORS = {"regional": "지역 기준 · 최대 효용", "nearest": "지역 기준 · 거리 우선"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,8 +17,11 @@ class ResourceScenario:
     region: str
     staffing_percent: int = 100
     response_multiplier: float = 1.0
+    behavior: str = "regional"
 
     def __post_init__(self):
+        if not isinstance(self.behavior, str) or self.behavior not in BEHAVIORS:
+            raise ValueError("등록된 시민 반응 조건을 선택하세요.")
         if self.region not in (SEOUL, DAEJEON):
             raise ValueError("운영 자원 실험 지역을 확인하세요.")
         if (
@@ -38,6 +42,7 @@ class ResourceScenario:
         return CitizenResponse(
             seed=seed,
             region=self.region,
+            maximize_utility=self.behavior != "nearest",
             rental_sensitivity=M0,
             return_sensitivity=M1 if self.region == SEOUL else M0,
             response_multiplier=self.response_multiplier,
@@ -50,29 +55,39 @@ class ResourceScenario:
             if self.region == SEOUL
             else "모의 차량 1대"
         )
-        return f"{roster} · 수락 {self.response_multiplier:g}배"
+        suffix = "" if self.behavior == "regional" else " · " + BEHAVIORS[self.behavior]
+        return f"{roster} · 수락 {self.response_multiplier:g}배{suffix}"
 
     @classmethod
-    def restore(cls, region, settings):
+    def restore(cls, region, settings, *, legacy=False):
+        keys = {"region", "staffing_percent", "response_multiplier"}
+        if not legacy:
+            keys.add("behavior")
         if (
             not isinstance(settings, dict)
-            or set(settings) != {"region", "staffing_percent", "response_multiplier"}
+            or set(settings) != keys
             or settings["region"] != region
         ):
             raise ValueError("운영 자원 실험 설정과 지역을 확인하세요.")
         return cls(**settings)
 
-    def verify(self, day, signature):
+    def verify(self, day, signature, *, legacy=False):
         """실행한 엔진의 입력을 대조하고 예정 편성의 최대 가용 대수를 반환한다."""
         fleet = signature["routes"]["schedule"]
         response = signature["citizen_response"]
+        expected_response = (
+            CitizenResponse(
+                region=self.region, response_multiplier=self.response_multiplier
+            )
+            if legacy
+            else self.response(0)
+        )
         if (
             fleet["region"] != self.region
             or fleet["day"] != day
             or fleet["delay_percent"] != 0
             or fleet.get("staffing_percent", 100) != self.staffing_percent
-            or response["region"] != self.region
-            or response.get("response_multiplier", 1) != self.response_multiplier
+            or response != expected_response.settings()
         ):
             raise ValueError("운영 자원 설정과 실제 시뮬레이션 입력이 다릅니다.")
         if self.region == DAEJEON:
@@ -105,6 +120,12 @@ def comparison_scenarios(target: ResourceScenario, sweep: str = "selected"):
         cases = (baseline, normal, target)
     elif sweep == "staffing" and region == SEOUL:
         cases = tuple(ResourceScenario(region, n) for n in (100, 90, 80, 70))
+    elif sweep == "candidate":
+        cases = (
+            baseline,
+            normal,
+            ResourceScenario(region, target.staffing_percent, behavior="nearest"),
+        )
     elif sweep == "response":
         cases = (
             baseline,

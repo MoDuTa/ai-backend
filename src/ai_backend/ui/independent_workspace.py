@@ -21,6 +21,7 @@ from ai_backend.rebalancing.fieldops.dispatch_checkpoint import recorded_dispatc
 from ai_backend.rebalancing.fieldops.supply import STAFFING_PERCENTS
 from ai_backend.rebalancing.regions import SEOUL
 from ai_backend.rebalancing.resource_scenario import (
+    BEHAVIORS,
     RESOURCE_SCHEMA,
     ResourceScenario,
     comparison_scenarios,
@@ -93,6 +94,7 @@ def _headings(batch):
         return headings | {
             "staffing_percent": "편성 유지율(%)",
             "response_multiplier": "수락 배율",
+            "behavior": "시민 반응 조건",
             "available_peak": "최대 가용(대)",
         }
     return headings
@@ -168,7 +170,11 @@ def _report(batch, open_saved):
             f"{dispatch_label(recorded_dispatch(config))} · OR-Tools {config['ortools_version']}"
         ).classes("subtle")
     if "resources" in batch:
-        scenario = ResourceScenario.restore(batch["region"], batch["resources"])
+        scenario = ResourceScenario.restore(
+            batch["region"],
+            batch["resources"],
+            legacy=batch["schema"] != RESOURCE_SCHEMA,
+        )
         ui.label(f"운영 자원 진단 · {scenario.label} · 공식 채택 제외").classes(
             "font-semibold"
         )
@@ -378,9 +384,10 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
     models = {}
     trucks = {}
     scenarios = [
-        ResourceScenario(region, staffing, multiplier)
+        ResourceScenario(region, staffing, multiplier, behavior)
         for staffing in (STAFFING_PERCENTS if region == SEOUL else (100,))
-        for multiplier in RESPONSE_MULTIPLIERS
+        for behavior in BEHAVIORS
+        for multiplier in (RESPONSE_MULTIPLIERS if behavior == "regional" else (1.0,))
     ]
     choices = {item.label: item for item in scenarios}
     busy = False
@@ -575,6 +582,10 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         ui.label(
             "T0는 무지급, T는 규칙 지급, T+E0-A는 학습 지급입니다. 세 조합은 같은 T를 사용합니다."
         ).classes("subtle")
+        profile = "서울 대여 M0 · 반납 M1" if region == SEOUL else "대전 대여·반납 M0"
+        ui.label(
+            f"{profile} · 기본은 최대 효용입니다. 거리 우선은 진단 전용입니다."
+        ).classes("subtle")
         resource = ui.select(
             {"standard": "일반 비교", **{k: "자원 진단 · " + k for k in choices}},
             label="운영 자원 실험 조건",
@@ -596,6 +607,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
 
         modes = {
             "selected": "선택 조건과 기본 편성 대조",
+            "candidate": "선택한 편성에서 최대 효용과 거리 우선 비교 · 수락 1배",
             "response": "선택한 편성에서 수락 1·0.5·0배 일괄 비교",
         }
         if region == SEOUL:
@@ -613,7 +625,9 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
             stress.set_visibility(standard and not truck.value)
             sweep.set_visibility(bool(truck.value))
             resource.set_visibility(not truck.value or sweep.value != "staffing")
-            if truck.value and sweep.value == "response":
+            if truck.value and sweep.value == "candidate":
+                resource.set_label("편성만 사용 · 후보 선택 방식 2종 비교")
+            elif truck.value and sweep.value == "response":
                 resource.set_label("기준 편성 선택 · 수락 배율은 1·0.5·0으로 대체")
             else:
                 resource.set_label("운영 자원 실험 조건")

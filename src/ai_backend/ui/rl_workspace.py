@@ -742,7 +742,7 @@ def rl_workspace(
                     .classes("w-full")
                 )
                 truck_hint = ui.label(
-                    "T · 57열 · 개입률 0·50·100% · 적용 2분 전 마감 · 시민 반응 R2 · 과거 평균과 월 예산표 사용. 기본 실험은 규칙 지급 C입니다. 고정 E0-A는 같은 지역·용도·날짜표와 지점 구성이 필요하며 T 학습일 안에서 학습한 모델만 선택하세요."
+                    "T · 57열 · 개입률 0·50·100% · 적용 2분 전 마감 · 시민 반응 R2(서울 반납 M1, 그 외 M0, 최대 효용) · 과거 평균과 월 예산표 사용. 기본 실험은 규칙 지급 C입니다. 고정 E0-A는 같은 지역·용도·날짜표와 지점 구성이 필요하며 T 학습일 안에서 학습한 모델만 선택하세요."
                 ).classes("subtle")
                 assumptions = ui.label().classes("text-amber-900 font-semibold")
                 purpose = purpose_field().classes("w-full")
@@ -787,7 +787,7 @@ def rl_workspace(
                 with ui.column().classes("w-full") as panel_box:
                     panel = ExperimentPanel()
                 independent_hint = ui.label(
-                    "E0-A · 예산 입력 없는 24열 · 마일리지 5종 · 적용 2분 전 마감 · 시민 반응 R2 · 공휴일 반영 · 규칙 배차와 기준선에만 과거 평균 사용. 학습은 개인·거래 한도와 지급 비용을 적용합니다. 제한 예산 검증에만 config/rebalancing/budgets의 월 예산표가 필요합니다. 서울 개발은 권역표가 없으면 11개 모의 센터를 사용합니다. 본 실험은 지역별 criteria.json과 서울 fleet.json이 필요합니다."
+                    "E0-A · 예산 입력 없는 24열 · 마일리지 5종 · 적용 2분 전 마감 · 시민 반응 R2(서울 반납 M1, 그 외 M0, 최대 효용) · 공휴일 반영 · 규칙 배차와 기준선에만 과거 평균 사용. 학습은 개인·거래 한도와 지급 비용을 적용합니다. 제한 예산 검증에만 config/rebalancing/budgets의 월 예산표가 필요합니다. 서울 개발은 권역표가 없으면 11개 모의 센터를 사용합니다. 본 실험은 지역별 criteria.json과 서울 fleet.json이 필요합니다."
                 ).classes("subtle")
                 independent_hint.set_visibility(False)
                 fields = (

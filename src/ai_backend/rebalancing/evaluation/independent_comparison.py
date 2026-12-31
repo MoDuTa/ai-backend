@@ -54,9 +54,17 @@ from .policy_analysis import PAIRS, analyze, pairs_csv
 from .preflight import Preflight
 from .recording import Recorder, checksum, encode, publish, read_manifest, root
 
-MATRIX_SCHEMA = "policy-matrix-v3"
+MATRIX_SCHEMA = "policy-matrix-v4"
+_OLD_RESOURCES = ("resource-v1", "resource-v2")
+_OLD_MATRICES = ("policy-matrix-v2", "policy-matrix-v3")
 _LEGACY_MATRIX = "policy-matrix-v2"
-_WITH_DISPATCH = (BATCH_SCHEMA, RESOURCE_SCHEMA, MATRIX_SCHEMA)
+_WITH_DISPATCH = (
+    BATCH_SCHEMA,
+    RESOURCE_SCHEMA,
+    MATRIX_SCHEMA,
+    "resource-v2",
+    "policy-matrix-v3",
+)
 _WITH_PRESET = (9, "resource-v1", _LEGACY_MATRIX)
 STARTS = {
     SEOUL: (date(2025, 1, 13), date(2025, 9, 4)),
@@ -511,7 +519,9 @@ def read_batch(region, key, *, verify=True):
         not in (1, 2, 3, 4, 5, 6, 7, 8, *_WITH_PRESET, *_WITH_DISPATCH)
     ):
         raise ValueError("비교표 지역·ID·판본이 다릅니다.")
-    if (batch["schema"] in ("resource-v1", RESOURCE_SCHEMA)) != ("resources" in batch):
+    if (batch["schema"] in (*_OLD_RESOURCES, RESOURCE_SCHEMA)) != (
+        "resources" in batch
+    ):
         raise ValueError("운영 자원 진단 판본과 설정이 일치하지 않습니다.")
     if batch["schema"] in _WITH_DISPATCH:
         dispatch = recorded_dispatch(batch.get("dispatch"))
@@ -521,12 +531,13 @@ def read_batch(region, key, *, verify=True):
         batch["schema"] not in _WITH_PRESET or "preset" not in batch["dispatch"]
     ):
         raise ValueError("구판 비교표에 새 배차 설정이 섞였습니다.")
+    legacy = batch["schema"] in (*_OLD_RESOURCES, *_OLD_MATRICES)
     resources = (
-        ResourceScenario.restore(region, batch["resources"])
+        ResourceScenario.restore(region, batch["resources"], legacy=legacy)
         if "resources" in batch
         else None
     )
-    matrix = batch["schema"] in (_LEGACY_MATRIX, MATRIX_SCHEMA)
+    matrix = batch["schema"] in (*_OLD_MATRICES, MATRIX_SCHEMA)
     if matrix != ("matrix" in batch) or matrix != ("truck_model" in batch):
         raise ValueError("정책 비교 판본과 모델 설정이 다릅니다.")
     if verify:
@@ -574,7 +585,7 @@ def read_batch(region, key, *, verify=True):
                             "지도 기록의 두 정책과 비교표의 가중치가 다릅니다."
                         )
                 settings = batch["matrix"][row["condition"]]
-                resources = ResourceScenario.restore(region, settings)
+                resources = ResourceScenario.restore(region, settings, legacy=legacy)
                 if (
                     record.get("truck_model") != batch["truck_model"]
                     or record.get("matrix") != batch["matrix"]
@@ -587,7 +598,7 @@ def read_batch(region, key, *, verify=True):
                 resources is not None
                 and (
                     (not matrix and row["condition"] != "baseline")
-                    or resources.verify(row["day"], record["signature"])
+                    or resources.verify(row["day"], record["signature"], legacy=legacy)
                     != row["available_peak"]
                 )
             ):
@@ -645,7 +656,11 @@ def list_batches(region):
                 if "resources" in batch:
                     labels[path.name] += (
                         " · 자원 진단 · "
-                        + ResourceScenario.restore(region, batch["resources"]).label
+                        + ResourceScenario.restore(
+                            region,
+                            batch["resources"],
+                            legacy=batch["schema"] in _OLD_RESOURCES,
+                        ).label
                     )
             except (KeyError, TypeError, ValueError, OSError):
                 labels[path.name] = f"손상된 기록 · {path.name[:8]}"
@@ -911,13 +926,20 @@ def _matrix_results(batch):
         or ResourceScenario(region).label not in batch["matrix"]
     ):
         raise ValueError("기준 편성·정책별 재생 기록을 확인하세요.")
-    target = ResourceScenario.restore(region, list(batch["matrix"].values())[-1])
-    if batch["matrix"] != {
+    legacy = batch.get("schema") in _OLD_MATRICES
+    target = ResourceScenario.restore(
+        region, list(batch["matrix"].values())[-1], legacy=legacy
+    )
+    requested = {
         s.label: asdict(s) for s in comparison_scenarios(target, batch["sweep"])
-    }:
+    }
+    if legacy:
+        for config in requested.values():
+            config.pop("behavior")
+    if batch["matrix"] != requested:
         raise ValueError("요청한 일괄 검증 조건이 누락되거나 섞였습니다.")
     for label, settings in batch["matrix"].items():
-        if ResourceScenario.restore(region, settings).label != label:
+        if ResourceScenario.restore(region, settings, legacy=legacy).label != label:
             raise ValueError("편성 조건과 표시 이름이 다릅니다.")
         group = [row for row in rows if row["condition"] == label]
         reports[label] = aggregate_days(

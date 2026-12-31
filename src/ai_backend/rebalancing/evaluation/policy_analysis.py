@@ -246,6 +246,8 @@ def analyze(batch, reports, criteria, expected):
                 and p["policy"] == name
                 and p["screen"] == "허용 범위"
                 and batch["matrix"][p["condition"]]["response_multiplier"] == 1
+                and batch["matrix"][p["condition"]].get("behavior", "regional")
+                == "regional"
             ]
             staffing[name] = min(passed, default=None)
     return {"summary": summary, "pairs": pairs, "min_tested_staffing": staffing}

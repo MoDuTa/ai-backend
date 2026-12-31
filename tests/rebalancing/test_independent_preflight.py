@@ -372,3 +372,60 @@ def test_region_response_is_direction_specific_and_preflight_checks_both():
     }
     with pytest.raises(ValueError, match="지역별 R2"):
         _check_inputs(wrong, "seoul", DAY, 17, False)
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_candidate_sweep_only_changes_candidate_rule(region):
+    from ai_backend.rebalancing.resource_scenario import comparison_scenarios
+
+    target = ResourceScenario(region, 80 if region == "seoul" else 100, 0.5)
+    scenarios = comparison_scenarios(target, "candidate")
+    primary, control = scenarios[-2:]
+    assert primary.response(3).maximize_utility
+    assert primary.response_multiplier == control.response_multiplier == 1
+    assert replace(primary.response(3), maximize_utility=False) == control.response(3)
+    assert primary.label != control.label
+    with pytest.raises(ValueError):
+        ResourceScenario(region, behavior="unsupported")
+    legacy = {"region": region, "staffing_percent": 100, "response_multiplier": 1.0}
+    assert ResourceScenario.restore(region, legacy, legacy=True) == ResourceScenario(
+        region
+    )
+    with pytest.raises(ValueError):
+        ResourceScenario.restore(region, legacy)
+
+
+def test_replay_checks_actual_candidate_rule_and_directional_slopes():
+    scenario = ResourceScenario("daejeon")
+    day = DAY.isoformat()
+    signature = {
+        "routes": {
+            "schedule": {
+                "day": day,
+                "region": "daejeon",
+                "delay_percent": 0,
+                "owned": {"mock-1": 1},
+                "schedules": {},
+                "supply_percent": None,
+            }
+        },
+        "citizen_response": scenario.response(1).settings(),
+    }
+    assert scenario.verify(day, signature) == 1
+    for field, invalid in (
+        ("maximize_utility", False),
+        ("return", {"per_point": 0.002, "per_meter": 0.004}),
+    ):
+        with pytest.raises(ValueError, match="실제 시뮬레이션"):
+            scenario.verify(
+                day,
+                {
+                    **signature,
+                    "citizen_response": {
+                        **signature["citizen_response"],
+                        field: invalid,
+                    },
+                },
+            )
+    signature["citizen_response"] = CitizenResponse(region="daejeon").settings()
+    assert scenario.verify(day, signature, legacy=True) == 1
