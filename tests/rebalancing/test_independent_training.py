@@ -1053,6 +1053,33 @@ def test_truck_sweeps_and_selector(tmp_path, monkeypatch):
     asyncio.run(check())
 
 
+@pytest.mark.parametrize("stage", ["관측 통계 준비", "표준화 통계 계산"])
+def test_precompute_stop_before_cache_or_during_calibration(tmp_path, monkeypatch, stage):
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    from ai_backend.ui.rl_worker import TrainingPaused
+
+    monkeypatch.chdir(tmp_path)
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    req = replace(
+        fixture_inputs(monkeypatch, drive, "daejeon"),
+        precompute_only=True,
+        share_statistics=True,
+    )
+    cache = req.statistics_cache(drive, None)
+    stop = Event()
+
+    def report(**row):
+        if row.get("stage") == stage:
+            stop.set()
+
+    with pytest.raises(TrainingPaused):
+        train_region(drive, req, report, stop)
+    assert stop.is_set()
+    assert not cache.local.exists() and not cache.drive.exists()
+
+
 @pytest.mark.parametrize("region,policy", [("seoul", "E0-A"), ("daejeon", "T")])
 def test_calibrate_then_train_from_drive_and_local(
     tmp_path, monkeypatch, region, policy

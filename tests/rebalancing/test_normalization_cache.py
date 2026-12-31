@@ -145,3 +145,56 @@ def test_aborted_calibration_saves_nothing(tmp_path, monkeypatch, model):
     with pytest.raises(InterruptedError):
         cache.prepare(model, {"torch": "2.16"}, stop)
     assert not cache.local.exists() and not cache.drive.exists()
+
+
+@pytest.mark.parametrize("source", ["local", "drive"])
+def test_stopped_precompute_preserves_cache_hit(tmp_path, monkeypatch, model, source):
+    from ai_backend.rebalancing import normalization_cache
+    from ai_backend.ui.rl_worker import TrainingPaused
+
+    monkeypatch.chdir(tmp_path)
+    cache = replace(request(), precompute_only=True).statistics_cache(tmp_path, None)
+    spec = {"torch": "2.16"}
+    root = getattr(cache, source)
+    replace(cache, local=root, drive=None).prepare(model, spec, lambda: None)
+    [existing] = root.rglob("*.json")
+    original = existing.read_bytes()
+    restored = False
+    restore = normalization_cache._restore
+
+    def on_restore(*args):
+        nonlocal restored
+        restore(*args)
+        restored = True
+
+    def check_stop():
+        if restored:
+            raise TrainingPaused
+
+    monkeypatch.setattr(normalization_cache, "_restore", on_restore)
+    with pytest.raises(TrainingPaused):
+        replace(cache, publish=True, check_stop=check_stop).prepare(
+            model, spec, lambda: pytest.fail("기존 통계 재계산")
+        )
+    assert list(tmp_path.rglob("*.json")) == [existing]
+    assert existing.read_bytes() == original
+
+
+def test_stop_after_local_save_skips_drive(tmp_path, monkeypatch, model):
+    from ai_backend.ui.rl_worker import TrainingPaused
+
+    monkeypatch.chdir(tmp_path)
+    cache = replace(
+        request(), precompute_only=True, share_statistics=True
+    ).statistics_cache(tmp_path, None)
+
+    def check_stop():
+        if list(cache.local.rglob("*.json")):
+            raise TrainingPaused
+
+    with pytest.raises(TrainingPaused):
+        replace(cache, check_stop=check_stop).prepare(
+            model, {"torch": "2.16"}, lambda: None
+        )
+    assert "로컬" in cache.candidates()
+    assert not cache.drive.exists()

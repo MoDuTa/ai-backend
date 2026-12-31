@@ -121,6 +121,11 @@ class NormalizationCache:
     publish: bool
     only: bool
     report: Callable | None
+    check_stop: Callable[[], None] | None = None
+
+    def _check_precompute(self):
+        if self.only and self.check_stop is not None:
+            self.check_stop()
 
     def candidates(self) -> str:
         """입력 준비 전에는 같은 설정의 파일 유무만 알 수 있다."""
@@ -144,6 +149,7 @@ class NormalizationCache:
         )
 
     def prepare(self, model, spec, calculate: Callable):
+        self._check_precompute()
         key = _identity(spec)
         source = "새로 계산"
         for name, root in (("로컬", self.local), ("Drive", self.drive)):
@@ -162,9 +168,11 @@ class NormalizationCache:
             source = name
             break
         else:
+            self._check_precompute()
             calculate()
             model.check_training_coverage()
 
+        self._check_precompute()
         record = {
             "schema": SCHEMA,
             "selection": self.selection,
@@ -179,15 +187,16 @@ class NormalizationCache:
             if root is None or name == source or (name == "Drive" and not self.publish):
                 continue
             try:
-                _save(
-                    _folder(root, self.selection) / f"{key}.json", data, name == "Drive"
-                )
+                path = _folder(root, self.selection) / f"{key}.json"
+                self._check_precompute()
+                _save(path, data, name == "Drive")
             except (OSError, ValueError):
                 logger.warning("%s 통계 저장 실패", name, exc_info=True)
                 notes.append(f"{name} 저장 실패")
             else:
                 available = True
                 notes.append(f"{name} 저장")
+        self._check_precompute()
         if self.only and not available:
             raise ValueError(
                 "표준화 통계를 저장할 수 없습니다. 저장 경로를 확인하세요."
