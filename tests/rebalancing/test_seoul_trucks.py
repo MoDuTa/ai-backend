@@ -129,3 +129,35 @@ def test_setup_once_per_physical_stop(setup):
         fleet.complete(event, SimpleNamespace(outcome=Outcome.APPLIED))
     fleet.finish(Interval(data.initial))
     assert times == [setup + 60, setup + 120]
+
+
+def test_same_residual_and_missing_neighbors():
+    from ai_backend.rebalancing.evaluation.seoul_residuals import (
+        Hourly,
+        compare,
+        magnitude,
+    )
+
+    observed = Hourly()
+    simulated = Hourly()
+    for series in (observed, simulated):
+        series.stock = {("1", i): s for i, s in enumerate([1, 1, 11, 11, 1, 1])}
+        series.net["1", 1] = -3
+    simulated.stock.pop(("1", 5))
+    summary, rows = compare(observed, simulated, {"1": "a"})
+    assert summary["station_hours"] == 2
+    assert summary["observed_delivery"] == summary["simulated_delivery"] == 1
+    assert summary["observed_pickup"] == 0
+    assert observed.sample("1", 3) == ("pickup", "10-15", True)
+    assert len(rows) == 4
+    assert [magnitude(-x) for x in (0, 2, 5, 9, 15, 16)] == [
+        "0",
+        "1-2",
+        "3-5",
+        "6-9",
+        "10-15",
+        "16+",
+    ]
+    observed.missing.add(("1", 1))
+    with pytest.raises(ValueError, match="공통 표본"):
+        compare(observed, simulated, {"1": "a"})
