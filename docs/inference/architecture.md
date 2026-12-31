@@ -1,6 +1,6 @@
 # 추론 서버 아키텍처
 
-[문서 목차](../README.md) · [분리형 실행과 준비물](prediction-v2.md#시험-환경과-준비물) · [분리 API 전환 작업](#분리-api-전환-작업)
+[문서 목차](../README.md) · [분리형 실행과 준비물](prediction-v2.md#시험-환경과-준비물) · [분리 API 전환 작업](#분리-api-전환-작업) · [근거 기록 규칙](../README.md#근거-기록-규칙)
 
 [서비스 기능](../requirements/ai-service.md) · [API 명세와 요청 예시](api.md) · [장애 대응](../operations/runbook.md)
 

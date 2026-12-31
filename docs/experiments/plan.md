@@ -1,6 +1,6 @@
 # 실험 및 모델 평가 계획서
 
-[문서 목차](../README.md)
+[문서 목차](../README.md) · [근거 기록 규칙](../README.md#근거-기록-규칙)
 
 [지역별 학습 전략 v1.2](training-strategy.md) · [공유 날짜표 확인](../platform/guide.md#강화학습-날짜-분할-공유)
 
