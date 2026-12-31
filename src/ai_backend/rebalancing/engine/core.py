@@ -55,6 +55,7 @@ from .rewards import (
     WalkOpening,
     score_interval,
 )
+from .seoul_campaign import SEOUL_LIMITS, SeoulCampaign, SeoulLedger
 from .seoul_mileage import SeoulMileage
 from .settlement import DEFAULT_SETTLEMENT_MINUTES, ClosingState, DaySettlement
 
@@ -256,8 +257,11 @@ class SimulationEngine:
                     raise ValueError(
                         "미결 대여와 일치하는 이월 반납 예약이 필요합니다."
                     )
+        campaign = isinstance(policy, SeoulCampaign)
+        if campaign and (mileage_opening is not None or walk_opening is not None):
+            raise ValueError("서울 C0는 독립일만 지원합니다.")
         if mileage_limits is None:
-            mileage_limits = MileageLimits()
+            mileage_limits = SEOUL_LIMITS if campaign else MileageLimits()
         response = response or CitizenResponse()
         self._reward_state = RewardState(
             walks=walk_opening.restore(initial) if walk_opening is not None else []
@@ -271,7 +275,8 @@ class SimulationEngine:
             raise ValueError("이미 거래된 운행에 이월 대여 예약이 있습니다.")
         self._region = response.region
         self._excess_percent = EXCESS_PERCENT[response.region]
-        self._ledger = MileageLedger(
+        ledger_type = SeoulLedger if campaign else MileageLedger
+        self._ledger = ledger_type(
             initial.at,
             (
                 trip.trip_id
@@ -285,6 +290,7 @@ class SimulationEngine:
             seed=mileage_seed,
             seoul=seoul_mileage,
             region=response.region,
+            **({"campaign": policy} if campaign else {}),
         )
         if (
             mileage_limits.show_available
@@ -491,6 +497,11 @@ class SimulationEngine:
             "citizen_response": self._fleet.response.settings(),
             "citizen_seed": self._fleet.response.seed,
             "ledger_sha256": self._ledger.input_digest(),
+            **(
+                {"seoul_campaign": self._policy.signature()}
+                if isinstance(self._policy, SeoulCampaign)
+                else {}
+            ),
             "limits": self.mileage_assumptions["limits"],
             "routes": fleet.input_signature()
             if fleet is not None
@@ -637,6 +648,10 @@ class SimulationEngine:
 
     def plan(self, actions: Mapping[str, StationAction] | None = None) -> StepPlan:
         """직접 전달한 행동이 있으면 내장 정책 대신 사용한다. 계획만으로 재고는 바뀌지 않는다."""
+        if isinstance(self._policy, SeoulCampaign) and actions is not None:
+            raise ValueError(
+                "서울 C0의 지정 마일리지를 외부 행동으로 바꿀 수 없습니다."
+            )
         self._ensure_usable()
         if self._plan is not None:
             if actions is not None and actions != self._plan.decision.actions:
@@ -725,6 +740,7 @@ class SimulationEngine:
             results, choices, opportunities, payments, completed, ongoing = (
                 self._apply_events(interval, events, plan.decision.actions)
             )
+            payments.extend(self._ledger.release_before(stop))
 
         # 아직 시도하지 못한 우회는 미결로 남긴다. 실제 도착 때에만 결과를 판정한다.
         midnight_pending = ()
@@ -845,6 +861,7 @@ class SimulationEngine:
             results, choices, _, payments, completed, ongoing = self._apply_events(
                 interval, self._queue.before(stop), {}, closing=True
             )
+            payments.extend(self._ledger.release_before(stop))
             if vehicles is not None:
                 vehicles.finish(interval)
 
@@ -875,7 +892,9 @@ class SimulationEngine:
             if self._region == "seoul" and self._seoul_working_loads:
                 from .settlement import check_seoul_settlement
 
-                check_seoul_settlement(self._settlement)
+                check_seoul_settlement(
+                    self._settlement, campaign=isinstance(self._policy, SeoulCampaign)
+                )
             return self._settlement
 
     def _interval_events(self, plans, interval, stop, distance, handling):

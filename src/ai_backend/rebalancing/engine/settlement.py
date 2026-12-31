@@ -93,7 +93,7 @@ class DaySettlement:
         }
 
 
-def check_seoul_settlement(settlement: DaySettlement):
+def check_seoul_settlement(settlement: DaySettlement, *, campaign=False):
     """다음 날 신규 요청과 같은 운행·방향의 중복 승인을 차단한다."""
     opened = settlement.midnight
     eligible = {t.trip_id for t in opened.riding}
@@ -112,6 +112,15 @@ def check_seoul_settlement(settlement: DaySettlement):
     seen = set()
     for p in settlement.payments:
         key = p.trip_id, p.kind
-        if key in seen or p.trip_id not in returned:
+        # C0에서 자정 직전에 반납한 운행은 5분 재대여 심사만 남을 수 있다.
+        claim = opened.ledger.pending.get(p.trip_id) if campaign else None
+        deferred = (
+            claim is not None
+            and claim.returned is not None
+            and p.returned_at == claim.returned.at
+            and p.rider_id == claim.rider
+            and key not in opened.ledger.paid
+        )
+        if key in seen or (p.trip_id not in returned and not deferred):
             raise ValueError("정산 중 중복 지급 또는 미등록 거래")
         seen.add(key)

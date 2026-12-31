@@ -8,6 +8,7 @@ from pathlib import Path
 from .engine.budget import load_plan
 from .engine.inventory import independent_inventory
 from .engine.mileage import TRAINING_BUDGET_MODE, TrainingLimits, planned_limits
+from .engine.seoul_campaign import SEOUL_LIMITS, SeoulCampaign
 from .engine.seoul_mileage import SeoulMileage
 from .evaluation.day_conditions import _holidays
 from .evaluation.fleet import routed_engine
@@ -60,6 +61,7 @@ class IndependentDays:
         resources: ResourceScenario | None = None,
         training=False,
         dispatch: DispatchSettings = DEFAULT_DISPATCH,
+        campaign: SeoulCampaign | None = None,
     ):
         self.root = Path(drive) / "config" / "rebalancing"
         self.area = area
@@ -80,6 +82,11 @@ class IndependentDays:
         # 독립일 종료 정산은 다음 날 자정부터 24시간 미만이다. 월말에는
         # 제한 예산 평가에서만 다음 달 표를 미리 읽고 검증 조건에 기록한다.
         days = tuple(days)
+        if campaign is not None and (
+            self.area.id != SEOUL or training or days != (campaign.day,)
+        ):
+            raise ValueError("C0는 서울 지정일 하루 평가 전용입니다.")
+        self.campaign = campaign
         months = {
             at.strftime("%Y-%m")
             for day in days
@@ -88,7 +95,7 @@ class IndependentDays:
         self.training = training
         self.plans = (
             ()
-            if training
+            if training or campaign is not None
             else tuple(
                 load_plan(self.root / "budgets", month) for month in sorted(months)
             )
@@ -99,6 +106,8 @@ class IndependentDays:
             if not complete:
                 raise ValueError(f"{year}년 전체 공휴일 자료가 필요합니다.")
             self.holidays.update(holidays)
+        if campaign is not None and campaign.holiday != (campaign.day in self.holidays):
+            raise ValueError("서울 C0 명단의 공휴일 여부가 다릅니다.")
 
     def add(self, day, raw, forecast):
         if raw.region != self.area.id:
@@ -124,12 +133,23 @@ class IndependentDays:
         return self.build(day, seed, policy)[0]
 
     def build(self, day, seed, policy, *, model=None, carry=None, continuation=None):
+        if (policy == "C0") != (self.campaign is not None):
+            raise ValueError("C0 독립일 평가에만 서울 지정 명단을 사용하세요.")
+        if self.campaign is not None and (
+            self.campaign.day != day
+            or carry is not None
+            or continuation is not None
+            or model is not None
+        ):
+            raise ValueError("C0는 해당 날짜의 서울 명단과 독립일 평가가 필요합니다.")
         data, forecast = self.store.get(day)
         options = independent_inventory(self.area.id)
         if self.area.id == SEOUL:
             options["seoul_working_loads"] = True
+            # C0에는 지자체 월 배정액이 없어 U2 대신 가상 월 누계 U1을 쓴다.
+            history = "U0" if self.training else "U2"
             options["seoul_mileage"] = SeoulMileage(
-                history="U0" if self.training else "U2"
+                history="U1" if policy == "C0" else history
             )
         if continuation is not None:
             if self.area.id != SEOUL or self.training or carry is not None:
@@ -140,7 +160,9 @@ class IndependentDays:
             ledger, walks, rides = carry
             data = replace(data, carry_in=rides)
             options.update(mileage_opening=ledger, walk_opening=walks)
-        if policy == "E0-A":
+        if policy == "C0":
+            options["policy"] = self.campaign
+        elif policy == "E0-A":
             options["independent_policy"] = IndependentPolicy.from_model(model)
         elif policy in ("T0", "T", "T+E0-A"):
             from .truck_inference import TruckInference
@@ -159,6 +181,12 @@ class IndependentDays:
             options["policy"] = NoMileage() if policy == "B" else ForecastMileage()
         elif policy is not None:
             raise ValueError("지원하지 않는 독립 비교 정책입니다.")
+        if self.training:
+            limits = TrainingLimits(region=self.area.id, month=day.strftime("%Y-%m"))
+        elif policy == "C0":
+            limits = SEOUL_LIMITS
+        else:
+            limits = planned_limits(self.area.id, data.initial.at, self.plans)
         engine, fleet = routed_engine(
             data,
             forecast,
@@ -167,11 +195,7 @@ class IndependentDays:
             fleet_plan=self.fleets[day],
             response=(self.resources or ResourceScenario(self.area.id)).response(seed),
             mileage_seed=seed,
-            mileage_limits=TrainingLimits(
-                region=self.area.id, month=day.strftime("%Y-%m")
-            )
-            if self.training
-            else planned_limits(self.area.id, data.initial.at, self.plans),
+            mileage_limits=limits,
             **options,
         )
         return engine, fleet, data

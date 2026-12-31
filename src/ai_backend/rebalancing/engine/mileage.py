@@ -708,7 +708,16 @@ class MileageLedger:
         self._finished.add(key)
         return True
 
+    def release_before(self, stop: datetime) -> tuple[Payment, ...]:
+        """추가 관찰이 필요한 정책만 구간 종료 전에 보류 건을 심사한다."""
+        return ()
+
     def _review(self, key):
+        return self._approve(key)
+
+    def _approve(
+        self, key, *, minimum_minutes=5, exclusion=None, annual_remaining=None
+    ):
         claim = self._pending[key]
         first, last = claim.rental, claim.returned
         assert last is not None
@@ -718,8 +727,8 @@ class MileageLedger:
             or None in (first.operating, last.operating)
         ):
             return ()
-        reason = claim.status if claim.status != "normal" else None
-        if last.at - first.at < timedelta(minutes=5):
+        reason = claim.status if claim.status != "normal" else exclusion
+        if last.at - first.at < timedelta(minutes=minimum_minutes):
             reason = "short_trip"
         elif (
             self._seoul and not reason and self._seoul.assumed_late(last.at - first.at)
@@ -749,6 +758,8 @@ class MileageLedger:
                     "daily": self.limits.daily - daily[rider],
                     "monthly": self.limits.monthly - monthly[rider],
                 }
+                if annual_remaining is not None:
+                    available["annual"] = annual_remaining - approved
                 why = min(available, key=available.get)
                 award = min(amount, available[why])
                 if award == amount:
