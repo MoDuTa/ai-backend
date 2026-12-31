@@ -1,6 +1,8 @@
 """학습 전체 기간의 설정 대조와 공유 통계 오염 방지."""
 
 import json
+import os
+import subprocess
 from dataclasses import replace
 from datetime import date
 
@@ -60,6 +62,51 @@ def model():
     model = MileageModel(SlotLayout(("1",), ("c",)))
     model.valid_count.fill_(3)
     return model
+
+
+def _link_directory(link, target):
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/j", str(link), str(target)],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_linked_drive_root_allows_cache_sharing(tmp_path, monkeypatch, model):
+    monkeypatch.chdir(tmp_path)
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    mount = tmp_path / "mount"
+    _link_directory(mount, drive)
+    cache = replace(request(), share_statistics=True).statistics_cache(mount, None)
+    spec = {"torch": "2.16"}
+    cache.prepare(model, spec, lambda: model.mean.fill_(2))
+    assert len(list(drive.rglob("*.json"))) == 1
+
+    model.mean.zero_()
+    reader = replace(cache, local=tmp_path / "second", publish=False)
+    assert "Drive" in reader.candidates()
+    reader.prepare(model, spec, lambda: pytest.fail("공유 통계 재계산"))
+    assert model.mean[0] == 2
+
+
+def test_link_below_drive_root_still_blocks_sharing(tmp_path, monkeypatch, model):
+    monkeypatch.chdir(tmp_path)
+    drive, outside = tmp_path / "drive", tmp_path / "outside"
+    drive.mkdir()
+    outside.mkdir()
+    _link_directory(drive / "experiments", outside)
+    log = []
+    cache = replace(request(), share_statistics=True).statistics_cache(
+        drive, lambda **row: log.append(row["normalization"])
+    )
+    assert "경로 확인 필요" in cache.candidates()
+    cache.prepare(model, {"torch": "2.16"}, lambda: None)
+    assert "Drive 저장 실패" in log[-1]
+    assert not list(outside.iterdir())
 
 
 def test_cache_integrity_and_compatibility(tmp_path, monkeypatch, model):

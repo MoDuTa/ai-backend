@@ -738,6 +738,55 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
     assert list_runs()[0] == [] and "체크섬" in list_runs()[1][0]
 
 
+def test_cache_preview_discards_result_after_seed_change(tmp_path, monkeypatch):
+    from ai_backend.rebalancing.date_split import load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+    from ai_backend.rebalancing.normalization_cache import NormalizationCache
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(rl_workspace, "available", lambda: True)
+    publish_date_split(tmp_path, load_registered_split("seoul"))
+
+    def page():
+        rl_workspace.rl_workspace(TrainingJob(), lambda: tmp_path, lambda: True)
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("일치하는 캐시 없음", retries=60)
+            [seed] = user.find(kind=ui.number, content="난수 시드").elements
+            [hint] = user.find(marker="rl-cache-status").elements
+            messages = []
+            set_text = hint.set_text
+            io_bound = rl_workspace.run.io_bound
+            started, release = asyncio.Event(), asyncio.Event()
+
+            def record(text):
+                messages.append(text)
+                return set_text(text)
+
+            async def delayed(func, *args, **kwargs):
+                if getattr(func, "__func__", None) is NormalizationCache.candidates:
+                    if not started.is_set():
+                        started.set()
+                        await release.wait()
+                        return "이전 시드 캐시"
+                    return "새 시드 캐시"
+                return await io_bound(func, *args, **kwargs)
+
+            monkeypatch.setattr(hint, "set_text", record)
+            monkeypatch.setattr(rl_workspace.run, "io_bound", delayed)
+            user.find(kind=ui.button, content="캐시 확인").click()
+            await asyncio.wait_for(started.wait(), timeout=3)
+            with user:
+                seed.set_value(43)
+            release.set()
+            await user.should_see("새 시드 캐시", retries=60)
+            assert "이전 시드 캐시" not in messages
+
+    asyncio.run(check())
+
+
 def test_statistics_button_and_progress(tmp_path, monkeypatch):
     from ai_backend.rebalancing.date_split import load_registered_split
     from ai_backend.rebalancing.date_split_sharing import publish_date_split

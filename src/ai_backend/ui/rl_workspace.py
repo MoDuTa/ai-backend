@@ -288,16 +288,12 @@ def rl_workspace(
 
     preview_scope = None
 
-    async def preview_statistics(force=False):
-        nonlocal preview_scope
+    def current_preview_scope():
         region, drive = get_region_id(), get_drive()
         if not drive or not dates.can_train or not ready or displayed_region != region:
-            preview_scope = None
-            cache_hint.set_text("학습 기간과 실행 환경을 확인하세요.")
-            return
+            return None
         status = local_status()
-        # 폼과 최근 실행 결과가 바뀔 때만 디스크를 조회한다. 캐시 확인 버튼으로 재조회 가능.
-        scope = (
+        return (
             drive,
             region,
             dates.revision,
@@ -309,9 +305,18 @@ def rl_workspace(
             status.attempt_id if status else None,
             status.normalization if status else None,
         )
+
+    async def preview_statistics(force=False):
+        nonlocal preview_scope
+        scope = current_preview_scope()
+        if scope is None:
+            preview_scope = None
+            cache_hint.set_text("학습 기간과 실행 환경을 확인하세요.")
+            return
         if scope == preview_scope and not force:
             return
         preview_scope = scope
+        drive, region = scope[:2]
         cache_hint.set_text("표준화 캐시 확인 중")
         try:
             request = new_request(region)
@@ -319,13 +324,13 @@ def rl_workspace(
             message = await run.io_bound(cache.candidates)
         except (ValueError, TypeError, KeyError, OSError):
             message = "학습 조건을 확인하세요."
-        if (
-            not cache_hint.is_deleted
-            and preview_scope == scope
-            and drive == get_drive()
-            and region == get_region_id()
-        ):
-            cache_hint.set_text(message or "캐시 확인 실패")
+        # 같은 조건으로 강제 재조회해도 가장 최근에 시작한 조회만 표시한다.
+        if cache_hint.is_deleted or preview_scope is not scope:
+            return
+        if current_preview_scope() != scope:
+            preview_scope = None
+            return
+        cache_hint.set_text(message or "캐시 확인 실패")
 
     async def refresh_cache():
         await preview_statistics(force=True)

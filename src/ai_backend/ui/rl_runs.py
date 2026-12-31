@@ -157,7 +157,8 @@ class RunRequest:
         key = sha256(json.dumps(selection, sort_keys=True).encode()).hexdigest()
         return NormalizationCache(
             get_region(self.region).directory("cache") / "normalization" / self.policy,
-            Path(drive)
+            # 설정한 Drive 루트만 해석하고 하위 경로의 링크는 캐시에서 검사한다.
+            Path(drive).resolve()
             / "experiments"
             / "reinforcement"
             / self.region
