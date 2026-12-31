@@ -31,8 +31,11 @@ from ai_backend.api.prediction_input import (
 )
 from ai_backend.api.prediction_output import FullHorizons
 from ai_backend.rebalancing.contracts import Mileage, PolicyInput
-from ai_backend.rebalancing.contracts.independent import MileageView
-from ai_backend.rebalancing.observations import E0A_WIDTH
+from ai_backend.rebalancing.contracts.independent import (
+    HistoricalMileageView,
+    MileageView,
+)
+from ai_backend.rebalancing.observations import E0A_WIDTH, HISTORY_WIDTH
 from ai_backend.rebalancing.policies import ForecastMileage
 
 from .auth import prediction_router
@@ -174,7 +177,22 @@ def mileage_results(runtime, inputs):
     )
     if runtime.mileage is not None and state.snapshot.at.year in runtime.calendar_years:
         try:
-            if getattr(runtime.mileage, "width", E0A_WIDTH) == E0A_WIDTH:
+            width = getattr(runtime.mileage, "width", E0A_WIDTH)
+            if width == HISTORY_WIDTH and runtime.region == "seoul":
+                # 120분 계획 완성 여부와 무관하게 이전 월까지의 60분 평균만 요청한다.
+                forecasts = runtime.average.predict(inputs.snapshot, full_plan=False)
+                historical_state = PolicyInput(
+                    inputs.snapshot,
+                    forecasts,
+                    region=runtime.region,
+                    offer_network=runtime.offer_network,
+                )
+                offers = dict(
+                    runtime.mileage.offers(
+                        HistoricalMileageView.from_input(historical_state)
+                    )
+                )
+            elif width == E0A_WIDTH:
                 offers = dict(runtime.mileage.offers(MileageView.from_input(state)))
         except Exception as exc:  # noqa: BLE001
             logging.getLogger(__name__).warning(

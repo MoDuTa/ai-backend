@@ -183,7 +183,11 @@ def _play(prepared, day, seed, name, model, carry, meta, terminal, progress):
         fleet.activity_observer = observe
     kind = {"B": "none", "C": "rule", "E0-A": "E0-A"}.get(name, "T")
     execution = execution_version(
-        prepared.area.id, prepared.purpose, meta["forecast"]["version"], kind
+        prepared.area.id,
+        prepared.purpose,
+        meta["forecast"]["version"],
+        kind,
+        history=name == "E0-A" and model.width == 28,
     )
     policy = {"kind": kind, "execution": execution}
     if name == "E0-A":

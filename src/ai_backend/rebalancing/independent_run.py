@@ -133,7 +133,7 @@ class IndependentDays:
             data = replace(data, carry_in=rides)
             options.update(mileage_opening=ledger, walk_opening=walks)
         if policy == "E0-A":
-            options["independent_policy"] = IndependentPolicy(model.offers)
+            options["independent_policy"] = IndependentPolicy.from_model(model)
         elif policy in ("T0", "T", "T+E0-A"):
             from .truck_inference import TruckInference
 

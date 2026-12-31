@@ -97,6 +97,8 @@ def _details(saved: SavedRun):
     if saved.policy in ("E0-A", "T"):
         info = spec["independent"]
         counterpart = "규칙 배차"
+        if saved.policy == "E0-A" and spec["policy"].get("version") == 8:
+            ui.label("서울 28열 실험 · 과거 평균 대여·반납 포함").classes("subtle")
         if saved.policy == "T":
             ref = MileageReference.parse(spec["mileage_partner"])
             counterpart = (
@@ -271,6 +273,9 @@ def rl_workspace(
             models_dir=models_dir,
             intercept=-1.5 if independent else RESPONSE_INTERCEPT[response.value],
             mileage_partner=reference,
+            mileage_history=region == "seoul"
+            and policy.value == "E0-A"
+            and bool(mileage_history.value),
             dispatch=dispatch.read(),
             experiment=TRUCK_EXPERIMENT
             if policy.value == "T"
@@ -296,6 +301,7 @@ def rl_workspace(
         return (
             drive,
             region,
+            mileage_history.value,
             dates.revision,
             dates.first.value,
             dates.last.value,
@@ -445,6 +451,10 @@ def rl_workspace(
         ):
             elem.set_visibility(not independent)
         independent_hint.set_visibility(policy.value == "E0-A")
+        mileage_history.set_visibility(
+            policy.value == "E0-A" and get_region_id() == "seoul"
+        )
+        mileage_history.set_enabled(not running)
         for elem in (predictor, load_models):
             elem.set_enabled(not running and not independent)
         dates.set_enabled(not running)
@@ -541,6 +551,7 @@ def rl_workspace(
                     *(panel.defaults[key] for key in panel.controls),
                 ),
             )
+            mileage_history.set_value(False)
             policy.set_options(
                 {k: POLICIES[k] for k in ("E", "E0-A", "T")}
                 if area.mileage_only
@@ -650,7 +661,8 @@ def rl_workspace(
         caption.set_text(
             f"{POLICIES[request.policy]}  ·  {request.first} ~ {request.last}  ·  학습 {len(request.days):,}일  ·  시드 {request.seed}  ·  "
             + (
-                "개인 한도 적용 · 지자체 예산 제한 없음"
+                ("28열 실험 · " if request.mileage_history else "")
+                + "개인 한도 적용 · 지자체 예산 제한 없음"
                 if request.policy == "E0-A"
                 else "월 예산표"
                 if request.policy == "T"
@@ -786,8 +798,12 @@ def rl_workspace(
                     ).classes("w-full")
                 with ui.column().classes("w-full") as panel_box:
                     panel = ExperimentPanel()
+                mileage_history = ui.checkbox(
+                    "서울 28열 실험 · 0~30분과 30~60분 과거 평균 대여·반납 4열 추가 (새 학습)"
+                ).props("dense")
+                mileage_history.set_visibility(False)
                 independent_hint = ui.label(
-                    "E0-A · 예산 입력 없는 24열 · 마일리지 5종 · 적용 2분 전 마감 · 시민 반응 R2(서울 반납 M1, 그 외 M0, 최대 효용) · 공휴일 반영 · 규칙 배차와 기준선에만 과거 평균 사용. 학습은 개인·거래 한도와 지급 비용을 적용합니다. 제한 예산 검증에만 config/rebalancing/budgets의 월 예산표가 필요합니다. 서울 개발은 권역표가 없으면 11개 모의 센터를 사용합니다. 본 실험은 지역별 criteria.json과 서울 fleet.json이 필요합니다."
+                    "E0-A · 기본 24열 · 예산 입력 없음 · 마일리지 5종 · 적용 2분 전 마감 · 시민 반응 R2(서울 반납 M1, 그 외 M0, 최대 효용) · 공휴일 반영 · 기본 24열에서는 규칙 배차와 기준선에만 과거 평균 사용. 학습은 개인·거래 한도와 지급 비용을 적용합니다. 제한 예산 검증에만 config/rebalancing/budgets의 월 예산표가 필요합니다. 서울 개발은 권역표가 없으면 11개 모의 센터를 사용합니다. 본 실험은 지역별 criteria.json과 서울 fleet.json이 필요합니다."
                 ).classes("subtle")
                 independent_hint.set_visibility(False)
                 fields = (

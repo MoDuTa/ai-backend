@@ -14,7 +14,7 @@ from .contracts.independent import MileageView
 from .joint_policy import ActionSpace
 from .observations import (
     CENTER_COLUMNS,
-    E0A_WIDTH,
+    MILEAGE_WIDTHS,
     STATION_COLUMNS,
     TRUCK_WIDTH,
     CityObservation,
@@ -71,7 +71,7 @@ class StationPolicy(nn.Module):
         super().__init__()
         if (self.space is ActionSpace.TRUCK) != (state_width == TRUCK_WIDTH):
             raise ValueError("모델 T는 트럭 전용 57열이 필요합니다.")
-        if state_width == E0A_WIDTH and self.space is not ActionSpace.MILEAGE:
+        if state_width in MILEAGE_WIDTHS and self.space is not ActionSpace.MILEAGE:
             raise ValueError("E0-A 관측은 마일리지 행동만 지원합니다.")
         self.layout = layout
         self.width = state_width
@@ -103,7 +103,7 @@ class StationPolicy(nn.Module):
             nn.Linear(256, 128), nn.Tanh(), nn.Linear(128, self.space.width)
         )
         # 도시 통계는 지점 수와 무관하게 시각당 한 번 정규화한다. Actor에는 연결하지 않는다.
-        independent = self.width in (E0A_WIDTH, TRUCK_WIDTH)
+        independent = self.width in (*MILEAGE_WIDTHS, TRUCK_WIDTH)
         city_columns = () if independent else CITY_COLUMNS
         city_masks = () if independent else CITY_MASKS
         size = len(city_columns)
@@ -215,7 +215,7 @@ class StationPolicy(nn.Module):
             if len(rows.features)
             else self.mean.new_zeros(self.width)
         )
-        if self.width in (E0A_WIDTH, TRUCK_WIDTH):
+        if self.width in (*MILEAGE_WIDTHS, TRUCK_WIDTH):
             return torch.cat((pooled, pooled.new_tensor([bool(len(rows.features))])))
         stats = rows.city_stats
         valid = self.city_valid(stats)
@@ -260,8 +260,8 @@ class MileageModel(StationPolicy):
     space = ActionSpace.MILEAGE
 
     def offers(self, view: MileageView) -> dict[str, Mileage]:
-        """예측·차량이 없는 입력으로만 추론한다. 비활성은 미지급으로 세지 않는다."""
-        if self.width != E0A_WIDTH:
+        """지급 전용 입력만 읽는다. 비활성은 미지급으로 세지 않는다."""
+        if self.width not in MILEAGE_WIDTHS:
             raise ValueError("기존 E를 E0-A로 사용할 수 없습니다.")
         city = encode_mileage(view, self.layout, holidays=self.holidays, inference=True)
         decoded = self.space.decode(city, self.predict(city))

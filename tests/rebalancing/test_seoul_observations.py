@@ -92,3 +92,97 @@ def test_execution_keeps_units_and_includes_settlement():
         "newly_assigned": 5,
         "completed": 4,
     }
+
+
+def test_history_distinguishes_missing_and_zero_no_truck():
+    import numpy as np
+
+    from ai_backend.rebalancing.contracts import Demand, StationForecast
+    from ai_backend.rebalancing.contracts.independent import (
+        HistoricalMileageView,
+        MileageView,
+    )
+    from ai_backend.rebalancing.observations import SlotLayout, encode_mileage
+
+    obs = state()
+    layout = SlotLayout.union([obs.snapshot])
+    original = encode_mileage(MileageView.from_input(obs), layout)
+
+    def encode(source):
+        return encode_mileage(HistoricalMileageView.from_input(source), layout).joined()
+
+    values = encode(obs)
+    np.testing.assert_equal(values[:, :24], original.joined())
+    np.testing.assert_allclose(values[0, 24:], np.log1p([3, 0, 0, 2]))
+    missing = encode(replace(obs, forecasts={}))
+    assert list(missing[0, 24:]) == [-1] * 4
+    changed = replace(
+        obs,
+        forecasts={"a": StationForecast(Demand(3, 0), Demand(0, 2), Demand(99, 100))},
+        rostered_trucks={"c": 0},
+        dispatch_due=False,
+    )
+    np.testing.assert_equal(encode(changed), values)
+    opening = replace(obs.snapshot, at=obs.snapshot.at.replace(day=1, hour=0))
+    assert list(encode(replace(obs, snapshot=opening))[0, 24:]) == [-1] * 4
+    with pytest.raises(ValueError, match="서울"):
+        encode(replace(obs, region="daejeon"))
+
+
+def test_history_checkpoint_and_resume(tmp_path, monkeypatch):
+    from threading import Event
+
+    pytest.importorskip("gymnasium")
+    pytest.importorskip("torch")
+    from test_independent_training import fixture_inputs, read_latest, train_region
+
+    from ai_backend.rebalancing.contracts.independent import HistoricalMileageView
+    from ai_backend.rebalancing.joint_policy import IndependentPolicy
+    from ai_backend.rebalancing.policy_checkpoints import load_recorded_policy
+    from ai_backend.rebalancing.regions import get_region
+    from ai_backend.rebalancing.version import check_checkpoint
+
+    monkeypatch.chdir(tmp_path)
+    req = replace(fixture_inputs(monkeypatch, tmp_path, "seoul"), mileage_history=True)
+    with pytest.raises(ValueError, match="서울"):
+        replace(req, region="daejeon")
+    train_region(tmp_path, req, lambda **kw: None, Event())
+    root = get_region("seoul").run_path(req.run_id)
+    saved = read_latest(root, region="seoul")
+    resumed = saved.request(12, device="cpu")
+    assert resumed.mileage_history and resumed.budget is None
+    train_region(tmp_path, resumed, lambda **kw: None, Event())
+    model, manifest = load_recorded_policy(req.run_id, region="seoul")
+    assert (
+        model.width == 28
+        and model.critic[0].in_features == 29
+        and manifest["steps"] == 12
+    )
+    assert manifest["spec"]["policy"]["version"] == 8
+    source = state()
+    row = replace(
+        source.snapshot.stations[0],
+        station_no="0",
+        center_id=model.layout.center_ids[0],
+    )
+    obs = replace(
+        source,
+        snapshot=replace(
+            source.snapshot,
+            stations=(row,),
+            centers=(replace(source.snapshot.centers[0], center_id=row.center_id),),
+        ),
+        rostered_trucks=None,
+        forecasts={"0": source.forecasts["a"]},
+        ranges={},
+        projections={},
+        range_status={},
+        range_plans={},
+    )
+    assert IndependentPolicy.from_model(model).evaluate(obs).offers == model.offers(
+        HistoricalMileageView.from_input(obs)
+    )
+    assert "0" in model.offers(HistoricalMileageView.from_input(obs))
+    manifest["spec"]["policy"]["version"] = 7
+    with pytest.raises(ValueError, match="판본"):
+        check_checkpoint(manifest, "seoul")

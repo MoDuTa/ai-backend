@@ -217,6 +217,9 @@ def read_manifest(key, region=SEOUL):
         meta.get("purpose"),
         f"model-c:{forecast['model']}" if "model" in forecast else forecast["version"],
         kind,
+        history=kind == "E0-A"
+        and (meta.get("execution") or {}).get("observation_schema_version")
+        == "seoul-mileage-28-v1",
     )
     expected = _event_version(expected, meta.get("execution"))
     if meta["execution"] != expected:

@@ -136,7 +136,7 @@ class TruckInference:
                 raise ValueError("E0-A 가중치·지점·센터·공휴일을 확인하세요.")
             check_dispatch(evaluation_dispatch(other["spec"])[1])
             model.requires_grad_(False)
-            policy = IndependentPolicy(model.offers, truck.interventions)
+            policy = IndependentPolicy.from_model(model, truck.interventions)
         return cls(
             region,
             purpose,

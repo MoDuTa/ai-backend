@@ -25,10 +25,10 @@ def check_purpose(purpose: str) -> None:
         )
 
 
-def state_width_for(purpose: str, kind: str | None = None) -> int:
+def state_width_for(purpose: str, kind: str | None = None, *, history=False) -> int:
     check_purpose(purpose)
     if kind == "E0-A":
-        return 24
+        return 28 if history else 24
     if kind == "T":
         return 57
     return 77 if purpose == "main" else 56
@@ -47,7 +47,9 @@ def predictor_hash(predictor: str) -> str:
     return sha256(predictor.encode()).hexdigest()
 
 
-def execution_version(region: str, purpose: str, predictor: str, kind: str) -> dict:
+def execution_version(
+    region: str, purpose: str, predictor: str, kind: str, *, history=False
+) -> dict:
     """학습·재개·추론·하루 검증이 공유하는 의미 단위의 판본. Torch/Gym 없이 조회한다."""
     check_purpose(purpose)
     result = {
@@ -59,6 +61,8 @@ def execution_version(region: str, purpose: str, predictor: str, kind: str) -> d
         "environment_version": ENVIRONMENT_VERSION,
         "reward_version": REWARD_VERSION,
     }
+    if history and (kind != "E0-A" or region != "seoul"):
+        raise ValueError("과거 평균 28열은 서울 E0-A 전용입니다.")
     if kind == "rule":
         return {**result, "policy_version": "forecast-five-level-v4"}
     if kind == "none":
@@ -77,9 +81,13 @@ def execution_version(region: str, purpose: str, predictor: str, kind: str) -> d
         return {
             **original,
             "policy": kind,
-            "policy_version": "independent-mileage-v2",
+            "policy_version": "seoul-mileage-history-v1"
+            if history
+            else "independent-mileage-v2",
             "environment_version": independent_city,
-            "observation_schema_version": "mileage-24-v2",
+            "observation_schema_version": "seoul-mileage-28-v1"
+            if history
+            else "mileage-24-v2",
             "normalization_version": "independent-valid-v1",
             "mask_version": "independent-station-only-v2",
             "dispatch": "regional-supply-v1",
@@ -156,15 +164,18 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
         # 학습 상대는 규칙 C 또는 실행 ID·단계·체크섬을 고정한 E0-A다.
         # 현재 배포된 지급 모델과는 독립적으로 체크포인트에 기록된 조건을 검증한다.
         MileageReference.parse(spec.get("mileage_partner"))
+    history = kind == "E0-A" and spec["policy"].get("version") == 8
     if kind in ("E0-A", "T"):
         from .engine.mileage import TRAINING_BUDGET_MODE
-        from .observations import E0A_COLUMNS
+        from .observations import E0A_COLUMNS, HISTORY_COLUMNS
+
+        columns = (*E0A_COLUMNS, *HISTORY_COLUMNS) if history else E0A_COLUMNS
 
         evidence = spec.get("independent", {})
         if (
-            spec["policy"].get("version") != (6 if kind == "T" else 7)
+            spec["policy"].get("version") != (6 if kind == "T" else 8 if history else 7)
             or len(spec["policy"].get("columns", []))
-            != state_width_for(spec["purpose"], kind)
+            != state_width_for(spec["purpose"], kind, history=history)
             or (
                 kind == "T"
                 and (
@@ -182,7 +193,7 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
                 kind == "E0-A"
                 and (
                     evidence.get("budget_mode") != TRAINING_BUDGET_MODE
-                    or spec["policy"].get("columns") != list(E0A_COLUMNS)
+                    or spec["policy"].get("columns") != list(columns)
                     or spec["policy"].get("actions_per_station") != 5
                 )
             )
@@ -192,7 +203,9 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
                 f"{kind} 체크포인트의 지역·관측 판본·기준선 기록을 확인하세요."
             )
     predictor = spec["predictor_version"]
-    expected = execution_version(region, spec.get("purpose"), predictor, kind)
+    expected = execution_version(
+        region, spec.get("purpose"), predictor, kind, history=history
+    )
     actual = spec.get("execution")
     legacy_truck = (
         region != "seoul"

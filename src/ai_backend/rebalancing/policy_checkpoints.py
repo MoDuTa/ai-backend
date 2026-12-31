@@ -156,7 +156,9 @@ def load_recorded_policy(
     layout = SlotLayout(tuple(policy["station_ids"]), tuple(policy["center_ids"]))
     kind = policy["policy"]
     space = ActionSpace.MILEAGE if kind == "E0-A" else ActionSpace(kind)
-    width = state_width_for(spec["purpose"], kind)
+    width = state_width_for(
+        spec["purpose"], kind, history=policy["version"] == 8 and kind == "E0-A"
+    )
     if policy_spec(layout, space, width) != policy:
         raise ValueError("저장된 관측 열 또는 행동 형식이 현재 정책과 다릅니다.")
     model_type = {m.space: m for m in (MileageModel, JointModel, TruckModel)}[space]
@@ -194,9 +196,10 @@ class CheckpointRun:
         if not resume and _latest(get_region(self.region).run_path(self.run_id)):
             raise FileExistsError("기존 실행입니다. 재개하거나 새 ID를 사용하세요.")
         kind = env.policy_spec()["policy"]
-        if env.state_width != state_width_for(self.purpose, kind):
+        history = kind == "E0-A" and env.policy_spec()["version"] == 8
+        if env.state_width != state_width_for(self.purpose, kind, history=history):
             raise ValueError(
-                "체크포인트 용도와 관측 열이 다릅니다. E0-A는 24열, T는 57열, E/F 개발은 56열, 본 학습은 77열입니다."
+                "체크포인트 용도와 관측 열이 다릅니다. E0-A는 24열 또는 서울 실험 28열, T는 57열, E/F 개발은 56열, 본 학습은 77열입니다."
             )
         assumptions = get_region(self.region).assumptions
         # 화면에서 고른 날짜표도 학습 준비 중에 공유본이 바뀔 수 있다.
@@ -221,7 +224,7 @@ class CheckpointRun:
             "purpose": self.purpose,
             "date_split": split.identity(),
             "execution": execution_version(
-                self.region, self.purpose, self.predictor_version, kind
+                self.region, self.purpose, self.predictor_version, kind, history=history
             ),
             **({"assumptions": assumptions} if assumptions else {}),
             "code_sha256": _code_hash(),

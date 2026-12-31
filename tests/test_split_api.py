@@ -730,3 +730,19 @@ def test_seoul_training_and_split_api_use_same_cutoff_rows_and_targets():
         np.testing.assert_array_equal(train_e.active, served_e.active)
         if not i:
             engine.step({"101": StationAction(Mileage.NONE, TruckIntervention.NONE)})
+
+
+def test_seoul_history_reads_only_first_hour_of_past_profile(configured):
+    bundle = deployed("001")
+    bundle.mileage.width = 28
+    with TestClient(
+        create_split_app(lambda _: bundle, clock=lambda: AT), headers=headers()
+    ) as c:
+        result = c.post(ROOT + "mileage", json=payload("mileage"))
+        assert result.status_code == 200
+        assert result.json()["stations"][0]["mileage"]["policy"] == "E0-A"
+    view = bundle.mileage.offers.call_args.args[0]
+    assert view.averages == (("101", (1, 1, 1, 1)),)
+    assert not hasattr(view, "budget") and not hasattr(view, "rostered_trucks")
+    assert bundle.average.predict.call_args.kwargs == {"full_plan": False}
+    bundle.forecast.predict.assert_not_called()

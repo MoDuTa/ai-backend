@@ -581,7 +581,9 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
             if request.policy == "E0-A"
             else ActionSpace(request.policy),
             fixed_mileage=partner,
-            state_width=state_width_for(request.purpose, request.policy),
+            state_width=state_width_for(
+                request.purpose, request.policy, history=request.mileage_history
+            ),
             holidays=prepared.holidays if independent else (),
             experiment=request.experiment,
         ) as env:

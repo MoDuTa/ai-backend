@@ -4,10 +4,11 @@ from collections import Counter
 
 import numpy as np
 
-from ..contracts.independent import MileageView
+from ..contracts.independent import HistoricalMileageView, MileageView
 from ..joint_policy import ActionSpace
 from ..observations import (
     E0A_WIDTH,
+    HISTORY_WIDTH,
     TRUCK_WIDTH,
     SlotLayout,
     encode_mileage,
@@ -35,8 +36,8 @@ class Moments:
         self.samples += len(rows)
         valid = rows[:, self.indices] > 0
         # 이웃은 있으나 최근 이용량이 없을 때는 -1이 들어 있다.
-        if len(self.columns) == E0A_WIDTH:
-            valid[:, 22:24] &= rows[:, 22:24] >= 0
+        if len(self.columns) in (E0A_WIDTH, HISTORY_WIDTH):
+            valid[:, 22:] &= rows[:, 22:] >= 0
         count = valid.sum(axis=0)
         avg = np.where(valid, rows, 0).sum(axis=0, dtype=float) / np.maximum(count, 1)
         delta = avg - self.mean
@@ -71,7 +72,11 @@ class SeoulObservations:
         self.holidays = frozenset(holidays)
         self.groups = {
             (policy, scope): Moments(width)
-            for policy, width in (("E0-A", E0A_WIDTH), ("T", TRUCK_WIDTH))
+            for policy, width in (
+                ("E0-A", E0A_WIDTH),
+                ("E0-A-28", HISTORY_WIDTH),
+                ("T", TRUCK_WIDTH),
+            )
             for scope in ("active", "choice")
         }
         self.slots = Counter()
@@ -83,12 +88,16 @@ class SeoulObservations:
         layout = SlotLayout.union([state.snapshot])
         view = MileageView.from_input(state)
         mileage = encode_mileage(view, layout, holidays=self.holidays)
+        history = encode_mileage(
+            HistoricalMileageView.from_input(state), layout, holidays=self.holidays
+        )
         self.neighborhood.collect(state.snapshot)
         truck = encode_observation(
             state, layout=layout, state_width=TRUCK_WIDTH, holidays=self.holidays
         )
         for label, space, city in (
             ("E0-A", ActionSpace.MILEAGE, mileage),
+            ("E0-A-28", ActionSpace.MILEAGE, history),
             ("T", ActionSpace.TRUCK, truck),
         ):
             self.slots[label] += len(city.active)

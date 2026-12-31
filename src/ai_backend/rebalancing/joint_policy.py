@@ -13,7 +13,7 @@ from .contracts import (
     StationAction,
     TruckIntervention,
 )
-from .contracts.independent import MileageView, SeparateDecision
+from .contracts.independent import HistoricalMileageView, MileageView, SeparateDecision
 from .observations import (
     TRUCK_COLUMNS,
     TRUCK_WIDTH,
@@ -177,9 +177,22 @@ class IndependentPolicy:
     truck: Callable[[PolicyInput], Mapping[str, TruckIntervention]] | None = None
     allow_partial: bool = False
     truck_first: bool = False
+    historical_mileage: bool = False
+
+    @classmethod
+    def from_model(cls, model, truck=None, **kwargs):
+        from .observations import HISTORY_WIDTH
+
+        return cls(
+            model.offers,
+            truck,
+            historical_mileage=model.width == HISTORY_WIDTH,
+            **kwargs,
+        )
 
     def evaluate(self, state: PolicyInput) -> SeparateDecision:
-        view = MileageView.from_input(state)
+        view_type = HistoricalMileageView if self.historical_mileage else MileageView
+        view = view_type.from_input(state)
         valid = {
             s.station_no
             for s in view.stations

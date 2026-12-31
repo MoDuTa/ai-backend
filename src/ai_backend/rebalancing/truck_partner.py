@@ -66,4 +66,4 @@ class FixedMileage:
         ):
             raise ValueError("고정 E0-A의 판본·날짜표·학습일·지점·공휴일을 확인하세요.")
         model.requires_grad_(False)
-        return cls(reference, IndependentPolicy(model.offers))
+        return cls(reference, IndependentPolicy.from_model(model))
