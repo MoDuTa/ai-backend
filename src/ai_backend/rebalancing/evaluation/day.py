@@ -494,6 +494,16 @@ def run_day(
         + initial.net_inflow,
     }
     if audit:
+        from .seoul_boundary import midnight_audit
+
+        closing_state = (
+            engine.settlement.midnight
+            if terminal
+            else engine._closing_state(engine.mileage_state)
+        )
+        report["seoul_boundary"] = midnight_audit(
+            initial, closing_state, engine.settlement
+        )
         report["seoul_reward"]["execution"] = audit.execution(report)
     return report
 

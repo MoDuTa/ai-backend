@@ -52,3 +52,17 @@ def test_half_open_settlement_and_double_count():
         check_seoul_settlement(replace(result, events=result.events * 2))
     with pytest.raises(ValueError, match="중복 지급"):
         check_seoul_settlement(replace(result, payments=(p, p)))
+
+
+def test_midnight_mass_accounting():
+    from ai_backend.rebalancing.engine.balance import BikeBalance
+    from ai_backend.rebalancing.evaluation.seoul_boundary import movement
+
+    start = BikeBalance(10, 1, 2, 3, 1, 0, 0)
+    end = BikeBalance(11, 1, 2, 3, 1, 2, 1)
+    assert movement(start, end)["net_flow"] == 1
+    new = replace(start, stations=14)
+    assert movement(end, new, reset=True)["reset_delta"] == 3
+    assert movement(end, new, rollover=True, registered=4, retired=1)["error"] == 0
+    with pytest.raises(ValueError, match="수량"):
+        movement(end, new, rollover=True)
