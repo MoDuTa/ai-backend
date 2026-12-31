@@ -190,6 +190,20 @@ def test_evaluation_seed_scope():
             _evaluation_seed(region, purpose, 7, seed)
 
 
+def _evaluation_batch(seed):
+    batch = _batch()
+    batch.update(
+        batch_id=str(seed),
+        model_id="m",
+        seed=seed,
+        evaluation_seed=seed,
+        training_seed=17,
+    )
+    for row in batch["rows"]:
+        row.update(seed=seed, replay_id=f"{seed}/{row['day']}")
+    return batch
+
+
 def test_frozen_policy_dispersion(monkeypatch):
     from ai_backend.rebalancing.evaluation import seoul_policy_report as diag
 
@@ -197,24 +211,15 @@ def test_frozen_policy_dispersion(monkeypatch):
         diag,
         "read_manifest",
         lambda key, region: {
-            "signature": {"citizen_seed": key, "trips_sha256": "same"}
+            "signature": {
+                "citizen_seed": int(key.split("/")[0]),
+                "trips_sha256": "same",
+                "carry_in_sha256": "same",
+            }
         },
     )
 
-    def sample(seed):
-        batch = _batch()
-        batch.update(
-            batch_id=str(seed),
-            model_id="m",
-            seed=seed,
-            evaluation_seed=seed,
-            training_seed=17,
-        )
-        for row in batch["rows"]:
-            row.update(seed=seed, replay_id=str(seed))
-        return batch
-
-    a, b = sample(1), sample(2)
+    a, b = _evaluation_batch(1), _evaluation_batch(2)
     assert diag.spread([None, 1])["sample_sd"] is None
     report = diag.repeated([a, b])
     assert report["runs"][0]["training_seed"] == 17
@@ -227,6 +232,40 @@ def test_frozen_policy_dispersion(monkeypatch):
     b["fixed"] = {"plans": "different"}
     with pytest.raises(ValueError, match="조건"):
         diag.repeated([a, b])
+
+
+@pytest.mark.parametrize(
+    "changed_day, allowed",
+    [("2025-01-13", False), ("2025-09-04", False), ("2025-09-05", True)],
+)
+def test_repeated_checks_initial_carry_each_week(monkeypatch, changed_day, allowed):
+    from ai_backend.rebalancing.evaluation import seoul_policy_report as diag
+
+    def manifest(key, region):
+        seed, day = key.split("/")
+        return {
+            "signature": {
+                "citizen_seed": int(seed),
+                "trips_sha256": day,
+                "carry_in_sha256": "changed" if key == f"202/{changed_day}" else "same",
+            }
+        }
+
+    monkeypatch.setattr(diag, "read_manifest", manifest)
+    batches = [_evaluation_batch(101), _evaluation_batch(202)]
+    if allowed:
+        assert len(diag.repeated(batches)["runs"]) == 2
+    else:
+        with pytest.raises(ValueError, match="입력 자료"):
+            diag.repeated(batches)
+
+
+def test_repeated_requires_initial_carry_digest(monkeypatch):
+    from ai_backend.rebalancing.evaluation import seoul_policy_report as diag
+
+    monkeypatch.setattr(diag, "read_manifest", lambda key, region: {"signature": {}})
+    with pytest.raises(ValueError, match="이월 운행"):
+        diag.repeated([_evaluation_batch(101), _evaluation_batch(202)])
 
 
 def test_seoul_train_once_compare_twice(tmp_path, monkeypatch):

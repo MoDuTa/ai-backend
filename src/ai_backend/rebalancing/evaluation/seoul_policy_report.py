@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from statistics import fmean, stdev
 
-from .independent_comparison import read_batch, validation_days
+from .independent_comparison import STARTS, read_batch, validation_days
 from .independent_metrics import MATRIX_POLICIES, POLICIES, aggregate_days
 from .p68 import Criteria
 from .policy_analysis import PAIRS, _compare
@@ -123,7 +123,8 @@ def spread(values):
 
 
 def _inputs(batch):
-    # 전날 운행 이월과 개인별 모의 원장은 난수에 따라 바뀐다. 외생 입력만 대조한다.
+    # 주간 첫날의 이월 운행은 원본에서 오고, 이후에는 전날 모의 실행에 따라 바뀐다.
+    starts = {day.isoformat() for day in STARTS["seoul"]}
     keys = (
         "schema",
         "purpose",
@@ -153,11 +154,15 @@ def _inputs(batch):
         if row["policy"] != "B":
             continue
         sig = read_manifest(row["replay_id"], "seoul")["signature"]
+        ignored = {"citizen_seed", "ledger_sha256", "walks_sha256"}
+        if row["day"] not in starts:
+            ignored.add("carry_in_sha256")
+        elif not sig.get("carry_in_sha256"):
+            raise ValueError(
+                "검증 주간 첫날의 이월 운행 입력 자료를 확인할 수 없습니다."
+            )
         days[row["condition"], row["day"]] = {
-            k: v
-            for k, v in sig.items()
-            if k
-            not in {"citizen_seed", "ledger_sha256", "carry_in_sha256", "walks_sha256"}
+            k: v for k, v in sig.items() if k not in ignored
         }
     return config, days
 
