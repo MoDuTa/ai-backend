@@ -168,7 +168,7 @@ def test_same_months_train_two_different_inputs(tmp_path, request_args, monkeypa
     ]
     assert samples[0] == samples[1] and sum(samples[0].values()) > 0
     assert "season" in a.columns
-    assert b.columns == tuple(c for c in a.columns if c != "season")
+    assert b.columns == tuple(c for c in a.columns if c not in {"season", "nx", "ny"})
     assert "season" not in b.manifest["categorical"]
     assert b.manifest["training_features"] == ["month", "weekend"]
     assert saved_report(b)["training_features"] == ["month", "weekend"]

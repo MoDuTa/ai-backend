@@ -51,7 +51,7 @@ from ai_backend.training.evaluation_context import (
     comparison_context,
 )
 from ai_backend.training.experiment_metadata import experiment_metadata
-from ai_backend.training.feature_selection import training_groups
+from ai_backend.training.feature_selection import GRID_COLUMNS, training_groups
 from ai_backend.training.lightgbm_adapter import (
     LIGHTGBM_TRAINING_ORDER_VERSION,
     fit_lightgbm_regressor,
@@ -842,6 +842,9 @@ def train_model_c(
             expected_datasets=expected_datasets, policy=selection.policy,
             seoul_weight=selection.seoul_weight,
             training_features=groups,
+            keep_legacy_grid=bool(GRID_COLUMNS.intersection(
+                (tuning_origin or {}).get("feature_columns", ())
+            )),
             horizon=horizon,
             progress=lambda month: report(
                 Progress("data", f"{month} 학습셋 버전 기록·피처와 정답 결합 중")

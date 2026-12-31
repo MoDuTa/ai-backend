@@ -5,7 +5,9 @@ from decimal import Decimal, InvalidOperation
 from typing import NamedTuple
 
 from ai_backend.features.local_data import local_profile
+from ai_backend.features.regions import SEOUL
 from ai_backend.features.sharing_policy import run_local_only
+from ai_backend.training.feature_selection import GRID_COLUMNS, seoul_weather_selected
 from ai_backend.training.lightgbm_early_stopping import EarlyStoppingSpec
 from ai_backend.training.period_evidence import saved_optuna_evidence
 from ai_backend.training.seoul_weight import saved_weight
@@ -33,6 +35,7 @@ class CopiedSettings(NamedTuple):
     max_minutes: int = 60
     region: str | None = None
     seoul_weight: float = 1.0
+    has_grid: bool = False
 
     def compatible_rounds(self, settings, selection, groups, region):
         if (
@@ -40,6 +43,7 @@ class CopiedSettings(NamedTuple):
             and self.policy == selection.policy and self.region == region
             and self.seoul_weight == selection.seoul_weight
             and self.max_minutes == selection.max_minutes
+            and (region != SEOUL or groups is None or not self.has_grid or seoul_weather_selected(groups))
         ):
             return self.best_rounds_by_target
         return None
@@ -357,6 +361,7 @@ class TrainingSettingsState:
             item.manifest.get("max_minutes", 60),
             item.manifest.get("region"),
             saved_weight(item.manifest),
+            bool(GRID_COLUMNS.intersection(item.manifest.get("feature_columns", ()))),
         )
 
     def load_trial(

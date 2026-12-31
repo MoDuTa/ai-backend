@@ -705,20 +705,21 @@ def test_seoul_selected_columns_preserve_flow_samples(tmp_path, monkeypatch):
     coverage = period_report(common.output / common.profile, (train,), (valid,))
     assert coverage.groups["weather"].status == "검증 자료 없음"
     results = []
-    for plan, groups in ((legacy, None), (common, ("month",))):
+    # 파일 형식별 차이를 비교할 때 두 모델의 학습 피처를 같게 맞춘다.
+    for plan in (legacy, common):
         model = read_model_run(
             train_model_c(
                 plan.datasets,
                 tmp_path / "models",
                 Selection(plan.profile, (train,), valid, valid),
                 settings={"rounds": 2, "num_threads": 1},
-                training_features=groups,
+                training_features=("month",),
             ),
             "로컬",
         )
         report = saved_report(model)
         assert report["selection_score"] is not None
-        assert "temperature_c" not in model.columns
+        assert {"temperature_c", "nx", "ny"}.isdisjoint(model.columns)
         assert report["overall"]["rental_0_30"]["samples"] > 0
         results.append((model.columns, report["pooled_flows"]))
     assert results[0][0] == results[1][0]

@@ -426,13 +426,90 @@ def test_legacy_optional_groups_follow_training_and_validation_months(
             with user:
                 mode.set_value("subset")
             [groups] = user.find(marker="training-features").elements
-            assert set(groups.options) == {"holidays", "weather"}
+            assert set(groups.options) == {
+                "holidays", "weather_temperature", "weather_humidity", "weather_wind",
+            }
             with user:
                 groups.set_value(["holidays"])
             user.find(kind=ui.checkbox, content="2024-01").click()
             if missing_month == "2024-01":
-                assert "precipitation" in groups.options
+                assert groups.options["weather_precipitation"] == "강수량 및 강수형태"
             assert groups.value == ["holidays"]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("missing_precipitation", [False, True])
+def test_copied_weather_options_restore_after_selecting_months(
+    dashboard_page, tmp_path, monkeypatch, missing_precipitation
+):
+    from ai_backend.training.build_targets import RECORDED_TARGET_BASIS
+    from ai_backend.training.training_settings import resolve_training_settings
+
+    root = tmp_path / "sets"
+    profile = root / "features-weather-precipitation-wx2"
+    (root / "features-base").rename(profile)
+    for month in ("2024-01", "2024-02"):
+        folder = profile / month
+        file = folder / "manifest.json"
+        info = json.loads(file.read_bytes())
+        info["feature_groups"] = ["weather", "precipitation"]
+        if missing_precipitation and month == "2024-02":
+            info["missing_optional_groups"] = ["precipitation"]
+        file.write_text(json.dumps(info), encoding="utf-8")
+        path = folder / "features.parquet"
+        table = pq.read_table(path)
+        for key in (
+            "temperature_c", "precipitation_1h_mm", "relative_humidity_pct", "wind_speed_ms"
+        ):
+            table = table.append_column(key, pa.array([1.0] * len(table)))
+        rain_type = None if missing_precipitation and month == "2024-02" else 0
+        table = table.append_column(
+            "precipitation_type", pa.array([rain_type] * len(table), type=pa.uint8())
+        )
+        pq.write_table(table, path)
+
+    callbacks = {}
+    validation = dashboard_ui.validation_workspace
+
+    def capture(*args, **kwargs):
+        callbacks[kwargs["region"]] = kwargs["load_settings"]
+        return validation(*args, **kwargs)
+
+    monkeypatch.setattr(dashboard_ui, "validation_workspace", capture)
+    model = SimpleNamespace(
+        version="saved-weather",
+        region="seoul",
+        algorithm="lightgbm",
+        profile=profile.name,
+        manifest={
+            "target_basis": RECORDED_TARGET_BASIS,
+            "training_settings": resolve_training_settings("lightgbm"),
+        },
+        validation_months=("2024-02",),
+        tuning_validation_months=(),
+        training_features=("precipitation", "weather"),
+    )
+
+    async def exercise():
+        async with user_simulation(dashboard_page) as user:
+            await select_months(user)
+            [mode] = user.find(marker="training-feature-mode").elements
+            with user:
+                mode.set_value("subset")
+            [groups] = user.find(marker="training-features").elements
+            assert {"weather", "precipitation"}.isdisjoint(groups.options)
+            with user:
+                callbacks["seoul"](model)
+            [start] = user.find(kind=ui.button, content="학습 시작").elements
+            assert start.enabled is not missing_precipitation
+            if missing_precipitation:
+                assert groups.value == ["weather"]
+                assert "precipitation" not in groups.options
+                await user.should_see(marker="accept-available-features")
+            else:
+                assert groups.value == ["precipitation", "weather"]
+                await user.should_see("원본 모델의 피처를 불러왔습니다")
 
     asyncio.run(exercise())
 

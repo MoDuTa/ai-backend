@@ -31,6 +31,7 @@ from ai_backend.training.evaluate_model_c import (
     evaluation_months,
     model_selection_months,
 )
+from ai_backend.training.feature_selection import SEOUL_TRAINING_LABELS
 from ai_backend.training.model_catalog import (
     ALGORITHMS,
     ModelRun,
@@ -285,7 +286,8 @@ def validation_workspace(
                 ).classes("subtle break-all")
             if item.training_features is not None:
                 selected_labels = ", ".join(
-                    labels.get(key, key) for key in item.training_features
+                    labels.get(key, SEOUL_TRAINING_LABELS.get(key, key))
+                    for key in item.training_features
                 )
                 ui.label(f"학습 피처 · {selected_labels or '필수 입력만'}").classes(
                     "subtle break-all"
