@@ -15,6 +15,7 @@ from ..engine.inventory import independent_inventory
 from ..engine.mileage import TrainingLimits, planned_limits
 from ..engine.seoul_mileage import SeoulMileage
 from ..experiment_settings import Experiment
+from ..fieldops.routing_settings import DispatchCadence, DispatchSettings
 from ..fieldops.supply import FleetPlan, seoul_fleet_path
 from ..policies import ForecastMileage, NoMileage
 from ..regions import SEOUL, get_region
@@ -130,7 +131,7 @@ def paired(baseline, current, approved):
     }
 
 
-def measure(data, forecast, plan, limits, seed, cases):
+def measure(data, forecast, plan, limits, seed, cases, *, audits=None, cadence="R1"):
     day = data.initial.at.date()
     if (
         data.region != SEOUL
@@ -150,7 +151,7 @@ def measure(data, forecast, plan, limits, seed, cases):
             forecast,
             fleet_plan=plan,
             experiment=Experiment(lead_minutes=2, service_seconds=60),
-            routing_preset="R02",
+            dispatch=DispatchSettings("R02", cadence),
             response=ResourceScenario(SEOUL).response(seed),
             mileage_seed=seed,
             mileage_limits=selected,
@@ -161,7 +162,9 @@ def measure(data, forecast, plan, limits, seed, cases):
         )
         current = {}
 
-        def collect(step, attempts=current):
+        def collect(step, attempts=current, trace=audits[case] if audits else None):
+            if trace is not None:
+                trace.collect(step.plan.decision.observation)
             for event in step.events:
                 if (
                     event.kind is EventKind.RENTAL
@@ -189,6 +192,7 @@ def measure(data, forecast, plan, limits, seed, cases):
         yield {
             "day": day.isoformat(),
             "case": case,
+            "cadence": cadence,
             "seed": seed,
             "history": profile.history,
             "late": profile.late,
@@ -225,7 +229,27 @@ def main():
     parser.add_argument(
         "--cases", choices=tuple(CASES), nargs="+", help="무지급 B와 비교할 규칙 C 조건"
     )
+    parser.add_argument(
+        "--observations",
+        action="store_true",
+        help="조건별 E0-A와 T의 활성·선택 가능 관측을 집계",
+    )
+    parser.add_argument("--cadence", choices=list(DispatchCadence), default="R1")
     args = parser.parse_args()
+    audits = {}
+    if args.observations:
+        from .day_conditions import _holidays
+        from .seoul_observations import SeoulObservations
+
+        if not args.cases:
+            parser.error("--observations에는 --cases가 필요합니다.")
+        holidays = set()
+        for year in {d.year for d in args.days}:
+            dates, complete = _holidays(args.drive, year)
+            if not complete:
+                raise ValueError("서울 관측 진단에는 연간 공휴일표가 필요합니다.")
+            holidays.update(dates)
+        audits = {k: SeoulObservations(holidays) for k in ("B", *args.cases)}
     days = sorted(set(args.days))
     load_registered_split(SEOUL).require_training_days(days)
     area = get_region(SEOUL)
@@ -246,9 +270,29 @@ def main():
             limits = planned_limits(
                 SEOUL, data.initial.at, [load_plan(root / "budgets", m) for m in months]
             )
-            effects.extend(measure(data, forecast, plan, limits, args.seed, args.cases))
+            effects.extend(
+                measure(
+                    data,
+                    forecast,
+                    plan,
+                    limits,
+                    args.seed,
+                    args.cases,
+                    audits=audits,
+                    cadence=args.cadence,
+                )
+            )
     args.out.mkdir(parents=True, exist_ok=False)
     write_rows(args.out / "riders.csv", rows)
+    if audits:
+        write_rows(
+            args.out / "observations.csv",
+            [
+                dict(case=k, cadence=args.cadence, seed=args.seed, **row)
+                for k, a in audits.items()
+                for row in a.rows()
+            ],
+        )
     if effects:
         write_rows(args.out / "effects.csv", effects)
 
