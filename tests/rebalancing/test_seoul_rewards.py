@@ -99,3 +99,76 @@ def test_interval_severity_and_retry_are_separate():
     assert d["excess_bike_minutes"] == 110
     assert d["with_severity"] == pytest.approx(terms.score() - 0.0055)
     assert d["with_retry"] == pytest.approx(terms.score() - 0.03)
+
+
+def _batch():
+    from dataclasses import asdict
+
+    from test_independent_metrics import CRITERIA, _period
+
+    rows, expected = _period("seoul")
+    for row in rows:
+        row["condition"] = "baseline"
+        # 둘째 주는 반대 방향의 운행이 출근 피크에 성공한 경우다.
+        if row["day"] >= expected[7][0]:
+            centers = row["by_center"]
+            centers["1"], centers["2"] = centers["2"], centers["1"]
+            row["peak"] = centers["1"].copy()
+            row["peak"]["return_attempts"] = 1
+        if row["policy"] == "E0-A":
+            row["approved_points"] = 0
+    return {
+        "rows": rows,
+        "criteria": asdict(CRITERIA),
+        "phase": "validation",
+        "region": "seoul",
+        "seed": expected[0][1],
+    }
+
+
+def test_noop_cannot_claim_service_improvement_over_b():
+    from ai_backend.rebalancing.evaluation.seoul_policy_report import comparisons
+
+    pairs = comparisons(_batch())
+    b, c = [p for p in pairs if p["policy"] == "E0-A"]
+    assert b["incremental_effect"] == "추가 효과 미확인"
+    assert c["improved_metrics"] == ["approved_points"]
+    assert c["points_per_avoided_rental_failures"] is None
+    assert c["points_per_saved_km"] is None
+
+
+def test_incremental_points_need_positive_gains_and_settlement():
+    from test_independent_metrics import CRITERIA
+
+    from ai_backend.rebalancing.evaluation.seoul_policy_report import efficiency
+
+    base = {
+        "rental_failures": 100,
+        "return_failures": 3,
+        "abandonments": 8,
+        "distance_m": 10000,
+        "approved_points": 0,
+    }
+    other = dict(
+        base,
+        rental_failures=95,
+        return_failures=4,
+        abandonments=6,
+        distance_m=8000,
+        approved_points=600,
+    )
+    pair = {"km_saved": 2, "approved_delta": 600, "screen": "허용 범위"}
+    result = efficiency(base, other, pair, CRITERIA)
+    assert result["points_per_avoided_rental_failures"] == 120
+    assert (
+        result["points_per_avoided_abandonments"]
+        == result["points_per_saved_km"]
+        == 300
+    )
+    assert result["points_per_avoided_return_failures"] is None
+    assert (
+        efficiency(base, other, dict(pair, screen="보류"), CRITERIA)[
+            "points_per_saved_km"
+        ]
+        is None
+    )
