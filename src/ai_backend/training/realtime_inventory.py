@@ -81,6 +81,15 @@ def read_set(folder: Path, region: str, *, verify=False) -> dict:
     return meta
 
 
+def verify_selected_set(drive: Path, region: str, meta: dict) -> None:
+    """목록 조회 이후 변경된 명세나 실측 파일을 선택한 평가셋에서만 확인한다."""
+    if not SET_ID.fullmatch(meta["id"]):
+        raise ValueError("실측 평가셋 ID를 확인하세요.")
+    folder = FileStore(_root(drive, region)).child(meta["id"])
+    if read_set(folder, region, verify=True) != meta:
+        raise ValueError("실측 평가셋 명세가 바뀌었습니다. 목록을 새로고침하세요.")
+
+
 def list_sets(drive: Path, region: str) -> dict[str, dict]:
     root = _root(drive, region)
     sets = {}

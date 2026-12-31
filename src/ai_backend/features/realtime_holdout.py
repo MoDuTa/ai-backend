@@ -39,7 +39,11 @@ from ai_backend.scratch import scratch_root
 from ai_backend.storage.filesystem import FileStore
 from ai_backend.storage.inputs import input_key
 from ai_backend.training.model_c_data import feature_columns
-from ai_backend.training.realtime_inventory import evaluation_month, list_sets
+from ai_backend.training.realtime_inventory import (
+    evaluation_month,
+    list_sets,
+    verify_selected_set,
+)
 
 SCHEMA = "realtime-features-v1"
 WEATHER = {
@@ -314,19 +318,26 @@ def require_shareable_model(model):
         raise ValueError("공유 가능한 서울·대전 모델을 선택하세요.")
 
 
+def _matches_limited_model(model, month, info):
+    """목록과 실행에서 같은 명세를 비교한다. 실제 Parquet 열은 실행 시 확인한다."""
+    return (
+        isinstance(info, dict)
+        and info.get("schema") == SCHEMA
+        and info.get("evaluation_kind") == "limited_retrospective"
+        and info.get("region") == model.region
+        and info.get("profile") == model.profile
+        and info.get("month") == month
+        and info.get("feature_columns") == list(model.columns)
+        and info.get("feature_groups", []) == list(model.training_features or ())
+    )
+
+
 def check_limited_features(model, path, month, info):
     """제한 평가는 공통 학습셋의 부분집합이므로 저장 모델의 실제 입력 전부와 대조한다."""
     require_shareable_model(model)
-    if (
-        info.get("schema") != SCHEMA
-        or info.get("evaluation_kind") != "limited_retrospective"
-        or info.get("region") != model.region
-        or info.get("profile") != model.profile
-        or info.get("month") != month
-        or info.get("feature_columns") != list(model.columns)
-        or info.get("feature_groups", []) != list(model.training_features or ())
-        or feature_columns([path]) != tuple(model.columns)
-    ):
+    if not _matches_limited_model(model, month, info) or feature_columns(
+        [path]
+    ) != tuple(model.columns):
         raise ValueError("제한 평가의 지역·월·모델 피처 조합이 다릅니다.")
 
 
@@ -343,15 +354,10 @@ def limited_choices(drive, model, meta):
             manifest = FileStore(root).checked(parquet.with_name("manifest.json"))
             info = json.loads(manifest.read_text(encoding="utf8"))
             if (
-                info["schema"] != SCHEMA
-                or info.get("evaluation_kind") != "limited_retrospective"
+                not _matches_limited_model(model, month, info)
                 or info["set"] != meta["id"]
                 or info["start"] != meta["start"]
                 or info["end"] != meta["end"]
-                or info["region"] != model.region
-                or info["month"] != month
-                or info["profile"] != model.profile
-                or info["feature_columns"] != list(model.columns)
                 or not parquet.is_file()
                 or info["id"] != folder.name
                 or feature_id(info) != info["id"]
@@ -412,7 +418,9 @@ def _checked_score(report, expected):
 def shared_score(drive, model, meta, path):
     """다른 PC가 남긴 점수는 같은 모델·실측·피처일 때만 연다."""
     score, expected = _score_context(drive, model, meta, path)
-    return _checked_score(json.loads(score.read_text(encoding="utf8")), expected)
+    report = _checked_score(json.loads(score.read_text(encoding="utf8")), expected)
+    verify_selected_set(drive, model.region, meta)
+    return report
 
 
 def publish_shared_score(drive, model, meta, path, report):

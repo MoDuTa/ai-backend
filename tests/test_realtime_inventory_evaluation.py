@@ -232,6 +232,16 @@ def test_reads_and_scores_a_saved_lightgbm_model(tmp_path, monkeypatch, policy):
     assert scored["null_counts"] == info["null_counts"]
     score = limited.parent / f"metrics-{model.version}.json"
     assert rt.shared_score(drive, model, meta, saved) == scored
+    # 목록은 명세만 조회하되 공유 결과를 열 때는 현재 실측 파일까지 대조한다.
+    stock = next(drive.rglob(STOCK))
+    stock_bytes = stock.read_bytes()
+    changed = pq.read_table(stock).slice(1)
+    pq.write_table(changed, stock)
+    assert list_sets(drive, model.region)[meta["id"]] == meta
+    with pytest.raises(ValueError, match="실측 파일.*체크섬"):
+        rt.shared_score(drive, model, meta, saved)
+    stock.write_bytes(stock_bytes)
+    assert rt.shared_score(drive, model, meta, saved) == scored
     original = score.read_bytes()
     repeated = evaluate_realtime(model, drive, meta["id"], saved)
     assert repeated["evaluation_id"] != scored["evaluation_id"]

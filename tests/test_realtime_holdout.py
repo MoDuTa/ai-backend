@@ -170,9 +170,14 @@ def test_recovered_weather_is_visible_only_between_receipt_and_conflict(
         ]
 
 
-def test_limited_selection_matches_stock_region_and_model(tmp_path):
+@pytest.mark.parametrize("groups", [None, [], ["weather", "weekend"]])
+def test_limited_selection_matches_stock_region_and_model(tmp_path, groups):
     model = SimpleNamespace(
-        region="seoul", profile="test", columns=("station_no",), manifest={}
+        region="seoul",
+        profile="test",
+        columns=("station_no",),
+        manifest={},
+        training_features=groups,
     )
     meta = {"id": "rt-1", "start": "2026-12-10", "end": "2026-12-13"}
     info = {
@@ -190,6 +195,8 @@ def test_limited_selection_matches_stock_region_and_model(tmp_path):
         "unavailable_columns": [],
         "evaluation_kind": "limited_retrospective",
     }
+    if groups is not None:
+        info["feature_groups"] = groups
     info["id"] = rt.feature_id(info)
     root = rt.feature_root(tmp_path, model.region) / info["id"] / "2026-12"
     root.mkdir(parents=True)
@@ -198,6 +205,12 @@ def test_limited_selection_matches_stock_region_and_model(tmp_path):
     manifest = root / "manifest.json"
     manifest.write_text(json.dumps(info))
     assert rt.limited_choices(tmp_path, model, meta)[str(path)].startswith("제한 평가")
+    # 명세와 ID를 그대로 두고 모델의 피처 묶음만 바꿔 두 경로의 판정을 대조한다.
+    model.training_features = ("weather",)
+    assert not rt.limited_choices(tmp_path, model, meta)
+    with pytest.raises(ValueError, match="피처 조합"):
+        rt.check_limited_features(model, path, info["month"], info)
+    model.training_features = groups
     assert not rt.limited_choices(tmp_path, model, {**meta, "id": "rt-2"})
     model.columns = ("station_no", "rack_count")
     assert not rt.limited_choices(tmp_path, model, meta)

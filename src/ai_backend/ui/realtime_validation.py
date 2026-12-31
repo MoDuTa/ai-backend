@@ -206,7 +206,7 @@ def realtime_validation_panel(
                     status.set_text(
                         f"공유 제한 평가 · {report['prediction_created_at']} · {report['evaluation_id']}"
                     )
-            except (ValueError, OSError, TypeError, KeyError, AttributeError):
+            except (ValueError, OSError, TypeError, KeyError, AttributeError) as exc:
                 if (
                     not result.is_deleted
                     and not active
@@ -214,7 +214,9 @@ def realtime_validation_panel(
                 ):
                     result.clear()
                     status.set_text(
-                        "일치하는 공유 결과를 확인할 수 없습니다. 실측 재고 검증을 실행할 수 있습니다."
+                        f"공유 결과 확인 실패 · {exc}"
+                        if isinstance(exc, ValueError)
+                        else "공유 결과를 찾거나 읽을 수 없습니다. Drive 동기화 상태를 확인하세요."
                     )
             finally:
                 if not saved_button.is_deleted and not active:
