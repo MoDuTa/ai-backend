@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass
 from ..contracts import NetworkSnapshot, TruckTask
 from .balance import BikeBalance
 from .citizens import CitizenChoice
-from .events import EventKind, EventResult, Trip, TruckCompletion
+from .events import EventKind, EventResult, Outcome, Trip, TruckCompletion
 from .mileage import MileageState, Payment
 from .rewards import REWARD_WEIGHTS, StepReward, WalkOpening
 
@@ -91,3 +91,27 @@ class DaySettlement:
                 for key, row in self.reward.by_center.items()
             ],
         }
+
+
+def check_seoul_settlement(settlement: DaySettlement):
+    """다음 날 신규 요청과 같은 운행·방향의 중복 승인을 차단한다."""
+    opened = settlement.midnight
+    eligible = {t.trip_id for t in opened.riding}
+    returned = set()
+    for event in settlement.events:
+        if event.kind is EventKind.TRUCK:
+            continue
+        if (
+            event.kind is not EventKind.RETURN
+            or event.event_id not in eligible
+            or event.event_id in returned
+        ):
+            raise ValueError("정산 중 신규 요청 또는 중복 반납")
+        if event.outcome is Outcome.APPLIED:
+            returned.add(event.event_id)
+    seen = set()
+    for p in settlement.payments:
+        key = p.trip_id, p.kind
+        if key in seen or p.trip_id not in returned:
+            raise ValueError("정산 중 중복 지급 또는 미등록 거래")
+        seen.add(key)

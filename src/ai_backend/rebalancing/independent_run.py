@@ -104,6 +104,9 @@ class IndependentDays:
         if raw.region != self.area.id:
             raise ValueError("입력 지역이 선택한 지역과 다릅니다.")
         if self.area.id == SEOUL:
+            from .evaluation.seoul_horizon import check_inputs
+
+            check_inputs(day, raw)
             path = seoul_fleet_path(self.root, day, self.purpose)
             params = {"supply_percent": self.supply, "delay_percent": self.delay}
             if self.resources is not None:

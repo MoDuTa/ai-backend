@@ -872,6 +872,10 @@ class SimulationEngine:
                 tuple(payments),
                 tuple(completed),
             )
+            if self._region == "seoul" and self._seoul_working_loads:
+                from .settlement import check_seoul_settlement
+
+                check_seoul_settlement(self._settlement)
             return self._settlement
 
     def _interval_events(self, plans, interval, stop, distance, handling):
