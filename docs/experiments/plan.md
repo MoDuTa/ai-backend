@@ -1353,3 +1353,9 @@ uv run --locked python -m ai_backend.rebalancing.evaluation.seoul_sensitivity "$
 무지급 B·R02·R1·시드 101, 2분 선행, 서울 거리별 재탐색, 독립일 144구간이다. L0는 빈 차·잔량 유지, L1은 빈 차·반환, L2·L3는 5·10대 적재·반환이다. 모두 기준 편성당 예비 10대를 둔다. 과거 무예비 기준과 총량을 혼동하지 않는다. L2에서 한 항목씩 준비 분, 분할 대수, 대당 초, 편성 유지율, 이동시간 증가율을 바꾼다. setup5-unit30만 두 항목을 함께 바꾼다.
 
 조건별 manifest.json에 환경·입력과 결과를 기록한다. vehicles.csv, timeline.csv, centers.csv, residuals.csv, searches.csv는 각각 차량별 작업, 전체 재고, 센터별 정상·고장 재고와 차량 적재, 정각 잔차, 탐색 기록이다. 자정까지 144구간에서 집계를 마치고 이후 사건은 제외한다(`terminal=False`). 작업시간은 `handling_s = field_s + depot_s`로 집계하고 초과시간 `overtime_s`는 별도로 보고한다. summary.csv에서 같은 날짜끼리 비교하고 spread.csv에서 반복 범위를 확인한다. [OR-Tools 탐색 제한](https://developers.google.com/optimization/routing/routing_options) 때문에 같은 시드라도 차이가 날 수 있다. 한 번만 실행하면 범위는 비운다. 반복 편차와 비슷한 개선은 감축 근거로 채택하지 않는다.
+
+### 서울 적정 재고 비교 I00~I02
+
+본학습 전 서울 등록 학습일에서 무지급 B·R02·차량 L0·시드 101·상하차 60초·관측 마감 2분을 고정한다. I00은 120분 역전 보류, I01은 기존 60·30분 순 단축, I02는 120분 절충이다. 부가 진단에서는 같은 예측에 안전재고·반납 여유만 바꾼다. [비교 실행기](../../src/ai_backend/rebalancing/evaluation/seoul_sensitivity.py)에 `--cases I00 I01 I02`를 지정한다.
+
+수량 보존과 기존 API 범위를 전제로 첫 대여·반납 실패율, 10분 끝의 고갈·200% 이상 지점 수를 누적한 대여소·분, 기준 확보율, 주행거리, 수거·배송량을 함께 비교한다. 기준 확보율만으로 채택하지 않는다. 학습일 일부의 진단으로 운영 승인을 내리지 않는다. 시민 실패나 차량 부담의 개선이 불분명하면 운영 계약 I00을 기준으로 통일하고 I02는 비교용으로 둔다.

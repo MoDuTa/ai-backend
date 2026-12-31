@@ -349,3 +349,67 @@ def test_midnight_seed_preserves_missing_direction_and_station_identity():
         replace(A, neighbor_ids=("A",))
     with pytest.raises(ValueError, match="이웃"):
         replace(CITY, stations=(A,))
+
+
+def test_seoul_compromise_bounded_integer_minimax():
+    from ai_backend.rebalancing.engine.inventory import compromise_range
+
+    assert compromise_range(20, 15, 10) == InventoryRange(11, 12, 14)
+    for capacity in (1, 2, 20):
+        for lo, hi in ((15, 10), (1, -55), (90, 10), (200, -100), (3, 2)):
+            band = compromise_range(capacity, lo, hi)
+            costs = {x: max(lo - x, x - hi) for x in range(1, capacity + 1)}
+            best = min(costs.values())
+            assert band.target == min(x for x, v in costs.items() if v == best)
+            assert list(range(band.minimum, band.maximum + 1)) == [
+                x for x, v in costs.items() if v <= best + 1
+            ]
+
+
+def test_seoul_inventory_cases_keep_missing_and_conflict_separate():
+    from ai_backend.rebalancing.engine.inventory import InventoryPlanner
+    from ai_backend.rebalancing.evaluation.seoul_sensitivity import CASES
+
+    f = StationForecast(Demand(13, 0), ZERO, Demand(0, 21))
+    for name, expected in (
+        ("I00", RangeStatus.INFEASIBLE),
+        ("I01", RangeStatus.SHORTENED),
+        ("I02", RangeStatus.COMPROMISE),
+    ):
+        planner = InventoryPlanner(2, 2, None, **CASES[name].inventory_options())
+        result = planner.observe(
+            CITY, {"A": f, "B": StationForecast(ZERO, ZERO)}, full_plan=True
+        )
+        assert result.range_status["A"] == expected
+        assert result.range_plans["A"].conflict == 5
+        assert result.range_status["B"] == RangeStatus.MISSING_120M
+        assert "B" not in result.ranges
+    assert result.ranges["A"] == InventoryRange(11, 12, 14)
+    assert result.range_plans["A"].expires_at == AT + 120 * M
+    with pytest.raises(ValueError, match="서울"):
+        planner.observe(CITY, {}, full_plan=True, region="daejeon")
+    with pytest.raises(ValueError, match="단축"):
+        InventoryPlanner(2, 2, None, seoul_compromise=True, shorten_ranges=True)
+
+
+def test_margins_audit_uses_a_common_valid_forecast(monkeypatch):
+    from types import SimpleNamespace
+
+    from ai_backend.rebalancing.adapters import seoul, seoul_average
+    from ai_backend.rebalancing.evaluation.seoul_sensitivity import inventory_margins
+
+    capacities = SimpleNamespace(dropna=lambda: {"A": 20, "B": 0})
+    monkeypatch.setattr(
+        seoul,
+        "_basis",
+        lambda drive, day: ("2024-12", SimpleNamespace(capacity=capacities)),
+    )
+    forecast = StationForecast(Demand(17, 0), ZERO, ZERO)
+    monkeypatch.setattr(
+        seoul_average,
+        "load_seoul_average",
+        lambda drive, day: FixedDemandPredictor(forecast),
+    )
+    rows = list(inventory_margins(None, [AT.date().replace(month=1, day=20)]))
+    assert [r["samples"] for r in rows] == [7] * 5
+    assert [r["conflicts"] for r in rows] == [7, 0, 0, 0, 0]

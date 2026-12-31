@@ -153,6 +153,7 @@ class SimulationEngine:
         safety_stock: int = 2,
         spare_capacity: int = 2,
         shorten_ranges: bool = True,
+        seoul_compromise: bool = False,
         operating_ranges: RangeProvider | None = None,
         policy: MileagePolicy | None = None,
         independent_policy: SplitPolicy | None = None,
@@ -319,6 +320,7 @@ class SimulationEngine:
             spare_capacity,
             operating_ranges,
             shorten_ranges=shorten_ranges,
+            seoul_compromise=seoul_compromise,
         )
         if policy is not None and independent_policy is not None:
             raise ValueError("공동 정책과 독립 정책을 동시에 실행할 수 없습니다.")
@@ -466,6 +468,7 @@ class SimulationEngine:
             "initial_ranges_sha256": digest(sorted(observation.ranges.items())),
             "inventory": [self._planner.safety_stock, self._planner.spare_capacity],
             "shorten_ranges": self._planner.shorten_ranges,
+            **({"seoul_inventory": "I02-v1"} if self._planner.seoul_compromise else {}),
             "return_limit": self.return_limit.value,
             "citizen_intercept": self._fleet.response.intercept,
             "citizen_response": self._fleet.response.settings(),

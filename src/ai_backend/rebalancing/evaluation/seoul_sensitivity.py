@@ -3,16 +3,18 @@
 import argparse
 import csv
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field, replace
-from datetime import date
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from statistics import mean
 
 import ortools
 
 from ..adapters.opening import with_opening
+from ..contracts import NetworkSnapshot, StationState
 from ..date_split import load_registered_split
+from ..engine.inventory import cumulative_net, stock_limits
 from ..experiment_settings import Experiment
 from ..fieldops.seoul_depot import SeoulDepot
 from ..fieldops.supply import FleetPlan, seoul_fleet_path
@@ -31,11 +33,23 @@ class Case:
     staffing: int = 100
     delay: int = 0
     seconds: int = 60
+    inventory: str | None = None
+
+    def inventory_options(self):
+        if self.inventory is None:
+            return {}
+        if self.inventory not in ("I00", "I01", "I02"):
+            raise ValueError("서울 재고 실험 번호를 확인하세요.")
+        return {
+            "shorten_ranges": self.inventory == "I01",
+            "seoul_compromise": self.inventory == "I02",
+        }
 
 
 # L0~3 모두 예비 재고는 고정한다. 다른 조건의 비교 기준은 L2다.
 REFERENCE = Case(SeoulDepot(5, True))
 CASES = {
+    **{name: Case(inventory=name) for name in ("I00", "I01", "I02")},
     "L0": Case(),
     "L1": Case(SeoulDepot(0, True)),
     "L2": REFERENCE,
@@ -85,6 +99,7 @@ def measure(data, forecast, plan, observed, case, seed, out, progress=None):
         response=ResourceScenario(SEOUL).response(seed),
         mileage_seed=seed,
         policy=NoMileage(),
+        **case.inventory_options(),
     )
     out.mkdir(parents=True, exist_ok=False)
     manifest = {
@@ -117,7 +132,20 @@ def measure(data, forecast, plan, observed, case, seed, out, progress=None):
 
     fleet.measure = measure_search
 
+    empty_minutes = excess_minutes = 0
+
     def observe(step):
+        nonlocal empty_minutes, excess_minutes
+        for station in step.snapshot.stations:
+            if (
+                station.operating
+                and station.capacity > 0
+                and station.inventory is not None
+            ):
+                empty_minutes += 10 * (station.inventory == 0)
+                excess_minutes += 10 * (
+                    station.inventory * 100 >= engine.excess_percent * station.capacity
+                )
         audit(step)
         sim.observe(step)
 
@@ -130,6 +158,11 @@ def measure(data, forecast, plan, observed, case, seed, out, progress=None):
     residual, rows = compare(observed, sim, dict(plan.station_centers))
     summary = {
         **audit.summary(),
+        "empty_station_minutes": empty_minutes,
+        "excess_station_minutes": excess_minutes,
+        "range_coverage": report["coverage"]["forecast_and_range_rate"],
+        "conflicts": engine.range_statistics.get("inverted_120m", 0),
+        "compromises": engine.range_statistics.get("compromise", 0),
         **residual,
         "total_start": report["initial"]["total"],
         "closing_usable": audit.timeline[-1]["usable"],
@@ -195,6 +228,50 @@ def spread(records):
                 }
 
 
+def inventory_margins(drive, days):
+    """고정 7회차의 산식 진단. 재고 관측 유무나 정책 행동과 무관하게 비교한다."""
+    from ..adapters.seoul import _basis
+    from ..adapters.seoul_average import load_seoul_average
+
+    load_registered_split(SEOUL).require_training_days(days)
+    for day in days:
+        basis, points = _basis(drive, day)
+        # 미확인 지점은 예측기가 건너뛴다. 이 산식 진단에서만 가용 표시로 1대를 넣는다.
+        rows = tuple(
+            StationState(key, None, int(c), 1, True)
+            for key, c in points.capacity.dropna().items()
+            if c > 0 and c % 1 == 0
+        )
+        forecast = load_seoul_average(drive, day)
+        counts = Counter()
+        samples = 0
+        margins = ((2, 2), (2, 1), (1, 1), (2, 0), (0, 0))
+        for hour in range(8, 21, 2):
+            at = datetime.combine(day, time(hour), timezone(timedelta(hours=9)))
+            snapshot = NetworkSnapshot(at, rows, lead_minutes=2)
+            for key, value in forecast.predict(snapshot, full_plan=True).items():
+                if value.last_60m is None:
+                    continue
+                samples += 1
+                net = cumulative_net(value)
+                for safety, spare in margins:
+                    lo, hi = stock_limits(
+                        snapshot.by_station[key].capacity, safety, spare, net
+                    )
+                    counts[safety, spare] += int(lo > hi)
+        if not samples:
+            raise ValueError(f"{day} 서울 120분 예측 표본이 없습니다.")
+        for safety, spare in margins:
+            yield {
+                "day": day,
+                "basis": basis,
+                "safety": safety,
+                "spare": spare,
+                "samples": samples,
+                "conflicts": counts[safety, spare],
+            }
+
+
 def run(drive, days, names, repeats, seed, out):
     load_registered_split(SEOUL).require_training_days(days)
     if (
@@ -246,10 +323,18 @@ def main():
     parser.add_argument(
         "--cases", nargs="+", choices=list(CASES), default=["L0", "L1", "L2", "L3"]
     )
+    parser.add_argument(
+        "--margins-only", action="store_true", help="서울 재고 여유별 충돌 건수만 집계"
+    )
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--seed", type=int, default=101)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    if args.margins_only:
+        rows = list(inventory_margins(args.drive, args.days))
+        args.out.mkdir(parents=True, exist_ok=False)
+        write_csv(args.out / "margins.csv", rows)
+        return
     run(args.drive, args.days, args.cases, args.repeat, args.seed, args.out)
 
 
