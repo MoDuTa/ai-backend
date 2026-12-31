@@ -12,6 +12,7 @@ from ..contracts import CityBudget, StationAction
 from ..contracts.state import _count, _identifier
 from .budget import BudgetPlan
 from .events import EventKind, EventResult, Outcome, _check_time
+from .seoul_mileage import SeoulMileage
 
 DEFAULT_MONTHLY_BUDGET = 900_000  # 실험용 고정 월액. 이전 30,000P × 30일
 MIN_POINTS = 10
@@ -218,10 +219,12 @@ class MileageState:
     history: Mapping[str, dict[str, int]] = field(default_factory=dict)
     region: str | None = None
     limits: MileageLimits | None = None
+    seoul: SeoulMileage | None = None
 
     def to_dict(self) -> dict:
         return {
             "version": 2,
+            **({"seoul": asdict(self.seoul)} if self.seoul else {}),
             "at": self.at.isoformat(),
             "monthly": dict(self.monthly),
             "daily": dict(self.daily),
@@ -286,6 +289,7 @@ class MileageState:
             data["history"],
             data["region"],
             _restore_limits(data["limits"]) if data["limits"] else None,
+            SeoulMileage(**data["seoul"]) if "seoul" in data else None,
         )
 
 
@@ -306,9 +310,19 @@ class MileageLedger:
         opening: MileageState | None = None,
         seed: int = 0,
         pool_size: int = 50_000,
+        seoul: SeoulMileage | None = None,
         region: str = "seoul",
     ):
         _check_time(at)
+        if seoul is not None:
+            if region != "seoul" or rider_ids is not None:
+                raise ValueError(
+                    "서울 모의 원장은 서울 자동 이용자 배정에서만 사용합니다."
+                )
+            pool_size = seoul.pool_size
+        if opening is not None and opening.seoul != seoul:
+            raise ValueError("서울 모의 원장 복원 설정이 다릅니다.")
+        self._seoul = seoul
         if type(seed) is not int or type(pool_size) is not int or pool_size < 1:
             raise ValueError("합성 이용자 시드와 인원 수를 확인하세요.")
         self.at = at
@@ -321,7 +335,9 @@ class MileageLedger:
         self._synthetic = (seed, pool_size) if rider_ids is None else None
         self._riders = {}
         for trip_id in trip_ids:
-            if rider_ids is None:
+            if seoul is not None:
+                rider = seoul.rider(seed, trip_id)
+            elif rider_ids is None:
                 rider = f"sim-{_bucket(f'{seed}/{region}/rider/{trip_id}', pool_size)}"
             else:
                 if trip_id not in rider_ids:
@@ -373,6 +389,7 @@ class MileageLedger:
             "limits": _limits_data(limits),
             "region": region,
             "riders": "synthetic_hash" if rider_ids is None else "provided",
+            **({"seoul": asdict(seoul)} if seoul else {}),
             "pool_size": pool_size if rider_ids is None else None,
             "seed": seed if rider_ids is None or synthetic else None,
             "history": "synthetic_uniform_100" if synthetic else "restored",
@@ -525,6 +542,7 @@ class MileageLedger:
             {k: dict(v) for k, v in self._history.items()},
             self.region,
             self.limits,
+            self._seoul,
         )
 
     def quote(

@@ -1933,3 +1933,9 @@ uv run --locked python -m ai_backend.rebalancing.benchmark --region seoul --date
 - [공단 현장 경정비 설명](https://mas.smc.seoul.kr/record/recordView.do?key=4e72c040bfe709b58eb214a9cc96b11c1b1680850da81d377563ddb20c49c6b9bd16b5015aad30e5)을 고려해 고장 재고를 자동으로 정상 예비 재고로 전환하지 않는다. 별도 정비 소요시간은 모의하지 않는다.
 
 [서울 트럭 진단 실행과 비교 기준](../experiments/plan.md#서울-트럭-운영-조건-진단) · [서울 검산 기록](../experiments/reports/seoul-rl.md#서울-트럭-운영-조건-검산)
+
+### 서울 가상 이용자와 지급 이력
+
+`[설계결정]` 서울의 [운행 진단](../experiments/plan.md#서울-지급-원장-진단)과 모의 원장은 같은 [이용자 배정 함수](../../src/ai_backend/rebalancing/engine/seoul_mileage.py)를 쓴다. 운행 ID와 시드로 배정하며, 지역·시드·풀·배정 방식이 다른 원장은 승계하지 않는다.
+
+`[가정]` P0~P3는 5만·10만·25만·50만 명의 균등 배정이다. P4는 P1과 같은 10만 명 중 20%가 요청의 약 50%를 차지하도록 두 그룹에 1/2씩 배정한다. [Singla 외의 현장 실험](https://las.inf.ethz.ch/files/singla15incentivizing.pdf#page=6)에서 참여 횟수 편중을 관찰했다. 20%·50%는 편중 효과를 볼 실험값이다. 서울의 실측 비율과 개인 동선은 미확인이다.

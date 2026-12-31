@@ -7,18 +7,19 @@ from datetime import date
 from pathlib import Path
 
 from ..date_split import load_registered_split
-from ..engine.mileage import _bucket
+from ..engine.seoul_mileage import SeoulMileage
 from ..regions import SEOUL, get_region
 
 
-def summarize_riders(trips, seed, pool_size):
+def summarize_riders(trips, seed, pool_size, *, frequent=False):
+    profile = SeoulMileage(pool_size, frequent)
     # [대여, 반납) 구간을 사용한다. 중첩된 한 건은 앞선 운행 수와 무관하게 한 번 센다.
     latest = {}
     counts = Counter()
     durations = Counter()
     overlap = same = 0
     for trip in sorted(trips, key=lambda t: (t.start, t.trip_id)):
-        rider = _bucket(f"{seed}/seoul/rider/{trip.trip_id}", pool_size)
+        rider = profile.rider(seed, trip.trip_id)
         counts[rider] += 1
         same += trip.origin == trip.destination
         seconds = (trip.end - trip.start).total_seconds()
@@ -38,6 +39,7 @@ def summarize_riders(trips, seed, pool_size):
     return {
         "seed": seed,
         "pool_size": pool_size,
+        "frequent": frequent,
         "trips": sum(counts.values()),
         "unique_riders": len(counts),
         "repeat_riders": sum(n > 1 for n in counts.values()),
@@ -58,6 +60,10 @@ def rider_rows(data, seed):
     trips = [
         t for t in data.trips if t.start.date() == start.date() and t.origin in local
     ]
+    yield {
+        "day": start.date().isoformat(),
+        **summarize_riders(trips, seed, 100_000, frequent=True),
+    }
     for size in (50_000, 100_000, 250_000, 500_000):
         yield {"day": start.date().isoformat(), **summarize_riders(trips, seed, size)}
 

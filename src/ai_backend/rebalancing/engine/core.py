@@ -55,6 +55,7 @@ from .rewards import (
     WalkOpening,
     score_interval,
 )
+from .seoul_mileage import SeoulMileage
 from .settlement import DEFAULT_SETTLEMENT_MINUTES, ClosingState, DaySettlement
 
 STEP = timedelta(minutes=10)
@@ -174,6 +175,7 @@ class SimulationEngine:
         walk_opening: WalkOpening | None = None,
         rider_ids: Mapping[str, str] | None = None,
         mileage_seed: int = 0,
+        seoul_mileage: SeoulMileage | None = None,
         midpoint_dispatch: bool = False,
         return_limit: ReturnLimit = ReturnLimit.RACKS,
         lead_minutes: int = 0,
@@ -281,6 +283,7 @@ class SimulationEngine:
             rider_ids=rider_ids,
             opening=mileage_opening,
             seed=mileage_seed,
+            seoul=seoul_mileage,
             region=response.region,
         )
         if (
