@@ -112,6 +112,8 @@ class _Step:
     terms: RewardTerms
     truck_work: TruckWork
     seoul_independent: bool = False
+    day: str = ""
+    requests: int = 0
 
 
 def _normalization(model: StationPolicy) -> Tensor:
@@ -251,6 +253,8 @@ def _collect(
         value=value,
         reward=reward / model.reward_scale.item(),
         boundary_value=boundary,
+        day=info["day"],
+        requests=info.get("seoul_requests", 0),
         seoul_independent=model.width in (*MILEAGE_WIDTHS, TRUCK_WIDTH)
         and env.observation_region == "seoul",
         terms=RewardTerms(**info["seoul"]),
@@ -380,6 +384,22 @@ def _seoul_diagnostics(model, steps, masks, targets):
     }
 
 
+def _experience(steps, sizes):
+    # 날짜별 기록은 PPO 반복 전에 집계한다. 중간 저장은 완료한 하루로 세지 않는다.
+    days = {}
+    for step, size in zip(steps, sizes, strict=True):
+        row = days.setdefault(
+            step.day,
+            {"steps": 0, "episodes": 0, "requests": 0, "choice_times": 0, "choices": 0},
+        )
+        row["steps"] += 1
+        row["episodes"] += int(step.terminated)
+        row["requests"] += step.requests
+        row["choice_times"] += int(size > 0)
+        row["choices"] += size
+    return days
+
+
 def _epoch_order(sizes: list[int], rng: torch.Generator, balanced: bool) -> list[int]:
     """유효 시각을 균등 간격에 배치한다. 시각별 대여소와 센터 묶음은 그대로 둔다."""
     n = len(sizes)
@@ -493,6 +513,7 @@ def _update(
         forced_actions=int(counts.sum()) - sum(sizes),
         seoul_ppo={
             **diagnostics,
+            "days": _experience(steps, sizes),
             "actor_batches": actor_batches,
             "empty_batches": empty_batches,
             "kl_skipped_batches": skipped_batches,

@@ -71,10 +71,17 @@ def test_seoul_balanced_training_and_resume(tmp_path, monkeypatch):
     assert initial["empty_batches"] == 5 and initial["actor_batches"] == 0
     assert initial["choice_times"] == initial["station_choices"] == 0
     resume = saved.request(144, device="cpu")
+    from ai_backend.ui.seoul_ppo import experience_summary
+
+    assert experience_summary(saved)[0]["2025-01-02"]["episodes"] == 0
     assert resume.seoul_balanced_t
     with pytest.raises(ValueError, match="학습 조건"):
         train(replace(resume, seoul_balanced_t=False))
     result = train(resume)
+    days, groups = experience_summary(result)
+    assert days["2025-01-02"]["episodes"] == 1
+    assert groups["2025-01"]["requests"] == 1
+    assert groups["목요일"] == groups["비공휴일"] == groups["2025-01"]
     assert result.updates[0]["seoul_ppo"] == initial
     row = result.updates[-1]
     counts = row["seoul_ppo"]

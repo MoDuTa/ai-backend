@@ -1,5 +1,8 @@
 """서울 독립 정책의 저장된 PPO 갱신 기록만 조회한다."""
 
+from collections import Counter
+from datetime import date
+
 from nicegui import ui
 
 LABELS = {
@@ -115,6 +118,75 @@ def _distribution_rows(data):
     return result
 
 
+def experience_summary(saved):
+    days = {key: Counter() for key in saved.days}
+    groups = {}
+    holidays = set(saved.spec["holidays"])
+    for update in saved.updates:
+        rows = (update.get("seoul_ppo") or {}).get("days")
+        if not rows:
+            return None
+        for key, values in rows.items():
+            days[key].update(values)
+    for key, row in days.items():
+        day = date.fromisoformat(key)
+        for label in (
+            key[:7],
+            "월화수목금토일"[day.weekday()] + "요일",
+            "공휴일" if key in holidays else "비공휴일",
+        ):
+            groups.setdefault(label, Counter()).update(row)
+    return days, groups
+
+
+def _experience_panel(saved):
+    summary = experience_summary(saved)
+    if not summary:
+        ui.label("이전 저장분에 날짜별 기록이 없어 전체 순회를 계산할 수 없습니다.")
+        return
+    days, groups = summary
+    completed = [row["episodes"] for row in days.values()]
+    ui.label(
+        f"완료 {sum(completed):,}일 · 전체 {len(days)}일 중 미완료 {completed.count(0)}일 · 완전 순회 {min(completed)}회"
+    )
+    ui.label(
+        f"선택한 기간 1회 순회 기준 {144 * len(days):,}단계 · 공휴일은 요일과 중복 집계합니다."
+    )
+    for title, data in (("월·요일·공휴일 분포", groups), ("날짜별 경험", days)):
+        with ui.expansion(title).classes("w-full"):
+            ui.table(
+                columns=[
+                    {"name": k, "field": k, "label": label, "sortable": True}
+                    for k, label in (
+                        ("date", "구분"),
+                        ("episodes", "완료 일수"),
+                        ("steps", "단계"),
+                        ("requests", "원 요청"),
+                        ("choice_times", "선택 시각"),
+                        ("choices", "지점별 선택"),
+                    )
+                ],
+                rows=[
+                    {
+                        "date": key,
+                        **{
+                            k: row[k]
+                            for k in (
+                                "episodes",
+                                "steps",
+                                "requests",
+                                "choice_times",
+                                "choices",
+                            )
+                        },
+                    }
+                    for key, row in data.items()
+                ],
+                row_key="date",
+                pagination=20,
+            ).classes("w-full overflow-x-auto")
+
+
 def diagnostics_panel(saved):
     rows = saved.updates
     data = rows[-1].get("seoul_ppo") if rows else None
@@ -132,6 +204,8 @@ def diagnostics_panel(saved):
             f"미니배치 · 정책망 갱신 {data['actor_batches']:,}회 · 선택 없음 {data['empty_batches']:,}회 · "
             f"KL 중단으로 생략 {data['kl_skipped_batches']:,}회"
         )
+        if "days" in data:
+            _experience_panel(saved)
         points = [_series(row) for row in rows]
         ui.label(
             "마지막 갱신 · "

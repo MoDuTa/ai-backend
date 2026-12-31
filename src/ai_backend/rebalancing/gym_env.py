@@ -1,9 +1,11 @@
 """선택 의존성 rl 전용. 서울 전역의 한 시각을 Gymnasium 한 단계로 실행한다."""
 
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable, Collection
 from dataclasses import asdict, replace
 from datetime import date, timedelta
+from operator import attrgetter
 
 import gymnasium as gym
 import numpy as np
@@ -339,6 +341,16 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         self.last_monthly_remaining = (
             result.closing_budget.remaining if result.closing_budget else None
         )
+        if self.observation_region == "seoul" and self.state_width in (
+            *MILEAGE_WIDTHS,
+            TRUCK_WIDTH,
+        ):
+            trips = self._engine.input_trips
+            end = result.snapshot.at
+            start_key = attrgetter("start")
+            info["seoul_requests"] = bisect_left(
+                trips, end, key=start_key
+            ) - bisect_left(trips, end - STEP, key=start_key)
         info["decision_active"] = int(current.active.sum())
         if self.space is ActionSpace.TRUCK:
             free = (
