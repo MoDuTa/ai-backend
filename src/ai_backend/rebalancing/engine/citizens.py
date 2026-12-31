@@ -192,6 +192,8 @@ class CitizenResponse:
     return_sensitivity: Sensitivity = M0
     maximize_utility: bool = False
     response_multiplier: float = 1.0
+    # 독립형 서울만 명시적으로 사용한다. 기존 재현 및 타 지역은 설정을 유지한다.
+    retry_profile: str | None = None
 
     def __post_init__(self):
         if (
@@ -199,6 +201,10 @@ class CitizenResponse:
             or self.response_multiplier not in RESPONSE_MULTIPLIERS
         ):
             raise ValueError("시민 반응 배율은 0·0.5·1 중 하나입니다.")
+        if self.retry_profile is not None and (
+            self.region != "seoul" or self.retry_profile != "nearby"
+        ):
+            raise ValueError("서울 대여 재탐색 조건을 확인하세요.")
         if type(self.seed) is not int or (
             self.intercept is not None and not isfinite(self.intercept)
         ):
@@ -224,6 +230,7 @@ class CitizenResponse:
             "rental": asdict(self.rental_sensitivity),
             "return": asdict(self.return_sensitivity),
             "maximize_utility": self.maximize_utility,
+            **({"retry_profile": self.retry_profile} if self.retry_profile else {}),
             **(
                 {"response_multiplier": float(self.response_multiplier)}
                 if self.response_multiplier != 1

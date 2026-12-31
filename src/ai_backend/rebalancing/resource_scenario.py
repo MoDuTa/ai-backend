@@ -61,6 +61,7 @@ class ResourceScenario:
         return CitizenResponse(
             seed=seed,
             region=self.region,
+            retry_profile="nearby" if self.region == SEOUL else None,
             maximize_utility=self.behavior != "nearest",
             rental_sensitivity=rental,
             return_sensitivity=returns,

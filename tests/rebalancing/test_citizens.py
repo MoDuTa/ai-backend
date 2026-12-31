@@ -771,3 +771,31 @@ def test_rental_walk_at_midnight_checks_identity_and_arrival_time():
         != SimulationEngine(sim.snapshot, []).input_signature()["walks_sha256"]
     )
     assert restored.step().events == sim.step().events
+
+
+@pytest.mark.parametrize("kind", [EventKind.RENTAL, EventKind.RETURN])
+@pytest.mark.parametrize("reason", [Outcome.CLOSED, Outcome.UNKNOWN_INVENTORY])
+def test_seoul_unverified_or_closed_does_not_move_nearby_stock(kind, reason):
+    from ai_backend.rebalancing.resource_scenario import ResourceScenario
+
+    rental = kind is EventKind.RENTAL
+    state = city()
+    stations = list(state.stations)
+    index = 0 if rental else 1
+    stations[index] = replace(
+        stations[index],
+        operating=reason is not Outcome.CLOSED,
+        inventory=None if reason is Outcome.UNKNOWN_INVENTORY else 1,
+    )
+    sim = SimulationEngine(
+        replace(state, stations=tuple(stations)),
+        (RIDE,),
+        return_options=NEAR,
+        response=ResourceScenario("seoul").response(1),
+    )
+    step = sim.step({"C": RENT} if rental else {"D": RETURN})
+    assert step.events[-1].outcome is reason
+    assert not step.choices and not step.payments
+    assert sim.snapshot.by_station["C"].inventory == 1
+    assert sim.snapshot.by_station["D"].inventory == 0
+    assert sim.balance.held == int(not rental)
