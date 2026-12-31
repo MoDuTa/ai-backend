@@ -1882,3 +1882,7 @@ uv run --locked python -m ai_backend.rebalancing.benchmark --region seoul --date
 | `excess_bike_slots` | 같은 표본에서 거치대 수를 초과한 자전거 대수의 합계. 10분 단위 근사치입니다. |
 
 거치대 수에 따른 반납 실패를 제거하면 이후 대여와 반납 시도 수도 달라집니다. 실패율과 초과 재고를 함께 해석하세요. [서울 하루 비교 결과](https://github.com/MoDuTa/ai-backend/blob/95a8ebaa1826fcb0ed7ca6f63505b0f404858310/RF.md#25-시민-반납-상한과-거치대-수-분리)를 참고하세요.
+
+### 서울 차량 작업 진단
+
+서울 차량 기준판을 사용하는 하루 실행에 `SeoulTruckAudit`을 연결하면 10분마다 운영 대여소 재고, 정상·고장 차량 적재 및 센터 수량을 분리한다. 정상 상하차에 성공한 차량·일만 첫 작업과 평균 방문지의 분모에 넣고 무작업 차량도 원장에 남긴다. 연속 작업은 같은 차량의 같은 지점 정상 작업을 묶는다. 동시 작업은 같은 시각·지점·방향의 차량 수다. [서울시의회 2023년 답변](https://mas.smc.seoul.kr/record/recordView.do?key=1379b8fad04556aeaae2b3dfae2c7f73b52ce16939aea52632c6616f3012d202a8949fb50692efc1)의 직원 기준 약 10곳·120대는 현장의 최대 작업 예시다. 차량별 상하차 합산 건수의 상한으로 쓰지 않는다.

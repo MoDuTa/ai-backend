@@ -1,0 +1,91 @@
+"""서울 차량 진단. 계획량과 시민 거래를 제외하고 완료된 현장 작업만 센다."""
+
+from collections import Counter, defaultdict
+from dataclasses import asdict
+from itertools import groupby
+
+from ..regions import SEOUL
+
+
+class SeoulTruckAudit:
+    """하루 실행의 on_step으로 연결한다. 무작업 차량도 별도 행으로 보존한다."""
+
+    def __init__(self, fleet):
+        if fleet.fleet_plan is None or fleet.fleet_plan.region != SEOUL:
+            raise ValueError("서울 차량 기준판이 필요합니다.")
+        self.fleet = fleet
+        self.timeline = []
+        self.by_truck = defaultdict(list)
+        self.concurrent = defaultdict(set)
+        self.cursor = 0
+
+    def __call__(self, step):
+        for event in self.fleet.events[self.cursor :]:
+            if event.kind != "applied" or event.operation not in ("pickup", "delivery"):
+                continue
+            self.by_truck[event.truck_id].append(event)
+            self.concurrent[event.at, event.station_no, event.operation].add(
+                event.truck_id
+            )
+        self.cursor = len(self.fleet.events)
+        centers = step.snapshot.centers
+        balance = step.balance
+        normal = sum(t.normal for t in self.fleet.trucks.values())
+        damaged = sum(t.damaged for t in self.fleet.trucks.values())
+        if normal + damaged != balance.trucks or any(
+            sum(t.normal for t in self.fleet.groups[c.center_id]) != c.bikes_on_trucks
+            for c in centers
+        ):
+            raise ValueError("차량별 적재와 센터 재고가 다릅니다.")
+        self.timeline.append(
+            dict(
+                at=step.snapshot.at.isoformat(),
+                **asdict(balance),
+                usable=sum(
+                    s.inventory or 0
+                    for s in step.snapshot.stations
+                    if s.operating and s.capacity > 0
+                ),
+                normal=normal,
+                damaged=damaged,
+                depot_normal=sum(c.depot_bikes or 0 for c in centers),
+                depot_damaged=sum(c.damaged_at_depot or 0 for c in centers),
+            )
+        )
+
+    def rows(self):
+        for key, t in self.fleet.trucks.items():
+            events = self.by_truck[key]
+            counts = Counter(e.operation for e in events)
+            # 분할 방문 ID가 달라도 같은 지점에서 이어진 정상 작업은 한 묶음이다.
+            stops = [
+                len(list(group))
+                for _, group in groupby(events, key=lambda e: e.station_no)
+            ]
+            yield {
+                "center": t.center_id,
+                "truck_id": key,
+                "first": events[0].operation if events else None,
+                "stations": len({e.station_no for e in events}),
+                "stops": len(stops),
+                "five": sum(n == 5 for n in stops),
+                "pickup": counts["pickup"],
+                "delivery": counts["delivery"],
+                "normal": t.normal,
+                "damaged": t.damaged,
+            }
+
+    def summary(self):
+        rows = list(self.rows())
+        active = [r for r in rows if r["first"]]
+        return {
+            "active": len(active),
+            "first_delivery": sum(r["first"] == "delivery" for r in active),
+            "mean_stations": sum(r["stations"] for r in active) / len(active)
+            if active
+            else None,
+            "max_simultaneous": max(map(len, self.concurrent.values()), default=0),
+            "net_pickup": sum(r["pickup"] - r["delivery"] for r in rows),
+            "closing_normal": sum(r["normal"] for r in rows),
+            "closing_depot": self.timeline[-1]["depot_normal"],
+        }
