@@ -46,6 +46,8 @@ class Status:
     rss_bytes: int = 0
     steps_per_second: float = 0
     device_label: str = ""
+    normalization: str = ""
+    calibration_steps: int = 0
     # 같은 체크포인트를 같은 설정으로 재시도해도 이전 탭의 요청과 구별한다.
     attempt_id: str = field(default_factory=lambda: uuid4().hex)
     stopping: bool = False
@@ -106,12 +108,20 @@ class PolicyJob:
             timing = {"queued_at": queued_at} if request.policy in ("E0-A", "T") else {}
             train_region(drive, request, self.report, self._stop, **timing)
         except _Paused:
-            self.report(stage="저장 후 중단", running=False)
+            self.report(
+                stage="사전 계산 중단" if request.precompute_only else "저장 후 중단",
+                running=False,
+            )
         except Exception as exc:
             logger.exception("%s 정책 학습 실패", request.region)
             self.report(stage=f"학습 실패 · {exc}", running=False)
         else:
-            self.report(stage="학습 완료", running=False)
+            self.report(
+                stage="표준화 통계 준비 완료"
+                if request.precompute_only
+                else "학습 완료",
+                running=False,
+            )
 
 
 def _inputs(drive, days, report, region, inputs, store, audit, model_c=None):
@@ -234,6 +244,7 @@ def _train(drive, request, report, stop, store, timing=None):
     identity = split.identity()
     if timing:
         timing.info["split_id"] = identity["split_id"]
+        timing.info["precompute_only"] = request.precompute_only
     if request.split_id is not None and request.split_id != identity["split_id"]:
         raise ValueError("선택 후 공유 날짜표가 바뀌었습니다. 날짜표를 새로고침하세요.")
     split.require_training_days(days)
@@ -387,7 +398,20 @@ def _train(drive, request, report, stop, store, timing=None):
     saved_steps = collected = request.completed
     replay = request.completed % 144
 
+    def statistics_report(*, normalization):
+        report(normalization=normalization)
+        if timing:
+            timing.info["normalization"] = normalization
+
+    cache = None
+    if saved:
+        statistics_report(normalization="체크포인트 통계 복원")
+    else:
+        cache = request.statistics_cache(drive, statistics_report)
+
     class Monitor(RebalancingEnv):
+        calibration_steps = 0
+
         def _observe(self, engine):
             with measure("observation"):
                 return super()._observe(engine)
@@ -404,6 +428,9 @@ def _train(drive, request, report, stop, store, timing=None):
             city = self.current
             result = super().step(action)
             if self.calibrating:
+                if request.precompute_only and stop.is_set():
+                    raise _Paused
+                self.calibration_steps += 1
                 stage = "표준화 통계 계산"
             elif replay:
                 replay -= 1
@@ -418,6 +445,7 @@ def _train(drive, request, report, stop, store, timing=None):
             report(
                 stage=stage,
                 collected=collected,
+                calibration_steps=self.calibration_steps,
                 at=city.at.strftime("%Y-%m-%d %H:%M"),
                 stations=len(city.active) - city.inactive_reason.count("absent"),
                 active=int(city.active.sum()),
@@ -474,6 +502,7 @@ def _train(drive, request, report, stop, store, timing=None):
                 settings=settings,
                 on_update=update,
                 checkpoint=checkpoint,
+                normalization=cache,
                 resume=bool(request.completed),
                 device=device,
                 **({"measure": measure} if timing else {}),

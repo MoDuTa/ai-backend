@@ -1,0 +1,147 @@
+"""학습 전체 기간의 설정 대조와 공유 통계 오염 방지."""
+
+import json
+from dataclasses import replace
+from datetime import date
+
+import pytest
+
+from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
+from ai_backend.rebalancing.normalization_cache import _digest
+from ai_backend.ui.rl_runs import RunRequest
+
+
+def request():
+    return RunRequest("one", "E", date(2025, 1, 1), date(2025, 1, 3), 42, 100)
+
+
+def test_selection(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    req = request()
+    cache = req.statistics_cache(tmp_path, None)
+    for kwargs in (
+        {"seed": 43},
+        {"policy": "F"},
+        {"region": "daejeon"},
+        {"selected_days": (req.first, req.last)},
+        {"dispatch": DispatchSettings("R01", "R3")},
+        {"purpose": "main"},
+        {"budget": 0},
+    ):
+        assert (
+            replace(req, **kwargs).statistics_cache(tmp_path, None).selection
+            != cache.selection
+        )
+    copy = replace(
+        req,
+        steps=999,
+        run_id="two",
+        device="cuda",
+        precompute_only=True,
+        share_statistics=True,
+    )
+    assert copy.statistics_cache(tmp_path, None).selection == cache.selection
+    assert (
+        replace(copy, model_id="model-" + "a" * 64)
+        .statistics_cache(tmp_path, None)
+        .drive
+        is None
+    )
+    with pytest.raises(ValueError, match="체크포인트"):
+        replace(copy, completed=1)
+
+
+@pytest.fixture
+def model():
+    pytest.importorskip("torch")
+    from ai_backend.rebalancing.mileage_model import MileageModel
+    from ai_backend.rebalancing.observations import SlotLayout
+
+    model = MileageModel(SlotLayout(("1",), ("c",)))
+    model.valid_count.fill_(3)
+    return model
+
+
+def test_cache_integrity_and_compatibility(tmp_path, monkeypatch, model):
+    monkeypatch.chdir(tmp_path)
+    req = request()
+    log = []
+    cache = req.statistics_cache(
+        tmp_path, lambda **row: log.append(row["normalization"])
+    )
+    spec = {"torch": "2.16+cpu", "inputs": {"days": {"a": "sha"}}, "code_sha256": "v1"}
+    hits = []
+
+    def calculate():
+        hits.append(True)
+        model.mean.fill_(2)
+
+    cache.prepare(model, spec, calculate)
+    assert len(hits) == 1 and not cache.drive.exists()
+    model.mean.zero_()
+    cache.prepare(
+        model, dict(spec, torch="2.16+cu130", run_id="x", ppo={"epochs": 1}), calculate
+    )
+    assert len(hits) == 1 and model.mean[0] == 2
+    [path] = cache.local.rglob("*.json")
+    for key, bad in (
+        ("mean", []),
+        ("scale", [0] * model.width),
+        ("reward_scale", -1),
+        ("valid_count", [0] * model.width),
+    ):
+        record = json.loads(path.read_bytes())
+        record["stats"][key] = bad
+        del record["sha256"]
+        record["sha256"] = _digest(record)
+        path.write_text(json.dumps(record))
+        cache.prepare(model, spec, calculate)
+    assert len(hits) == 5
+    path.write_text("{")
+    assert "없음" in cache.candidates()
+    cache.prepare(model, spec, calculate)
+    assert len(hits) == 6
+    cache.prepare(model, dict(spec, inputs={"days": {"a": "other"}}), calculate)
+    cache.prepare(model, dict(spec, code_sha256="v2"), calculate)
+    assert len(hits) == 8
+    assert "로컬" in cache.candidates()
+
+
+def test_invalid_drive_does_not_overwrite_or_stop_training(
+    tmp_path, monkeypatch, model
+):
+    monkeypatch.chdir(tmp_path)
+    drive = tmp_path / "drive"
+    messages = []
+    cache = replace(request(), share_statistics=True).statistics_cache(
+        drive, lambda **row: messages.append(row["normalization"])
+    )
+    spec = {"torch": "2.16"}
+    cache.prepare(model, spec, lambda: None)
+    [shared] = cache.drive.rglob("*.json")
+    assert set(json.loads(shared.read_bytes())) == {
+        "schema",
+        "identity",
+        "selection",
+        "sha256",
+        "stats",
+    }
+    shared.write_text("invalid")
+    other = replace(cache, local=tmp_path / "second")
+    calculated = []
+    other.prepare(model, spec, lambda: calculated.append(True))
+    assert calculated == [True]
+    assert shared.read_text() == "invalid"
+    assert "Drive 저장 실패" in messages[-1] and "로컬 저장" in messages[-1]
+
+
+def test_aborted_calibration_saves_nothing(tmp_path, monkeypatch, model):
+    monkeypatch.chdir(tmp_path)
+    cache = replace(request(), share_statistics=True).statistics_cache(tmp_path, None)
+
+    def stop():
+        raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        cache.prepare(model, {"torch": "2.16"}, stop)
+    assert not cache.local.exists() and not cache.drive.exists()

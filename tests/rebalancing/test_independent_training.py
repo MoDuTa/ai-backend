@@ -1038,3 +1038,57 @@ def test_truck_sweeps_and_selector(tmp_path, monkeypatch):
             await user.should_see("일괄 설정 전달 완료")
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("region,policy", [("seoul", "E0-A"), ("daejeon", "T")])
+def test_calibrate_then_train_from_drive_and_local(
+    tmp_path, monkeypatch, region, policy
+):
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    from ai_backend.rebalancing import mileage_training
+    from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT
+    from ai_backend.rebalancing.regions import get_region
+
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    monkeypatch.chdir(tmp_path)
+    req = fixture_inputs(monkeypatch, drive, region)
+    if policy == "T":
+        req = replace(req, policy=policy, experiment=TRUCK_EXPERIMENT)
+    req = replace(req, precompute_only=True, share_statistics=True)
+    history = []
+
+    def report(**row):
+        history.append(row)
+
+    train_region(drive, req, report, Event())
+    assert not get_region(region).run_path(req.run_id).exists()
+    assert max(row.get("calibration_steps", 0) for row in history) == 144
+    assert not any(row.get("collected") for row in history)
+    assert "Drive 저장" in history[-1]["normalization"]
+
+    # 다른 PC를 모의한다. 드라이브와 시드만 같고 로컬 폴더·목표·실행 ID는 다르다.
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.chdir(other)
+
+    def forbidden(*args):
+        pytest.fail("기존 표준화 통계를 재계산함")
+
+    monkeypatch.setattr(mileage_training, "_calibrate", forbidden)
+    request = replace(req, precompute_only=False, share_statistics=False, steps=4)
+    assert "Drive" in request.statistics_cache(drive, report).candidates()
+    for source in ("Drive", "로컬"):
+        history.clear()
+        trial = replace(request, run_id="trial1" if source == "Drive" else "trial2")
+        train_region(drive, trial, report, Event())
+        assert any(
+            "캐시 사용 가능 · " + source in row.get("normalization", "")
+            for row in history
+        )
+        assert not any(row.get("calibration_steps") for row in history)
+        assert (
+            read_latest(get_region(region).run_path(trial.run_id), region=region).steps
+            == 4
+        )

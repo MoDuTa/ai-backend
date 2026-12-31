@@ -20,6 +20,7 @@ from .mileage_model import (
     StationPolicy,
     TruckModel,
 )
+from .normalization_cache import NormalizationCache
 from .observations import SlotLayout
 from .policy_checkpoints import CheckpointRun
 from .ppo_objective import (
@@ -428,6 +429,7 @@ def train_mileage(
     resume: bool = False,
     device: str = "cpu",
     measure: Callable = nullcontext,
+    normalization: NormalizationCache | None = None,
 ) -> tuple[MileageModel, list[Update]]:
     """학습 날짜만 담은 E 환경을 받는다. 결과 모델은 엔진의 policy로 바로 쓸 수 있다."""
     if env.space is not MileageModel.space:
@@ -443,6 +445,7 @@ def train_mileage(
         resume,
         device,
         measure,
+        normalization,
     )
 
 
@@ -457,6 +460,7 @@ def train_truck(
     resume: bool = False,
     device: str = "cpu",
     measure: Callable = nullcontext,
+    normalization: NormalizationCache | None = None,
 ) -> tuple[TruckModel, list[Update]]:
     """같은 시각의 지급 행동을 관측하지 않고 트럭 개입률만 학습한다."""
     if env.space is not TruckModel.space:
@@ -472,6 +476,7 @@ def train_truck(
         resume,
         device,
         measure,
+        normalization,
     )
 
 
@@ -485,12 +490,22 @@ def train_joint(
     checkpoint: CheckpointRun | None = None,
     resume: bool = False,
     device: str = "cpu",
+    normalization: NormalizationCache | None = None,
 ) -> tuple[JointModel, list[Update]]:
     """모델 F의 전역 결정을 수집한다. 차량 노선과 실제 작업은 FieldOps가 처리한다."""
     if env.space is not JointModel.space:
         raise ValueError("모델 F는 공동 행동 환경에서만 학습합니다.")
     return _train(
-        env, JointModel, steps, seed, settings, on_update, checkpoint, resume, device
+        env,
+        JointModel,
+        steps,
+        seed,
+        settings,
+        on_update,
+        checkpoint,
+        resume,
+        device,
+        normalization=normalization,
     )
 
 
@@ -505,6 +520,7 @@ def _train[T: StationPolicy](
     resume: bool,
     device: str,
     measure: Callable = nullcontext,
+    normalization: NormalizationCache | None = None,
 ) -> tuple[T, list[Update]]:
     if type(steps) is not int or steps < 1 or type(seed) is not int or seed < 0:
         raise ValueError("학습 단계는 양의 정수, 시드는 음이 아닌 정수여야 합니다.")
@@ -515,11 +531,25 @@ def _train[T: StationPolicy](
         model = model_type(env.layout, env.holidays, state_width=env.state_width).to(
             device
         )
-    optimizer = torch.optim.Adam(model.parameters(), lr=settings.learning_rate)
+    if normalization and (not checkpoint or resume):
+        raise ValueError(
+            "입력 판본이 있는 새 학습에만 표준화 캐시를 사용할 수 있습니다."
+        )
     reports: list[Update] = []
     prefix = [] if checkpoint else None
     with measure("checkpoint_prepare"):
         spec = checkpoint.prepare(env, settings, seed, resume) if checkpoint else None
+    if not resume:
+        with measure("calibrate"):
+            if normalization:
+                normalization.prepare(model, spec, lambda: _calibrate(env, model, seed))
+                if normalization.only:
+                    return model.eval(), []
+            else:
+                _calibrate(env, model, seed)
+                model.check_training_coverage()
+        env.reset(seed=seed)
+    optimizer = torch.optim.Adam(model.parameters(), lr=settings.learning_rate)
     if resume:
         if checkpoint is None:
             raise ValueError("재개하려면 체크포인트 실행을 지정하세요.")
@@ -542,11 +572,6 @@ def _train[T: StationPolicy](
                     }
                 )
             )
-    else:
-        with measure("calibrate"):
-            _calibrate(env, model, seed)
-        model.check_training_coverage()
-        env.reset(seed=seed)
     remaining = steps - sum(report.steps for report in reports)
     has_actions = any(sum(row.actions) for row in reports)
     while remaining:
