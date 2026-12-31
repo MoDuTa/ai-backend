@@ -18,6 +18,47 @@
               "type": "string",
               "title": "Tenantid"
             }
+          },
+          {
+            "in": "header",
+            "name": "X-Internal-Service",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "prediction"
+              ]
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Internal-Token",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "password"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Tenant-ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "001",
+                "002"
+              ]
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Request-ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
           }
         ],
         "requestBody": {
@@ -55,7 +96,7 @@
                         "stationId": "101",
                         "centerId": "C01",
                         "operating": true,
-                        "snapshotAt": "2027-01-09T08:00:00+09:00",
+                        "snapshotAt": "2027-01-09T07:58:00+09:00",
                         "capacity": 20,
                         "normalInventory": 2,
                         "rentals": [
@@ -74,7 +115,7 @@
                       {
                         "centerId": "C01",
                         "operationsAvailable": true,
-                        "snapshotAt": "2027-01-09T07:59:50+09:00",
+                        "snapshotAt": "2027-01-09T07:58:00+09:00",
                         "planVersion": 87,
                         "activeTruckCount": 2,
                         "normalLoad": 8,
@@ -106,7 +147,7 @@
                         "stationId": "101",
                         "centerId": "C01",
                         "operating": true,
-                        "snapshotAt": "2027-01-09T08:10:00+09:00",
+                        "snapshotAt": "2027-01-09T08:08:00+09:00",
                         "capacity": 20,
                         "normalInventory": 4,
                         "rentals": [
@@ -125,7 +166,7 @@
                       {
                         "centerId": "C01",
                         "operationsAvailable": true,
-                        "snapshotAt": "2027-01-09T08:09:55+09:00",
+                        "snapshotAt": "2027-01-09T08:08:00+09:00",
                         "planVersion": 88,
                         "activeTruckCount": 2,
                         "normalLoad": 8,
@@ -170,7 +211,7 @@
                         "stationId": "101",
                         "centerId": "C01",
                         "operating": true,
-                        "snapshotAt": "2027-01-09T08:00:00+09:00",
+                        "snapshotAt": "2027-01-09T07:58:00+09:00",
                         "capacity": 20,
                         "normalInventory": 2,
                         "rentals": [
@@ -205,7 +246,7 @@
                         "stationId": "101",
                         "centerId": "C01",
                         "operating": true,
-                        "snapshotAt": "2027-01-09T08:10:00+09:00",
+                        "snapshotAt": "2027-01-09T08:08:00+09:00",
                         "capacity": 20,
                         "normalInventory": 4,
                         "rentals": [
@@ -224,7 +265,7 @@
                       {
                         "centerId": "C01",
                         "operationsAvailable": true,
-                        "snapshotAt": "2027-01-09T08:09:55+09:00",
+                        "snapshotAt": "2027-01-09T08:08:00+09:00",
                         "planVersion": 88,
                         "activeTruckCount": 2,
                         "normalLoad": 8,
@@ -269,7 +310,7 @@
                         "stationId": "101",
                         "centerId": "C01",
                         "operating": true,
-                        "snapshotAt": "2027-01-09T08:10:00+09:00",
+                        "snapshotAt": "2027-01-09T08:08:00+09:00",
                         "capacity": 20,
                         "normalInventory": 4,
                         "rentals": [
@@ -287,7 +328,7 @@
                         "stationId": "102",
                         "centerId": "C01",
                         "operating": true,
-                        "snapshotAt": "2027-01-09T08:10:00+09:00",
+                        "snapshotAt": "2027-01-09T08:08:00+09:00",
                         "capacity": 20,
                         "normalInventory": 4,
                         "rentals": [
@@ -306,7 +347,7 @@
                       {
                         "centerId": "C01",
                         "operationsAvailable": true,
-                        "snapshotAt": "2027-01-09T08:09:55+09:00",
+                        "snapshotAt": "2027-01-09T08:08:00+09:00",
                         "planVersion": 88,
                         "activeTruckCount": 2,
                         "normalLoad": 8,
@@ -365,7 +406,7 @@
                         "stationId": "101",
                         "centerId": "C01",
                         "operating": true,
-                        "snapshotAt": "2027-01-09T08:10:00+09:00",
+                        "snapshotAt": "2027-01-09T08:08:00+09:00",
                         "capacity": 20,
                         "normalInventory": 4,
                         "rentals": [
@@ -384,7 +425,7 @@
                       {
                         "centerId": "C01",
                         "operationsAvailable": true,
-                        "snapshotAt": "2027-01-09T08:09:55+09:00",
+                        "snapshotAt": "2027-01-09T08:08:00+09:00",
                         "planVersion": 88,
                         "activeTruckCount": 2,
                         "normalLoad": 8,
@@ -781,6 +822,26 @@
               }
             }
           },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccessError"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccessError"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
           "400": {
             "content": {
               "application/json": {
@@ -830,10 +891,100 @@
           }
         }
       }
+    },
+    "/health": {
+      "get": {
+        "summary": "Health",
+        "description": "프로세스가 HTTP 요청을 처리할 수 있는지 확인한다.",
+        "operationId": "checkHealth",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string",
+                    "const": "ok"
+                  },
+                  "type": "object",
+                  "title": "Response Checkhealth"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ready": {
+      "get": {
+        "summary": "Ready",
+        "description": "메모리에서만 모델과 대여소 기준판을 확인한다. 한 지역이라도 준비되면 요청을 받는다.",
+        "operationId": "checkReadiness",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Readiness"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Readiness"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
     "schemas": {
+      "AccessError": {
+        "properties": {
+          "requestId": {
+            "type": "null",
+            "title": "Requestid"
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "UNAUTHORIZED",
+              "FORBIDDEN"
+            ],
+            "title": "Code"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "field": {
+            "type": "null",
+            "title": "Field"
+          },
+          "retryable": {
+            "type": "boolean",
+            "const": false,
+            "title": "Retryable",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "AccessError"
+      },
       "Band": {
         "properties": {
           "stationId": {
@@ -872,6 +1023,7 @@
         "properties": {
           "planId": {
             "type": "string",
+            "maxLength": 40,
             "minLength": 1,
             "pattern": "^\\S(?:.*\\S)?$",
             "title": "Planid"
@@ -1064,6 +1216,7 @@
           },
           "planId": {
             "type": "string",
+            "maxLength": 40,
             "minLength": 1,
             "pattern": "^\\S(?:.*\\S)?$",
             "title": "Planid"
@@ -1243,6 +1396,7 @@
           },
           "policyId": {
             "type": "string",
+            "maxLength": 40,
             "minLength": 1,
             "pattern": "^\\S(?:.*\\S)?$",
             "title": "Policyid"
@@ -1250,9 +1404,10 @@
           "policyVersion": {
             "anyOf": [
               {
-                "type": "string",
+                "maxLength": 40,
                 "minLength": 1,
-                "pattern": "^\\S(?:.*\\S)?$"
+                "pattern": "^\\S(?:.*\\S)?$",
+                "type": "string"
               },
               {
                 "type": "null"
@@ -1263,9 +1418,10 @@
           "forecastVersion": {
             "anyOf": [
               {
-                "type": "string",
+                "maxLength": 40,
                 "minLength": 1,
-                "pattern": "^\\S(?:.*\\S)?$"
+                "pattern": "^\\S(?:.*\\S)?$",
+                "type": "string"
               },
               {
                 "type": "null"
@@ -1519,6 +1675,48 @@
         ],
         "title": "PendingWork"
       },
+      "Readiness": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ready",
+              "partial",
+              "unavailable"
+            ],
+            "title": "Status"
+          },
+          "baseTime": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Basetime"
+          },
+          "regions": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/RegionStatus"
+            },
+            "type": "object",
+            "title": "Regions"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "status",
+          "baseTime",
+          "regions"
+        ],
+        "title": "Readiness"
+      },
+      "RegionStatus": {
+        "type": "string",
+        "enum": [
+          "ready",
+          "not_configured",
+          "model_unavailable",
+          "stations_unavailable"
+        ]
+      },
       "StationInput": {
         "properties": {
           "stationId": {
@@ -1683,6 +1881,7 @@
           },
           "planId": {
             "type": "string",
+            "maxLength": 40,
             "minLength": 1,
             "pattern": "^\\S(?:.*\\S)?$",
             "title": "Planid"
@@ -1841,6 +2040,7 @@
           },
           "policyId": {
             "type": "string",
+            "maxLength": 40,
             "minLength": 1,
             "pattern": "^\\S(?:.*\\S)?$",
             "title": "Policyid"
@@ -1848,9 +2048,10 @@
           "policyVersion": {
             "anyOf": [
               {
-                "type": "string",
+                "maxLength": 40,
                 "minLength": 1,
-                "pattern": "^\\S(?:.*\\S)?$"
+                "pattern": "^\\S(?:.*\\S)?$",
+                "type": "string"
               },
               {
                 "type": "null"
@@ -1861,9 +2062,10 @@
           "forecastVersion": {
             "anyOf": [
               {
-                "type": "string",
+                "maxLength": 40,
                 "minLength": 1,
-                "pattern": "^\\S(?:.*\\S)?$"
+                "pattern": "^\\S(?:.*\\S)?$",
+                "type": "string"
               },
               {
                 "type": "null"

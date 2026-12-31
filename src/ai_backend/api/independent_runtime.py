@@ -48,6 +48,8 @@ class IndependentRuntime:
     mileage: MileageModel | None
     offer_network: OfferNetwork | None
     truck: Callable[[PolicyInput], Mapping[str, TruckIntervention]] | None = None
+    versions: Mapping[str, str] | None = None
+    center_map: Mapping[str, str] | None = None
     station_day: date | None = None
     stations_changed_at: datetime | None = None
     calendar_years: frozenset[int] = frozenset()

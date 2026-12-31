@@ -54,9 +54,11 @@ def success(name):
 def test_transient_retry_same_bytes_publish_once(failure):
     probe = PredictionProbe("001")
     bodies = []
+    traces = []
 
     def post(r):
         bodies.append(r.content)
+        traces.append(r.headers["X-Request-ID"])
         assert r.extensions["timeout"]["read"] == 30
         if len(bodies) == 1:
             if failure == "timeout":
@@ -69,11 +71,23 @@ def test_transient_retry_same_bytes_publish_once(failure):
     assert len(run(probe, "full", post)) == 2
     assert run(probe, "full", post) == []
     assert len(bodies) == 2 and bodies[0] == bodies[1]
+    assert traces[0] and traces[0] == traces[1]
     assert probe.published == {PAIRS["full"]["request"]["requestId"]}
 
 
 @pytest.mark.parametrize(
-    "status,count", [(400, 1), (422, 1), (500, 2), (503, 2), (200, 1)]
+    "status,count",
+    [
+        (400, 1),
+        (401, 1),
+        (403, 1),
+        (422, 1),
+        (429, 1),
+        (500, 2),
+        (502, 1),
+        (503, 2),
+        (200, 1),
+    ],
 )
 def test_failure_no_publish_and_recovery(status, count):
     probe = PredictionProbe("001")
@@ -84,6 +98,62 @@ def test_failure_no_publish_and_recovery(status, count):
     assert probe.latest.response.plan_type == "FULL_PLAN"
     assert probe.latest.response.policy_until.strftime("%H:%M") == "08:20"
     assert probe.plans["C01"].valid_until.strftime("%H:%M") == "10:00"
+
+
+def test_early_response_waits_until_boundary_and_never_extends_expiry():
+    probe = PredictionProbe("001")
+    at = REQUEST.validate_python(PAIRS["full"]["request"]).base_time
+    early = at - timedelta(minutes=2)
+    assert not run(
+        probe, "full", success("full"), now=lambda: early - timedelta(seconds=1)
+    )
+    assert len(run(probe, "full", success("full"), now=lambda: early)) == 1
+    assert not probe.latest and not probe.plans and not probe.published
+    assert not probe.publish_due(at - timedelta(microseconds=1))
+    assert probe.publish_due(at + timedelta(seconds=1))
+    assert (
+        probe.latest.applied_at == at
+        and probe.latest.response.policy_until == at + PERIOD
+    )
+    assert not probe.publish_due(at + timedelta(seconds=2))
+    assert len(probe.published) == 1
+
+    probe = PredictionProbe("001")
+    run(probe, "full", success("full"), now=lambda: early)
+    assert not probe.publish_due(at + PERIOD)
+    assert not probe.plans and not probe.published
+
+
+def test_pending_targets_recheck_plan_before_publish():
+    probe = PredictionProbe("001")
+    run(probe, "full", success("full"))
+    original = probe.latest
+    at = original.response.policy_until
+    run(probe, "targets", success("targets"), now=lambda: at - timedelta(minutes=2))
+    probe.plans["C01"].plan_id = "replacement"
+    assert not probe.publish_due(at)
+    assert probe.latest == original and len(probe.published) == 1
+
+
+def test_late_result_and_no_retry_after_expiry():
+    probe = PredictionProbe("001")
+    at = REQUEST.validate_python(PAIRS["full"]["request"]).base_time
+    late = at + timedelta(seconds=4)
+    run(probe, "full", success("full"), now=lambda: late)
+    assert (
+        probe.latest.applied_at == late
+        and probe.latest.response.policy_until == at + PERIOD
+    )
+    probe = PredictionProbe("001")
+    current = at
+
+    def expired(_):
+        nonlocal current
+        current = at + PERIOD
+        return httpx.Response(503)
+
+    assert len(run(probe, "full", expired, now=lambda: current)) == 1
+    assert not probe.latest
 
 
 def test_old_response_arriving_after_newer_round_cannot_overwrite():

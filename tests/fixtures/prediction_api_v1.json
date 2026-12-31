@@ -11,7 +11,7 @@
           "stationId": "101",
           "centerId": "C01",
           "operating": true,
-          "snapshotAt": "2027-01-09T08:00:00+09:00",
+          "snapshotAt": "2027-01-09T07:58:00+09:00",
           "capacity": 20,
           "normalInventory": 2,
           "rentals": [
@@ -30,7 +30,7 @@
         {
           "centerId": "C01",
           "operationsAvailable": true,
-          "snapshotAt": "2027-01-09T07:59:50+09:00",
+          "snapshotAt": "2027-01-09T07:58:00+09:00",
           "planVersion": 87,
           "activeTruckCount": 2,
           "normalLoad": 8,
@@ -123,7 +123,7 @@
           "stationId": "101",
           "centerId": "C01",
           "operating": true,
-          "snapshotAt": "2027-01-09T08:10:00+09:00",
+          "snapshotAt": "2027-01-09T08:08:00+09:00",
           "capacity": 20,
           "normalInventory": 4,
           "rentals": [
@@ -142,7 +142,7 @@
         {
           "centerId": "C01",
           "operationsAvailable": true,
-          "snapshotAt": "2027-01-09T08:09:55+09:00",
+          "snapshotAt": "2027-01-09T08:08:00+09:00",
           "planVersion": 88,
           "activeTruckCount": 2,
           "normalLoad": 8,
@@ -237,7 +237,7 @@
           "stationId": "101",
           "centerId": "C01",
           "operating": true,
-          "snapshotAt": "2027-01-09T08:00:00+09:00",
+          "snapshotAt": "2027-01-09T07:58:00+09:00",
           "capacity": 20,
           "normalInventory": 2,
           "rentals": [
@@ -325,7 +325,7 @@
           "stationId": "101",
           "centerId": "C01",
           "operating": true,
-          "snapshotAt": "2027-01-09T08:10:00+09:00",
+          "snapshotAt": "2027-01-09T08:08:00+09:00",
           "capacity": 20,
           "normalInventory": 4,
           "rentals": [
@@ -344,7 +344,7 @@
         {
           "centerId": "C01",
           "operationsAvailable": true,
-          "snapshotAt": "2027-01-09T08:09:55+09:00",
+          "snapshotAt": "2027-01-09T08:08:00+09:00",
           "planVersion": 88,
           "activeTruckCount": 2,
           "normalLoad": 8,
@@ -439,7 +439,7 @@
           "stationId": "101",
           "centerId": "C01",
           "operating": true,
-          "snapshotAt": "2027-01-09T08:10:00+09:00",
+          "snapshotAt": "2027-01-09T08:08:00+09:00",
           "capacity": 20,
           "normalInventory": 4,
           "rentals": [
@@ -457,7 +457,7 @@
           "stationId": "102",
           "centerId": "C01",
           "operating": true,
-          "snapshotAt": "2027-01-09T08:10:00+09:00",
+          "snapshotAt": "2027-01-09T08:08:00+09:00",
           "capacity": 20,
           "normalInventory": 4,
           "rentals": [
@@ -476,7 +476,7 @@
         {
           "centerId": "C01",
           "operationsAvailable": true,
-          "snapshotAt": "2027-01-09T08:09:55+09:00",
+          "snapshotAt": "2027-01-09T08:08:00+09:00",
           "planVersion": 88,
           "activeTruckCount": 2,
           "normalLoad": 8,
@@ -593,7 +593,7 @@
           "stationId": "101",
           "centerId": "C01",
           "operating": true,
-          "snapshotAt": "2027-01-09T08:10:00+09:00",
+          "snapshotAt": "2027-01-09T08:08:00+09:00",
           "capacity": 20,
           "normalInventory": 4,
           "rentals": [
@@ -612,7 +612,7 @@
         {
           "centerId": "C01",
           "operationsAvailable": true,
-          "snapshotAt": "2027-01-09T08:09:55+09:00",
+          "snapshotAt": "2027-01-09T08:08:00+09:00",
           "planVersion": 88,
           "activeTruckCount": 2,
           "normalLoad": 8,

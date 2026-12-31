@@ -5,6 +5,7 @@ import sqlite3
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pyarrow as pa
@@ -13,9 +14,11 @@ from catboost import CatBoostError, CatBoostRegressor
 from ai_backend.scratch import check_space, scratch_root
 from ai_backend.training.model_c_data import identifier
 from ai_backend.training.model_c_metrics import ScoringFeatures
-from ai_backend.training.model_c_preparation import PreparedModelCData
 from ai_backend.training.tuning_control import TuningStopRequested
 from ai_backend.training.worker_process import run_worker as _run_worker
+
+if TYPE_CHECKING:
+    from ai_backend.training.model_c_preparation import PreparedModelCData
 
 CATBOOST_MISSING_TOKEN = "m"
 CATBOOST_CATEGORY_ENCODING = "utf8_hex_v1"
@@ -43,7 +46,7 @@ def _feature_fields(
 
 
 def fit_catboost_regressor(
-    data: PreparedModelCData,
+    data: "PreparedModelCData",
     target: str,
     rounds: int,
     engine_params: dict,

@@ -99,6 +99,76 @@ def _status(resolve: Resolver, tenant: str, slot: datetime):
     }
 
 
+def readiness(resolve, clock, tenants: tuple[str, ...]):
+    # 잠금 대기나 S3 조회 중 경계를 넘으면 먼저 조회한 지역까지 함께 다시 검사한다.
+    for _ in range(2):
+        slot = active_slot(clock())
+        rows = {tenant: _status(resolve, tenant, slot) for tenant in tenants}
+        if active_slot(clock()) == slot:
+            return rows
+    # 재검사 중에도 회차가 바뀌면 서로 다른 시점의 판본을 준비 완료로 노출하지 않는다.
+    return {tenant: {"ready": False, "reason": "TIMEOUT"} for tenant in tenants}
+
+
+def execute(request, slot, clock, resolve, invoke):
+    tenantId = request.tenant_id
+    start = monotonic()
+
+    def check_time():
+        if not request.cutoff <= clock() < request.base_time + SLOT:
+            raise HTTPException(409, "INVALID_SLOT")
+        if monotonic() - start >= TIMEOUT_SECONDS:
+            raise HTTPException(503, "TIMEOUT")
+
+    if not slot.lock.acquire(timeout=TIMEOUT_SECONDS):
+        raise HTTPException(503, "TIMEOUT")
+    try:
+        check_time()
+        digest, cached = slot.reserve(request)
+        # 분리 계약의 캐시도 철회·유예 만료 뒤에는 제공하지 않는다.
+        select = (
+            getattr(type(resolve), "select", None)
+            if hasattr(request, "bind_runtime")
+            else None
+        )
+        if cached is not None and not select:
+            check_time()
+            return cached
+        runtime = _load(
+            (lambda key: select(resolve, key, request.bundle_version))
+            if select
+            else resolve,
+            tenantId,
+        )
+        if runtime.version != request.bundle_version or not runtime.supports_cutoff(
+            request.cutoff
+        ):
+            raise HTTPException(409, "BUNDLE_MISMATCH")
+        if cached is not None:
+            check_time()
+            return cached
+        try:
+            inputs = (
+                request.bind_runtime(runtime)
+                if hasattr(request, "bind_runtime")
+                else request.bind(runtime.stations)
+            )
+        except (ValueError, OverflowError):
+            raise HTTPException(422, "INVALID_STATION_OR_PLAN") from None
+        check_time()
+        slot.accept(request, digest)
+        try:
+            response = invoke(request, runtime, inputs)
+        except Exception as exc:  # noqa: BLE001 - 외부 모델 예외 본문은 비공개
+            logger.warning("독립 추론 응답 생성 실패 (%s)", type(exc).__name__)
+            raise HTTPException(500, "INFERENCE_ERROR") from None
+        check_time()
+        slot.response = response
+        return response
+    finally:
+        slot.lock.release()
+
+
 def create_independent_app(
     resolve: Resolver,
     *,
@@ -142,19 +212,9 @@ def create_independent_app(
     def live():
         return {"status": "ok"}
 
-    def readiness(tenants: tuple[str, ...]):
-        # 잠금 대기나 S3 조회 중 경계를 넘으면 먼저 조회한 지역까지 함께 다시 검사한다.
-        for _ in range(2):
-            slot = active_slot(clock())
-            rows = {tenant: _status(resolve, tenant, slot) for tenant in tenants}
-            if active_slot(clock()) == slot:
-                return rows
-        # 재검사 중에도 회차가 바뀌면 서로 다른 시점의 판본을 준비 완료로 노출하지 않는다.
-        return {tenant: {"ready": False, "reason": "TIMEOUT"} for tenant in tenants}
-
     @app.get("/readyz", dependencies=private)
     def ready():
-        tenants = readiness(tuple(REGIONS))
+        tenants = readiness(resolve, clock, tuple(REGIONS))
         ok = all(row["ready"] for row in tenants.values())
         return JSONResponse(
             {"ready": ok, "tenants": tenants}, status_code=200 if ok else 503
@@ -162,7 +222,7 @@ def create_independent_app(
 
     @app.get("/readyz/{tenantId}", dependencies=private)
     def ready_tenant(tenantId: str):
-        status = readiness((tenantId,))[tenantId]
+        status = readiness(resolve, clock, (tenantId,))[tenantId]
         return JSONResponse(status, status_code=200 if status["ready"] else 503)
 
     @app.post(
@@ -184,43 +244,6 @@ def create_independent_app(
     def predict(tenantId: str, request: IndependentRequest):
         if tenantId != request.tenant_id:
             raise HTTPException(422, "WRONG_TENANT")
-        start = monotonic()
-        slot = slots[tenantId]
-
-        def check_time():
-            if not request.cutoff <= clock() < request.base_time + SLOT:
-                raise HTTPException(409, "INVALID_SLOT")
-            if monotonic() - start >= TIMEOUT_SECONDS:
-                raise HTTPException(503, "TIMEOUT")
-
-        if not slot.lock.acquire(timeout=TIMEOUT_SECONDS):
-            raise HTTPException(503, "TIMEOUT")
-        try:
-            check_time()
-            digest, cached = slot.reserve(request)
-            if cached is not None:
-                check_time()
-                return cached
-            runtime = _load(resolve, tenantId)
-            if runtime.version != request.bundle_version or not runtime.supports_cutoff(
-                request.cutoff
-            ):
-                raise HTTPException(409, "BUNDLE_MISMATCH")
-            try:
-                inputs = request.bind(runtime.stations)
-            except (ValueError, OverflowError):
-                raise HTTPException(422, "INVALID_STATION_OR_PLAN") from None
-            check_time()
-            slot.accept(request, digest)
-            try:
-                response = infer(request, runtime, inputs)
-            except Exception as exc:  # noqa: BLE001 - 외부 모델 예외 본문은 비공개
-                logger.warning("독립 추론 응답 생성 실패 (%s)", type(exc).__name__)
-                raise HTTPException(500, "INFERENCE_ERROR") from None
-            check_time()
-            slot.response = response
-            return response
-        finally:
-            slot.lock.release()
+        return execute(request, slots[tenantId], clock, resolve, infer)
 
     return app
