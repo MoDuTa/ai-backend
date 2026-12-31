@@ -333,6 +333,53 @@ def _policy_epoch(
     return summarize_kl(divergences, centers, operating, model.layout.center_ids)
 
 
+def _explained_variance(values: Tensor, targets: Tensor) -> float | None:
+    # 갱신 전 가치 예측과 GAE 기반 목표를 같은 척도에서 비교한다.
+    y = targets.double()
+    variance = y.var(unbiased=False).item()
+    if variance == 0:
+        return None
+    return 1 - (y - values.double()).var(unbiased=False).item() / variance
+
+
+def _choice_distribution(sampled, greedy, ratios, width):
+    """동일한 관측에서 추첨과 최빈 행동을 비교한다. 원장 승인·배차 실적은 별개다."""
+    result = {}
+    for name, mask in (
+        ("all", np.ones(len(ratios), dtype=bool)),
+        ("empty", ratios == 0),
+        ("middle", (ratios > 0) & (ratios < 2)),
+        ("excess", ratios >= 2),
+    ):
+        result[name] = {
+            "sampled": np.bincount(sampled[mask], minlength=width).tolist(),
+            "greedy": np.bincount(greedy[mask], minlength=width).tolist(),
+        }
+    return result
+
+
+@torch.no_grad()
+def _seoul_diagnostics(model, steps, masks, targets):
+    # 수집 시점의 분포만 사용한다. 추가 추론이나 난수 추첨 없이 강제 행동을 제외한다.
+    valid = torch.cat(masks).cpu().numpy()
+    index = model.columns.index("inventory_ratio")
+
+    def collect(parts):
+        return torch.cat(parts).cpu().numpy()[valid]
+
+    sampled = collect([s.actions for s in steps])
+    greedy = collect([s.old_distribution.argmax(dim=1) for s in steps])
+    ratios = collect([s.rows.features[:, index] for s in steps])
+    return {
+        "explained_variance": _explained_variance(
+            torch.tensor([s.value for s in steps]), targets
+        ),
+        "distribution": _choice_distribution(
+            sampled, greedy, ratios, model.space.width
+        ),
+    }
+
+
 def _epoch_order(sizes: list[int], rng: torch.Generator, balanced: bool) -> list[int]:
     """유효 시각을 균등 간격에 배치한다. 시각별 대여소와 센터 묶음은 그대로 둔다."""
     n = len(sizes)
@@ -366,6 +413,7 @@ def _update(
     advantages, targets, stats = _advantages(
         steps, next_value, settings, torch.tensor(sizes) > 0
     )
+    diagnostics = _seoul_diagnostics(model, steps, masks, targets) if seoul else None
     advantages = advantages.to(model.mean.device)
     targets = targets.to(model.mean.device)
     policy_losses, value_losses, joint, entropies = [], [], [], []
@@ -444,6 +492,7 @@ def _update(
         truck_work=TruckWork.total(s.truck_work for s in steps),
         forced_actions=int(counts.sum()) - sum(sizes),
         seoul_ppo={
+            **diagnostics,
             "actor_batches": actor_batches,
             "empty_batches": empty_batches,
             "kl_skipped_batches": skipped_batches,

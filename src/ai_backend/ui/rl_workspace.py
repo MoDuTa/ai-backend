@@ -95,6 +95,10 @@ def _details(saved: SavedRun):
         ui.label("저장된 배차 설정을 확인할 수 없습니다.").classes("text-amber-900")
     ui.label(saved.budget_label).classes("subtle")
     if saved.policy in ("E0-A", "T"):
+        if spec.get("region") == SEOUL:
+            from .seoul_ppo import diagnostics_panel
+
+            diagnostics_panel(saved)
         info = spec["independent"]
         counterpart = "규칙 배차"
         if saved.policy == "E0-A" and spec["policy"].get("version") == 8:

@@ -84,3 +84,83 @@ def test_seoul_balanced_training_and_resume(tmp_path, monkeypatch):
         counts["actor_batches"] + counts["empty_batches"] + counts["kl_skipped_batches"]
         == 15
     )
+
+
+def test_explained_variance_and_distribution():
+    import numpy as np
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    from ai_backend.rebalancing.mileage_training import (
+        _choice_distribution,
+        _explained_variance,
+    )
+    from ai_backend.ui.seoul_ppo import _distribution_rows
+
+    y = torch.arange(3)
+    flat = torch.ones_like(y)
+    assert _explained_variance(y, flat) is None
+    assert _explained_variance(y, y) == 1
+    assert _explained_variance(flat, y) == 0
+    assert _explained_variance(-y, y) == -3
+    distribution = _choice_distribution(
+        np.array([0, 1, 2, 1]),
+        np.zeros(4, dtype=int),
+        np.array([0.0, 1.99, 2.0, 4.0]),
+        3,
+    )
+    assert distribution["empty"]["sampled"] == [1, 0, 0]
+    assert distribution["middle"]["sampled"] == [0, 1, 0]
+    assert distribution["excess"]["sampled"] == [0, 1, 1]
+    overall = _distribution_rows({"distribution": distribution})[0]
+    assert overall["count"] == 4 and overall["sampled"] == "25.0% · 50.0% · 25.0%"
+    assert overall["greedy"] == "100.0% · 0.0% · 0.0%"
+
+
+def test_seoul_saved_diagnostics_panel():
+    import asyncio
+    from types import SimpleNamespace
+
+    from nicegui.testing import user_simulation
+
+    from ai_backend.ui.seoul_ppo import BANDS, _series, _warnings, diagnostics_panel
+
+    data = {
+        "choice_times": 2,
+        "station_choices": 2,
+        "actor_batches": 1,
+        "empty_batches": 0,
+        "kl_skipped_batches": 0,
+        "distribution": {
+            k: {"sampled": [0, 1, 1], "greedy": [0, 2, 0]}
+            if k in ("all", "middle")
+            else {"sampled": [0] * 3, "greedy": [0] * 3}
+            for k in BANDS
+        },
+        "explained_variance": -1,
+    }
+    row = {
+        "seoul_ppo": data,
+        "steps": 3,
+        "forced_actions": 1,
+        "entropy": 0.5,
+        "policy_epochs": [{"mean": 0.03, "p95": 0.04, "maximum": 0.05}],
+    }
+    assert _series({})["Clip"] is None
+    assert _series(row)["KL 최대"] == 0.05
+    assert not _warnings([row] * 2)
+    assert len(_warnings([row] * 3)) == 3
+    assert _warnings([{"seoul_ppo": {"choice_times": 0}}])
+
+    def page():
+        diagnostics_panel(SimpleNamespace(updates=[{}]))
+        diagnostics_panel(SimpleNamespace(updates=[row] * 3, policy="T"))
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("이 기록에는 서울 PPO 상세 진단이 없습니다.")
+            await user.should_see("서울 PPO 학습 진단")
+            await user.should_see("최근 3회 연속 EV가 음수입니다.")
+
+    asyncio.run(check())
