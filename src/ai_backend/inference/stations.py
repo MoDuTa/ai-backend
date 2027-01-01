@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from hashlib import sha256
+from pathlib import Path
 from threading import Lock
 from types import MappingProxyType
 
@@ -124,6 +125,50 @@ def _publications(client, bucket: str, tenant: str) -> list[Publication]:
             first_day = uploaded.date() + timedelta(days=uploaded.time() > CUTOFF)
             files.append(Publication(max(day, first_day), day, item["ETag"]))
     return sorted(files)
+
+
+def s3_updates(client, bucket: str):
+    """분리 API에서 승인 기준판보다 최신인 전체 사본만 조건부로 읽는다."""
+
+    def latest(tenant: str, through: date, baseline: date) -> StationTable | None:
+        files = _publications(client, bucket, tenant)
+        if any(f.day == baseline and f.effective > through for f in files):
+            raise ValueError(
+                "승인 기준판의 S3 게시 마감이 지나 다음 적용일을 기다립니다."
+            )
+        selected = max(
+            (f for f in files if f.effective <= through and f.day > baseline),
+            key=lambda f: f.day,
+            default=None,
+        )
+        if selected is None:
+            return None
+        key = f"stations/{tenant}/{selected.day}.csv"
+        data = read_s3(client, bucket, key, MAX_BYTES, etag=selected.etag)
+        return parse_table(tenant, selected.day, data)
+
+    return latest
+
+
+def local_updates(root: Path, read):
+    """시험 사본은 복사 시각과 무관하게 파일명 날짜의 마감까지 게시된 것으로 본다."""
+    root = root.resolve(strict=True)
+
+    def latest(tenant: str, through: date, baseline: date) -> StationTable | None:
+        folder = (root / "stations" / tenant).resolve(strict=True)
+        if not folder.is_relative_to(root):
+            raise ValueError("로컬 기준판 폴더가 모델 루트를 벗어났습니다.")
+        days = (
+            date.fromisoformat(p.stem)
+            for p in folder.glob("*.csv")
+            if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.csv", p.name)
+        )
+        day = max((d for d in days if baseline < d <= through), default=None)
+        if day is None:
+            return None
+        return parse_table(tenant, day, read(f"stations/{tenant}/{day}.csv", MAX_BYTES))
+
+    return latest
 
 
 class StationStore:
