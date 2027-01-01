@@ -2,6 +2,7 @@
 
 import json
 from copy import deepcopy
+from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
 
@@ -100,6 +101,49 @@ def test_full_plan_matches_design_quantities_and_replays():
     changed = send(pair["request"], models(policy, version="forecast-2"))
     assert changed["policyId"] != result["policyId"]
     assert changed["centers"][0]["planId"] != center["planId"]
+
+
+def test_long_versions_keep_retry_and_saved_plan_ids():
+    long_version = "model/" + "a" * 64
+    config = models(Joint(), version=long_version)
+    config = replace(config, joint=replace(config.joint, version=long_version))
+
+    full_request = EXAMPLES["full"]["request"]
+    full = send(full_request, config)
+    assert send(full_request, config) == full
+    assert full["forecastVersion"] != full["policyVersion"]
+    for field in ("forecastVersion", "policyVersion"):
+        assert 0 < len(full[field]) <= 40
+    center = full["centers"][0]
+
+    request = deepcopy(EXAMPLES["targets"]["request"])
+    request["centers"][0]["currentPlan"] = {
+        "planId": center["planId"],
+        "validFrom": center["validFrom"],
+        "validUntil": center["validUntil"],
+        "stations": [
+            {
+                key: station[key]
+                for key in (
+                    "stationId",
+                    "minInventory",
+                    "targetInventory",
+                    "maxInventory",
+                )
+            }
+            for station in center["stations"]
+        ],
+    }
+    targets = send(request, config)
+    assert send(request, config) == targets
+    assert targets["centers"][0]["planId"] == center["planId"]
+    for field in ("forecastVersion", "policyVersion"):
+        assert targets[field] == full[field]
+
+    revised = send(request, replace(config, forecast_version=long_version + "b"))
+    assert revised["forecastVersion"] != targets["forecastVersion"]
+    assert revised["policyId"] != targets["policyId"]
+    assert revised["centers"][0]["planId"] == center["planId"]
 
 
 def test_recovery_has_full_forecast_and_shorter_plan():

@@ -2,10 +2,94 @@ from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 
 import pytest
-from test_vehicle_routing import AT, setup
+from test_vehicle_routing import AT, B, setup
 
 from ai_backend.rebalancing.fieldops.routing_settings import routing_settings
 from ai_backend.rebalancing.fieldops.snapshot import DispatchInput, compare_snapshot
+
+
+def test_repartition_fresh_only_and_replay_preserves_original():
+    from ai_backend.rebalancing.evaluation.routing_metrics import replay
+    from ai_backend.rebalancing.fieldops.planning import Visit
+
+    engine, fleet, _ = setup((B,), normal=7)
+    captured = []
+    fleet.capture = captured.append
+    engine.step()
+    case = DispatchInput.loads(captured[0])
+    assert [v.pickup for v in case.pending] == [5, 3, 2]
+    fixed = replace(case.settings, split_mode="fixed")
+    original = Visit("old", case.center, B.station_no, pickup=1)
+    extra = replace(case, pending=[*case.pending, original])
+    changed = extra.with_strategy(fixed)
+    assert [v.pickup for v in changed.pending] == [5, 5, 1]
+    assert changed.pending[-1] == original
+    assert changed.with_strategy(case.settings) == extra
+    assert case.dumps() == captured[0]
+    assert replay(captured[0], fixed)["normal_unassigned"] == 5
+    assert replay(captured[0], case.settings)["normal_unassigned"] == 2
+    with pytest.raises(ValueError, match="신규 작업"):
+        replace(case, generated_count=None).with_strategy(fixed)
+
+
+def test_split_setting_compatibility_and_mismatch():
+    from ai_backend.rebalancing.fieldops.dispatch_checkpoint import (
+        dispatch_record,
+        evaluation_dispatch,
+    )
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
+
+    cfg = DispatchSettings("R06", "R3")
+    routes = {"routing": cfg.routing.input_signature(), "cadence": "R3"}
+    days = {"2025-01-02": {"routes": routes}}
+    record = dispatch_record(days, cfg)
+    del record["routing"]["split_mode"], routes["routing"]["split_mode"]
+    spec = {"inputs": {"days": days}, "dispatch": record}
+    assert evaluation_dispatch(spec)[0] == cfg
+    fixed = replace(cfg, split_mode="fixed")
+    with pytest.raises(ValueError, match="선택한 배차"):
+        dispatch_record(days, fixed)
+    routes["routing"]["split_mode"] = "fixed"
+    with pytest.raises(ValueError, match="학습 입력"):
+        evaluation_dispatch(spec)
+    spec["dispatch"] = dispatch_record(days, fixed)
+    assert (
+        evaluation_dispatch(spec)[0]
+        == DispatchSettings.from_training_days(days)
+        == fixed
+    )
+    with pytest.raises(ValueError, match="분할"):
+        replace(cfg, split_mode="other")
+    with pytest.raises(ValueError, match="5대"):
+        replace(fixed.routing, split=3)
+
+
+def test_t08_preset_is_fixed_in_live_and_saved_dispatch():
+    from ai_backend.rebalancing.fieldops.dispatch_checkpoint import (
+        dispatch_record,
+        recorded_dispatch,
+    )
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
+
+    choice = DispatchSettings("T08")
+    assert choice.routing == replace(
+        routing_settings("R06"),
+        candidate_limit=432,
+        partial_candidate_limit=108,
+        partial_ms=100,
+        split_mode="fixed",
+    )
+    assert choice.cadence.value == "R1"
+    with pytest.raises(ValueError, match="고정 5대"):
+        DispatchSettings("T08", split_mode="adaptive")
+    days = {"day": {"routes": {"routing": choice.routing.input_signature()}}}
+    record = dispatch_record(days, None)
+    assert (
+        recorded_dispatch(record) == DispatchSettings.from_training_days(days) == choice
+    )
+    record["routing"]["split_mode"] = "adaptive"
+    with pytest.raises(ValueError, match="고정 5대"):
+        recorded_dispatch(record)
 
 
 def test_identical_pre_solver_snapshot_and_comparison():
@@ -327,13 +411,15 @@ def test_real_solver_roundtrip_on_synthetic_city(
     split = load_registered_split(region)
     publish_date_split(tmp_path, split)
     cfg = Settings("C", date.fromisoformat(day), "average", 10, region=region)
-    plan = Comparison(cfg, cfg.day, {k: routing_settings(k) for k in ("R02", "R03")})
+    plan = Comparison(
+        cfg, cfg.day, {k: routing_settings(k) for k in ("R02", "R03", "T08")}
+    )
     report = compare(tmp_path, plan, progress=lambda _: None)
     assert report["sources"][day]["policy"]["date_split"] == split.identity()
     assert report["sources"][day]["config"]["emergency_percent"] == percent
-    assert len(report["rows"]) == 2
+    assert len(report["rows"]) == 3
     assert all(r["routing"]["attempts"] for r in report["rows"])
-    assert read_result(region, report["id"])["count"] == 2
+    assert read_result(region, report["id"])["count"] == 3
     with pytest.raises(ValueError, match="변경"):
         path = area.directory("routing") / report["id"] / (day + ".jsonl.gz")
         path.write_bytes(b"invalid")

@@ -3,6 +3,7 @@
 import json
 from dataclasses import replace
 from datetime import datetime
+from hashlib import sha256
 from shutil import copyfile
 
 import pyarrow.parquet as pq
@@ -94,7 +95,11 @@ def test_seoul_unified_fixed_forecast(tmp_path, monkeypatch):
             result = client.post("/api/v1/tenants/001/predict", json=request)
         assert result.status_code == 200, result.text
         response = result.json()
-        assert response["forecastVersion"] == f"{run.identity}/{info['feature_id']}"
+        version = f"{run.identity}/{info['feature_id']}"
+        assert (
+            response["forecastVersion"]
+            == f"ml-{sha256(version.encode()).hexdigest()[:32]}"
+        )
         versions.add(response["forecastVersion"])
         predictions = response["stations"][0]["predictions"]
         assert all(predictions[str(t)] is not None for t in (30, 60, 120))

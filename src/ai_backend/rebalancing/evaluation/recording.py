@@ -610,6 +610,8 @@ def read_replay(key, region=SEOUL, *, operations=False, comparison=False):
         dispatch = f"{config.get('routing_preset', config.get('preset')) or '직접 설정'} · {config['cadence']} · {dispatch}"
         if config["cadence"] == "R5":
             dispatch += " + 10분마다 긴급 점검"
+        if config.get("routing", {}).get("split_mode") == "fixed":
+            dispatch += " · 고정 5대 분할"
     if meta["minutes"]:
         rounds = report.get("dispatch_rounds")
         if rounds is None:
