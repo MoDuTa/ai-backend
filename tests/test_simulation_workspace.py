@@ -192,10 +192,12 @@ def test_stored_comparison_limits_individual_browser_messages(monkeypatch, chunk
             payload,
             "renderReplay",
             {"bike": "#58cdff"},
-            None,
-            None,
+            "renderOperations",
+            "renderRoads",
+            fallback_label=SimpleNamespace(id=9),
         )
     )
+    assert "(renderOperations),null,(renderRoads),getHtmlElement(9)" in calls[-1]
     if chunk_limit == 1000:
         assert len(calls) == 1 and '"trips"' in calls[0]
         return
@@ -231,8 +233,16 @@ def test_comparison_explains_daily_settlement_and_selected_time_cost(monkeypatch
             "warnings": [],
             "meta": meta,
             "maps": [
-                {"stations": [], "trips": [], "caption": side, "comparison_frames": []}
-                for side in ("기준", "비교")
+                {
+                    "stations": [],
+                    "trips": [],
+                    "caption": side,
+                    "comparison_frames": [],
+                    "road_routes": [(1, "encoded")],
+                    "road_covered": covered,
+                    "road_uncached": 1,
+                }
+                for side, covered in (("기준", 2), ("비교", 3))
             ],
             "groups": [],
             "costs": [{"operating_krw": 550}, {"operating_krw": 475}],
@@ -271,6 +281,8 @@ def test_comparison_explains_daily_settlement_and_selected_time_cost(monkeypatch
                 "하루 운영비 추정(종료 정산 포함) · 기준 550원 · 비교 475원 · 비교 − 기준 -75원"
             )
             await user.should_see("자정 이후 종료 정산은 하루 합계에 반영합니다.")
+            await user.should_see("도로망 캐시 일치 2건 · 캐시 미일치 1건")
+            await user.should_see("도로망 캐시 일치 3건 · 캐시 미일치 1건")
 
     asyncio.run(check())
 
@@ -305,6 +317,9 @@ def test_drive_change_during_replay(tmp_path, monkeypatch, delay_at):
             "excluded": 0,
             "snapshot_month": root.name,
             "snapshot_published_on": "2022-01-01",
+            "road_routes": [(1, "encoded")],
+            "road_covered": 1,
+            "road_uncached": 1,
         }
 
     async def initialize(_map):
@@ -362,6 +377,7 @@ def test_drive_change_during_replay(tmp_path, monkeypatch, delay_at):
             load.click()
             await user.should_see("재생 준비 완료")
             await user.should_see(f"대여소 위치 기준 {drive.name}")
+            await user.should_see("도로망 캐시 일치 1건 · 캐시 미일치 1건")
             assert slider.enabled
 
     monkeypatch.setattr(workspace.run, "io_bound", read_day)

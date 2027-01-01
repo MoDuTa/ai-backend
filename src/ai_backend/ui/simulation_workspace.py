@@ -20,7 +20,11 @@ from ai_backend.simulation.replay import ReplaySource, replay, source_for
 from ai_backend.simulation.road_routes import latest_road_day
 from ai_backend.ui.regional_map import RegionalMap, fullscreen_buttons, regional_map
 from ai_backend.ui.replay_compare import comparison_workspace
-from ai_backend.ui.replay_playback import REPLAY_TICK_SECONDS, show_replay_frame
+from ai_backend.ui.replay_playback import (
+    REPLAY_TICK_SECONDS,
+    road_cache_caption,
+    show_replay_frame,
+)
 from ai_backend.ui.scenario_workspace import scenario_workspace
 
 CACHE = storage_settings.SIMULATION_CACHE
@@ -289,6 +293,7 @@ def _replay_workspace(
         slider.disable()
         status.set_text("")
         day_caption.set_text("")
+        road_status.clear()
         if map_view:
             ui.run_javascript(
                 f"({RENDERER})(getElement({map_view.id})?.map,null,null,{generation})"
@@ -509,7 +514,12 @@ def _replay_workspace(
                     if operations
                     else ""
                 )
-                road_view = f",({ROAD_RENDERER})" if result.get("road_routes") else ""
+                road_status.clear()
+                road_view = ""
+                if operations and result.get("road_routes"):
+                    with road_status:
+                        fallback = ui.label().classes("subtle text-xs empty:hidden")
+                    road_view = f",({ROAD_RENDERER}),getHtmlElement({fallback.id})"
                 installed = await ui.run_javascript(
                     f"({RENDERER})(getElement({map_view.id})?.map,{payload},"
                     f"{json.dumps(colors)},{request}{control_view}{road_view})",
@@ -559,20 +569,15 @@ def _replay_workspace(
                             pagination=8,
                         ).classes("w-full")
                 render_frame()
-                road_caption = ""
-                if result.get("road_routes"):
-                    road_caption = f" · 도로망 추정 {result['road_covered']:,}건"
-                    if result["road_uncached"]:
-                        road_caption += f" · 직선 추정 {result['road_uncached']:,}건"
-                elif result.get("road_warning"):
-                    road_caption = " · " + result["road_warning"]
+                road_caption = road_cache_caption(result)
                 base_caption = caption or (
                     f"{selected} · {POLICIES.get(selected_policy, '실제 이력')} · 운행 {result['mapped_trips']:,}건"
                     f" · 시각·위치 미연결 {result['excluded']:,}건 제외"
                     f"　|　대여소 위치 기준 {result['snapshot_month']} (게시일 {result['snapshot_published_on']})"
                 )
                 day_caption.set_text(
-                    f"{base_caption}{road_caption} {result.get('warning', '')}".rstrip()
+                    f"{' · '.join(filter(None, (base_caption, road_caption)))} "
+                    f"{result.get('warning', '')}".rstrip()
                 )
                 status.set_text("재생 준비 완료")
         except (
@@ -645,6 +650,7 @@ def _replay_workspace(
                     "과거 실측 재고와 거치대 수는 확인되지 않았습니다."
                 ).classes("subtle")
             day_caption = ui.label().classes("font-semibold")
+            road_status = ui.column().classes("w-full empty:hidden")
             with (
                 ui.row()
                 .classes("w-full items-center gap-x-4 gap-y-1 text-sm")

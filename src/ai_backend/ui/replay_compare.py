@@ -19,7 +19,11 @@ from ai_backend.rebalancing.regions import get_region
 from ai_backend.simulation.road_routes import attach_cached_roads
 
 from .policy_condition_results import condition_workspace
-from .replay_playback import REPLAY_TICK_SECONDS, REPLAY_TRANSITION_MS
+from .replay_playback import (
+    REPLAY_TICK_SECONDS,
+    REPLAY_TRANSITION_MS,
+    road_cache_caption,
+)
 
 LINK_MAPS = (
     Path(__file__).with_name("replay_compare_clock.js").read_text(encoding="utf-8")
@@ -238,7 +242,9 @@ def _live_readouts(meta, regional_price):
     return ids
 
 
-async def _install_comparison_map(view, payload, renderer, colors, operations, roads):
+async def _install_comparison_map(
+    view, payload, renderer, colors, operations, roads, *, fallback_label=None
+):
     """Keep large route and event payloads out of a single socket message."""
     await view.initialized()
     target = f"getElement({view.id})?.map"
@@ -248,6 +254,8 @@ async def _install_comparison_map(view, payload, renderer, colors, operations, r
     extras = f",({operations}),null" if operations else ""
     if extras and roads:
         extras += f",({roads})"
+        if fallback_label is not None:
+            extras += f",getHtmlElement({fallback_label.id})"
     if len(data) <= REPLAY_CHUNK_SIZE:
         command = f"({renderer})({target},{data},{json.dumps(colors)},1{extras})"
     else:
@@ -420,6 +428,7 @@ def comparison_workspace(
         nonlocal slider, clock, play
         payloads = result.pop("maps")
         timeline = [payload.pop("comparison_frames") for payload in payloads]
+        fallback_labels = []
         with body:
             if result["warnings"]:
                 ui.label("참고 비교 · " + " / ".join(result["warnings"])).classes(
@@ -477,12 +486,13 @@ def comparison_workspace(
                         ui.label(
                             f"{side} · {_policy_label(meta)} · {meta['scenario']} · {meta['day']} · 시드 {meta['seed']}"
                         ).classes("font-bold")
-                        if payload.get("road_routes"):
-                            ui.label(
-                                f"도로망 추정 {payload['road_covered']:,}건 · 직선 추정 {payload['road_uncached']:,}건"
-                            ).classes("subtle text-xs")
-                        elif payload.get("road_warning"):
-                            ui.label(payload["road_warning"]).classes("subtle text-xs")
+                        caption = road_cache_caption(payload)
+                        if caption:
+                            ui.label(caption).classes("subtle text-xs")
+                        fallback = None
+                        if operations and road_renderer and payload.get("road_routes"):
+                            fallback = ui.label().classes("subtle text-xs empty:hidden")
+                        fallback_labels.append(fallback)
                         with (
                             ui.column()
                             .classes("replay-map-box w-full")
@@ -516,9 +526,17 @@ def comparison_workspace(
             ):
                 _totals(result["groups"], result["costs"], city.label)
                 _breakdown(result["groups"], maps)
-        for view, payload in zip(maps, payloads, strict=True):
+        for view, payload, fallback in zip(
+            maps, payloads, fallback_labels, strict=True
+        ):
             await _install_comparison_map(
-                view, payload, renderer, colors, operations, road_renderer
+                view,
+                payload,
+                renderer,
+                colors,
+                operations,
+                road_renderer,
+                fallback_label=fallback,
             )
         await ui.run_javascript(
             f"({LINK_MAPS})([getElement({maps[0].id}).map,getElement({maps[1].id}).map],"

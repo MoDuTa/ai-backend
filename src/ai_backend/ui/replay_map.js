@@ -1,5 +1,6 @@
 // Keep the full day in the browser. Leaflet projects geographic markers during pan and zoom.
-function installReplay(map, data, colors, generation, operationsFactory = null, metrics = null, roadFactory = null) {
+function installReplay(map, data, colors, generation, operationsFactory = null, metrics = null,
+  roadFactory = null, roadFallbackLabel = null) {
   // A Drive reset and the next render can arrive before a queued older render.
   if (!map || generation < (map.modutaReplayGeneration ?? 0)) return false;
   map.modutaReplayGeneration = generation;
@@ -163,7 +164,8 @@ function installReplay(map, data, colors, generation, operationsFactory = null, 
   }
   const bikes = [];
   const locations = markers.map(marker => marker.getLatLng());
-  const road = roadFactory?.(map, data.road_routes || [], locations, bikePane, [colors.bike, colors.detour]);
+  const road = roadFactory?.(map, data.road_routes || [], locations, bikePane,
+    [colors.bike, colors.detour], roadFallbackLabel);
   const changedRide = leg => leg === 'detour' || leg === 'rerouted';
   const followsRoad = trip => road && trip[4] !== 'walk' && trip[4] !== 'detour';
   let visibleRiders = 0;
@@ -273,6 +275,7 @@ function installReplay(map, data, colors, generation, operationsFactory = null, 
           biking++;
           if (!bikesVisible && !drawRoutes) continue;
           const shape = road.geometry(origin, destination);
+          if (shape.cacheFailed) road.noteFallback(trip);
           if (drawRoutes && shape.length && road.isVisible(shape) && !seen.has(shape)) {
             segments.push(road.latLngs(shape.path));
             seen.add(shape);

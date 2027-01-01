@@ -1,7 +1,8 @@
 // Draw routed citizens as one Canvas layer. Decode each directed shape only when used.
-function createRoadReplay(map, records, locations, pane, colors) {
+function createRoadReplay(map, records, locations, pane, colors, fallbackLabel = null) {
   const encoded = new Map(records);
   const geometries = new Map();
+  const fallbackTrips = new Set();
   const canvas = L.DomUtil.create('canvas', 'leaflet-zoom-hide replay-road-bikes', pane);
   const context = canvas.getContext('2d');
   const ratio = Math.min(window.devicePixelRatio || 1, 2);
@@ -43,11 +44,13 @@ function createRoadReplay(map, records, locations, pane, colors) {
     if (geometries.has(key)) return geometries.get(key);
     const line = encoded.get(key);
     let points;
+    let cacheFailed = false;
     if (line) {
       try {
         points = decode(line);
       } catch {
         // The route cache is optional. Cache the straight fallback below.
+        cacheFailed = true;
       }
     }
     points ??= [map.project(locations[start], 0), map.project(locations[end], 0)];
@@ -60,9 +63,15 @@ function createRoadReplay(map, records, locations, pane, colors) {
         distances.push(distances[distances.length - 1] + distance);
       }
     }
-    const entry = {path, distances, length: distances[distances.length - 1]};
+    const entry = {path, distances, length: distances[distances.length - 1], cacheFailed};
     geometries.set(key, entry);
     return entry;
+  }
+
+  function noteFallback(trip) {
+    if (!fallbackLabel || fallbackTrips.has(trip)) return;
+    fallbackTrips.add(trip);
+    fallbackLabel.textContent = '재생 중 캐시 오류로 직선 대체 ' + fallbackTrips.size.toLocaleString('ko-KR') + '건';
   }
 
   function at(route, fraction) {
@@ -214,7 +223,7 @@ function createRoadReplay(map, records, locations, pane, colors) {
     return path.map(point => map.unproject([point.x, point.y], 0));
   }
 
-  return {begin, finish, geometry, at, segment, rider, latLngs,
+  return {begin, finish, geometry, noteFallback, at, segment, rider, latLngs,
     isVisible(route) {
       if (!route.bounds) route.bounds = L.bounds(route.path);
       return route.bounds.intersects(L.bounds(

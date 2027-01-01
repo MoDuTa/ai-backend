@@ -196,12 +196,18 @@ const map = {
   },
 };
 const locations = [[37.5, 127], [37.6, 127.1], [37.7, 127.2]];
-const replay = createRoadReplay(map, [[1, forward], [5, '_'], [3, reverse]], locations, null, []);
+const fallbackLabel = {textContent: ''};
+const routes = [[1, forward], [5, '_'], [3, reverse], [6, '_oov}D_{mfqFAA']];
+const replay = createRoadReplay(map, routes, locations, null, [], fallbackLabel);
 const validShape = replay.geometry(0, 1);
 assert.equal(validShape.path.length, 3);
+assert.equal(validShape.cacheFailed, false);
+assert.equal(replay.geometry(0, 2).cacheFailed, false);
+assert.equal(fallbackLabel.textContent, '');
 
 // This route is first requested after a valid ride has already been rendered.
 const fallback = replay.geometry(1, 2);
+assert.equal(fallback.cacheFailed, true);
 assert.equal(fallback.path.length, 2);
 assert.equal(fallback.path[0].x, locations[1][0]);
 assert.equal(fallback.path[1].y, locations[2][1]);
@@ -209,6 +215,25 @@ assert.ok(replay.at(fallback, 0.5).x > locations[1][0]);
 assert.strictEqual(replay.geometry(1, 2), fallback);
 assert.strictEqual(replay.geometry(0, 1), validShape);
 assert.ok(replay.geometry(1, 0).length > 0);
+
+const firstTrip = [20, 60, 1, 2];
+replay.noteFallback(firstTrip);
+replay.noteFallback(firstTrip);
+assert.equal(fallbackLabel.textContent, '재생 중 캐시 오류로 직선 대체 1건');
+replay.noteFallback([80, 120, 1, 2]);
+assert.match(fallbackLabel.textContent, /2건$/);
+
+// This string is structurally valid, but its first latitude is 100 degrees.
+assert.equal(replay.geometry(2, 0).cacheFailed, true);
+replay.noteFallback([140, 180, 2, 0]);
+assert.match(fallbackLabel.textContent, /3건$/);
+
+const otherLabel = {textContent: ''};
+const otherReplay = createRoadReplay(map, routes, locations, null, [], otherLabel);
+assert.equal(otherReplay.geometry(1, 2).cacheFailed, true);
+otherReplay.noteFallback(firstTrip);
+assert.match(otherLabel.textContent, /1건$/);
+assert.match(fallbackLabel.textContent, /3건$/);
 """,
             str(renderer),
             json.dumps([FORWARD, REVERSE]),
