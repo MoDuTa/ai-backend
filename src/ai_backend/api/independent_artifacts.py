@@ -1,6 +1,6 @@
 """A13 · 기동 시 검증하는 CPU 전용 지자체별 독립 정책 묶음.
 
-서비스 수요 예측에는 인코딩을 완료한 마감 전 피처만 사용한다. 배차 규칙용
+서비스 수요 예측에는 마감 전 정적 피처와 요청 실적을 사용한다. 배차 규칙용
 평균은 서비스 모델 C와 분리하고 서울 28열은 과거 평균의 앞 두 구간만 받는다.
 """
 
@@ -204,6 +204,28 @@ def _calendar(read: Reader, release: Release) -> frozenset[date]:
     return frozenset(days)
 
 
+def _restore_deployed_policy(read, root, manifest, model):
+    """학습 통계와 정책 가중치만 CPU에 복원한다. 잘못된 자료형의 암묵적 변환을 막는다."""
+    raw = _verified(read, root + "/policy.pt", manifest["sha256"]["policy.pt"], 8 * MIB)
+    state = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
+    expected = model.state_dict()
+    if (
+        not isinstance(state, dict)
+        or state.keys() != expected.keys()
+        or any(
+            not isinstance(value, torch.Tensor)
+            or value.dtype != expected[key].dtype
+            or value.shape != expected[key].shape
+            or value.layout != torch.strided
+            or value.device.type != "cpu"
+            for key, value in state.items()
+        )
+    ):
+        raise ValueError("PPO 가중치의 이름·자료형·크기가 정책 구조와 다릅니다.")
+    _restore_policy(model, manifest, state)
+    model.eval().requires_grad_(False)
+
+
 def _mileage(read: Reader, release: Release, stations):
     ref = release.mileage
     root = f"models/{release.region}/policy/mileage/{ref.version}"
@@ -220,6 +242,7 @@ def _mileage(read: Reader, release: Release, stations):
     layout = SlotLayout(tuple(policy["station_ids"]), tuple(policy["center_ids"]))
     if (
         manifest.get("local_only") is not False
+        or type(manifest["steps"]) is not int
         or manifest["steps"] <= 0
         or policy_spec(layout, ActionSpace.MILEAGE, width) != policy
         or not {s.source_id for s in stations.values()} <= set(layout.station_ids)
@@ -229,16 +252,13 @@ def _mileage(read: Reader, release: Release, stations):
         )
     ):
         raise ValueError("E0-A 본 실험과 대여소·관측·행동 판본이 다릅니다.")
-    raw = _verified(read, root + "/policy.pt", manifest["sha256"]["policy.pt"], 8 * MIB)
-    state = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
     with torch.device("cpu"):
         model = MileageModel(
             layout,
             [date.fromisoformat(day) for day in spec["holidays"]],
             state_width=width,
         )
-    _restore_policy(model, manifest, state)
-    model.eval()
+    _restore_deployed_policy(read, root, manifest, model)
     # 저장 시점의 기준 응답만 학습 달력으로 재현하고, 실제 요청에는 운영 달력만 쓴다.
     verify_offer(model, release, stations)
     model.holidays = _calendar(read, release)
@@ -454,19 +474,15 @@ def _truck_policy(read, release):
     if (
         policy != truck_spec(layout)
         or manifest.get("local_only") is not False
+        or type(manifest["steps"]) is not int
         or manifest["steps"] <= 0
         or not any(sum(r["actions"]) > r["forced_actions"] for r in manifest["updates"])
     ):
         raise ValueError("트럭 정책 판본·학습 이력·게시 조건을 확인하세요.")
-    raw = _verified(read, root + "/policy.pt", manifest["sha256"]["policy.pt"], 8 * MIB)
     with torch.device("cpu"):
         model = truck_model(layout, _calendar(read, release))
-    _restore_policy(
-        model,
-        manifest,
-        torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True),
-    )
-    interventions = model.eval().requires_grad_(False).interventions
+    _restore_deployed_policy(read, root, manifest, model)
+    interventions = model.interventions
     if release.region == "seoul":
         from ai_backend.inference.split_truck import scheduled_truck
 

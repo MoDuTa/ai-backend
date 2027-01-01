@@ -441,6 +441,12 @@ uv run python -m ai_backend.inference.package --kind forecast --region seoul --v
 - 식별·시각 열 외에는 학습에 사용한 정적 열의 **인코딩 전 값**만 넣는다. 예를 들어 `station_no`에는 학습 때 사용한 원본 문자열을 넣는다. 학습 사전으로 LightGBM·Random Forest의 코드를 복원하고 XGBoost는 저장된 범주형 자료형을 적용한다. CatBoost는 저장된 문자열 변환과 결측 토큰을 사용한다. 최근 실적·이웃 집계는 요청마다 다시 계산한다. T4·N-D는 추가로 `usageHistory`가 필요하며 이웃을 쓰지 않으면 `--neighbors`를 생략한다.
 - 생성기는 [패키지 검사](../../src/ai_backend/inference/package.py)에서 같은 복원기로 첫 행과 모의 동적 값의 시험 추론을 수행한다. 합성 검증 범위는 [알고리즘별 회귀 시험](../../tests/test_split_forecast.py)에 있다. 실제 기간의 정적 행 생성과 승인 대상 대여소의 전 구간 확보율 검증은 별도다.
 
+### PPO 체크포인트 호환성
+
+두 지역의 E0-A 24열과 T 57열, 서울 전용 E0-A 28열은 각자 학습한 관측 순서·정규화 통계·행동 규칙으로 복원한다. E0-A와 T의 학습 실행 ID나 학습 단계가 같을 필요는 없다. 지역과 본 학습 판본, 적용 가능한 달력과 배차 조건을 각각 확인한다. 기존 E/F나 개발용·로컬 전용 체크포인트는 그대로 배포할 수 없다. 모델 채택과 공유 승인은 이 검사로 대체하지 않는다.
+
+PyTorch가 텐서 자료형을 암묵적으로 바꾸면 로딩 자체는 성공해도 정책 점수가 달라질 수 있다. [운영 복원기](../../src/ai_backend/api/independent_artifacts.py)는 `policy.pt`를 CPU에 읽고 이름·크기·자료형을 대조한 뒤 학습과 같은 가중치·통계 검사를 적용한다. 운영에서는 평가 모드로 행동을 결정하며 재개용 옵티마이저와 난수 상태를 읽지 않는다. [합성 체크포인트 대조](../../tests/test_split_policy_compatibility.py)에서는 학습과 서버가 같은 재고에서 선택한 지급액·트럭 목표와 고갈 시 규칙 위임을 비교한다. 실제 채택 후보별 검산은 게시 전에 따로 수행한다.
+
 ### 배포 묶음 점검
 
 - `python -m ai_backend.inference.server --mode split`으로 실행한다. 기존 v1과 통합 v2는 각각 `--mode v1`, `--mode v2`다. 분리형은 inference·rl·api-models 의존성을 설치한다.
