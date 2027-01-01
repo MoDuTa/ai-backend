@@ -20,6 +20,7 @@ from .evaluation.p68 import Criteria
 from .fieldops.routing_settings import DEFAULT_DISPATCH, DispatchSettings
 from .fieldops.supply import FleetPlan, seoul_fleet_path
 from .joint_policy import IndependentPolicy
+from .mileage_rules import RULES, SeoulRule
 from .policies import ForecastMileage, NoMileage
 from .regions import SEOUL
 from .resource_scenario import ResourceScenario
@@ -202,6 +203,17 @@ class IndependentDays:
             options["independent_policy"] = model.policy
         elif policy in ("B", "C"):
             options["policy"] = NoMileage() if policy == "B" else ForecastMileage()
+        elif policy in RULES:
+            if (
+                self.area.id != SEOUL
+                or self.training
+                or carry is not None
+                or model is not None
+            ):
+                raise ValueError(
+                    "서울 규칙 비교는 모델 없는 독립일 제한 예산 실험입니다."
+                )
+            options["policy"] = SeoulRule(policy)
         elif policy is not None:
             raise ValueError("지원하지 않는 독립 비교 정책입니다.")
         if self.training:

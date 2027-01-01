@@ -667,6 +667,8 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
 
     def reset():
         nonlocal version, queue
+        if reset_rules:
+            reset_rules()
         version += 1
         stop.set()
         # 이전 작업이 중단 신호를 늦게 확인해도 다음 화면으로 진행 문구가 넘어가지 않는다.
@@ -861,6 +863,12 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
             cancel.set_visibility(False)
             for control in controls:
                 control.enable()
+
+    reset_rules = None
+    if region == SEOUL:
+        from .mileage_comparison import rule_workspace
+
+        reset_rules = rule_workspace(get_drive, slot)
 
     with (
         ui.expansion("E0-A · 14일 정책 비교", icon="compare_arrows")
