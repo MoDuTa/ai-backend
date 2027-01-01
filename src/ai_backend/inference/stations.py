@@ -55,7 +55,10 @@ class StationTable:
         return row.number
 
 
-def _number(region: str, raw: str) -> str | None:
+def station_number(region: str, raw: object) -> str | None:
+    """기준판·모델 피처의 원본 번호를 지역별 조회 키로 변환한다."""
+    if not isinstance(raw, str):
+        return None
     if region == "seoul":
         return (raw.lstrip("0") or None) if re.fullmatch("[0-9]+", raw) else None
     return raw if re.fullmatch("ST[0-9]+", raw) else None
@@ -87,7 +90,7 @@ def parse_table(tenant: str, day: date, raw: bytes) -> StationTable:
         changed = datetime.fromisoformat(stamp)
         if changed.tzinfo is None:
             changed = changed.replace(tzinfo=KST)
-        number = _number(region, row["stationNo"].strip())
+        number = station_number(region, row["stationNo"].strip())
         if number:
             counts[number] += 1
         rows[key] = Station(number, row["centerId"], changed, MappingProxyType(row))

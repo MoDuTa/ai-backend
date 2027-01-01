@@ -13,6 +13,7 @@ from ai_backend.training.prediction_horizons import PredictionHorizon
 
 from .artifacts import Component
 from .features import _encode
+from .stations import station_number
 
 TARGETS = PredictionHorizon(120).targets
 type ReadFile = Callable[[str, int], bytes]
@@ -67,7 +68,21 @@ def encode_static(table, manifest, dynamic):
         or len(set(table.column_names)) != table.num_columns
     ):
         raise ValueError("실시간 피처는 식별 열과 필요한 정적 열만 포함해야 합니다.")
-    return {name: _encode(name, table[name].to_pylist(), manifest) for name in static}
+    encoded = {}
+    for name in static:
+        values = table[name].to_pylist()
+        if name == "station_no":
+            # 조회 키만 기준판 형식으로 비교하고 학습 범주에는 원본 번호를 쓴다.
+            for key, raw in zip(
+                table["sourceStationId"].to_pylist(), values, strict=True
+            ):
+                number = station_number(manifest["region"], raw)
+                if number is None or number != key:
+                    raise ValueError(
+                        "모델 C의 sourceStationId와 station_no가 일치하지 않습니다."
+                    )
+        encoded[name] = _encode(name, values, manifest)
+    return encoded
 
 
 def row_index(table, sources=None):

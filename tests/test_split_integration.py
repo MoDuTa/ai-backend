@@ -64,6 +64,41 @@ def city_files(folder, tenant, algorithm):
     return files
 
 
+def test_station_mismatch_keeps_active_model(tmp_path):
+    files = city_files(tmp_path / "001", "001", "lightgbm")
+    now = AT - timedelta(minutes=10)
+    resolver = BundleResolver(
+        lambda name, limit: files[name], split=True, clock=lambda: now
+    )
+    resolver.synthetic = True
+    active = resolver("001")
+    assert active is not None
+
+    # 파일과 명세 해시가 모두 유효해도 다른 대여소의 피처가 들어간 후보는 거절한다.
+    root = "models/seoul/forecast/lightgbm/"
+    rows = pq.read_table(pa.BufferReader(files[root + "features.parquet"]))
+    rows = rows.set_column(
+        rows.column_names.index("station_no"), "station_no", pa.array(["102"])
+    )
+    buf = pa.BufferOutputStream()
+    pq.write_table(rows, buf)
+    files[root + "features.parquet"] = buf.getvalue().to_pybytes()
+    manifest = json.loads(files[root + "manifest.json"])
+    manifest["sha256"]["features.parquet"] = sha256(
+        files[root + "features.parquet"]
+    ).hexdigest()
+    files[root + "manifest.json"] = json.dumps(manifest).encode()
+    digest_hex = sha256(files[root + "manifest.json"]).hexdigest()
+    files[root + "COMPLETE"] = digest_hex.encode()
+    key = "models/seoul/active.json"
+    pointer = json.loads(files[key])
+    pointer["version"] = "wrong-station"
+    pointer["forecast"]["sha256"] = digest_hex
+    files[key] = json.dumps(pointer).encode()
+    now = AT
+    assert resolver("001") is active
+
+
 @pytest.mark.parametrize(
     ("seoul", "daejeon"),
     [

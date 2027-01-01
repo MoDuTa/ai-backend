@@ -8,7 +8,12 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from test_inference_package import _forecast_candidate, digest, other_forecast_candidate
+from test_inference_package import (
+    _forecast_candidate,
+    digest,
+    other_forecast_candidate,
+    write_record,
+)
 from test_split_api import AT
 
 pytest.importorskip("gymnasium")
@@ -16,7 +21,7 @@ pytest.importorskip("torch")
 from ai_backend.api.independent_artifacts import Ref, _Forecast
 from ai_backend.inference.artifacts import LIVE_FORMAT
 from ai_backend.inference.package import build_package
-from ai_backend.inference.split_forecast import TARGETS
+from ai_backend.inference.split_forecast import TARGETS, encode_static
 from ai_backend.training.model_artifacts import write_model
 
 
@@ -152,6 +157,61 @@ def test_original_category_values_survive_export(tmp_path, algorithm):
     assert expected[0] != expected[1]
     result = restored.predictor.predict(restored.data, [0, 1])
     np.testing.assert_allclose(result, np.repeat(expected[::-1, None], 6, axis=1))
+
+    # 행 순서 변경과 달리 번호 열만 뒤집은 자료는 게시와 서버 복원 양쪽에서 거절한다.
+    swapped = table.set_column(
+        table.column_names.index("station_no"), "station_no", pa.array(stations)
+    )
+    pq.write_table(swapped, features)
+    with pytest.raises(ValueError, match="sourceStationId.*station_no"):
+        build_package(
+            source, tmp_path, "daejeon", "forecast", "swapped", split_features=features
+        )
+    assert not (package.parent / "swapped").exists()
+
+    pq.write_table(swapped, package / "features.parquet")
+    manifest = json.loads((package / "manifest.json").read_bytes())
+    manifest["sha256"]["features.parquet"] = digest(package / "features.parquet")
+    write_record(package, manifest)
+    (package / "COMPLETE").write_bytes(digest(package / "manifest.json").encode())
+    with pytest.raises(ValueError, match="sourceStationId.*station_no"):
+        load(tmp_path, package)
+
+
+@pytest.mark.parametrize(
+    ("region", "key", "number", "valid"),
+    [
+        ("seoul", "101", "0101", True),
+        ("seoul", "101", "102", False),
+        ("seoul", "0", "0", False),
+        ("seoul", "101", None, False),
+        ("daejeon", "ST0003", "ST3", False),
+        ("daejeon", "003", "003", False),
+    ],
+)
+def test_station_number_uses_regional_csv_rules(region, key, number, valid):
+    meta = {"region": region, "run_id": "original", "local_only": "false"}
+    table = pa.table(
+        {
+            "sourceStationId": [key],
+            "station_no": [number],
+            "predictionAt": [AT],
+            "availableAt": [AT - timedelta(minutes=3)],
+        }
+    ).replace_schema_metadata(meta)
+    manifest = dict(
+        meta,
+        algorithm="lightgbm",
+        feature_columns=["station_no"],
+        category_values={"station_no": ["101", "0101"]},
+    )
+    dynamic = SimpleNamespace(selected={}, history=None)
+    if valid:
+        # 지역 번호 비교가 학습 사전의 원본 범주를 바꾸면 안 된다.
+        assert encode_static(table, manifest, dynamic)["station_no"].to_pylist() == [1]
+    else:
+        with pytest.raises(ValueError, match="sourceStationId.*station_no"):
+            encode_static(table, manifest, dynamic)
 
 
 @pytest.mark.parametrize(

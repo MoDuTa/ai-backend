@@ -431,6 +431,8 @@ uv run --locked pytest -q tests/test_prediction_api.py tests/test_full_plan.py t
 
 기존 두 LightGBM 판본은 수치 인코딩과 파일명을 유지한다. 새 `model-c-live-120m-v3`는 `split-v2` 전용이며 지역별로 LightGBM·XGBoost·CatBoost·Random Forest 중 하나를 사용한다. 타깃별 파일을 개별 구현으로 다시 읽을 때 발생하는 인코딩 차이를 줄이기 위해 [공통 복원기](../../src/ai_backend/inference/artifacts.py)와 학습 평가용 변환기를 사용한다. `COMPLETE`와 승인한 명세 해시, 120분 구간과 타깃 6개, 파일명·체크섬·열 순서와 시험 예측을 확인한다. Random Forest는 학습 실행 ID와 scikit-learn 판본이 맞는 skops 파일만 읽는다. 요청·응답 형식은 같다.
 
+v3에서 `station_no`를 학습 피처로 쓰면 패키지 생성과 서버 로딩 시 각 행의 번호를 기준판과 같은 규칙으로 변환해 `sourceStationId`와 대조한다. 서울은 앞자리 0을 뺀 조회 키를 쓰고 대전은 `ST0003`처럼 0을 포함한 전체 번호를 쓴다. 학습 범주 변환에는 원본 `station_no`를 유지한다. 행 순서를 바꿔도 되지만 번호가 누락되거나 다른 대여소를 가리키면 후보 전체를 거절하고 기존 정상 모델을 유지한다. 해당 피처가 없는 모델은 번호 열을 요구하지 않는다.
+
 학습 PC에서 다음과 같이 분리 API용 예측 후보를 만든다. `--split-features`를 생략하면 기존 v1 패키지를 만든다. 이 명령은 로컬 후보를 만들며 S3 게시와 활성화는 별도 승인 절차로 진행한다.
 
 ```powershell
