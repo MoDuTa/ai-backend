@@ -20,6 +20,71 @@ def snapshot():
     return NetworkSnapshot(START, (StationState("a", None, 10, 4, True),))
 
 
+@pytest.mark.parametrize("enabled", [True, False, None])
+def test_episode_ledger_separates_daily_and_monthly_balances(enabled):
+    import asyncio
+
+    from nicegui import ui
+    from nicegui.testing import user_simulation
+
+    from ai_backend.ui.independent_workspace import _episodes_report
+
+    # 첫날 일일 100P를 다 써도 월 잔액은 3,000P다. 월 소진 시각은 비어 있어야 한다.
+    at = "2025-01-01T08:10:00+09:00"
+    budget = {
+        "opening_remaining": 3100,
+        "potential_points": 200,
+        "below_100_at": None,
+        "zero_at": None,
+    }
+    row = {
+        "day": "2025-01-01",
+        "policy": "C",
+        "mode": "V2",
+        "budget": budget,
+        "approved_points": 100,
+        "boundary_change": None,
+        "boundary": {"day": {"error": 0}},
+        "pending_trips": 0,
+    }
+    batch = {"length": 3, "model_id": "test", "seed": 42, "summary": [], "rows": [row]}
+    if enabled is not None:
+        batch["daily_budget"] = enabled
+    if enabled:
+        batch["rows"].extend(
+            [
+                dict(row, policy="C0", budget=dict(budget, opening_remaining=None)),
+                dict(row, mode="V0", budget=budget.copy()),
+            ]
+        )
+        budget["daily"] = {
+            "limit": 100,
+            "closing_remaining": 0,
+            "below_100_at": at,
+            "denied": 2,
+        }
+
+    async def check():
+        async with user_simulation(lambda: _episodes_report(batch)) as user:
+            await user.open("/")
+            [table] = [t for t in user.find(kind=ui.table).elements if t.rows]
+            labels = {col["name"]: col["label"] for col in table.columns}
+            assert labels["low"] == "월 잔액 100P 미만 시각"
+            assert labels["stop"] == "월 잔액 0P 시각"
+            first = table.rows[0]
+            assert first["low"] == first["stop"] == "—"
+            if enabled:
+                assert labels["day_below_100_at"] == "일일 잔액 100P 미만 시각"
+                assert first["day_limit"] == 100 and first["day_remaining"] == 0
+                assert first["day_below_100_at"] == at and first["day_denied"] == 2
+                assert table.rows[1]["day_remaining"] == "해당 없음"
+                assert table.rows[2]["day_remaining"] == "미기록"
+            else:
+                assert not any(k.startswith("day_") for k in labels)
+
+    asyncio.run(check())
+
+
 def test_request_boundaries():
     trip = Trip(
         "ride", END - timedelta(minutes=40), END + timedelta(minutes=100), "a", "a"

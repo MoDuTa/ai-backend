@@ -1323,10 +1323,35 @@ def _episodes_report(batch):
         "지급 가능 제안은 10분 시작 잔액으로 감당할 수 있는 제안이 한 곳 이상인 회차입니다. 개인별 실제 승인과 구분합니다. V0는 매일, V2는 각 주 마지막 날에만 종료 정산합니다."
     ).classes("subtle")
     with ui.expansion("일별 원장과 자정 수량 검산").classes("w-full"):
+        daily_labels = {}
+        if batch.get("daily_budget"):
+            daily_labels = {
+                "day_limit": "일일 한도(P)",
+                "day_remaining": "일일 마감 잔액(P)",
+                "day_below_100_at": "일일 잔액 100P 미만 시각",
+                "day_denied": "일일 한도 거절(건)",
+            }
+            ui.label(
+                "일일 잔액이 100P 미만이면 월 잔액이 남아도 당일 추가 지급이 제한됩니다. "
+                "자정 이후 정산은 다음 날 한도에 반영됩니다."
+            ).classes("subtle")
         details = []
         for r in batch["rows"]:
             b = r["budget"]
             change = r["boundary_change"]
+            daily = {}
+            if daily_labels:
+                if r["policy"] == "C0":
+                    daily = dict.fromkeys(daily_labels, "해당 없음")
+                elif cap := b.get("daily"):
+                    daily = {
+                        "day_limit": cap["limit"],
+                        "day_remaining": cap["closing_remaining"],
+                        "day_below_100_at": cap["below_100_at"] or "—",
+                        "day_denied": cap["denied"],
+                    }
+                else:
+                    daily = dict.fromkeys(daily_labels, "미기록")
             details.append(
                 {
                     "id": f"{r['day']} · {r['policy']} · {r['mode']}",
@@ -1337,6 +1362,7 @@ def _episodes_report(batch):
                     "paid": r["approved_points"],
                     "low": b["below_100_at"] or "—",
                     "stop": b["zero_at"] or "—",
+                    **daily,
                     "reset": change["reset_delta"] if change else "—",
                     "error": r["boundary"]["day"]["error"],
                     "pending": r["pending_trips"],
@@ -1345,11 +1371,12 @@ def _episodes_report(batch):
         _table(
             {
                 "id": "날짜 · 정책 · 방식",
-                "open": "시작(P)",
+                "open": "하루 시작 시 월 잔액(P)",
                 "potential": "잠재(P)",
                 "paid": "정산 포함 승인(P)",
-                "low": "100P 미만",
-                "stop": "0P",
+                "low": "월 잔액 100P 미만 시각",
+                "stop": "월 잔액 0P 시각",
+                **daily_labels,
                 "reset": "초기화 증감(대)",
                 "error": "보존 오차(대)",
                 "pending": "자정 미결",
