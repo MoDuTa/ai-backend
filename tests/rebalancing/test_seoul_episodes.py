@@ -173,9 +173,11 @@ def test_seoul_validation_blocks(tmp_path, monkeypatch, length):
         saved.checksum,
         purpose="development",
         episode_days=length,
+        daily_budget=length == 3,
         truck=truck,
     )
     batch = episodes.read(key)
+    assert all(("daily" in row["budget"]) == (length == 3) for row in batch["rows"])
     assert "episode-" + key in episodes.list_reports()
     assert len(batch["rows"]) == (36 if length == 3 else 168)
     assert len(batch["summary"]) == (6 if length == 3 else 12)

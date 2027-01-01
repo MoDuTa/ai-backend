@@ -306,6 +306,35 @@ def test_evaluation_code_only_can_change_on_resume(run, monkeypatch):
         train_mileage(environment(), steps=9, resume=True, **args)
 
 
+def test_verified_legacy_checkpoint_resume(run, monkeypatch):
+    from ai_backend.rebalancing import policy_checkpoints
+    from ai_backend.rebalancing.resume_compatibility import LEGACY_TRAINING_HASHES
+
+    args = {"settings": SETTINGS, "checkpoint": run}
+    train_mileage(environment(), steps=3, **args)
+    read = policy_checkpoints._read
+    old, verified = next(iter(LEGACY_TRAINING_HASHES.items()))
+
+    def legacy(*args, **kwargs):
+        manifest, state, saved = read(*args, **kwargs)
+        if kwargs.get("resume"):
+            manifest["spec"].pop("training_sha256")
+            manifest["spec"]["code_sha256"] = old
+        return manifest, state, saved
+
+    monkeypatch.setattr(policy_checkpoints, "_read", legacy)
+    # 향후 학습 코드 변경 뒤에도 검토된 두 판본의 대응 관계만 테스트한다.
+    monkeypatch.setattr(
+        policy_checkpoints,
+        "_code_hash",
+        lambda *, training_only=False: verified if training_only else "a" * 64,
+    )
+    train_mileage(environment(), steps=6, resume=True, **args)
+    monkeypatch.setattr(policy_checkpoints, "_code_hash", lambda **kw: "b" * 64)
+    with pytest.raises(ValueError, match="호환 근거"):
+        train_mileage(environment(), steps=9, resume=True, **args)
+
+
 def test_unknown_legacy_code_cannot_resume():
     from ai_backend.rebalancing.resume_compatibility import normalize_resume_code
 

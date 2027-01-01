@@ -631,7 +631,8 @@ def test_extended_independent_training(tmp_path, monkeypatch, region):
 
 
 @pytest.mark.parametrize("region", ["daejeon", "seoul"])
-def test_independent_comparison_and_replay(tmp_path, monkeypatch, region):
+@pytest.mark.parametrize("daily_budget", [False, True])
+def test_independent_comparison_and_replay(tmp_path, monkeypatch, region, daily_budget):
     import os
 
     pytest.importorskip("torch")
@@ -662,9 +663,18 @@ def test_independent_comparison_and_replay(tmp_path, monkeypatch, region):
         saved.checksum,
         purpose="development",
         stress=extended,
+        daily_budget=daily_budget,
     )
     assert key in compare.list_batches(region)
     batch = compare.read_batch(region, key)
+    assert batch["daily_budget"] is daily_budget
+    for row in batch["rows"]:
+        assert ("daily" in row) == daily_budget
+        if daily_budget:
+            cap = row["daily"]
+            assert (
+                0 <= cap["approved_points"] == cap["limit"] - cap["closing_remaining"]
+            )
     assert batch["dispatch"] == saved.spec["dispatch"]
     assert batch["minutes"] == 120
     for totals in batch["citizen_summary"]:

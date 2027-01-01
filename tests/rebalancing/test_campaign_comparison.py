@@ -88,9 +88,15 @@ def test_compare(tmp_path, monkeypatch, length):
         purpose="development",
         campaign_source=csv,
         episode_days=length,
+        daily_budget=length == 3,
         truck=truck,
     )
     report = seoul_episodes.read(key) if length else compare.read_batch("seoul", key)
+    if length == 3:
+        for item in report["rows"]:
+            assert ("daily" in item["budget"]) == (
+                item["policy"].split(":")[-1] != "C0"
+            )
     if not length:
         assert all(r["policy"] != "C0" for r in report["rows"])
     campaign = report["campaign"]

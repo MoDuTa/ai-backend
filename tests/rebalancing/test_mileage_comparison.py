@@ -18,7 +18,7 @@ from ai_backend.rebalancing.contracts import (
 from ai_backend.rebalancing.date_split import DateRole, load_registered_split
 from ai_backend.rebalancing.engine import SimulationEngine, Trip
 from ai_backend.rebalancing.engine.budget import KST
-from ai_backend.rebalancing.engine.mileage import MileageLimits
+from ai_backend.rebalancing.engine.mileage import MileageLimits, PlannedLimits
 from ai_backend.rebalancing.engine.network import ReturnLimit
 from ai_backend.rebalancing.engine.seoul_mileage import SeoulMileage
 from ai_backend.rebalancing.evaluation import mileage_comparison as comparison
@@ -79,7 +79,7 @@ def test_one_bike_loss_difference_and_payout():
     assert choose(19, 10, Demand(0, 0.1)) == Mileage.RENTAL_100
 
 
-def _engine(day, seed, name, stock=13):
+def _engine(day, seed, name, stock=13, *, limits=None):
     at = datetime.combine(day, time(), KST)
     network = NetworkSnapshot(
         at,
@@ -116,7 +116,7 @@ def _engine(day, seed, name, stock=13):
         seoul_compromise=True,
         shorten_ranges=False,
         seoul_mileage=SeoulMileage(pool_size=100, history="U2"),
-        mileage_limits=MileageLimits(city_monthly=10000),
+        mileage_limits=limits or MileageLimits(city_monthly=10000),
     )
 
 
@@ -193,6 +193,33 @@ def test_training_only_and_aligned_days(tmp_path, monkeypatch):
         comparison.read_comparison(key)
 
 
+def test_daily_rule_budget_separates_complete_days(tmp_path, monkeypatch):
+    monkeypatch.setattr(comparison, "folder", lambda: tmp_path)
+    monkeypatch.setattr(comparison, "_check_inputs", lambda *args, **kw: None)
+    day = datetime(2025, 1, 1).date()
+    for enabled in (False, True):
+        limits = PlannedLimits(
+            region="seoul",
+            month="2025-01",
+            city_monthly=3100,
+            schedule=(("2025-01", 3100, "a" * 64),),
+            city_daily=enabled,
+        )
+        prepared = SimpleNamespace(
+            engine=lambda day, seed, name, limits=limits: _engine(
+                day, seed, name, limits=limits
+            )
+        )
+        rows = comparison._compare_day(
+            prepared, day, {"daily_budget": enabled}, lambda _: None, True
+        )
+        assert all(("day_limit" in row) is enabled for row in rows)
+        if enabled:
+            for row in rows:
+                assert row["day_paid"] + row["day_remaining"] == row["day_limit"] == 100
+    assert len(list((tmp_path / "days").glob("*.json"))) == 2
+
+
 def test_different_inputs_do_not_create_completed_day(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(comparison, "_check_inputs", lambda *a, **kw: None)
@@ -218,12 +245,14 @@ def test_seoul_ui_without_checkpoint(tmp_path, monkeypatch):
 
     slot = Lock()
 
-    def run(drive, *, reuse, progress):
+    def run(drive, *, reuse, progress, daily_budget=False):
+        assert daily_budget is True
         assert drive == tmp_path and reuse and slot.locked()
         progress("진행 중")
         return {
             "id": "a" * 32,
             "routing": "R02",
+            "daily_budget": daily_budget,
             "cadence": "R1",
             "seed": 42,
             "days": ["2025-01-02"],
@@ -260,8 +289,10 @@ def test_seoul_ui_without_checkpoint(tmp_path, monkeypatch):
     async def check():
         async with user_simulation(page) as user:
             await user.open("/")
+            user.find(kind=ui.checkbox, content="지자체 일일 한도 적용").click()
             user.find(kind=ui.button, content="학습일 14일 비교").click()
             await user.should_see("일별 결과 CSV", retries=40)
+            await user.should_see("일일 한도 ON")
             assert not slot.locked()
 
     asyncio.run(check())
