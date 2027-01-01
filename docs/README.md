@@ -17,10 +17,10 @@
 | 확인할 내용 | 기준 문서 |
 |---|---|
 | 00·05·09·09-1 · 기존 구현과 차이, 두 정책의 입력·보상·진단 | [모델 결정과 판본](models/reinforcement.md#대전-독립형-정책-계약) |
-| 01~03·06~08 · 재고·시간·시민·외삼동 배차, 14-1·2 · 이월과 연체 | [운영일과 상태 전이](simulation/rebalancing.md#대전-독립형-운영일) |
+| 01~03·06~08 · 재고·시간·시민·외삼동 배차, 14-1·2 · 이월과 연체 | [운영일과 상태 전이](simulation/rebalancing.md#대전-독립형-운영일) · [개인 원장](simulation/rebalancing.md#대전-독립형-개인-원장) · [시민 반응](simulation/rebalancing.md#대전-시민-반응과-재탐색) |
 | 04·14-3 · V4, B v2, 실제 재고의 사용 범위 | [데이터와 관측 마감](data/daejeon.md#독립형-정책의-입력-경계) |
 | 10~10-4-1 · 기간 보호, 학습량, 정규화, 재개 | [학습과 체크포인트](experiments/training-strategy.md#대전-독립형-학습과-재개) |
-| 07·10-5·11~11-7·14-4~6 · 사전 선정, 검산, 정책 비교와 보류 | [실험 순서와 판정](experiments/plan.md#대전-독립형-사전-실험과-채택) · [예정량과 결과 기록](experiments/reports/daejeon-rl.md#검증-계획) |
+| 07·10-5·11~11-7·14-4~6 · 사전 선정, 검산, 정책 비교와 보류 | [실험 순서와 판정](experiments/plan.md#대전-독립형-사전-실험과-채택) · [CAP 예외와 충돌](experiments/plan.md#대전-cap-예외와-재고-충돌-선정) · [예정량](experiments/reports/daejeon-rl.md#검증-계획) · [독립형 결과 기록](experiments/reports/daejeon-rl.md#독립형-최종-비교-기록) |
 | 12·13 · 구현과 배포의 경계 | [현행 도구의 제약](platform/guide.md#대전-신규-환경-실행-전-확인) · [추론 전환 조건](inference/architecture.md#대전-독립형-배포-전-대조) |
 
 ## 무엇을 어디에 기록할까
