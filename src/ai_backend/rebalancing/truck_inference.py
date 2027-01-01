@@ -38,6 +38,7 @@ class TruckInference:
     mileage: MileageReference | None
     policy: SplitPolicy
     training_partner: dict
+    predictor_version: str
 
     @property
     def name(self):
@@ -86,9 +87,10 @@ class TruckInference:
         if (
             spec["policy"]["policy"] != "T"
             or record["sha256"]["policy.pt"] != checksum
-            or spec["predictor_version"] != get_region(region).inputs().average_version
+            or (not spec["predictor_version"].startswith("model-c:")
+                and spec["predictor_version"] != get_region(region).inputs().average_version)
         ):
-            raise ValueError("선택한 T 모델·가중치·과거 평균 판본을 확인하세요.")
+            raise ValueError("선택한 T 모델·가중치·예측기 판본을 확인하세요.")
         if not any(sum(u["actions"]) > u["forced_actions"] for u in record["updates"]):
             raise ValueError("T의 유효 선택이 없어 검증할 수 없습니다.")
         split = verify_registered_split(drive, region, spec["date_split"]["version"])
@@ -147,4 +149,5 @@ class TruckInference:
             mileage,
             policy,
             spec["mileage_partner"],
+            spec["predictor_version"],
         )

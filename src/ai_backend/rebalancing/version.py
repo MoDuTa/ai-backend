@@ -48,7 +48,7 @@ def predictor_hash(predictor: str) -> str:
 
 
 def execution_version(
-    region: str, purpose: str, predictor: str, kind: str, *, history=False
+    region: str, purpose: str, predictor: str, kind: str, *, history=False, truck_comparison=False
 ) -> dict:
     """학습·재개·추론·하루 검증이 공유하는 의미 단위의 판본. Torch/Gym 없이 조회한다."""
     check_purpose(purpose)
@@ -75,7 +75,7 @@ def execution_version(
         else "independent-city-v1"
     )
     if kind == "E0-A":
-        if predictor.startswith("model-c:"):
+        if predictor.startswith("model-c:") and not truck_comparison:
             raise ValueError("E0-A는 배차용 과거 평균을 사용합니다.")
         original = execution_version(region, purpose, predictor, "E")
         return {
