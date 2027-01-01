@@ -455,8 +455,10 @@ uv run --locked pytest -q tests/test_prediction_api.py tests/test_full_plan.py t
 
 | 대조 항목 | 현행 경로와 전환 조건 |
 |---|---|
-| T 배차 복원 | [모델 로더](../../src/ai_backend/api/independent_artifacts.py)는 서울 T에만 [주기 복원](../../src/ai_backend/inference/split_truck.py)을 적용한다. 신규 T는 양 지역 모두 저장한 `spec.dispatch`에서 주기를 복원하고 해당 지역의 근무표와 결합한다. 탐색 전략·작업 분할 방식은 FieldOps 실행 조건과 배포 전에 대조한다. T는 개입률만 정하며 작업 분할을 지시하지 않는다. 복원 불가·불일치 시 해당 모델 전환을 보류한다. R4로 학습한 T를 매 10분 개입으로 바꾸지 않는다. |
+| T 배차 복원 | [모델 로더](../../src/ai_backend/api/independent_artifacts.py)는 서울 T에만 [주기 복원](../../src/ai_backend/inference/split_truck.py)을 적용한다. 신규 T는 양 지역 모두 저장한 `spec.dispatch`에서 주기를 복원하고 해당 지역의 근무표와 결합한다. 신규 대전은 [T08·R1·고정 분할](../simulation/rebalancing.md#대전-트럭-근무와-개입)을 FieldOps 실행 조건과 배포 전에 대조한다. T는 개입률만 정하며 작업 분할을 지시하지 않는다. 복원 불가·불일치 시 해당 모델 전환을 보류한다. R4로 학습한 T를 매 10분 개입으로 바꾸지 않는다. |
 | 차량·계획 | 57번째 열은 적용 시각의 편성이다. 마감 시점 `activeTruckCount`와 적재·여유가 학습의 업무 중 차량 집합과 같은 의미인지 백엔드와 대조한다. 확인된 0대 위임과 입력 누락을 구별한다. [중복 행동과 이전 계획의 불균형 표시](../models/reinforcement.md#t-관측과-허용-행동의-공통-기준)를 검사한다. K·충돌 처리와 배차 주기는 선정 판본과 맞춘다. 재사용한 `currentPlan`에는 최초 충돌 표시를 추정하지 않는다. 새 K가 충돌 판단을 바꾸면 [충돌 검산](../experiments/plan.md#대전-cap-예외와-재고-충돌-선정)부터 영향을 확인한다. |
+| FieldOps 동등성 | 같은 차량·재고·잔량·시각으로 [Java T08 설정](https://github.com/MoDuTa/backend/blob/fddc64739a8dac174f39dddc0b6e8474abe87477/services/field-ops/src/main/java/com/moduta/fieldops/infra/solver/RouteSolverProperties.java#L9-L29)과 Python의 전체·부분 후보, 보호 방문, 배정·미배정량, 복귀와 수불을 대조한다. 프리셋 이름만으로 같은 동작을 보장하지 않는다. |
+| 고장 적재와 센터 하차 | Java는 [기존 고장 적재의 중간 센터 하차](https://github.com/MoDuTa/backend/blob/fddc64739a8dac174f39dddc0b6e8474abe87477/services/field-ops/src/main/java/com/moduta/fieldops/infra/solver/OrToolsRouteSolver.java#L178-L225)를 기본 허용한다. 현재 AI 탐색에는 같은 선택 노드가 없다. 공동 검산에서만 해당 옵션을 끄고 먼저 대조한다. 고장 적재가 있는 사례는 운영 설정을 켜고 잔여 용량·노선·복귀 차이를 따로 확인한다. 이 대조를 위해 새 고장 발생 모형을 추가하지 않는다. 실제 노선 확정과 저장까지 확인한 뒤 운영 동등성을 판단한다. 중대한 차이는 전환을 보류하고 협의한다. |
 | 정기·긴급 | 07시 근무 시작, 휴게, 자정 이후 야간조와 01시 종료, R5 정기 사이 긴급 사례를 확인한다. 비정기 위임이 일반 신규 배차를 열지 않도록 FieldOps와 함께 검증한다. |
 | 지급·반납 | [E0-A와 규칙 대체](../../src/ai_backend/inference/split.py) 모두 같은 겨울 대여 제한을 적용한다. 구판 대전 후보망의 `RACKS`를 신규 환경에 계승하지 않는다. K를 초과한 정상 재고와 추가 반납, 마감 이후 거래의 차기 회차 반영을 확인한다. |
 | 결과 해석 | 내부 보류·규칙 위임·모델 장애에 의한 대체·명시적 0을 추적한다. 대체 성공으로 학습 정책 적용률을 올리지 않는다. 기존 응답으로 구분할 수 없는 사유는 내부 기록에 보존하고 외부 계약 변경은 별도 협의한다. |
