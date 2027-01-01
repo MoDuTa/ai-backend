@@ -166,6 +166,27 @@ def test_reject_forecast(tmp_path, forecast, problem):
 
 @pytest.mark.parametrize("algorithm", ["random_forest", "xgboost", "catboost"])
 def test_other_forecast_formats(tmp_path, algorithm):
+    import xgboost
+
+    source, model, x = other_forecast_candidate(tmp_path, algorithm)
+    path = build_package(source, tmp_path, "daejeon", "forecast", "v02")
+    restored = reload_package(tmp_path, path, "forecast")
+    saved = restored.manifest
+    assert saved["algorithm"] == algorithm
+    assert len(saved["sha256"]) == 6
+    batch = ForecastBatch(
+        ("ST0003", "ST0004"), pa.record_batch({"slot": [0.0, 9.0]}), {}, None
+    )
+    sample = x[[0, 9]]
+    if algorithm == "xgboost":
+        sample = xgboost.DMatrix(sample, feature_names=["slot"], nthread=1)
+    result = predict_intervals(restored, batch)
+    for key, expected in zip(batch.station_numbers, model.predict(sample), strict=True):
+        demand = Demand(float(expected), float(expected))
+        assert result[key] == StationForecast(demand, demand, demand)
+
+
+def other_forecast_candidate(tmp_path, algorithm):
     import catboost
     import sklearn
     import xgboost
@@ -214,21 +235,7 @@ def test_other_forecast_formats(tmp_path, algorithm):
         record["models"][target] = path.name
         record["model_sha256"][target] = digest(path)
     write_record(source, record)
-    path = build_package(source, tmp_path, "daejeon", "forecast", "v02")
-    restored = reload_package(tmp_path, path, "forecast")
-    saved = restored.manifest
-    assert saved["algorithm"] == algorithm
-    assert len(saved["sha256"]) == 6
-    batch = ForecastBatch(
-        ("ST0003", "ST0004"), pa.record_batch({"slot": [0.0, 9.0]}), {}, None
-    )
-    sample = x[[0, 9]]
-    if algorithm == "xgboost":
-        sample = xgboost.DMatrix(sample, feature_names=["slot"], nthread=1)
-    result = predict_intervals(restored, batch)
-    for key, expected in zip(batch.station_numbers, model.predict(sample), strict=True):
-        demand = Demand(float(expected), float(expected))
-        assert result[key] == StationForecast(demand, demand, demand)
+    return source, model, x
 
 
 @pytest.fixture

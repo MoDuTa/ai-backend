@@ -427,6 +427,10 @@ uv run --locked pytest -q tests/test_prediction_api.py tests/test_full_plan.py t
 
 10. 서울·대전 병렬 요청, 장애 격리, 동일 요청 재시도, 계획 승계와 응답 재현을 [계약 테스트](../../tests/test_split_api.py)와 [합성 CPU 시험](../../tests/test_split_bundle.py)에서 확인한다. [OpenAPI](openapi-split.json)와 [응답 예시](examples-split.json)는 테스트에서 생성 앱과 대조한다.
 
+### 분리 API의 모델 C 패키지
+
+기존 두 LightGBM 판본은 수치 인코딩과 파일명을 유지한다. 새 `model-c-live-120m-v3`는 `split-v2` 전용이며 지역별로 LightGBM·XGBoost·CatBoost·Random Forest 중 하나를 사용한다. 타깃별 파일을 개별 구현으로 다시 읽을 때 발생하는 인코딩 차이를 줄이기 위해 [공통 복원기](../../src/ai_backend/inference/artifacts.py)와 학습 평가용 변환기를 사용한다. `COMPLETE`와 승인한 명세 해시, 120분 구간과 타깃 6개, 파일명·체크섬·열 순서와 시험 예측을 확인한다. Random Forest는 학습 실행 ID와 scikit-learn 판본이 맞는 skops 파일만 읽는다. 요청·응답 형식은 같다.
+
 ### 배포 묶음 점검
 
 - `python -m ai_backend.inference.server --mode split`으로 실행한다. 기존 v1과 통합 v2는 각각 `--mode v1`, `--mode v2`다. 분리형은 inference·rl·api-models 의존성을 설치한다.

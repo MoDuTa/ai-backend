@@ -19,7 +19,13 @@ import pyarrow.parquet as pq
 import torch
 from pydantic import Field
 
-from ai_backend.inference.split_forecast import TARGETS, BatchPredictor, EncodedLightGBM
+from ai_backend.inference.artifacts import LIVE_FORMAT, Reference, restore_component
+from ai_backend.inference.split_forecast import (
+    TARGETS,
+    BatchPredictor,
+    EncodedLightGBM,
+    LiveModel,
+)
 from ai_backend.rebalancing.adapters.base import return_options
 from ai_backend.rebalancing.contracts import Demand, StationForecast, Usage
 from ai_backend.rebalancing.contracts.independent import MileageStation, MileageView
@@ -327,13 +333,17 @@ class _Forecast:
     def __init__(self, read: Reader, release: Release, sources):
         ref = release.forecast
         root = f"models/{release.region}/forecast/{ref.version}"
-        manifest = json.loads(_verified(read, root + "/manifest.json", ref.sha256, MIB))
+        manifest = json.loads(
+            _verified(read, root + "/manifest.json", ref.sha256, 16 * MIB)
+        )
         columns = manifest["feature_columns"]
+        live = manifest["format"] == LIVE_FORMAT
         if (
             manifest["region"] != release.region
             or manifest["format"]
-            not in ("lightgbm-encoded-120m-v1", "lightgbm-live-120m-v2")
-            or manifest["run_id"] != ref.version
+            not in ("lightgbm-encoded-120m-v1", "lightgbm-live-120m-v2", LIVE_FORMAT)
+            or (live and release.format != "split-v2")
+            or (not live and manifest["run_id"] != ref.version)
             or not columns
             or len(columns) != len(set(columns))
             or manifest["local_only"] is not False
@@ -344,7 +354,21 @@ class _Forecast:
         def checked(filename, limit):
             return _verified(read, root + "/" + filename, files[filename], limit)
 
-        self.predictor = EncodedLightGBM(checked, columns)
+        if live:
+            if read(root + "/COMPLETE", 64) != ref.sha256.encode("ascii"):
+                raise ValueError("승인한 모델 C 명세와 완료 표시가 다릅니다.")
+            component = restore_component(
+                read,
+                root + "/",
+                release.region,
+                "forecast",
+                Reference(version=ref.version, sha256=ref.sha256),
+                manifest,
+                split=True,
+            )
+            self.predictor = LiveModel(component)
+        else:
+            self.predictor = EncodedLightGBM(checked, columns)
         raw = checked("features.parquet", 256 * MIB)
         table = pq.read_table(io.BytesIO(raw))
         metadata = table.schema.metadata or {}
@@ -358,7 +382,7 @@ class _Forecast:
             for key in ("sourceStationId", "predictionAt", "availableAt")
         ]
         self.dynamic = None
-        if manifest["format"] == "lightgbm-live-120m-v2":
+        if live or manifest["format"] == "lightgbm-live-120m-v2":
             from ai_backend.inference.split_features import LiveColumns
 
             self.dynamic = LiveColumns(

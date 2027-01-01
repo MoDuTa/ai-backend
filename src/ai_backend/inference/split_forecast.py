@@ -5,8 +5,11 @@ from threading import Lock
 from typing import Protocol
 
 import numpy as np
+import pyarrow as pa
 
 from ai_backend.training.prediction_horizons import PredictionHorizon
+
+from .artifacts import Component
 
 TARGETS = PredictionHorizon(120).targets
 type ReadFile = Callable[[str, int], bytes]
@@ -38,3 +41,19 @@ class EncodedLightGBM:
             return np.column_stack(
                 [m.predict(data, num_threads=1) for m in self.models]
             )
+
+
+class LiveModel:
+    """학습·재검증과 동일한 알고리즘별 변환기로 여섯 타깃을 처리한다."""
+
+    def __init__(self, component: Component):
+        self.component = component
+        self.columns = component.manifest["feature_columns"]
+
+    def predict(self, data):
+        batch = pa.record_batch([pa.array(col) for col in data.T], names=self.columns)
+        with self.component.predict_lock:
+            result = self.component.scorer.predict(batch)
+        if result.keys() != set(TARGETS):
+            raise ValueError("모델 C의 여섯 타깃이 필요합니다.")
+        return np.stack([result[target] for target in TARGETS], axis=1)
