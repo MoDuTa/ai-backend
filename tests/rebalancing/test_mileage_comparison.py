@@ -298,6 +298,61 @@ def test_seoul_ui_without_checkpoint(tmp_path, monkeypatch):
     asyncio.run(check())
 
 
+def test_new_rule_run_discards_previous_progress(tmp_path, monkeypatch):
+    import asyncio
+    from threading import Lock
+
+    from nicegui import ui
+    from nicegui.testing import user_simulation
+
+    from ai_backend.ui import mileage_comparison as workspace
+
+    ticks, queues = [], []
+    ready, release = asyncio.Event(), asyncio.Event()
+    original = workspace.run.io_bound
+
+    async def run(fn, *args, **kwargs):
+        if fn is not workspace._execute:
+            return await original(fn, *args, **kwargs)
+        queue = args[4]
+        queues.append(queue)
+        if len(queues) == 1:
+            queue.put("이전 실행 14/14")
+            raise InterruptedError("첫 실행 중단")
+        ticks[-1]()
+        ready.set()
+        await release.wait()
+        raise InterruptedError("두 번째 실행 중단")
+
+    def page():
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                ui, "timer", lambda interval, callback: ticks.append(callback)
+            )
+            workspace.rule_workspace(lambda: tmp_path, Lock())
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            monkeypatch.setattr(workspace.run, "io_bound", run)
+            button = user.find(kind=ui.button, content="학습일 14일 비교")
+            button.click()
+            await user.should_see("첫 실행 중단")
+            button.click()
+            try:
+                await asyncio.wait_for(ready.wait(), 3)
+                await user.should_see("준비 중")
+                await user.should_not_see("이전 실행 14/14")
+                queues[-1].put("새 실행 1/14")
+                ticks[-1]()
+                await user.should_see("새 실행 1/14")
+            finally:
+                release.set()
+            await user.should_see("두 번째 실행 중단")
+
+    asyncio.run(check())
+
+
 def test_cancel_before_next_step_releases_slot(monkeypatch):
     from queue import SimpleQueue
     from threading import Event, Lock

@@ -145,12 +145,14 @@ def rule_workspace(get_drive, slot):
             status.set_text(last)
 
     async def action(mode):
-        nonlocal stop, busy
+        nonlocal stop, busy, queue
         if busy:
             return
         busy = True
         current = version
         stop = Event()
+        # 타이머가 소비하지 못한 이전 작업의 마지막 진행 문구를 새 화면으로 넘기지 않는다.
+        queue = SimpleQueue()
         for item in controls:
             item.disable()
         panel.clear()
