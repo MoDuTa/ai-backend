@@ -111,6 +111,9 @@ def _coverage(runtime: IndependentRuntime, slot: datetime, common: set[str]):
 def _preserves_coverage(
     active: IndependentRuntime, candidate: IndependentRuntime, slot: datetime
 ) -> bool:
+    # 모델 미지원으로 매핑에서 빠진 지점은 아래 교집합에 남지 않는다.
+    if not candidate.unsupported_station_ids.isdisjoint(active.stations):
+        return False
     if set(candidate.missing_at(slot)).difference(active.missing_at(slot)):
         return False
     common = active.stations.keys() & candidate.stations.keys()
@@ -180,7 +183,7 @@ class BundleResolver:
                     raise ValueError("적용된 기준판이 사라졌습니다.")
             view = model
             if table:
-                refs, network, changed = split_stations(
+                refs, network, changed, unsupported = split_stations(
                     table,
                     slot - LEAD,
                     model.center_map,
@@ -189,6 +192,7 @@ class BundleResolver:
                 view = replace(
                     model,
                     stations=refs,
+                    unsupported_station_ids=unsupported,
                     station_day=table.day,
                     stations_changed_at=changed,
                     offer_network=network,

@@ -99,6 +99,7 @@ def _verified(
 def split_stations(table, cutoff: datetime, center_map, supported):
     """승인 모델에 연결되는 고유 공개 번호만 서비스 ID와 주변 대여소에 반영한다."""
     stations, locations = {}, {}
+    unsupported = set()
     latest = None
     for service, item in table.rows.items():
         row = item.fields
@@ -113,7 +114,10 @@ def split_stations(table, cutoff: datetime, center_map, supported):
         ):
             raise ValueError("대여소 기준판의 좌표·변경 시각을 확인하세요.")
         source = table.number(service, item.center, cutoff)
-        if source not in supported or not item.center.strip():
+        if source is None or not item.center.strip():
+            continue
+        if source not in supported:
+            unsupported.add(service)
             continue
         stations[service] = StationRef(
             source, center_map.get(item.center, item.center), int(row["capacity"])
@@ -125,7 +129,8 @@ def split_stations(table, cutoff: datetime, center_map, supported):
     limit = (
         ReturnLimit.UNLIMITED if REGIONS[table.tenant] == "seoul" else ReturnLimit.RACKS
     )
-    return stations, OfferNetwork(return_options(locations, 300), limit), latest
+    network = OfferNetwork(return_options(locations, 300), limit)
+    return stations, network, latest, frozenset(unsupported)
 
 
 def _stations(read: Reader, release: Release, cutoff: datetime, supported):
@@ -174,7 +179,8 @@ def _stations(read: Reader, release: Release, cutoff: datetime, supported):
             latest_change = changed
         locations[source] = (lat, lon)
     limit = ReturnLimit.UNLIMITED if release.region == "seoul" else ReturnLimit.RACKS
-    return stations, OfferNetwork(return_options(locations, 300), limit), latest_change
+    network = OfferNetwork(return_options(locations, 300), limit)
+    return stations, network, latest_change, frozenset()
 
 
 def verify_offer(model, release: Release, stations):
@@ -520,7 +526,9 @@ def load_release(read: Reader, tenant: str, release: Release, *, slot: datetime)
     mileage = _mileage(read, release)
     # 일별 매핑에서 빠진 지점의 과거 평균·예측 행도 승인된 모델 범위 안에서 검증한다.
     sources = set(mileage.layout.station_ids)
-    stations, network, latest_change = _stations(read, release, slot - LEAD, sources)
+    stations, network, latest_change, unsupported = _stations(
+        read, release, slot - LEAD, sources
+    )
     if release.format != "split-v2":
         if not {s.source_id for s in stations.values()} <= sources or not {
             s.center_id for s in stations.values()
@@ -547,6 +555,7 @@ def load_release(read: Reader, tenant: str, release: Release, *, slot: datetime)
         version=release.version,
         versions=versions,
         stations=stations,
+        unsupported_station_ids=unsupported,
         station_day=release.stations.day,
         stations_changed_at=latest_change,
         mileage=mileage,

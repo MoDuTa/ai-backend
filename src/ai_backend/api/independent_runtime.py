@@ -54,6 +54,8 @@ class IndependentRuntime:
     truck: Callable[[PolicyInput], Mapping[str, TruckIntervention]] | None = None
     versions: Mapping[str, str] | None = None
     center_map: Mapping[str, str] | None = None
+    # 기준판은 유효하지만 이 모델의 학습 범위에 없는 서비스 대여소 ID.
+    unsupported_station_ids: frozenset[str] = frozenset()
     station_day: date | None = None
     stations_changed_at: datetime | None = None
     calendar_years: frozenset[int] = frozenset()

@@ -1,9 +1,12 @@
 """이미지의 실제 앱 팩토리와 CPU 모델을 사용한 시험."""
 
+import io
 import json
 from datetime import timedelta
 from hashlib import sha256
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from fastapi.testclient import TestClient
 from test_split_api import AT, headers, payload
@@ -14,16 +17,20 @@ from ai_backend.inference.split import create_split_app
 from ai_backend.inference.split_demo import demo_resolver
 
 
-@pytest.mark.parametrize(("tenant", "region"), [("001", "seoul"), ("002", "daejeon")])
-def test_partial_station_csv_holds_only_unmapped_rows(tenant, region, monkeypatch):
-    from ai_backend.api.independent_bundle import BundleResolver
-    from ai_backend.inference.split_demo import demo_files
-
+def _tokens(monkeypatch):
     for code in ("001", "002"):
         monkeypatch.setenv(
             "MODUTA_AI_TOKEN_SHA256_" + code,
             sha256(headers(code)["X-Internal-Token"].encode()).hexdigest(),
         )
+
+
+@pytest.mark.parametrize(("tenant", "region"), [("001", "seoul"), ("002", "daejeon")])
+def test_partial_station_csv_holds_only_unmapped_rows(tenant, region, monkeypatch):
+    from ai_backend.api.independent_bundle import BundleResolver
+    from ai_backend.inference.split_demo import demo_files
+
+    _tokens(monkeypatch)
     files = demo_files(tenant, region, AT)
     key = f"models/{region}/active.json"
     pointer = json.loads(files[key])
@@ -52,6 +59,119 @@ def test_partial_station_csv_holds_only_unmapped_rows(tenant, region, monkeypatc
             assert [r[kind]["reason"] for r in held] == ["STATION_NOT_FOUND"] * 2
 
 
+def _support_second_station(files, root, number):
+    """기존 묶음만 두 지점의 정책·평균·예측을 갖추고 검산은 첫 지점으로 유지한다."""
+
+    def put(path, content):
+        files[path] = content
+        return sha256(content).hexdigest()
+
+    def extend(path):
+        first = pq.read_table(io.BytesIO(files[path]))
+        second = first.set_column(
+            first.schema.get_field_index("sourceStationId"),
+            "sourceStationId",
+            pa.array([number] * first.num_rows),
+        )
+        buf = io.BytesIO()
+        pq.write_table(pa.concat_tables([first, second]), buf)
+        return put(path, buf.getvalue())
+
+    key = root + "/active.json"
+    pointer = json.loads(files[key])
+    pointer["average"]["sha256"] = extend(root + "/forecast/a/average.parquet")
+    for kind, folder in (
+        ("forecast", "/forecast/c/"),
+        ("mileage", "/policy/mileage/e/"),
+    ):
+        path = root + folder + "manifest.json"
+        manifest = json.loads(files[path])
+        if kind == "forecast":
+            manifest["sha256"]["features.parquet"] = extend(
+                root + folder + "features.parquet"
+            )
+        else:
+            manifest["spec"]["policy"]["station_ids"].append(number)
+        pointer[kind]["sha256"] = put(path, json.dumps(manifest).encode())
+    files[key] = json.dumps(pointer).encode()
+
+
+@pytest.mark.parametrize(
+    ("tenant", "region", "number", "daily"),
+    [("001", "seoul", "102", False), ("002", "daejeon", "ST0004", True)],
+)
+def test_rotation_preserves_supported_stations(
+    tenant, region, number, daily, monkeypatch
+):
+    from ai_backend.api.independent_bundle import BundleResolver
+    from ai_backend.inference.split_demo import demo_files
+    from ai_backend.inference.stations import parse_table
+
+    _tokens(monkeypatch)
+    files = demo_files(tenant, region, AT)
+    root = f"models/{region}"
+    key = root + "/active.json"
+    pointer = json.loads(files[key])
+    day = pointer["stations"]["day"]
+    path = f"stations/{tenant}/{day}.csv"
+    original_csv = files[path]
+    files[path] += (
+        f"{tenant},svc-b,{number},center-{tenant},20,36.101,127.1,{day}T00:00:00+09:00\n".encode()
+    )
+    pointer["stations"]["sha256"] = sha256(files[path]).hexdigest()
+    files[key] = json.dumps(pointer).encode()
+    candidate = files.copy()
+    candidate[key] = json.dumps(dict(pointer, version="reduced")).encode()
+    _support_second_station(files, root, number)
+
+    def update(tenant, day, approved):
+        return parse_table(tenant, day, files[path].replace(b"svc-b", b"svc-daily"))
+
+    def resolver_for(data):
+        resolver = BundleResolver(
+            lambda k, limit: data[k],
+            clock=lambda: now,
+            split=True,
+            station_updates=update if daily else None,
+        )
+        resolver.synthetic = True
+        return resolver
+
+    second = "svc-daily" if daily else "svc-b"
+    now = AT - timedelta(minutes=10)
+    resolver = resolver_for(files)
+    old = resolver(tenant)
+    assert set(old.stations) == {"svc-" + tenant, second}
+    files.update(candidate)
+    now = AT
+    # 최초 기동은 허용되지만 정상 서비스 중인 두 번째 지점은 잃으면 안 된다.
+    cold = resolver_for(files)(tenant)
+    assert set(cold.stations) == {"svc-" + tenant}
+    assert not cold.missing_at(AT)
+    assert resolver(tenant) is old
+    with TestClient(
+        create_split_app(resolver, clock=lambda: now), headers=headers(tenant)
+    ) as client:
+        for kind in ("forecast", "mileage", "truck"):
+            data = sample(tenant, kind)
+            data["stations"][0]["stationId"] = second
+            if kind == "truck":
+                data["centers"][0]["stations"][0]["stationId"] = second
+            response = client.post(f"/api/v2/tenants/{tenant}/{kind}", json=data)
+            assert response.status_code == 200, response.text
+            assert response.json()["bundleVersion"] == old.version
+            assert response.json()["stations"][0][kind]["available"]
+
+    # 기준판에서 실제로 삭제된 지점은 모델의 지원 축소로 보지 않는다.
+    if not daily:
+        files[path] = original_csv
+        pointer = json.loads(files[key])
+        pointer["stations"]["sha256"] = sha256(files[path]).hexdigest()
+        files[key] = json.dumps(dict(pointer, version="removed")).encode()
+        now += timedelta(minutes=10)
+        assert resolver(tenant).version == "removed"
+
+
 def test_split_table_rejects_ambiguous_numbers_but_keeps_unique_station():
     from ai_backend.api.independent_artifacts import split_stations
     from ai_backend.inference.stations import parse_table
@@ -61,10 +181,12 @@ def test_split_table_rejects_ambiguous_numbers_but_keeps_unique_station():
         for values in rows:
             data += values + ",20,36,127,2024-02-28T00:00:00+09:00\n"
         table = parse_table("001", AT.date(), data.encode())
-        return split_stations(table, AT, {}, {"101", "102", "103"})[0]
+        return split_stations(table, AT, {}, {"103"})
 
     rows = ["a,101,x", "b,0101,y", "c,102,", "d,103,x", "e,,x"]
-    assert list(load(rows)) == ["d"]
+    stations, _, _, unsupported = load(rows + ["f,104,x"])
+    assert list(stations) == ["d"]
+    assert unsupported == {"f"}
     with pytest.raises(ValueError, match="서비스 ID"):
         load(rows + ["d,104,y"])
     with pytest.raises(ValueError, match="연결할 수"):
@@ -72,11 +194,7 @@ def test_split_table_rejects_ambiguous_numbers_but_keeps_unique_station():
 
 
 def demo_client(monkeypatch, *, with_truck=True):
-    for tenant in ("001", "002"):
-        monkeypatch.setenv(
-            "MODUTA_AI_TOKEN_SHA256_" + tenant,
-            sha256(headers(tenant)["X-Internal-Token"].encode()).hexdigest(),
-        )
+    _tokens(monkeypatch)
     resolver = demo_resolver(lambda: AT, with_truck=with_truck)
     return TestClient(create_split_app(resolver, clock=lambda: AT))
 
