@@ -700,7 +700,9 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
     with monkeypatch.context() as changed:
         import ortools
 
-        old, compatible = next(iter(LEGACY_TRAINING_HASHES.items()))
+        # #155 병합 후 배차 설정을 포함하는 develop 체크포인트
+        old = "16f28ba65abdeb7f5c4f3a5015df9fe2da1a9181f0a37c73500fc81961cc6dfe"
+        compatible = LEGACY_TRAINING_HASHES[old]
         legacy = replace(saved, spec=dict(saved.spec, code_sha256=old))
         del legacy.spec["training_sha256"]
         changed.setattr(rl_training, "read_latest", lambda *a, **kw: legacy)
@@ -717,6 +719,13 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
         assert (
             "training_sha256" not in legacy.spec and legacy.spec["code_sha256"] == old
         )
+        legacy.spec["code_sha256"] = (
+            "8f85e26022a9649eaa450fc04e28e10795e96b7d4993198b8d633ac21fcf1fc8"
+        )
+        with pytest.raises(ValueError, match="보호 작업"):
+            rl_training.train_region(
+                tmp_path, saved.request(4), lambda **kw: None, stop
+            )
         legacy.spec["code_sha256"] = "f" * 64
         with pytest.raises(ValueError, match="호환 근거"):
             rl_training.train_region(

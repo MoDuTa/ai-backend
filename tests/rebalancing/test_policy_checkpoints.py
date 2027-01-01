@@ -306,14 +306,25 @@ def test_evaluation_code_only_can_change_on_resume(run, monkeypatch):
         train_mileage(environment(), steps=9, resume=True, **args)
 
 
-def test_verified_legacy_checkpoint_resume(run, monkeypatch):
+@pytest.mark.parametrize(
+    "old, verified",
+    [
+        (
+            "8f85e26022a9649eaa450fc04e28e10795e96b7d4993198b8d633ac21fcf1fc8",
+            "8dc1632d41b109c22c30dba08a851cee4059b05bf52228be1cff992789bf7966",
+        ),
+        (
+            "16f28ba65abdeb7f5c4f3a5015df9fe2da1a9181f0a37c73500fc81961cc6dfe",
+            "507ca857b5fd475d95e58b88e0c4e3291759d5e0cd652644975df99a0693e5d2",
+        ),
+    ],
+)
+def test_verified_legacy_checkpoint_resume(run, monkeypatch, old, verified):
     from ai_backend.rebalancing import policy_checkpoints
-    from ai_backend.rebalancing.resume_compatibility import LEGACY_TRAINING_HASHES
 
     args = {"settings": SETTINGS, "checkpoint": run}
     train_mileage(environment(), steps=3, **args)
     read = policy_checkpoints._read
-    old, verified = next(iter(LEGACY_TRAINING_HASHES.items()))
 
     def legacy(*args, **kwargs):
         manifest, state, saved = read(*args, **kwargs)
@@ -333,6 +344,26 @@ def test_verified_legacy_checkpoint_resume(run, monkeypatch):
     monkeypatch.setattr(policy_checkpoints, "_code_hash", lambda **kw: "b" * 64)
     with pytest.raises(ValueError, match="호환 근거"):
         train_mileage(environment(), steps=9, resume=True, **args)
+
+
+@pytest.mark.parametrize(
+    "old",
+    [
+        "8f85e26022a9649eaa450fc04e28e10795e96b7d4993198b8d633ac21fcf1fc8",
+        "70c9081383f70f69ddcaee15872251f6c0e531667279e4264ff27d8a8a7f6ffd",
+    ],
+)
+def test_pre_t08_dispatch_cannot_resume_after_candidate_change(old):
+    from ai_backend.rebalancing.resume_compatibility import normalize_resume_code
+
+    current = {
+        "code_sha256": "a" * 64,
+        "training_sha256": "507ca857b5fd475d95e58b88e0c4e3291759d5e0cd652644975df99a0693e5d2",
+    }
+    previous = {"code_sha256": old}
+    with pytest.raises(ValueError, match="보호 작업"):
+        normalize_resume_code(previous, current)
+    assert previous == {"code_sha256": old}
 
 
 def test_unknown_legacy_code_cannot_resume():
