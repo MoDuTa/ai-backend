@@ -1120,6 +1120,8 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
 def _matrix_report(batch):
     from ai_backend.rebalancing.evaluation.policy_analysis import pairs_csv
 
+    from .policy_dashboard import policy_dashboard
+
     truck = batch["truck_model"]
     analysis = batch["analysis"]
     reference = ResourceScenario(batch["region"]).label
@@ -1130,6 +1132,7 @@ def _matrix_report(batch):
         f"E0-A {batch['model_id']} ({batch['model_steps']:,}단계) · T {truck['run_id']} ({truck['steps']:,}단계) · T 학습 당시 지급 {truck['training_partner']['policy']} · 시드 {batch['seed']}"
     )
     ui.label(batch["batch_id"]).classes("font-mono select-all subtle")
+    policy_dashboard(batch)
 
     def delta(x):
         return "미산출" if x is None else f"{x:+.3f}"

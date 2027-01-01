@@ -68,6 +68,18 @@ body {
     align-items: start;
 }
 .validation-layout { grid-template-columns: minmax(250px, .8fr) minmax(0, 1.65fr); }
+.policy-stats, .policy-controls, .policy-graphs {
+    display: grid; width: 100%; min-width: 0; gap: 12px;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
+}
+.policy-graphs { grid-template-columns: repeat(auto-fit, minmax(min(100%, 345px), 1fr)); }
+.policy-controls { grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); }
+.policy-stat {
+    min-width: 0; gap: 4px; padding: 14px 16px; border-radius: 12px;
+    background: var(--surface-muted); border: 1px solid var(--line); overflow-wrap: anywhere;
+}
+.policy-stat:first-child { background: var(--mint); color: var(--forest); }
+.policy-controls > *, .policy-graphs > * { min-width: 0; }
 .validation-overview {
     width: 100%; max-width: var(--page-width); margin-inline: auto;
     padding: 22px var(--page-inset) 0; gap: 10px; overflow-wrap: anywhere;
