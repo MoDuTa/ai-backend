@@ -573,6 +573,7 @@ class VehicleFleet:
             self.metrics["eligible_truck_slots"] += len(available)
             self.metrics["eligible_free_slots"] += sum(t.space for t in available)
         pending = candidates(center, items, at, available, self.settings)
+        generated_count = len(pending)
         # 건너뛴 방문 잔량은 같은 센터의 다른 차량이 가져갈 수 있다.
         kept_ids = {v.visit_id for route in previous.values() for v in route}
         pending.extend(
@@ -624,6 +625,7 @@ class VehicleFleet:
                     for v in self._held.get(truck.truck_id, ())
                 ),
                 self.settings,
+                generated_count=generated_count,
             )
             if self.capture is not None:
                 self.capture(case.dumps())

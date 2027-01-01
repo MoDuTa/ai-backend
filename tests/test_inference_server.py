@@ -520,7 +520,7 @@ def test_failed_requests_log_safe_codes_not_inputs_or_unvalidated_results(caplog
         assert value not in caplog.text
 
 
-def test_version_storage_limit_is_only_in_deployed_schema():
+def test_version_storage_limit_in_both_v1_schemas():
     deployed = create_server().openapi()["components"]["schemas"]
     local = create_app().openapi()["components"]["schemas"]
     for name in ("FullResponse", "TargetsResponse"):
@@ -528,9 +528,7 @@ def test_version_storage_limit_is_only_in_deployed_schema():
             options = deployed[name]["properties"][field]["anyOf"]
             assert {option["type"] for option in options} == {"string", "null"}
             assert next(o for o in options if o["type"] == "string")["maxLength"] == 40
-            assert all(
-                "maxLength" not in o for o in local[name]["properties"][field]["anyOf"]
-            )
+            assert options == local[name]["properties"][field]["anyOf"]
 
 
 def test_deployed_openapi_and_documented_examples():
@@ -597,6 +595,19 @@ def test_production_storage_limits(kind, field):
             response = client.post(URL.format("001"), json=body, headers=headers())
             if length == 40:
                 assert response.status_code == 200, response.text
+                result = response.json()
+                actual = (
+                    result["centers"][0][field] if field == "planId" else result[field]
+                )
+                assert actual == value
+            elif field in ("forecastVersion", "policyVersion"):
+                assert response.status_code == 200, response.text
+                prefix = "ml" if field == "forecastVersion" else "rl"
+                assert (
+                    response.json()[field]
+                    == f"{prefix}-{sha256(value.encode()).hexdigest()[:32]}"
+                )
+                assert payload[field] == value
             elif field == "planId" and kind == "targets":
                 assert response.status_code == 422
             else:

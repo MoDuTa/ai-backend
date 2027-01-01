@@ -206,6 +206,8 @@ def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
             [algorithm] = user.find(marker="rl-routing-preset").elements
             [cadence] = user.find(marker="rl-dispatch-cadence").elements
             assert algorithm.value == "R02" and cadence.value == "R1"
+            [split_mode] = user.find(marker="rl-split-mode").elements
+            assert split_mode.value == "adaptive"
             assert set(algorithm.options) == set(ROUTING_PRESETS)
             assert set(cadence.options) == {"R1", "R2", "R3", "R4", "R5"}
             [response] = user.find(
@@ -224,6 +226,7 @@ def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
                 response.set_value("R0")
                 algorithm.set_value("R06")
                 cadence.set_value("R5")
+                split_mode.set_value("fixed")
             await user.should_see("하루 정기 배차 8회 · 전체/부분 후보 상한 144/36")
             await user.should_see("거치율 400%")
             await user.should_see("개입 목표는 다음 회차로 이월하지 않습니다")
@@ -233,7 +236,10 @@ def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
             await user.should_see("28.0%")
             await user.should_see("-1.25")
             assert slot.policy.status.request.policy == "F"
-            assert slot.policy.status.request.dispatch == DispatchSettings("R06", "R5")
+            assert slot.policy.status.request.dispatch == DispatchSettings(
+                "R06", "R5", split_mode="fixed"
+            )
+            assert not split_mode.enabled
             assert not algorithm.enabled and not cadence.enabled
             await user.should_see("배차 알고리즘 R06 · 배차 주기 R5")
             assert slot.policy.status.request.experiment.lead_minutes == 2
@@ -279,8 +285,15 @@ def test_start_truck_with_rule_mileage(tmp_path, monkeypatch, region):
                 policy.set_value("T")
                 [algorithm] = user.find(marker="rl-routing-preset").elements
                 [cadence] = user.find(marker="rl-dispatch-cadence").elements
+                [split] = user.find(marker="rl-split-mode").elements
+                algorithm.set_value("T08")
+                assert not split.visible
                 algorithm.set_value("R10")
+                assert split.visible and split.value == "adaptive"
+                algorithm.set_value("T08")
                 cadence.set_value("R2")
+            await user.should_see("전체/부분 후보 상한 432/108")
+            await user.should_see("T08 · 신규 작업은 5대씩")
             await user.should_see(
                 "하루 정기 배차 30회" if region == "seoul" else "하루 정기 배차 48회"
             )
@@ -299,7 +312,7 @@ def test_start_truck_with_rule_mileage(tmp_path, monkeypatch, region):
             request = slot.policy.status.request
             assert request.region == region and request.policy == "T"
             assert request.experiment == TRUCK_EXPERIMENT
-            assert request.dispatch == DispatchSettings("R10", "R2")
+            assert request.dispatch == DispatchSettings("T08", "R2", split_mode="fixed")
             if region == "seoul":
                 assert request.seoul_balanced_t
             assert request.mileage_partner is None and request.model_id is None
@@ -654,7 +667,9 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
         budget=budget,
         intercept=-0.5,
         experiment=exp,
-        dispatch=DispatchSettings("R06", "R4") if policy == "E" else DispatchSettings(),
+        dispatch=DispatchSettings("R06", "R4", split_mode="fixed")
+        if policy == "E"
+        else DispatchSettings(),
     )
     log = []
 
@@ -710,6 +725,7 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
     for other in (
         replace(request.dispatch, routing_preset="R03"),
         replace(request.dispatch, cadence="R5"),
+        replace(request.dispatch, split_mode="adaptive" if policy == "E" else "fixed"),
     ):
         with pytest.raises(ValueError, match="저장 단계"):
             rl_training.train_region(
