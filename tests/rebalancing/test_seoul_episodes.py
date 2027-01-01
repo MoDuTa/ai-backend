@@ -199,17 +199,23 @@ def test_seoul_validation_blocks(tmp_path, monkeypatch, length):
         episodes.read(key)
 
 
-def test_seoul_budget_available_is_not_approval():
+@pytest.mark.parametrize(
+    ("monthly", "daily", "available", "funded"),
+    [(1000, 100, 2, 1), (100, None, 2, 1), (1000, 0, 0, 0), (None, None, 3, 3)],
+)
+def test_seoul_budget_available_is_not_approval(monthly, daily, available, funded):
     from ai_backend.rebalancing.contracts import Mileage, StationAction
     from ai_backend.rebalancing.engine.rewards import RewardTerms
     from ai_backend.rebalancing.evaluation.seoul_episodes import Activation
 
-    meter = Activation(100)
-    for offer, left in (
-        (Mileage.RETURN_200, 100),
-        (Mileage.RETURN_100, 0),
+    meter = Activation(monthly, daily_remaining=daily)
+    for offer, paid in (
+        (Mileage.RETURN_200, 0),
+        (Mileage.RETURN_100, 100 if daily != 0 else 0),
         (Mileage.RENTAL_100, 0),
     ):
+        if monthly is not None:
+            monthly -= paid
         meter.record(
             SimpleNamespace(
                 plan=SimpleNamespace(
@@ -217,12 +223,15 @@ def test_seoul_budget_available_is_not_approval():
                 ),
                 reward=SimpleNamespace(seoul=RewardTerms()),
                 opportunities=(),
-                closing_budget=SimpleNamespace(remaining=left),
+                approved_points=paid,
+                closing_budget=SimpleNamespace(remaining=monthly)
+                if monthly is not None
+                else None,
             )
         )
     assert meter.counts == {
-        "available_steps": 2,
-        "funded_steps": 1,
+        "available_steps": available,
+        "funded_steps": funded,
         "proposal_steps": 3,
         "candidate_steps": 0,
     }
