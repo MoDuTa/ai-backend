@@ -186,7 +186,7 @@ def test_other_forecast_formats(tmp_path, algorithm):
         assert result[key] == StationForecast(demand, demand, demand)
 
 
-def other_forecast_candidate(tmp_path, algorithm):
+def other_forecast_candidate(tmp_path, algorithm, column="slot"):
     import catboost
     import sklearn
     import xgboost
@@ -201,7 +201,7 @@ def other_forecast_candidate(tmp_path, algorithm):
         "profile": "basic",
         "local_only": False,
         "region": "daejeon",
-        "feature_columns": ["slot"],
+        "feature_columns": [column],
         "categorical": [],
         "max_minutes": 120,
         "algorithm": algorithm,
@@ -216,7 +216,7 @@ def other_forecast_candidate(tmp_path, algorithm):
         record.update(random_forest_version=sklearn.__version__, category_values={})
     elif algorithm == "xgboost":
         suffix = "ubj"
-        matrix = xgboost.DMatrix(x, label=y, feature_names=["slot"], nthread=1)
+        matrix = xgboost.DMatrix(x, label=y, feature_names=[column], nthread=1)
         model = xgboost.train({"nthread": 1}, matrix, num_boost_round=1)
         record.update(
             xgboost_version=xgboost.__version__,
@@ -228,7 +228,7 @@ def other_forecast_candidate(tmp_path, algorithm):
         model = catboost.CatBoostRegressor(
             iterations=1, thread_count=1, verbose=False, allow_writing_files=False
         )
-        model.fit(catboost.Pool(x, y, feature_names=["slot"]))
+        model.fit(catboost.Pool(x, y, feature_names=[column]))
     for target in PredictionHorizon(120).targets:
         path = source / f"{target}.{suffix}"
         write_model(path, model, target, record)

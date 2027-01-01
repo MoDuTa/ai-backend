@@ -449,7 +449,7 @@ PyTorch가 텐서 자료형을 암묵적으로 바꾸면 로딩 자체는 성공
 
 ### 배포 묶음 점검
 
-- `python -m ai_backend.inference.server --mode split`으로 실행한다. 기존 v1과 통합 v2는 각각 `--mode v1`, `--mode v2`다. 분리형은 inference·rl·api-models 의존성을 설치한다.
+- `python -m ai_backend.inference.server --mode split`으로 실행한다. 기존 v1과 통합 v2는 각각 `--mode v1`, `--mode v2`다. [분리형 이미지](../../Dockerfile.split)는 `uv sync --locked --only-group inference-s3 --only-group rl`로 네 가지 회귀 알고리즘과 CPU PyTorch를 설치한다. 모델 파일 복원용 임시 디렉터리에 쓰기 권한이 필요하다. 읽기 전용 컨테이너에서는 `/tmp`에 모델 파일 크기를 고려한 임시 볼륨을 제공한다.
 - `models/{region}/active.json`의 `format`은 `split-v2`다. 공통 참조 형식은 [Release](../../src/ai_backend/api/independent_artifacts.py)에 정의한다. 묶음·개별 버전은 최대 40자이고 승인된 파일은 같은 버전으로 덮어쓰지 않는다. CSV는 stationId·stationNo·centerId·capacity·latitude·longitude·changedAt이 필요하다. tenantId가 있으면 요청 지역과 대조한다.
 - `centerMap`은 예를 들어 서울에서 `{"center-001":"이수"}`, 대전에서 `{"center-002":"mock-1"}`이다. 실제 매핑과 근무표는 배포 전에 해당 지역 담당자가 확인한다. 합성 대수를 실측 대수로 해석하지 않는다.
 - T는 `models/{region}/policy/truck/{version}/manifest.json`과 `policy.pt`를 읽는다. 승인된 T의 `spec.mileage_partner`는 규칙 C 또는 실행 ID·양수 학습 단계·가중치 체크섬이 고정된 E0-A여야 한다. 학습 상대와 운영 시점의 마일리지 정책은 별도로 선택한다. T를 채택하지 않은 지역은 `truck: "RULE"`로 지정한다. 새 묶음에서 로드가 실패하면 이전 활성 판본을 유지한다. 운영 중 T의 개별 추론이 실패하면 규칙으로 전환한다.
@@ -457,6 +457,8 @@ PyTorch가 텐서 자료형을 암묵적으로 바꾸면 로딩 자체는 성공
 
 
 ### 분리 API 로컬 검증 기록
+
+- [지역별 모델 조합 시험](../../tests/test_split_integration.py)은 두 지역이 서로 다른 알고리즘을 선택한 상태에서 세 API의 개별 판본과 서울 후보의 손상 시 정상 묶음 유지 여부를 검사한다. `uv run --locked --group rl pytest tests/test_split_integration.py tests/test_split_forecast.py tests/test_split_policy_compatibility.py`로 관련 합성 시험을 실행한다.
 
 - 서울·대전 분리 API 전용 테스트 25건이 통과했다. 합성 CPU 시험에는 모델 C, 24열 E0-A와 독립 T를 포함했다.
 - Docker의 demo와 production 이미지를 모두 빌드했다. demo에서 두 지역의 수요·마일리지·트럭 요청 총 6건은 모두 HTTP 200으로 유효한 결과를 반환했다. 이때 트럭은 규칙 배차였다. production에서 모델 경로가 비어 있으면 두 지역 모두 준비 상태가 503이었다.
