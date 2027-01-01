@@ -1,4 +1,4 @@
-"""서울 학습일 비교 전용 규칙. 기존 C와 운영 정책 등록표는 바꾸지 않는다."""
+"""서울 학습일 비교 및 T 학습 상대 규칙. 기존 C와 운영 정책 등록표는 바꾸지 않는다."""
 
 from functools import lru_cache
 from math import ceil, erfc, exp, sqrt
@@ -107,7 +107,7 @@ class SeoulRule:
 
     def decide(self, observation: PolicyInput) -> dict[str, StationAction]:
         if observation.region != "seoul":
-            raise ValueError("서울 학습일 비교 전용입니다.")
+            raise ValueError("서울 전용 마일리지 규칙입니다.")
         eligible = self.baseline.decide(observation)
         if self.name == "C1":
             return eligible

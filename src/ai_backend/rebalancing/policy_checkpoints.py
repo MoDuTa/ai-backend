@@ -251,7 +251,7 @@ class CheckpointRun:
             spec["mileage_partner"] = (
                 env.fixed_mileage.reference.metadata()
                 if env.fixed_mileage
-                else {"policy": "C"}
+                else {"policy": "C" if env.mileage_rule == "C1" else env.mileage_rule}
             )
         check_checkpoint(
             {"schema": CHECKPOINT_SCHEMA, "spec": spec}, self.region, self.purpose

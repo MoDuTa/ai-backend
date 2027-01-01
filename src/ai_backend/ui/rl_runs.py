@@ -251,6 +251,8 @@ class SavedRun:
         if self.policy == "E0-A":
             return "학습 · 지자체 예산 제한 없음 · 개인 한도 적용"
         if self.policy == "T":
+            if self.spec.get("mileage_partner") == {"policy": "C0"}:
+                return "서울 C0 · 별도 적립 한도 · 지자체 월 예산 미적용"
             return "월 예산표 · " + ", ".join(
                 f"{m} {a:,}P"
                 for m, a in sorted(
