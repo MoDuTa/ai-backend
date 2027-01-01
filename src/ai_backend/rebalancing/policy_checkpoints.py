@@ -24,6 +24,7 @@ from .joint_policy import ActionSpace
 from .mileage_model import JointModel, MileageModel, StationPolicy, TruckModel
 from .observations import SlotLayout
 from .regions import SEOUL, get_region
+from .resume_compatibility import normalize_resume_code
 from .training_device import device_label, resolve_device
 from .version import (
     CHECKPOINT_SCHEMA,
@@ -228,6 +229,7 @@ class CheckpointRun:
             ),
             **({"assumptions": assumptions} if assumptions else {}),
             "code_sha256": _code_hash(),
+            "training_sha256": _code_hash(training_only=True),
             "torch": str(torch.__version__),
             "threads": torch.get_num_threads(),
             "seed": seed,
@@ -315,6 +317,7 @@ class CheckpointRun:
         check_resume_dates(manifest["spec"], spec["date_split"], env.days)
         # +cpu와 +cu132 같은 빌드 표기만 허용한다. 코드·학습 조건·PyTorch 버전은 그대로 검증한다.
         previous = manifest["spec"].copy()
+        normalize_resume_code(previous, spec)
         if previous.get("dispatch") != spec["dispatch"]:
             raise ValueError(
                 "재개 조건이 다릅니다. 배차 알고리즘·주기·탐색 조건과 OR-Tools 버전을 확인하세요."

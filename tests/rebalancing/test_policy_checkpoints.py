@@ -287,6 +287,35 @@ def test_auto_falls_back_and_explicit_cuda_stops_before_collection(run, monkeypa
         resolve_device("cuda")
 
 
+def test_evaluation_code_only_can_change_on_resume(run, monkeypatch):
+    from ai_backend.rebalancing import policy_checkpoints
+
+    args = {"settings": SETTINGS, "checkpoint": run}
+    train_mileage(environment(), steps=3, **args)
+    original = policy_checkpoints._code_hash
+    monkeypatch.setattr(
+        policy_checkpoints,
+        "_code_hash",
+        lambda *, training_only=False: (
+            original(training_only=True) if training_only else "1" * 64
+        ),
+    )
+    train_mileage(environment(), steps=6, resume=True, **args)
+    monkeypatch.setattr(policy_checkpoints, "_code_hash", lambda **kw: "2" * 64)
+    with pytest.raises(ValueError, match="training_sha256"):
+        train_mileage(environment(), steps=9, resume=True, **args)
+
+
+def test_unknown_legacy_code_cannot_resume():
+    from ai_backend.rebalancing.resume_compatibility import normalize_resume_code
+
+    with pytest.raises(ValueError, match="code_sha256"):
+        normalize_resume_code(
+            {"code_sha256": "f" * 64},
+            {"code_sha256": "b" * 64, "training_sha256": "c" * 64},
+        )
+
+
 def test_resume_accepts_torch_build_change_but_not_version_change(run, monkeypatch):
     args = {"settings": SETTINGS, "checkpoint": run}
     monkeypatch.setattr(torch, "__version__", "2.16.0+cu132")
