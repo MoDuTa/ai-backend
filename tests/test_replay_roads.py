@@ -5,6 +5,7 @@ from datetime import date
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+
 from ai_backend.simulation.road_routes import (
     DRIVE_ROADS,
     attach_cached_roads,

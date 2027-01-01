@@ -6,11 +6,11 @@ from hashlib import sha256
 from pathlib import Path
 
 import pytest
-from ai_backend.rebalancing.evaluation.replay_metrics import ReplayMetrics
 
 from ai_backend.rebalancing.adapters.seoul_average import AVERAGE_VERSION
 from ai_backend.rebalancing.evaluation import holdout
 from ai_backend.rebalancing.evaluation import replay_comparison as rc
+from ai_backend.rebalancing.evaluation.replay_metrics import ReplayMetrics
 
 
 def day():

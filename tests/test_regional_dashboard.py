@@ -87,7 +87,7 @@ def test_regional_policy_tabs(tmp_path, monkeypatch, tab):
                 assert start.value == end.value == "2025-01"
             else:
                 await user.should_see(marker="map-seoul")
-                await user.should_see("서울 전체 보기")
+                await user.should_see("서울 전체")
                 await user.should_not_see("대전 전체 보기")
             message = "서울 전역" if tab == "rl" else "하루 불러오기"
             await user.should_see(message, retries=100)
@@ -104,7 +104,7 @@ def test_regional_policy_tabs(tmp_path, monkeypatch, tab):
                 await user.should_see("타슈 실제 운행 이력")
                 await user.should_not_see("정책 비교 실행")
                 await user.should_see("마일리지 검증")
-                await user.should_not_see("서울 전체 보기")
+                await user.should_not_see("서울 전체")
             else:
                 assert rl.tabs.value == "rl"
                 await user.should_see("대전 전역", retries=100)
