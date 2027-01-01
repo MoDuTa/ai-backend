@@ -208,6 +208,73 @@ def test_stored_comparison_limits_individual_browser_messages(monkeypatch, chunk
     assert "delete map.modutaReplayPayload" in calls[-1]
 
 
+def test_comparison_explains_daily_settlement_and_selected_time_cost(monkeypatch):
+    from ai_backend.ui import replay_compare
+
+    monkeypatch.setattr(
+        replay_compare,
+        "saved_options",
+        lambda _: ({"left": "기준", "right": "비교"}, 0),
+    )
+    monkeypatch.setattr(replay_compare, "_default_pair", lambda *_: ("left", "right"))
+    monkeypatch.setattr(replay_compare, "history", lambda _: ([], 0))
+    monkeypatch.setattr(replay_compare, "_totals", lambda *_: None)
+    monkeypatch.setattr(replay_compare, "_breakdown", lambda *_: None)
+
+    meta = [
+        {"policy": {"kind": kind}, "scenario": "시연", "day": "2025-09-24", "seed": 1}
+        for kind in ("rule", "learned")
+    ]
+
+    def comparison(*args, **kwargs):
+        return {
+            "warnings": [],
+            "meta": meta,
+            "maps": [
+                {"stations": [], "trips": [], "caption": side, "comparison_frames": []}
+                for side in ("기준", "비교")
+            ],
+            "groups": [],
+            "costs": [{"operating_krw": 550}, {"operating_krw": 475}],
+        }
+
+    async def initialized(_map):
+        return True
+
+    def javascript(_command, **kwargs):
+        if "timeout" in kwargs:
+            return initialized(None)
+        return None
+
+    monkeypatch.setattr(replay_compare, "compare_replays", comparison)
+    monkeypatch.setattr(ui.leaflet, "initialized", initialized)
+    monkeypatch.setattr(ui, "run_javascript", javascript)
+
+    def page():
+        mode = ui.toggle(["하루 재생", "비교·판정"], value="하루 재생").mark(
+            "cost-comparison-mode"
+        )
+        replay_compare.comparison_workspace(
+            mode, regional_map("seoul"), "renderReplay", {}
+        )
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            [mode] = user.find(marker="cost-comparison-mode").elements
+            with user:
+                mode.set_value("비교·판정")
+            user.find(kind=ui.button, content="두 지도 비교").click()
+            await user.should_see("동시 재생 준비 완료")
+            await user.should_see("선택 시각까지 누적 승인액과 차량 주행거리")
+            await user.should_see(
+                "하루 운영비 추정(종료 정산 포함) · 기준 550원 · 비교 475원 · 비교 − 기준 -75원"
+            )
+            await user.should_see("자정 이후 종료 정산은 하루 합계에 반영합니다.")
+
+    asyncio.run(check())
+
+
 def test_replay_reset_sends_clock_update_with_no_active_map(monkeypatch):
     from types import SimpleNamespace
 

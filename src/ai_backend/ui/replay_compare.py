@@ -221,7 +221,7 @@ def _live_readouts(meta, regional_price):
             ("고갈 대여소", "선택 시각에 재고 0대 / 재고 확인 운영 대여소"),
             (
                 "운영비 추정" if regional_price else "운영량",
-                "당일 누적 승인액과 차량 주행거리",
+                "선택 시각까지 누적 승인액과 차량 주행거리",
             ),
         ):
             with ui.column().classes("rounded-lg border p-3 gap-1"):
@@ -432,11 +432,12 @@ def comparison_workspace(
                     r["operating_krw"] for r in result["costs"]
                 ]
                 ui.label(
-                    f"하루 운영비 추정 · 기준 {base_cost:,.0f}원 · 비교 {comparison_cost:,.0f}원"
+                    f"하루 운영비 추정(종료 정산 포함) · 기준 {base_cost:,.0f}원 · 비교 {comparison_cost:,.0f}원"
                     f" · 비교 − 기준 {comparison_cost - base_cost:+,.0f}원"
                 ).classes("font-semibold text-sm")
                 ui.label(
                     f"모의 운영비 = 승인 1P당 1원 + 주행거리 × {SEOUL_COST_PER_KM}원/km. "
+                    "자정 이후 종료 정산은 하루 합계에 반영합니다. "
                     "비용 차이는 반올림 전 금액으로 계산합니다. "
                     "차량 거리는 직전 10분 마감 기준이며, 구간 거리가 없는 이전 기록은 하루 합계에서 확인할 수 있습니다."
                 ).classes("subtle text-xs")
