@@ -130,9 +130,12 @@ class PolicyInput:
     rostered_trucks: Mapping[str, int] | None = None
     # 근무 중이어도 정기 배차 사이에는 T가 재배치에 개입할 수 없다.
     dispatch_due: bool = True
+    mileage_averages: Mapping[str, StationForecast] | None = None
 
     def __post_init__(self) -> None:
         _count(self.safety_stock)
+        if self.mileage_averages is not None:
+            object.__setattr__(self, "mileage_averages", MappingProxyType(dict(self.mileage_averages)))
         if self.rostered_trucks is not None:
             counts = dict(self.rostered_trucks)
             if counts.keys() != {c.center_id for c in self.snapshot.centers}:

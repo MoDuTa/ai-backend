@@ -356,3 +356,32 @@ class ModelCSource:
             slots,
             {**self.metadata, **self.months[month], "feature_period": period},
         )
+
+
+def truck_model_source(folder, model_id, drive, region, days, purpose, audit, scratch, *, label):
+    """회고 T 학습과 검증 모두 동일한 동적 입력과 마감을 사용한다."""
+    from .input_versions import check_feature_periods
+
+    source = ModelCSource(
+        folder, region.inputs().datasets(drive), scratch, days,
+        region=region.id, lead_minutes=audit.lead_minutes, dynamic=True, drive=drive,
+    )
+    if source.metadata["model"] != model_id:
+        raise ValueError("선택 후 모델 C 판본이 변경되었습니다.")
+    audit.model(source.metadata, min(days), label, retrospective=True)
+    check_feature_periods(source, days, purpose, label=label)
+    return source
+
+
+def truck_forecast(source, inputs, drive, region, day, usage, *, history=False):
+    """모델 C에서 누락된 입력을 과거 평균으로 대체하지 않는다."""
+    if source is None:
+        from .holdout import record_usage
+
+        record_usage([day], usage, region)
+        return inputs.load_average(drive, day)
+    forecast = source(day, usage=usage)
+    if history:
+        # E0-A 28열은 배차 예측기와 별도로 실제 과거 평균 4열만 받는다.
+        forecast.mileage_average = inputs.load_average(drive, day)
+    return forecast

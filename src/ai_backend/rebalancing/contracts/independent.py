@@ -81,7 +81,7 @@ class HistoricalMileageView(MileageView):
                         f.next_30m.returns,
                     ),
                 )
-                for key, f in state.forecasts.items()
+                for key, f in (state.forecasts if state.mileage_averages is None else state.mileage_averages).items()
             )
         return cls(base.region, base.at, base.cutoff, base.stations, rows)
 
