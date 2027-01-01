@@ -14,6 +14,7 @@ from ai_backend.training import daejeon_policy
 from ai_backend.training.model_c_data import validate_target_basis, validation_months
 from ai_backend.training.seoul_weight import ESTIMATED_TARGET_BASIS
 from ai_backend.training.train_model_c import Selection
+from ai_backend.ui.workspace_elements import workspace_heading
 
 
 @dataclass
@@ -102,7 +103,7 @@ def dataset_panel(
 
     with ui.element("section").classes("dashboard-card"):
         with ui.element("div").classes("panel-heading"):
-            ui.html("<h2>월별 데이터</h2>")
+            workspace_heading("월별 데이터", "calendar_month")
         if region == DAEJEON:
             ui.label("대전 타슈 · 학습은 2025년 6월까지, 검증은 2025년 7~12월입니다.").classes("subtle")
             if sources and (not months or not validation):

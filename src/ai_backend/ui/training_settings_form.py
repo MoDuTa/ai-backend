@@ -8,6 +8,7 @@ from nicegui import ui
 from ai_backend.training.training_settings import ALGORITHM_LABELS, TRAINING_ALGORITHMS
 from ai_backend.ui.training_settings_state import TrainingSettingsState
 from ai_backend.ui.tuning_form import tuning_form
+from ai_backend.ui.workspace_elements import workspace_heading
 
 MODE_LABELS = {
     "default": "기본 설정",
@@ -208,7 +209,7 @@ def training_settings_form(
         .props('aria-label="모델 학습 설정"')
     ):
         with ui.element("div").classes("panel-heading"):
-            ui.html("<h2>모델 설정</h2>")
+            workspace_heading("모델 설정", "tune")
         ui.html('<h3 class="settings-subtitle">알고리즘</h3>')
         algorithms = {}
         with (

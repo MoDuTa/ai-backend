@@ -53,9 +53,9 @@ class _Panel:
 
 def _preview(city: RegionalMap):
     """운행 자료가 연결되기 전에도 해당 지역의 지도를 열 수 있다."""
-    with ui.column().classes("w-full px-2 sm:px-4 py-4 gap-4"):
+    with ui.column().classes("simulation-layout"):
         with ui.row().classes("w-full items-center"):
-            ui.label(city.title).classes("text-2xl font-bold")
+            ui.label(city.title).classes("simulation-title font-bold")
             ui.badge("지도 미리보기", color="primary").props("outline")
         with ui.column().classes("dashboard-card replay-card w-full") as card:
             with ui.row().classes("w-full items-center"):
@@ -526,9 +526,9 @@ def _replay_workspace(
             if current():
                 set_busy(False)
 
-    with ui.column().classes("w-full px-2 sm:px-4 py-4 gap-4"):
+    with ui.column().classes("simulation-layout"):
         with ui.row().classes("w-full items-center justify-between"):
-            ui.label(city.title).classes("text-2xl font-bold")
+            ui.label(city.title).classes("simulation-title font-bold")
             mode = ui.toggle(
                 modes,
                 value="하루 재생",
