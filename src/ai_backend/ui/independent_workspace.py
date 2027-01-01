@@ -20,6 +20,7 @@ from ai_backend.rebalancing.evaluation.independent_overlap import (
     service_reversals,
 )
 from ai_backend.rebalancing.fieldops.dispatch_checkpoint import recorded_dispatch
+from ai_backend.rebalancing.fieldops.routing_settings import SPLIT_MODES
 from ai_backend.rebalancing.fieldops.supply import STAFFING_PERCENTS
 from ai_backend.rebalancing.regions import SEOUL
 from ai_backend.rebalancing.resource_scenario import (
@@ -99,14 +100,34 @@ def _exposure(batch, condition, policy):
     }
 
 
+def _dispatch_fields(config):
+    # preset만 저장한 구판도 신규 작업을 차량 여력에 따라 분할했다.
+    mode = config.get("routing", {}).get("split_mode", "adaptive")
+    return {
+        "routing_preset": config.get("routing_preset", config.get("preset"))
+        or "직접 설정",
+        "cadence": config["cadence"],
+        "split_mode": SPLIT_MODES[mode],
+    }
+
+
+def _dispatch_summary(config):
+    fields = _dispatch_fields(config)
+    return f"학습·평가 배차 {fields['routing_preset']} · {fields['cadence']} · {fields['split_mode']} 분할"
+
+
 def _headings(batch):
     headings = HEADINGS
     if batch.get("region") == SEOUL:
         headings = headings | SEOUL_EXPOSURE | {"return_failures": "첫 반납 실패(보조)"}
-    if "routing_preset" in batch.get("dispatch", {}):
+    if batch.get("dispatch"):
         headings = headings | {
             "routing_preset": "배차 알고리즘",
             "cadence": "배차 주기",
+            "split_mode": "작업 분할 방식",
+        }
+    if "routing_preset" in batch.get("dispatch", {}):
+        headings = headings | {
             "scheduled": "정기 배차 회차",
             "emergency": "긴급 후보 회차",
         }
@@ -130,17 +151,19 @@ def _headings(batch):
 
 def daily_rows(batch):
     rows = []
+    config = batch.get("dispatch")
+    dispatch = _dispatch_fields(config) if config else {}
+    headings = _headings(batch)
     for row in batch["rows"]:
         values = {**row["overlap"], **row, "settlement_status": settlement_status(row)}
         values.update(batch.get("resources", {}))
-        if (config := batch.get("dispatch")) and "routing_preset" in config:
+        values.update(dispatch)
+        if config and "routing_preset" in config:
             values.update(
-                routing_preset=config["routing_preset"] or "직접 설정",
-                cadence=config["cadence"],
                 scheduled=row["dispatch_rounds"].get("scheduled", 0),
                 emergency=row["dispatch_rounds"].get("emergency", 0),
             )
-        rows.append({k: values.get(k, "미기록") for k in _headings(batch)})
+        rows.append({k: values.get(k, "미기록") for k in headings})
     return rows
 
 
@@ -171,7 +194,7 @@ def _dispatch_label(saved):
         settings = saved.dispatch
     except (ValueError, KeyError, TypeError):
         return "배차 조건 확인 필요"
-    return f"학습·평가 {settings.routing_preset} · {settings.cadence.value}"
+    return f"학습·평가 {settings.routing_preset} · {settings.cadence.value} · {SPLIT_MODES[settings.split_mode]} 분할"
 
 
 def _campaign_report(report):
@@ -274,7 +297,7 @@ def _report(batch, open_saved):
         ui.label("비교 ID").classes("subtle")
         ui.label(uid).classes("font-mono select-all")
     if (dispatch := batch.get("dispatch")) and "preset" in dispatch:
-        ui.label(f"학습·평가 배차 {dispatch['preset']} · {dispatch['cadence']}")
+        ui.label(_dispatch_summary(dispatch))
     elif not dispatch:
         ui.label("이전 비교 기록 · 학습 배차 미기록 · 평가 기본 배차 R02 · R1")
     legacy = batch["schema"] not in (9, "resource-v1", BATCH_SCHEMA, RESOURCE_SCHEMA)
@@ -1058,8 +1081,7 @@ def _matrix_report(batch):
     reference = ResourceScenario(batch["region"]).label
     ui.label("6개 정책 성능 분석 · 공식 채택 제외").classes("text-lg font-semibold")
     if dispatch := batch.get("dispatch"):
-        preset = dispatch.get("routing_preset", dispatch.get("preset")) or "직접 설정"
-        ui.label(f"학습·평가 배차 {preset} · {dispatch['cadence']}")
+        ui.label(_dispatch_summary(dispatch))
     ui.label(
         f"E0-A {batch['model_id']} ({batch['model_steps']:,}단계) · T {truck['run_id']} ({truck['steps']:,}단계) · T 학습 당시 지급 {truck['training_partner']['policy']} · 시드 {batch['seed']}"
     )

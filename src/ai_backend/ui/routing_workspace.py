@@ -14,7 +14,24 @@ from ai_backend.rebalancing.evaluation.routing_comparison import (
     read_result,
     saved_runs,
 )
-from ai_backend.rebalancing.fieldops.routing_settings import routing_settings
+from ai_backend.rebalancing.fieldops.routing_settings import (
+    SPLIT_MODES,
+    T08,
+    routing_settings,
+)
+
+
+def split_strategies(strategies, mode):
+    result = {}
+    for key, cfg in strategies.items():
+        if key == T08:
+            result[key] = cfg
+        elif mode == "both":
+            for split, label in SPLIT_MODES.items():
+                result[f"{key} · {label}"] = replace(cfg, split_mode=split)
+        else:
+            result[key] = replace(cfg, split_mode=mode)
+    return result
 
 
 def _pct(value):
@@ -147,7 +164,7 @@ def routing_workspace(region, get_drive, read_inputs, lock):
         return Comparison(
             settings,
             date.fromisoformat(end.value) if end.value else settings.day,
-            strategies,
+            split_strategies(strategies, split_mode.value),
             int(repeat.value),
             int(samples.value) if mode.value == "snapshot" else 0,
         )
@@ -269,7 +286,7 @@ def routing_workspace(region, get_drive, read_inputs, lock):
             ).classes("w-48")
             choices = (
                 ui.select(
-                    ["R01", "R02", "R03", "R04", "직접 설정"],
+                    ["R01", "R02", "R03", "R04", T08, "직접 설정"],
                     value=["R01", "R02"],
                     multiple=True,
                     label="배차 전략",
@@ -277,6 +294,11 @@ def routing_workspace(region, get_drive, read_inputs, lock):
                 .props("use-chips")
                 .classes("min-w-64")
             )
+            split_mode = ui.select(
+                {**SPLIT_MODES, "both": "두 방식 비교"},
+                value="adaptive",
+                label="비교용 작업 분할",
+            ).classes("w-48")
             end = ui.input("종료일 · 생략 시 하루").props("type=date")
             repeat = ui.number(
                 "반복 횟수", value=1, min=1, max=30, precision=0
@@ -284,6 +306,11 @@ def routing_workspace(region, get_drive, read_inputs, lock):
             samples = ui.number(
                 "전체·부분별 표본 수", value=1, min=1, max=100, precision=0
             ).bind_visibility_from(mode, "value", value="snapshot")
+        ui.label(
+            "T08은 비교용 분할 설정과 관계없이 고정 5대로 한 번만 포함합니다."
+        ).classes("subtle").bind_visibility_from(
+            choices, "value", lambda keys: T08 in (keys or [])
+        )
         ui.label(
             "동일 입력은 R02로 하루를 실행해 전체·부분 갱신별로 처음 만나는 유효 작업을 저장합니다. R01로 하루 전체를 비교하면 수십 분 이상 걸릴 수 있습니다."
         ).classes("subtle")

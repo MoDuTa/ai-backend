@@ -1,7 +1,6 @@
 """센터 한 회차의 탐색·계획 품질. 미배정 잔량은 회차마다 다시 관측된다."""
 
 from collections import Counter
-from dataclasses import replace
 from itertools import chain
 from math import ceil
 from statistics import mean, pstdev
@@ -107,7 +106,7 @@ def measure(case, routes, status, stats, elapsed_ms):
 
 def replay(raw, settings):
     case = DispatchInput.loads(raw)
-    case = replace(case, settings=case.strategy(settings))
+    case = case.with_strategy(settings)
     stats = {}
     start = perf_counter()
     routes, status = case.plan(case.settings, stats=stats)

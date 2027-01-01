@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 
+from ..fieldops.dispatch_checkpoint import comparable_routes
 from ..regions import SEOUL, get_region
 from .comparison import DIRECTIONS, _rates
 from .day import ratio
@@ -144,7 +145,10 @@ def check_replay_inputs(first, second, region=SEOUL, *, strict=False):
     if (
         first["minutes"]
         and second["minutes"]
-        and any(sig1[k] != sig2[k] for k in ("network_sha256", "routes"))
+        and (
+            sig1["network_sha256"] != sig2["network_sha256"]
+            or comparable_routes(sig1["routes"]) != comparable_routes(sig2["routes"])
+        )
     ):
         raise ValueError("초기 네트워크 또는 차량 조건이 다릅니다.")
     warnings = []

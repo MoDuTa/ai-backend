@@ -8,6 +8,8 @@ from nicegui import ui
 from ai_backend.rebalancing.fieldops.routing_settings import (
     DEFAULT_DISPATCH,
     ROUTING_PRESETS,
+    SPLIT_MODES,
+    T08,
     DispatchCadence,
     DispatchSettings,
 )
@@ -20,6 +22,7 @@ def _preset_label(key, settings):
         "R02": "기본",
         "R03": "시간 확대",
         "R04": "탐색 확대",
+        T08: "FieldOps · 고정 5대",
     }.get(key)
     if title is None:
         title = f"전체 후보 {settings.candidate_limit or '무제한'}"
@@ -31,8 +34,27 @@ def _cadence_label(cadence):
     return f"{cadence.value} · {cadence.minutes}분{extra}"
 
 
+def split_selector(algorithm, label):
+    # T08로 전환해도 다른 프리셋에서 쓰던 분할 선택은 보존한다.
+    selector = ui.select(
+        dict(SPLIT_MODES), value=DEFAULT_DISPATCH.split_mode, label=label
+    ).bind_visibility_from(algorithm, "value", lambda key: key != T08)
+    ui.label("T08 · 신규 작업은 5대씩 나누고 잔량은 별도로 배정합니다.").classes(
+        "subtle"
+    ).bind_visibility_from(algorithm, "value", lambda key: key == T08)
+    return selector
+
+
+def selected_dispatch(algorithm, cadence, split_mode):
+    return DispatchSettings(
+        algorithm.value,
+        cadence.value,
+        split_mode=None if algorithm.value == T08 else split_mode.value,
+    )
+
+
 def dispatch_label(dispatch):
-    return f"배차 알고리즘 {dispatch.routing_preset or '직접 설정'} · 배차 주기 {_cadence_label(dispatch.cadence)}"
+    return f"배차 알고리즘 {dispatch.routing_preset or '직접 설정'} · 배차 주기 {_cadence_label(dispatch.cadence)} · {SPLIT_MODES[dispatch.split_mode]} 분할"
 
 
 def saved_dispatch_label(model):
@@ -84,6 +106,12 @@ class DispatchPanel:
                 .classes("w-full")
                 .mark("rl-dispatch-cadence")
             )
+            self.split_mode = (
+                split_selector(self.algorithm, "신규 작업 분할")
+                .props("outlined dense")
+                .classes("w-full")
+                .mark("rl-split-mode")
+            )
             self.summary = ui.label().classes("text-sm font-medium text-primary")
             self.hint = ui.label().classes("subtle")
             self.warning = ui.label().classes("text-sm text-amber-900")
@@ -92,7 +120,7 @@ class DispatchPanel:
     def read(self):
         if self.algorithm.value not in ROUTING_PRESETS:
             raise ValueError("배차 알고리즘을 선택하세요.")
-        return DispatchSettings(self.algorithm.value, self.cadence.value)
+        return selected_dispatch(self.algorithm, self.cadence, self.split_mode)
 
     def preview(self, region, policy):
         if region not in REGIONAL_SHIFTS:

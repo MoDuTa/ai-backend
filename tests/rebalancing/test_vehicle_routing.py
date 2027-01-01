@@ -183,6 +183,63 @@ def test_solver_applies_partial_candidate_cap_even_for_unlimited_full_round(
     assert stats["excluded_units"] == len(visits) - expected
 
 
+@pytest.mark.parametrize("full, cap", [(True, 432), (False, 108)])
+@pytest.mark.parametrize("load", [0, 15])
+def test_t08_candidate_cap_and_first_feasible_stop(full, cap, load):
+    from ai_backend.rebalancing.fieldops.snapshot import DispatchInput
+
+    # 수거 후보로 상한을 채운 뒤 만차 차량만 배치 후보 한 건을 추가한다.
+    visits = [Visit(str(i), "C01", "101", pickup=5) for i in range(450)]
+    visits.append(Visit("extra", "C01", "102", delivery=1))
+    case = DispatchInput(
+        "C01",
+        AT,
+        full,
+        BASE,
+        [Truck("T", "C01", BASE, load)],
+        {"T": ()},
+        visits,
+        {"101": BASE, "102": (37.501, 127.0)},
+        {},
+        (),
+        DispatchSettings("T08").routing,
+    )
+    stats = {}
+    case.plan(case.settings, stats=stats)
+    assert stats["nodes"] == cap + (1 if load == 15 else 0)
+    assert stats["excluded_units"] == (450 - cap) * 5 + (0 if load == 15 else 1)
+
+
+@pytest.mark.parametrize("full, cap", [(True, 432), (False, 108)])
+def test_t08_locked_pickup_cannot_start_another_truck(full, cap):
+    from ai_backend.rebalancing.fieldops.routing import solve
+
+    # 두 빈 차량 중 T1은 A에 고정되고 B는 건너뛴 상태다. T2는 B에서만 출발할 수 있다.
+    first = Truck("T1", "C01", BASE, skipped_until={"B": AT + timedelta(minutes=30)})
+    locked = Visit("A", "C01", "A", pickup=5, imminent=True)
+    extra = Visit("B", "C01", "B", pickup=5)
+    urgent = [Visit(f"d{i}", "C01", f"s{i}", delivery=5) for i in range(cap - 1)]
+    locations = {v.station_no: (37.501, 127.0) for v in urgent + [locked]}
+    locations["B"] = (37.499, 127.0)
+    stats = {}
+    routes = solve(
+        [first, Truck("T2", "C01", BASE)],
+        urgent + [extra],
+        {"T1": (locked,), "T2": ()},
+        locations,
+        BASE,
+        {v.station_no for v in urgent},
+        AT,
+        full,
+        routing_settings("T08"),
+        stats=stats,
+    )
+    assert stats["nodes"] == cap + 1
+    assert stats["excluded_units"] == 0
+    assert routes["T1"][0] == locked
+    assert routes["T2"][0] == extra
+
+
 def test_routing_defaults_and_preset_isolation():
     with pytest.raises(ValueError, match="프리셋"):
         routing_settings("R00")
@@ -713,6 +770,21 @@ def test_solver_timeout_keeps_previous_and_discloses_backlog(monkeypatch):
     report = fleet.reports[-1]
     assert t.route == prior and report.kept_previous and report.status == "timeout"
     assert report.unassigned == 3
+
+
+@pytest.mark.parametrize("kind", ["pickup", "delivery", "damaged"])
+@pytest.mark.parametrize(
+    ("mode", "expected"), [("fixed", [5, 5, 3]), ("adaptive", [5, 3, 5])]
+)
+def test_split_preserves_quantity_and_respects_truck_space(kind, mode, expected):
+    from ai_backend.rebalancing.fieldops.goals import Need
+    from ai_backend.rebalancing.fieldops.planning import StationWork
+    from ai_backend.rebalancing.fieldops.routing import candidates
+
+    truck = Truck("T", "C01", BASE, normal=8 if kind == "delivery" else 7)
+    item = StationWork("101", Need("rule"), (), (), **{"add_" + kind: 13})
+    visits = candidates("C01", (item,), AT, [truck], RoutingSettings(split_mode=mode))
+    assert [getattr(v, kind) for v in visits] == expected
 
 
 def test_two_trucks_split_remainder_and_never_borrow_load():
