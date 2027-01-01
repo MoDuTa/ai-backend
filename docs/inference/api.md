@@ -240,11 +240,13 @@ stationId,stationNo,centerId,changedAt
 
 운영 저장 한도는 `policyId`, `planId`, `forecastVersion`, `policyVersion` 각각 **40자 이하**다. 미지원 응답의 정책 번호도 포함한다. 재시도 시 같은 회차·입력·모델 판본의 ID를 유지하고 중간 갱신은 기존 계획 번호를 보존한다. 새 정책·계획 ID는 접두어 뒤에 해시 앞 32자를 붙인다. [운영 서버 검사](../../tests/test_inference_server.py)에서 두 응답 유형의 40·41자 경계를 검증한다. 한도를 넘는 기존 계획 ID는 자르지 않고 요청을 422로 거절한다.
 
+v1 JSON 응답에서는 `forecastVersion`과 `policyVersion`의 원본이 40자 이하거나 `null`이면 해당 값을 그대로 반환한다. 40자를 초과하면 원본의 UTF-8 바이트를 SHA-256으로 해시하고, 소문자 16진수 앞 32자에 각각 `ml-`, `rl-`을 붙여 35자 공개 식별자로 반환한다. Python 응답 모델은 원본 판본을 보존한다.
+
 | 경로 | 형식과 해석 |
 |---|---|
 | 최상위 `requestId`, `tenantId`, `policySeq`, `baseTime`, `planType` | 요청과 모두 일치해야 한다. |
 | `policyId`, `policyUntil` | 정책 결과 ID, `baseTime + 10분` 만료 시각. ID를 UUID로 한정하지 않는다. |
-| `forecastVersion`, `policyVersion` | 운영 서버는 각각 모델 C 판본과 마일리지·트럭 정책 조합의 승인 배포판(`release.version`)을 사용한다. 해당 결과를 제공한 지점이 전혀 없으면 null |
+| `forecastVersion`, `policyVersion` | 운영 서버가 사용하는 모델 C 판본과 마일리지·트럭 정책 조합의 승인 배포판(`release.version`)에 공개 식별자 규칙을 적용한다. 해당 결과를 제공한 지점이 전혀 없으면 각 필드는 `null`이다. |
 | `stations[]` | 요청 지점마다 한 행. `stationId`, `centerId` 유지. 누락·중복·추가 불가 |
 | `centers[]` | 결과가 있는 센터만 포함한다. 빈 배열 가능 |
 | `stations[].predictionAvailable`, `rlAvailable` | 예측 제공, 마일리지·트럭 목표 동시 제공 여부. 각각 아래 객체가 null이 아닌지와 일치해야 한다. |
