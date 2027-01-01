@@ -49,7 +49,38 @@
     cursor: pointer;
 }
 .control-stock-empty { border-color: #fb6e79; color: #ffc0c5; }
-.control-stock-anchor:focus-visible .control-stock { outline: 2px solid #fce2a0; }
+.control-keyboard-stations {
+    position: absolute;
+    z-index: 1000;
+    top: 12px;
+    left: 50%;
+    width: calc(100% - 100px);
+    transform: translateX(-50%);
+    pointer-events: none;
+}
+.control-keyboard-stations button {
+    position: absolute;
+    left: 50%;
+    transform: translateX(-50%);
+}
+.control-keyboard-stations button:not(:focus) {
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    border: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+}
+.control-keyboard-stations button:focus {
+    width: max-content;
+    max-width: 100%;
+    padding: 6px 9px;
+    border-radius: 4px;
+    outline: 2px solid #fce2a0;
+    background: #122331;
+    color: white;
+}
 .control-key {
     width: 12px;
     height: 12px;

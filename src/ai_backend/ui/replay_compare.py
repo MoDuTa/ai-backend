@@ -480,6 +480,8 @@ def comparison_workspace(
                             ui.label(
                                 f"도로망 추정 {payload['road_covered']:,}건 · 직선 추정 {payload['road_uncached']:,}건"
                             ).classes("subtle text-xs")
+                        elif payload.get("road_warning"):
+                            ui.label(payload["road_warning"]).classes("subtle text-xs")
                         with (
                             ui.column()
                             .classes("replay-map-box w-full")

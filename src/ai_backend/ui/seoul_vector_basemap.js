@@ -67,29 +67,51 @@ function installSeoulVectorBasemap(map, selectedLayer) {
   function loadLibraries() {
     if (!window.modutaSeoulVectorLibraries) {
       const mapLibre = 'https://cdn.jsdelivr.net/npm/maplibre-gl@5.18.0/dist/maplibre-gl';
+      const pendingAssets = window.modutaSeoulVectorAssets ??= new Map();
       function asset(tag, properties) {
-        return new Promise((resolve, reject) => {
-          const element = document.createElement(tag);
-          Object.assign(element, properties);
-          element.onload = resolve;
-          element.onerror = () => {element.remove(); reject(new Error('Cannot load the vector map library'));};
-          document.head.appendChild(element);
-        });
+        const url = properties.href ?? properties.src;
+        if (!pendingAssets.has(url)) {
+          const request = new Promise((resolve, reject) => {
+            const element = document.createElement(tag);
+            Object.assign(element, properties);
+            element.onload = resolve;
+            element.onerror = () => {
+              element.remove();
+              reject(new Error('Cannot load the vector map library'));
+            };
+            document.head.appendChild(element);
+          }).catch(error => {
+            pendingAssets.delete(url);
+            throw error;
+          });
+          pendingAssets.set(url, request);
+        }
+        return pendingAssets.get(url);
       }
       window.modutaSeoulVectorLibraries = Promise.all([
         asset('link', {rel: 'stylesheet', href: `${mapLibre}.css`}),
         asset('script', {src: `${mapLibre}.js`}).then(() => asset('script', {
           src: 'https://cdn.jsdelivr.net/npm/@maplibre/maplibre-gl-leaflet@0.1.4/leaflet-maplibre-gl.js',
         })),
-      ]).then(() => window.MaplibreGLLeaflet.maplibreGL);
+      ]).then(() => window.MaplibreGLLeaflet.maplibreGL).catch(error => {
+        delete window.modutaSeoulVectorLibraries;
+        throw error;
+      });
     }
     return window.modutaSeoulVectorLibraries;
   }
 
-  function start() {
-    if (!map.hasLayer(selectedLayer) || !host.clientWidth || !host.clientHeight) return;
+  let loading = false;
+  function stopListening() {
     selectedLayer.off('add', start);
     map.off('resize', start);
+    map.off('unload', stopListening);
+    window.removeEventListener('online', start);
+  }
+
+  function start() {
+    if (loading || !map.hasLayer(selectedLayer) || !host.clientWidth || !host.clientHeight) return;
+    loading = true;
     void loadLibraries().then(createLayer => {
       if (!host.isConnected || !map.getPane(paneName)) return;
       let layer;
@@ -119,13 +141,17 @@ function installSeoulVectorBasemap(map, selectedLayer) {
           host.dataset.seoulBasemap = 'fallback';
         });
         selectedLayer.addLayer(layer);
+        stopListening();
       } catch {
+        if (layer && selectedLayer.hasLayer(layer)) selectedLayer.removeLayer(layer);
         pane.style.visibility = 'hidden';
         host.dataset.seoulBasemap = 'fallback';
       }
-    }).catch(() => {host.dataset.seoulBasemap = 'fallback';});
+    }).catch(() => {host.dataset.seoulBasemap = 'fallback';}).finally(() => {loading = false;});
   }
   selectedLayer.on('add', start);
   map.on('resize', start);
+  map.on('unload', stopListening);
+  window.addEventListener('online', start);
   start();
 }

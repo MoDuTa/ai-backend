@@ -32,6 +32,26 @@ function createSeoulOperations(map, data, colors, metrics) {
     pane: 'replayStationDots', renderer, radius: 1.1, stroke: false,
     fillColor: unknownColor, fillOpacity: 0.86, bubblingMouseEvents: false,
   }).addTo(stationsLayer));
+  // Keep the visual marks on Canvas and give every station a stable keyboard target.
+  const keyboardStations = document.createElement('div');
+  keyboardStations.className = 'control-keyboard-stations';
+  keyboardStations.setAttribute('role', 'group');
+  keyboardStations.setAttribute('aria-label', '대여소 키보드 탐색');
+  const stationButtons = document.createDocumentFragment();
+  stations.forEach(([id, name], index) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.stationIndex = index;
+    button.textContent = `대여소 ${name} (${id})`;
+    stationButtons.append(button);
+  });
+  keyboardStations.append(stationButtons);
+  keyboardStations.addEventListener('click', event => {
+    const index = event.target.closest('button')?.dataset.stationIndex;
+    if (index !== undefined) dots[index].openPopup();
+  });
+  L.DomEvent.disableClickPropagation(keyboardStations);
+  map.getContainer().append(keyboardStations);
   const recoveries = [];
   for (const [index, rows] of (data.changes || []).entries()) {
     if (active?.[index] === false) continue;
@@ -80,7 +100,7 @@ function createSeoulOperations(map, data, colors, metrics) {
         badge.className = 'control-stock' + (stock[i] === 0 ? ' control-stock-empty' : '');
         const marker = L.marker(point, {
           icon: L.divIcon({className: 'control-stock-anchor', iconSize: [0, 0], html: badge}),
-          keyboard: true, title: `${stations[i][1]} (${stations[i][0]}) · 재고 ${text}대`,
+          keyboard: false, title: `${stations[i][1]} (${stations[i][0]}) · 재고 ${text}대`,
         }).on('click', () => dots[i].openPopup()).addTo(detailLabels);
         labels.set(i, {marker, text});
       }
@@ -170,6 +190,7 @@ function createSeoulOperations(map, data, colors, metrics) {
     dots, viewport, focusNearest, showStationStates, showPulses, showTrails,
     trailContains: point => layout.bounds.contains(point),
     remove() {
+      keyboardStations.remove();
       detailLabels.remove();
       stationsLayer.remove();
       pulses.forEach(({pool}) => pool.forEach(pulse => pulse.remove()));

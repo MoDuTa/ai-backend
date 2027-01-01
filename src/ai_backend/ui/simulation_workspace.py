@@ -566,12 +566,13 @@ def _replay_workspace(
                         road_caption += f" · 직선 추정 {result['road_uncached']:,}건"
                 elif result.get("road_warning"):
                     road_caption = " · " + result["road_warning"]
-                day_caption.set_text(
-                    caption
-                    or f"{selected} · {POLICIES.get(selected_policy, '실제 이력')} · 운행 {result['mapped_trips']:,}건"
+                base_caption = caption or (
+                    f"{selected} · {POLICIES.get(selected_policy, '실제 이력')} · 운행 {result['mapped_trips']:,}건"
                     f" · 시각·위치 미연결 {result['excluded']:,}건 제외"
                     f"　|　대여소 위치 기준 {result['snapshot_month']} (게시일 {result['snapshot_published_on']})"
-                    f"{road_caption} {result.get('warning', '')}"
+                )
+                day_caption.set_text(
+                    f"{base_caption}{road_caption} {result.get('warning', '')}".rstrip()
                 )
                 status.set_text("재생 준비 완료")
         except (

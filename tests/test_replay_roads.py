@@ -5,6 +5,7 @@ from datetime import date
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 from ai_backend.simulation.road_routes import (
     DRIVE_ROADS,
@@ -70,6 +71,37 @@ def test_replay_roads_match_directed_station_pairs_and_coordinates(tmp_path):
     }
     assert "road_warning" in replay_roads(cache, day, date(2025, 7, 1), points, trips)
     assert replay_roads(cache, date(2025, 9, 25), snapshot, points, trips) == {}
+
+
+@pytest.mark.parametrize("invalid", ["json", "parquet", "schema"])
+def test_broken_daily_cache_returns_straight_path_warning(tmp_path, invalid):
+    cache = tmp_path / "simulation_cache"
+    root = tmp_path / "osrm-seoul-benchmark"
+    root.mkdir()
+    day = date(2025, 9, 24)
+    path = root / f"seoul-bike-{day}.parquet"
+    pairs = path.with_name(f"{path.stem}-pairs.json")
+    pair = {
+        "origin": 1,
+        "destination": 2,
+        "coordinates": "127.0000000,37.5000000;127.1000000,37.6000000",
+    }
+    manifest = {"date": str(day), "pairs": [pair if invalid != "schema" else {}]}
+    pairs.write_text(
+        "{" if invalid == "json" else json.dumps(manifest), encoding="utf-8"
+    )
+    path.write_bytes(b"")
+
+    result = replay_roads(
+        cache,
+        day,
+        None,
+        [[1, "a", 37.5, 127.0], [2, "b", 37.6, 127.1]],
+        [[0, 60, 0, 1]],
+    )
+
+    assert "직선 경로" in result["road_warning"]
+    assert "road_routes" not in result
 
 
 def test_comparison_merges_existing_paths_without_writing_to_drive(

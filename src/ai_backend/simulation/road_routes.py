@@ -34,15 +34,6 @@ def replay_roads(cache: Path, day: date, snapshot_day: date | None, stations, tr
     base = root / f"seoul-bike-{day.isoformat()}"
     paths = base.with_suffix(".parquet")
     pairs = base.with_name(base.name + "-pairs.json")
-    if not paths.is_file() or not pairs.is_file():
-        return {}
-    source = json.loads(pairs.read_text(encoding="utf-8"))
-    if (
-        source["date"] != day.isoformat()
-        or snapshot_day is not None
-        and source["station_snapshot"] != snapshot_day.isoformat()
-    ):
-        return {"road_warning": "도로망 캐시와 재생일 또는 대여소 기준판이 다릅니다."}
 
     size = len(stations)
     locations = {
@@ -51,13 +42,31 @@ def replay_roads(cache: Path, day: date, snapshot_day: date | None, stations, tr
         if str(key).isascii() and str(key).isdigit()
     }
     coordinates = {key: point for key, (_, point) in locations.items()}
-    permitted = {
-        (row["origin"], row["destination"])
-        for row in source["pairs"]
-        if row["coordinates"]
-        == (f"{coordinates.get(row['origin'])};{coordinates.get(row['destination'])}")
-    }
-    storage = pq.read_table(paths, columns=["origin", "destination", "polyline6"])
+    try:
+        if not paths.is_file() or not pairs.is_file():
+            return {}
+        source = json.loads(pairs.read_text(encoding="utf-8"))
+        if (
+            source["date"] != day.isoformat()
+            or snapshot_day is not None
+            and source["station_snapshot"] != snapshot_day.isoformat()
+        ):
+            return {
+                "road_warning": "도로망 캐시와 재생일 또는 대여소 기준판이 다릅니다."
+            }
+        permitted = {
+            (row["origin"], row["destination"])
+            for row in source["pairs"]
+            if row["origin"] in coordinates
+            and row["destination"] in coordinates
+            and row["coordinates"]
+            == f"{coordinates[row['origin']]};{coordinates[row['destination']]}"
+        }
+        rows = pq.read_table(
+            paths, columns=["origin", "destination", "polyline6"]
+        ).to_pylist()
+    except (OSError, ValueError, TypeError, KeyError):
+        return {"road_warning": "도로망 캐시를 읽지 못해 직선 경로로 재생합니다."}
     moving = [
         origin * size + end
         for start, stop, origin, end, *leg in trips
@@ -67,11 +76,13 @@ def replay_roads(cache: Path, day: date, snapshot_day: date | None, stations, tr
     ]
     used = set(moving)
     routes = {}
-    for row in storage.to_pylist():
+    for row in rows:
         origin, end = row["origin"], row["destination"]
+        if not isinstance(origin, int) or not isinstance(end, int):
+            continue
         if (origin, end) in permitted:
             key = locations[origin][0] * size + locations[end][0]
-            if key in used and row["polyline6"]:
+            if key in used and isinstance(row["polyline6"], str) and row["polyline6"]:
                 routes[key] = row["polyline6"]
     if not routes:
         return {"road_warning": "대여소 좌표와 일치하는 도로망 경로가 없습니다."}

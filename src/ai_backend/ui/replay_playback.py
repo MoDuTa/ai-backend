@@ -7,8 +7,9 @@ REPLAY_TRANSITION_MS = 560
 
 
 def show_replay_frame(views, clock, minute: int, *, smooth: bool = False) -> None:
+    label = f"{minute // 60:02d}:{minute % 60:02d}"
     if not smooth:
-        clock.set_text(f"{minute // 60:02d}:{minute % 60:02d}")
+        clock.set_text(label)
     actions = []
     for index, view in enumerate(views):
         display = f"getHtmlElement({clock.id})" if index == 0 else "null"
@@ -20,3 +21,9 @@ def show_replay_frame(views, clock, minute: int, *, smooth: bool = False) -> Non
         actions.append(f"getElement({view.id})?.map?.modutaReplay?.{command}")
     if actions:
         ui.run_javascript(";".join(actions))
+    elif not smooth:
+        # Smooth playback writes directly to the browser, even if the server text is unchanged.
+        ui.run_javascript(
+            f"(() => {{const clock = getHtmlElement({clock.id}); "
+            f"if (clock) clock.textContent = '{label}';}})()"
+        )

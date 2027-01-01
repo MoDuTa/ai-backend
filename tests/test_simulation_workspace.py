@@ -208,6 +208,22 @@ def test_stored_comparison_limits_individual_browser_messages(monkeypatch, chunk
     assert "delete map.modutaReplayPayload" in calls[-1]
 
 
+def test_replay_reset_sends_clock_update_with_no_active_map(monkeypatch):
+    from types import SimpleNamespace
+
+    from ai_backend.ui import replay_playback
+
+    labels = []
+    commands = []
+    clock = SimpleNamespace(id=7, set_text=labels.append)
+    monkeypatch.setattr(replay_playback.ui, "run_javascript", commands.append)
+    replay_playback.show_replay_frame((), clock, 0)
+
+    assert labels == ["00:00"]
+    assert len(commands) == 1 and "getHtmlElement(7)" in commands[0]
+    assert "clock.textContent = '00:00'" in commands[0]
+
+
 @pytest.mark.parametrize("delay_at", ["map_init", "browser_response", "region"])
 def test_drive_change_during_replay(tmp_path, monkeypatch, delay_at):
     drive = tmp_path / "A"
