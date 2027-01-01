@@ -348,6 +348,17 @@ def test_offline_validation_playback_and_preset(monkeypatch):
     asyncio.run(check())
 
 
+def test_t08_comparison_keeps_fixed_split_once():
+    from ai_backend.rebalancing.fieldops.routing_settings import routing_settings
+    from ai_backend.ui.routing_workspace import split_strategies
+
+    presets = {key: routing_settings(key) for key in ("R02", "T08")}
+    for mode in ("adaptive", "fixed", "both"):
+        result = split_strategies(presets, mode)
+        assert result["T08"] == presets["T08"]
+        assert len(result) == (3 if mode == "both" else 2)
+
+
 def test_routing_workspace_preview_run_and_details(tmp_path, monkeypatch):
     from datetime import date
     from threading import Lock
@@ -361,6 +372,10 @@ def test_routing_workspace_preview_run_and_details(tmp_path, monkeypatch):
 
     def simulate(drive, job, *args, **kwargs):
         assert drive == tmp_path and job.count == 2
+        assert {cfg.split_mode for cfg in job.strategies.values()} == {
+            "adaptive",
+            "fixed",
+        }
         return {
             "id": "local",
             "count": 2,
@@ -387,6 +402,11 @@ def test_routing_workspace_preview_run_and_details(tmp_path, monkeypatch):
     async def check():
         async with user_simulation(page) as user:
             await user.open("/")
+            [strategies] = user.find(kind=ui.select, content="배차 전략").elements
+            [split] = user.find(kind=ui.select, content="비교용 작업 분할").elements
+            with user:
+                strategies.set_value(["R02"])
+                split.set_value("both")
             user.find(kind=ui.button, content="탐색 시간 예산").click()
             await user.should_see("탐색 한도 합계")
             user.find(kind=ui.button, content="배차 비교 실행").click()

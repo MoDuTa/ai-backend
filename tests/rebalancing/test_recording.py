@@ -250,6 +250,43 @@ def test_daily_dispatch_pair_and_replay(sample):
     _verify_dispatch_pair(keys)
 
 
+def test_compare_legacy_split_only_matches_adaptive(sample):
+    from copy import deepcopy
+
+    from ai_backend.rebalancing.evaluation.replay_comparison import check_replay_inputs
+
+    key = validation.validate_day(
+        sample,
+        Settings("C", DAY, "average", 10),
+        baseline_dispatch=DispatchSettings("R02", "R1"),
+    )
+    current = recording.read_manifest(key)
+    legacy = deepcopy(current)
+    old_routing = legacy["signature"]["routes"]["routing"]
+    assert old_routing.pop("split_mode") == "adaptive"
+    legacy["dispatch"]["routing"].pop("split_mode")
+    assert check_replay_inputs(legacy, current, strict=True) == []
+    assert "split_mode" not in old_routing
+    legacy["code_sha256"] = "previous"
+    assert "계산 코드 판본이 다름" in check_replay_inputs(current, legacy)
+    with pytest.raises(ValueError, match="코드 판본"):
+        check_replay_inputs(legacy, current, strict=True)
+
+    for field, value in (
+        ("split_mode", "fixed"),
+        ("speed_kmh", 12),
+        ("service_seconds", 99),
+        ("cadence", "R2"),
+    ):
+        changed = deepcopy(current)
+        routes = changed["signature"]["routes"]
+        target = routes if field == "cadence" else routes["routing"]
+        target[field] = value
+        for original in (legacy, current):
+            with pytest.raises(ValueError, match="차량 조건"):
+                check_replay_inputs(original, changed)
+
+
 def test_replay_does_not_infer_rounds_from_legacy_cadence(sample, monkeypatch):
     def publish_legacy(stage, meta, report):
         del report["dispatch_rounds"]

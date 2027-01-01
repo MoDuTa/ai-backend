@@ -522,14 +522,14 @@ M0~M6는 모두 LightGBM입니다. 입력을 고정한 뒤 필요하면 [다른 
 
 | 단계 | 고정 조건과 바꿀 항목 | 다음 단계로 넘어가는 조건 |
 |---|---|---|
-| 07·07-1 준비 | 1~3일 연결 점검 후 [시민 반응](../simulation/rebalancing.md#대전-시민-반응과-재탐색)과 [개인 원장 U2](../simulation/rebalancing.md#대전-독립형-개인-원장)를 고정한다. 계절·평일·주말을 포함하는 적격 학습일 14일과 공통 원 요청, 시민 난수, DJ-B, B v2, 규칙 C(P11 A), 예산표, 외삼동, TRK-02, R02·R1을 등록한다. | 경계·자료·총량·원장·주기 점검 통과. 개발 결과는 정식 선정에 합산하지 않는다. |
+| 07·07-1 준비 | 1~3일 연결 점검 후 [시민 반응](../simulation/rebalancing.md#대전-시민-반응과-재탐색)과 [개인 원장 U2](../simulation/rebalancing.md#대전-독립형-개인-원장)를 고정한다. 계절·평일·주말을 포함하는 적격 학습일 14일과 공통 원 요청, 시민 난수, DJ-B, B v2, 규칙 C(P11 A), 예산표, 외삼동, TRK-02, [R02·R1·차량 여력 기반 분할](../simulation/rebalancing.md#대전-트럭-근무와-개입)을 등록한다. | 경계·자료·총량·원장·주기 점검 통과. 개발 결과는 정식 선정에 합산하지 않는다. |
 | 07-2·07-3 잠정 K 선정 | [CAP-01=10, CAP-06=R, CAP-07=max(5,R)](#대전-모의-거치대-비교)에서 I00을 고정하고 K만 바꾼다. 시설 규모 추정 R이 없으면 임의로 10이나 5를 넣지 않는다. 세 식 모두 V4로 K를 만들지 않는다. | [P10과 CAP 지표](#cap-사전-분석과-정책-실행-검증)로 자료 확보·산정 불가·초기 과잉·실패·고갈·긴급·작업·비용을 함께 대조한다. 대상 누락과 지점별 차이를 공개한다. 허용선·동률 처리와 우선순위를 결과 열람 전에 등록하고 비교 불가 시 [예외 절차](#대전-cap-예외와-재고-충돌-선정)를 따른다. |
 | 07-3-1·07-3-2 자료 대조 | [수집 시점과 역산 한계](../data/daejeon.md#독립형-정책의-입력-경계)를 확인한다. K는 지점별 목록·해시로 저장한다. | CAP-01은 개발 기본값이다. 운영 CSV와 차이는 [배포 전 로컬 재평가](../inference/architecture.md#대전-독립형-배포-전-대조)에서 다룬다. |
 | 07-3 충돌 검산 | 잠정 K에서 원래 L>U를 집계하고 충돌이 있으면 I00과 I02만 바꿔 규칙 C를 대조한다. | [충돌 선정 기준](#대전-cap-예외와-재고-충돌-선정)으로 K와 처리 방식을 함께 고정한다. |
 | 07-4·07-5 편성 | K·충돌 처리 고정 후 [TRK 허용선과 판정표](#trk-허용선과-판정표)를 그대로 적용한다. 일반/교대 상한은 기준 02가 4/8대, 01이 2/4대, 03이 6/11대다. | 02 안전·근거부터 확인한다. 01이 전 조건 통과 시 01, 확인된 미달이면 안전한 02를 유지한다. 필수 지표 미산출은 보류한다. 03은 확대 진단 전용이다. |
-| 08 주기 | [대전 근무와 R1~R5](../simulation/rebalancing.md#대전-독립형-운영일)를 전 주기에서 합성 검증한다. 주기별 14일 성능 실험은 조건부다. 대전 운행 이력과 모의 자원으로 주기별 효과를 확인할 때는 선정 K·편성을 고정한다. | 서울 R4·R5 실측을 대전 최적값으로 지정하지 않는다. 대전 실제 배차·휴게·복귀 관제 기록이 없으면 모의 효과로 표시한다. 운영 검증은 해당 이력 확보 후 진행한다. |
+| 08 주기 | [대전 근무와 R1~R5](../simulation/rebalancing.md#대전-독립형-운영일)를 전 주기에서 합성 검증한다. 주기별 14일 성능 실험은 조건부다. 주기별 효과를 비교할 때는 선정 K·편성과 탐색 전략·분할 방식을 고정한다. | 서울 R4·R5 실측을 대전 최적값으로 지정하지 않는다. 대전 실제 배차·휴게·복귀 관제 기록이 없으면 모의 효과로 표시한다. 운영 검증은 해당 이력 확보 후 진행한다. |
 
-모든 CAP×TRK×주기×재고×정책을 교차하지 않는다. 날짜·시드·요청·입력 해시·초기 상태·판본·원장·실제 배차 설정과 산출 항목이 모두 같고 원기록이 완전해야 앞 단계의 동일 C를 재사용한다. 공통 요청은 다시 대조한다. 변경된 K는 충돌 검산부터, 변경된 편성·주기는 관련 선정 근거와 보정·검산부터 영향을 확인한다. 시계·보상·마스크 등 동작이 달라지면 종속 결과를 무효화한다. 비용 단가만 바꾸면 기존 원항으로 다시 계산한다. CAP-02~05, 필수 민감도 외 추가 반응·공급·시드는 선택 진단이다. 서울 시민참여 C0는 지역 제도가 달라 대전 비교에서 제외한다. 공동 F는 독립형 검증 후 별도 착수 여부를 결정한다.
+모든 CAP×TRK×주기×재고×정책을 교차하지 않는다. 날짜·시드·요청·입력 해시·초기 상태·판본·원장·실제 배차 설정과 산출 항목이 모두 같고 원기록이 완전해야 앞 단계의 동일 C를 재사용한다. 공통 요청은 다시 대조한다. 변경된 K는 충돌 검산부터, 편성·주기·탐색 전략·분할 방식이 바뀌면 관련 선정 근거와 보정·검산부터 영향을 확인한다. #155의 보호 방문 선별 변경 전후에는 같은 R02에서도 배정과 주행거리가 달라질 수 있어 이전 C 실적을 새 판정표에 섞지 않는다. 시계·보상·마스크 등 동작이 달라지면 종속 결과를 무효화한다. 비용 단가만 바꾸면 기존 원항으로 다시 계산한다. CAP-02~05, 필수 민감도 외 추가 반응·공급·시드는 선택 진단이다. 서울 시민참여 C0는 지역 제도가 달라 대전 비교에서 제외한다. 공동 F는 독립형 검증 후 별도 착수 여부를 결정한다.
 
 #### 대전 CAP 예외와 재고 충돌 선정
 
@@ -546,7 +546,7 @@ M0~M6는 모두 LightGBM입니다. 입력을 고정한 뒤 필요하면 [다른 
 
 ### 10-5 새 상한과 학습 전 검산
 
-- **제한 평가용 상한**은 최종 K·충돌 처리·편성·주기·반응과 U2를 고정하고 별도 적격 학습일 14일과 시드 42를 등록한 뒤 규칙 C로 산출한다. 계절·평일·주말, 정상 종료·추가 정산을 확인한다. 일 실제 승인 P와 실주행 km **각각**의 최댓값에 1.1을 곱한다. [공통 보정기](../../src/ai_backend/rebalancing/evaluation/calibrate.py)처럼 P는 정수 내림, km는 십진수로 계산한다. 승인액과 거리의 최댓값은 각각 양수이고 기간 대여 시도 합은 1,000건 이상이어야 한다. 두 최댓값이 같은 날일 필요는 없다. 기초 잔액·일자별 근거와 판정표 해시를 새 판본으로 저장한다. 과거 차량 1대의 292.952km와 구판 상한을 복사하지 않는다. 상한은 평가용이며 실행 도중 배차·지급을 잘라 맞추지 않는다.
+- **제한 평가용 상한**은 최종 K·충돌 처리·편성·배차 설정(탐색·분할·주기)·반응과 U2를 고정하고 별도 적격 학습일 14일과 시드 42를 등록한 뒤 규칙 C로 산출한다. 계절·평일·주말, 정상 종료·추가 정산을 확인한다. 일 실제 승인 P와 실주행 km **각각**의 최댓값에 1.1을 곱한다. [공통 보정기](../../src/ai_backend/rebalancing/evaluation/calibrate.py)처럼 P는 정수 내림, km는 십진수로 계산한다. 승인액과 거리의 최댓값은 각각 양수이고 기간 대여 시도 합은 1,000건 이상이어야 한다. 두 최댓값이 같은 날일 필요는 없다. 기초 잔액·일자별 근거와 판정표 해시를 새 판본으로 저장한다. 과거 차량 1대의 292.952km와 구판 상한을 복사하지 않는다. 상한은 평가용이며 실행 도중 배차·지급을 잘라 맞추지 않는다.
 - **학습 신호 검산**은 E0-A용 U0와 T용 U2에서 따로 한다. 개발은 첫날, 본학습은 평일·주말 포함 적격 7~14일에 각 B와 C를 실행한다. 두 기준선의 요청·시드·초기 상태가 같아야 한다. B의 신규 제안·해당 승인액 0, C의 유효한 지급 기회와 승인 신호, 차량의 실제 작업, 여덟 항의 원값·가중합·정산·수량·유한성·재개 일치를 확인한다. 본학습용 [공통 사전 검산](../../src/ai_backend/rebalancing/evaluation/independent_preflight.py)에서 B와 C 각각 대여 최초 시도 합 1,000건 이상, 보상 표준편차가 양수인 날과 실제 주행한 날이 각각 하루 이상인지 확인한다. C는 기간 중 본 실행의 신규 제안에서 발생한 실제 승인액이 양수인 날도 있어야 한다. 개발용 하루 점검에 이 표본 하한을 적용하지 않는다. T의 선택 가능 회차는 같은 상태에서 마스크로 별도 확인한다. B·C가 수행한 규칙 배차를 T의 선택 실적으로 세지 않는다.
 - 승인이나 작업 신호가 전혀 없으면 보류·금지·미출동·예산 소진·표본 부족을 분해한다. 무지급 B나 구조적으로 없는 거치대 반납 실패에 양수를 요구하지 않는다. 필수 신호 부재·미완료·서명 불일치 시 본학습을 보류한다. 재개 시 저장된 검산을 대조하고 검증 성적으로 상한이나 보상 가중치를 고치지 않는다.
 - 01시 이전 준비분과 전날 미결의 후속 처리를 현 실행의 신규 지급 신호와 분리한다. B·T0의 신규 지급은 0이어야 한다. 기초 집행액은 비용이 아니다. 실제 승인·취소는 거래 키와 귀속 근거를 남기고 원장과 비용에 한 번만 반영한다. 준비분이나 미결 승인만으로 C의 양수 조건을 통과시키지 않는다.
@@ -613,10 +613,11 @@ M0~M6는 모두 LightGBM입니다. 입력을 고정한 뒤 필요하면 [다른 
 
 **12 · 구현 인계**　[00 차이표와 정책 계약](../models/reinforcement.md#대전-독립형-정책-계약) → [입력](../data/daejeon.md#독립형-정책의-입력-경계) → [상태 전이](../simulation/rebalancing.md#대전-독립형-운영일) → [학습](training-strategy.md#대전-독립형-학습과-재개) → [판정](#대전-독립형-사전-실험과-채택) 순으로 읽는다. 다음은 구현 때 확장할 경로와 인수 조건이다. 경로 기준은 [소스](../../src/ai_backend/rebalancing)와 [테스트](../../tests/rebalancing)다. 기존 테스트 파일명은 참고 위치이며 신규 조건 통과 기록은 아니다.
 
-**먼저 해소할 구판 제약**　`4f640a86` 기준이다. 다음 검사는 판본별로 유지하고 신규 환경의 조건을 전달하는 경로를 함께 바꾼다.
+**먼저 해소할 구판 제약**　`8d76c6bc` 기준이다. 다음 검사는 판본별로 유지하고 신규 환경의 조건을 전달하는 경로를 함께 바꾼다.
 
 - [학습 환경](../../src/ai_backend/rebalancing/gym_env.py), [하루 실행](../../src/ai_backend/rebalancing/evaluation/day.py), [평가 수집](../../src/ai_backend/rebalancing/evaluation/independent_metrics.py), [실행 전 검사](../../src/ai_backend/rebalancing/evaluation/preflight.py)와 B·C 검산은 자정 시작·첫 마감을 전제한다. [엔진](../../src/ai_backend/rebalancing/engine/core.py)의 날짜 변경 시 보관한 원장만으로 01시 종료를 판정할 수 없다. 시작·마감·종료·인계를 같은 운영일 기준으로 계산하고 달력일 처리와 분리한다.
 - [기존 지역 설정](../../src/ai_backend/rebalancing/regions.py), [차량 공급](../../src/ai_backend/rebalancing/fieldops/supply.py), [자원 대조](../../src/ai_backend/rebalancing/resource_scenario.py)의 `mock-1` 1대·평균 좌표·K=10·균등 3/5/7대 검사는 구형 실행에 한정한다. 신규 실행은 외삼동 위치·선정 편성·지점별 K·초기화 모드를 확인한다. 전체 이월 둘째 날부터 자기 전날 종료 상태를 검사한다. [근무표](../../src/ai_backend/rebalancing/fieldops/shifts.py)는 익일 종료·휴게·인계를 지원해야 한다.
+- [C 보정기](../../src/ai_backend/rebalancing/evaluation/calibrate.py)의 `measure_day`는 현재 선택한 배차 설정을 `IndependentDays`에 명시적으로 전달하지 않는다. 신규 환경에서는 사전 실험에서 선정한 배차 설정을 보정·B·C 검산·본학습·6조합 비교에 동일하게 전달하고 일별 실제 입력과 대조한다. 별도의 T08 실험을 필수 절차로 추가하지 않는다.
 - [독립 비교](../../src/ai_backend/rebalancing/evaluation/independent_comparison.py)의 고정 날짜, T와 기존 민감도 동시 실행 제한, 서울 전용 연속 검증 및 공통 서명 검사를 확인한다. 등록한 두 주간과 해당 모드로 검사한다. 전체 이월에서 재고까지 같아야 하는 검사를 매일 반복하면 정책 효과를 오류로 거절한다. 외생 조건 대조와 정책별 전날 상태 대조를 분리한다. [평가 수집](../../src/ai_backend/rebalancing/evaluation/independent_metrics.py)의 고정 조합 검사와 6조합용 요청 대조를 확장한다. 기본 3·6조합은 유지하고 [후보별 필수 부분 집합](#11-6과-11-7-안정성부터-독립-시험까지)만 목적별로 등록한다. 필수 대조군 누락·중복·임의 조합을 거절한다.
 
 | 순서·담당 범위 | 출발 코드 | 구현 후 확인할 사례와 관련 테스트 |
@@ -625,11 +626,11 @@ M0~M6는 모두 LightGBM입니다. 입력을 고정한 뒤 필요하면 [다른 
 | 2 대전 입력 | `adapters/daejeon.py`, `adapters/daejeon_average.py`, `predictors.py` | R의 지점·요청 확보율과 예외 범위, V4 세 상태, 수신 지연·월말·연말·첫 마감 전후. `test_cutoff.py`, `test_predictors.py`, `test_recent_history.py` |
 | 3 공통 전이와 대전 초기화 | `independent_run.py`, `engine/core.py`, `evaluation/seoul_continuity.py` | I00/I02 경계·동률·결측과 K<4 지급 순서, DJ별 투입·회수·순증감, 자정·01시, 두 모드의 경계 수불과 마지막 한 번 정산. `test_inventory.py`, `test_settlement.py`, `test_seoul_episodes.py` |
 | 4 시민·원장·보상 | `engine/citizens.py`, `engine/mileage.py`, `engine/seoul_mileage.py`, `engine/rewards.py` | K·2K·4K 경계, 겨울·D-1·5분·60분·초 단위 초과, 300·500m 경계와 미확인·이월 보행, U0/U2/U4·월초·분배 한계·준비분 중복·개인 한도·이동 감점 구분. `test_citizens.py`, `test_citizen_analysis.py`, `test_seoul_mileage.py`, `test_mileage.py`, `test_rewards.py` |
-| 5 대전 자원·공통 배차 | `fieldops`, `evaluation/fleet.py` | 휴게·중첩·인계·복귀·R5 긴급과 중복 방지. `test_shifts.py`, `test_fieldops.py`, `test_routing_snapshot.py` |
+| 5 대전 자원·공통 배차 | `fieldops`, `evaluation/fleet.py` | 휴게·중첩·인계·복귀·R5 긴급과 중복 방지, 전체·부분 갱신의 보호 방문 소유권과 상한 밖 후보 보완, 신규 작업만 재분할. `test_shifts.py`, `test_fieldops.py`, `test_vehicle_routing.py`, `test_routing_snapshot.py` |
 | 6 독립 관측·행동 | `observations.py`, `joint_policy.py`, `fieldops/goals.py`, `policies.py` | 상대 전용 정보 교환, 순서·비활성·이웃 결측·업무 중 0·유휴 0·누락, 범위 보정 전후 중복, 이전 계획 재사용과 최초 충돌 표시, 강제 0과 위임. `test_e0a.py`, `test_truck_policy.py`, `test_independent_policy.py` |
-| 7 학습·저장 | `mileage_training.py`, `normalization_cache.py`, `policy_checkpoints.py` | 캐시 분리·형식 3·원장·진행 중 재탐색 재개 일치·조건 불일치 차단. `test_normalization_cache.py`, `test_policy_checkpoints.py`, `test_independent_training.py` |
-| 8 평가·재생 | `evaluation/request_samples.py`, `evaluation/independent_metrics.py`, `evaluation/independent_comparison.py`, `evaluation/policy_analysis.py` | B·C 검산, T0·결합 전 양쪽 적용률·피크 기회 없음과 누락·분모 0·단독 대비 반전·부분 집합·미결·행정구·지급·원 요청과 지도 회차. `test_calibrate.py`, `test_independent_preflight.py`, `test_independent_metrics.py`, `test_replay_comparison.py` |
-| 9 지역 간 회귀와 연동 | [실행 가이드](../platform/guide.md#대전-신규-환경-실행-전-확인), [운영 전 대조](../inference/architecture.md#대전-독립형-배포-전-대조) | 정상 C와 장애 대체 구분, 같은 입력의 서울 구판·서울 전용 판본·대전 구판 관측, 마스크, 통계, 결정, 보상, 비교와 재생을 변경 전 기록과 대조한다. `test_seoul_observations.py`, `test_seoul_trucks.py`, `test_regional_rl.py`, `tests/test_split_api.py` |
+| 7 학습·저장 | `mileage_training.py`, `normalization_cache.py`, `policy_checkpoints.py` | 캐시 분리·형식 3·원장·진행 중 재탐색 재개 일치, 구판 분할 조회와 재개 구분·T08 고정 분할·조건 불일치 차단. `test_normalization_cache.py`, `test_policy_checkpoints.py`, `test_independent_training.py` |
+| 8 평가·재생 | `evaluation/request_samples.py`, `evaluation/independent_metrics.py`, `evaluation/independent_comparison.py`, `evaluation/policy_analysis.py` | B·C 검산, T0·결합 전 양쪽 적용률·피크 기회 없음과 누락·분모 0·단독 대비 반전·부분 집합·미결·행정구·지급·원 요청과 지도 회차. `test_calibrate.py`, `test_independent_preflight.py`, `test_independent_metrics.py`, `test_recording.py`, `test_replay_comparison.py` |
+| 9 지역 간 회귀와 연동 | [실행 가이드](../platform/guide.md#대전-신규-환경-실행-전-확인), [운영 전 대조](../inference/architecture.md#대전-독립형-배포-전-대조) | 정상 C와 장애 대체 구분, v1 공개 판본과 내부 원본 구분, 같은 입력의 서울 구판·서울 전용 판본·대전 구판 관측, 마스크, 통계, 결정, 보상, 비교와 재생을 변경 전 기록과 대조한다. `test_seoul_observations.py`, `test_seoul_trucks.py`, `test_regional_rl.py`, `tests/test_split_api.py`, `tests/test_full_plan.py`, `tests/test_inference_server.py` |
 
 **동등성 인수 사례**　같은 합성 지점·센터 순서, 관측·편성·허용 조건, 통계와 모델 파라미터를 주고 서울 기본형과 신규 대전의 변환값, 마스크, 결정적 행동, 가치 및 같은 사건의 보상 원항을 대조한다. 지역 ID만으로 갈라지는 차이는 원인을 추적한다. 이후 운영 조건을 한 번에 하나씩 바꿔 겨울 대여 제한, 07시 규칙 위임, 01시 이월 등 의도한 차이만 생기는지 확인한다. 운영 모델을 지역 간 교차 로드하지 않는다. 새 조건의 회귀 사례는 기존 서울·대전 재현 검사와 분리한다.
 

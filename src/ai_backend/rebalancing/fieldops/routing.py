@@ -126,7 +126,7 @@ def candidates(
     trucks: list[Truck],
     settings: RoutingSettings,
 ) -> list[Visit]:
-    """분할 후 잔여량도 별도 노드로 만든다. 한 대만 더 실을 수 있는 차량도 고려한다."""
+    """신규 수량만 분할한다. 고정 방식에서는 현재 차량 여력으로 묶음을 쪼개지 않는다."""
     out = []
     for item in work:
         for kind, qty in (
@@ -136,11 +136,15 @@ def candidates(
         ):
             if not qty:
                 continue
-            available = [
-                t.normal if kind == "delivery" else t.space
-                for t in trucks
-                if t.skipped_until.get(item.station_no, at) <= at
-            ]
+            available = (
+                []
+                if settings.split_mode == "fixed"
+                else [
+                    t.normal if kind == "delivery" else t.space
+                    for t in trucks
+                    if t.skipped_until.get(item.station_no, at) <= at
+                ]
+            )
             # 예: 10대 요청에 정상 적재 8대이면 5·3·2대로 나눠 8대까지 처리한다.
             # 현재 여력 이후의 물량도 앞선 수거·배치로 여력이 생길 수 있어 남긴다.
             available = sorted(n for n in available if n)
@@ -204,10 +208,10 @@ def solve(
     def priority(v):
         return 0 if v.station_no in urgent and not v.damaged else 1 if v.damaged else 2
 
-    protected = {v.visit_id for v in locked.values()}
+    locked_owner = {v.visit_id: trucks[k].truck_id for k, v in locked.items()}
     visits.sort(
         key=lambda v: (
-            v.visit_id not in protected,
+            v.visit_id not in locked_owner,
             priority(v),
             v.visit_id not in previous_ids,
             nearest[v.station_no],
@@ -216,13 +220,15 @@ def solve(
         )
     )
     cap = settings.candidate_limit_for(full)
-    limit = len(visits) if cap is None else max(len(protected), cap)
+    limit = len(visits) if cap is None else max(len(locked_owner), cap)
     nodes = visits[:limit]
     # 빈 트럭 앞에 배치 후보만 남거나 만차 앞에 수거 후보만 남지 않게 한다.
-    # 보호 방문은 자르지 않고 처음 출발할 수 있는 가장 가까운 후보를 포함한다.
+    # 다른 차량에 고정된 첫 방문은 이 차량의 출발 후보로 셀 수 없다.
     for truck in trucks:
 
         def can_start(v, t=truck):
+            if locked_owner.get(v.visit_id, t.truck_id) != t.truck_id:
+                return False
             return t.skipped_until.get(v.station_no, at) <= at and bool(
                 feasible_prefix(t, (v,))
             )

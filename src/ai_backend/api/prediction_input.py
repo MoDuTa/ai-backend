@@ -32,7 +32,8 @@ class WireModel(BaseModel):
 
 
 Identifier = Annotated[str, Field(min_length=1, pattern=r"^\S(?:.*\S)?$")]
-StoredId = Annotated[Identifier, Field(max_length=40)]
+STORED_ID_MAX_LENGTH = 40
+StoredId = Annotated[Identifier, Field(max_length=STORED_ID_MAX_LENGTH)]
 Count = Annotated[int, Field(ge=0)]
 Counts = Annotated[list[Count | None], Field(min_length=3, max_length=3)]
 

@@ -5,8 +5,15 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 
 from .goals import Need
-from .planning import Visit
-from .routing import RoutingFailure, Truck, feasible_prefix, solve, within_shift
+from .planning import StationWork, Visit
+from .routing import (
+    RoutingFailure,
+    Truck,
+    candidates,
+    feasible_prefix,
+    solve,
+    within_shift,
+)
 from .routing_settings import Point, RoutingSettings, SeoulRouting
 
 
@@ -23,6 +30,9 @@ class DispatchInput:
     needs: dict[str, Need]
     held: tuple[Visit, ...]
     settings: RoutingSettings
+    generated_count: int | None = (
+        None  # pending 앞부분만 신규 작업, 나머지는 재배정할 기존 방문
+    )
 
     @property
     def urgent(self) -> set[str]:
@@ -76,6 +86,7 @@ class DispatchInput:
             {k: Need(**v) for k, v in obj["needs"].items()},
             visits(obj["held"]),
             cls_settings(**config),
+            obj.get("generated_count"),
         )
 
     def strategy(self, settings):
@@ -86,7 +97,38 @@ class DispatchInput:
             )
         return operation
 
+    def with_strategy(self, settings: RoutingSettings):
+        cfg = self.strategy(settings)
+        if cfg.split_mode == self.settings.split_mode:
+            return replace(self, settings=cfg)
+        count = self.generated_count
+        if type(count) is not int or not 0 <= count <= len(self.pending):
+            raise ValueError(
+                "분할 방식 비교에는 신규 작업을 구분한 배차 표본이 필요합니다."
+            )
+        # 차량 여력과 분할 후 노드로부터 신규 수량만 복원한다. 기존 방문 ID와 잔량은 보존한다.
+        totals = {}
+        for v in self.pending[:count]:
+            qty = totals.setdefault(v.station_no, [0, 0, 0])
+            qty[0] += v.delivery
+            qty[1] += v.pickup
+            qty[2] += v.damaged
+        items = tuple(
+            StationWork(key, self.needs.get(key, Need("damaged")), (), (), *qty)
+            for key, qty in totals.items()
+        )
+        fresh = candidates(self.center, items, self.at, self.trucks, cfg)
+        return replace(
+            self,
+            settings=cfg,
+            pending=fresh + self.pending[count:],
+            generated_count=len(fresh),
+        )
+
     def plan(self, settings: RoutingSettings, solver=solve, *, stats=None):
+        if self.settings.split_mode != settings.split_mode:
+            case = self.with_strategy(settings)
+            return case.plan(case.settings, solver, stats=stats)
         if not self.trucks:
             return {}, "no_vehicle" if self.pending else "idle"
         valid = [v for v in self.pending if v.station_no in self.locations]

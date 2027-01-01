@@ -170,7 +170,8 @@ def test_independent_training_and_baselines_share_dispatch(
 
 
 @pytest.mark.parametrize("region", ["seoul", "daejeon"])
-def test_e0a_training_from_calendar(tmp_path, monkeypatch, region):
+@pytest.mark.parametrize("preset", ["R10", "T08"])
+def test_e0a_training_from_calendar(tmp_path, monkeypatch, region, preset):
     pytest.importorskip("torch")
     pytest.importorskip("gymnasium")
     from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
@@ -181,7 +182,7 @@ def test_e0a_training_from_calendar(tmp_path, monkeypatch, region):
     monkeypatch.chdir(tmp_path)
     req = replace(
         fixture_inputs(monkeypatch, tmp_path, region),
-        dispatch=DispatchSettings("R10", "R5"),
+        dispatch=DispatchSettings(preset, "R5"),
     )
     for invalid in [
         {"model_id": "model-" + "a" * 64},
@@ -213,14 +214,24 @@ def test_e0a_training_from_calendar(tmp_path, monkeypatch, region):
     assert saved.request(12).dispatch == req.dispatch
     from ai_backend.ui.independent_workspace import _dispatch_label
 
-    assert "R10 · R5" in _dispatch_label(saved)
+    assert f"{preset} · R5" in _dispatch_label(saved)
     days = saved.spec["inputs"]["days"]
     other = {"routes": {**next(iter(days.values()))["routes"], "cadence": "R2"}}
     with pytest.raises(ValueError, match="날짜별 배차"):
         DispatchSettings.from_training_days({**days, "other": other})
     with pytest.raises(ValueError, match="배차 조건"):
         DispatchSettings.from_training_days({"day": {}})
-    assert saved.spec["dispatch"]["routing_preset"] == "R10"
+    assert saved.spec["dispatch"]["routing_preset"] == preset
+    if preset == "T08":
+        for day in days.values():
+            actual = day["routes"]["routing"]
+            assert actual["split_mode"] == "fixed" and actual["split"] == 5
+            assert (actual["candidate_limit"], actual["partial_candidate_limit"]) == (
+                432,
+                108,
+            )
+            assert actual["full_ms"] == actual["partial_ms"] == 100
+            assert actual["solution_limit"] == 5
     assert saved.spec["dispatch"]["cadence"] == "R5"
     assert saved.spec["inputs"]["days"][str(req.first)]["routes"]["cadence"] == "R5"
     assert saved.spec["independent"]["simulated_fleet"]
@@ -240,7 +251,9 @@ def test_e0a_training_from_calendar(tmp_path, monkeypatch, region):
     with pytest.raises(ValueError, match="판본"):
         check_checkpoint(manifest, region)
     train_region(tmp_path, saved.request(12, device="cpu"), lambda **row: None, Event())
-    assert read_latest(run, region=region).steps == 12
+    resumed = read_latest(run, region=region)
+    assert resumed.steps == 12
+    assert resumed.spec["dispatch"] == saved.spec["dispatch"]
     stages = [row["stage"] for row in history if "stage" in row]
     ready = max(i for i, stage in enumerate(stages) if "자료와 권역 준비" in stage)
     assert stages[ready + 1] == "B·C 학습일 보상 검산 0/2"
@@ -438,6 +451,39 @@ def check_matrix(tmp_path, monkeypatch, region, ref, truck):
         compare.read_batch(region, key)
 
 
+@pytest.mark.parametrize(
+    "routing, expected",
+    [
+        (None, "차량 여력 기반"),
+        ({}, "차량 여력 기반"),
+        ({"split_mode": "adaptive"}, "차량 여력 기반"),
+        ({"split_mode": "fixed"}, "고정 5대"),
+    ],
+)
+def test_daily_dispatch_split_label(routing, expected):
+    import csv
+    from io import StringIO
+
+    from ai_backend.ui.independent_workspace import (
+        _dispatch_summary,
+        daily_csv,
+        daily_rows,
+    )
+
+    row = {"terminal": False, "overlap": {}}
+    if routing is None:
+        config = {"preset": "R02", "cadence": "R1"}
+    else:
+        config = {"routing_preset": "R02", "cadence": "R1", "routing": routing}
+        row["dispatch_rounds"] = {"scheduled": 8}
+    batch = {"dispatch": config, "rows": [row]}
+    [display] = daily_rows(batch)
+    [export] = csv.DictReader(StringIO(daily_csv(batch)))
+    assert display["split_mode"] == export["작업 분할 방식"] == expected
+    assert _dispatch_summary(config) == f"학습·평가 배차 R02 · R1 · {expected} 분할"
+    assert ("정기 배차 회차" in export) == (routing is not None)
+
+
 def check_matrix_screen(batch):
     import asyncio
 
@@ -456,7 +502,7 @@ def check_matrix_screen(batch):
             await user.open("/")
             await user.should_see("6개 정책 성능 분석")
             await user.should_see("시민 반응과 마일리지 효율")
-            await user.should_see("학습·평가 배차 R10 · R1")
+            await user.should_see("학습·평가 배차 R10 · R1 · 차량 여력 기반 분할")
             await user.should_see("기본 편성의 규칙 C 대비 T+E0-A")
             user.find(kind=ui.button, content="선택한 하루 지도 재생").click()
             await asyncio.sleep(0.1)
@@ -981,6 +1027,7 @@ def check_table(batch, region, *, scheduled):
         assert csv_row["재생 ID"] == r["replay_id"]
         assert csv_row["배차 알고리즘"] == batch["dispatch"]["routing_preset"]
         assert csv_row["배차 주기"] == batch["dispatch"]["cadence"]
+        assert csv_row["작업 분할 방식"] == "차량 여력 기반"
         assert (
             int(csv_row["정기 배차 회차"])
             == r["dispatch_rounds"]["scheduled"]

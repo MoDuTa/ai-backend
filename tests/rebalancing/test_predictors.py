@@ -5,6 +5,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
+from hashlib import sha256
 from pathlib import Path
 
 import pyarrow as pa
@@ -252,9 +253,13 @@ def test_seoul_api_uses_average_without_model_c_and_freezes_version(tmp_path):
     # 토요일 실적으로 일요일을 보완한다. 이 폴더에는 모델과 월별 학습셋이 없다.
     rows = [("101", 6, i, 3, 0.5, 1.0) for i in range(48, 60)]
     write_profile(tmp_path, rows)
+    original_version = (
+        f"past-avg-v2/{DAY}/{load_seoul_average(tmp_path, DAY).profiles_sha256}"
+    )
+    expected_version = f"ml-{sha256(original_version.encode()).hexdigest()[:32]}"
     with TestClient(seoul_app(**config)) as client:
         full = client.post(url, json=pairs["full"]["request"]).json()
-        assert full["forecastVersion"].startswith("past-avg-v2/2024-03-31/")
+        assert full["forecastVersion"] == expected_version
         assert full["policyVersion"] is None
         assert full["stations"][0]["predictions"]["120"] == {
             "rental": 6,

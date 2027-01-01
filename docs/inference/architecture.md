@@ -141,7 +141,7 @@ uv run --isolated --locked --only-group inference-s3 --only-group rl python -m a
 |---|---|
 | `region`, `httpStatus`, `durationMs` | 경로의 지원 지역과 HTTP 상태, 인증 시작부터 응답을 ASGI로 보낼 때까지의 경과 시간입니다. 클라이언트 재시도 대기 시간은 제외합니다. |
 | `traceId`, `requestId`, `baseTime`, `policySeq`, `planType` | 인증·권한 확인 뒤 추적 번호를, 입력 검증 뒤 요청 ID와 회차를 기록합니다. 두 ID는 각각 앞 128자까지입니다. |
-| `releaseVersion`, `forecastVersion`, `policyVersion` | 선택한 배포 조합과 검증된 응답에서 실제 제공한 모델 판본입니다. |
+| `releaseVersion`, `forecastVersion`, `policyVersion` | 선택한 배포 조합과 검증된 Python 응답 모델에 보존된 원본 판본입니다. |
 | `stationCount`, `predictionCount`, `policyCount` | 원 요청 대여소 수와 예측·정책 제공 지점 수입니다. `predictionRate`와 `policyRate`의 분모는 매핑 실패를 포함한 요청 전체입니다. 0곳이면 비율은 `null`이고 오류 응답에서는 제공률을 계산하지 않습니다. |
 | `unmappedCount`, `featureExcluded`, `nonFiniteCount` | 번호·센터 매핑 실패 수, 피처 제외 사유별 수, 유한하지 않은 수요 예측 지점 수입니다. |
 | `mileageStatus`, `mileageCount`, `truckStatus`, `truckExcluded` | 두 정책의 계산 상태, 마일리지 제안 수와 차량 목표 제외 사유별 수입니다. 두 정책의 중간 결과와 실제 제공 건수는 다를 수 있습니다. |
@@ -216,7 +216,7 @@ uv run --isolated --locked --only-group inference-s3 --only-group rl python -m a
 |---|---|
 | 예측과 두 정책 모두 유효 | `rlAvailable=true`, 표시 마일리지와 트럭 목표를 제공합니다. 확인된 0P 및 `NONE`도 포함합니다. |
 | 예산 미수신, 센터 현황 누락, 정책 미지원 등 | 해당 대여소는 `rlAvailable=false`, `mileage=null`이고 트럭 목표를 생략합니다. 가능한 예측과 전체 계획의 유효한 재고 기준은 유지합니다. |
-| 회차와 판본 | `policyUntil`은 적용 시각에서 10분 뒤입니다. `forecastVersion`은 모델 C의 판본, `policyVersion`은 E0-A와 배차 규칙 조합을 식별하는 승인 배포판(`release.version`)입니다. 규칙 변경 시 새 배포판을 부여합니다. 해당 결과를 제공한 지점이 없으면 각각 null입니다. |
+| 회차와 판본 | `policyUntil`은 적용 시각에서 10분 뒤입니다. 원본은 모델 C 판본과 E0-A·배차 규칙 조합의 승인 배포판(`release.version`)입니다. 규칙 변경 시 새 배포판을 부여합니다. v1 JSON의 `forecastVersion`과 `policyVersion`에는 [공개 판본 규칙](api.md#3-응답-적용)을 적용합니다. 40자 이하 값과 `null`은 그대로 반환하고, 40자 초과 값은 각각 `ml-`, `rl-`로 시작하는 35자 식별자로 반환합니다. |
 | 전체 계획과 갱신 | 08:30 복구 계획은 10:00에 만료됩니다. 09:50 갱신은 같은 `planId`와 기존 재고 기준을 사용하고 10:00부터는 새 전체 계획이 필요합니다. |
 
 지점과 센터를 정렬하고 결합 결과를 반영한 뒤 정책 ID와 전체 계획 ID를 만듭니다. 재시도에는 같은 요청 ID·순번·관측 자료·판본을 사용합니다. [통합 검사](../../tests/test_inference_mileage.py)는 서울·대전의 서비스 ID 복원, 일부 지점 미지원, 순서 변경, 잔액 소진과 만료·복구를 확인합니다. 실제 저장과 발행, 중복 적용 방지는 Prediction이 담당합니다.
@@ -277,7 +277,7 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/api/v1/tenants/001/pr
 uv run --locked python -m ai_backend.api.seoul --drive-root "$drive" --day 2025-07-02 --tenant-id 001 --predictor average
 ```
 
-[과거 평균 보완 방식](../simulation/rebalancing.md#예측기-선택)은 같은 대여소·10분 칸에서 같은 요일, 평일 또는 주말, 전체 요일 순으로 근거를 찾습니다. 결과의 `forecastVersion`은 `past-avg-v2/적용일/프로필해시`입니다. 전망을 제공한 지점이 없으면 버전은 null입니다.
+[과거 평균 보완 방식](../simulation/rebalancing.md#예측기-선택)은 같은 대여소·10분 칸에서 같은 요일, 평일 또는 주말, 전체 요일 순으로 근거를 찾습니다. Python 응답 모델의 원본 판본은 `past-avg-v2/적용일/프로필해시`입니다. 이 값은 40자를 초과하므로 v1 JSON의 `forecastVersion`은 `ml-`로 시작하는 35자 공개 식별자입니다. 전망을 제공한 지점이 없으면 `null`을 반환합니다.
 
 **모델 C로 시작**할 때는 120분 모델 폴더와 해당 월의 입력이 필요합니다. `--drive-root`에는 공유 루트를 지정하세요. 서울 학습셋은 `training_sets/`와 `regions/seoul/training_sets/`를 지원하며 두 폴더가 모두 있으면 `training_sets/`를 우선합니다. 하루 144회분의 수요를 미리 계산합니다. 기존처럼 `--model-c`만 지정해도 됩니다. 모델 로딩에 실패하면 시작을 중지합니다.
 
@@ -447,13 +447,15 @@ uv run --locked pytest -q tests/test_prediction_api.py tests/test_full_plan.py t
 5. **단독 T의 운영 자격**　규칙 C 지급과 학습 트럭 T를 정상 조합으로 선택·유지하고 장애 대체와 구분해 기록할 수 있어야 한다. [현재 분리 API](prediction-v2.md#관측-마감과-적용-시각)의 `MILEAGE_FALLBACK`은 이 자격을 충족하지 않는다. E0-A를 일부러 실패시켜 T를 서비스하지 않는다. 정상 C 선택과 운영 승인이 갖춰질 때까지 단독 T는 모의 진단과 결합안의 대조에만 쓴다. 이 설계로 API 필드나 기본 동작을 변경하지 않는다.
 6. **전환과 철회**　동일 입력의 로컬·컨테이너 결과, 한 정책 장애 격리, 보류와 규칙 위임·명시적 0%, 재시도 중복 방지와 직전 승인 묶음 복구를 확인한다. 불일치를 임의의 10개·0대·0P로 덮지 않는다. 실제 지연 허용선, 운영 K·차량 자원, 백엔드 공동 시험과 담당자 승인은 전환 전에 별도로 확인한다.
 
+**판본 대조** · [#159의 v1 JSON 응답 규칙](api.md#3-응답-적용)은 `forecastVersion`·`policyVersion`의 공개 표기에만 적용한다. 40자 이하와 `null`은 유지하고 더 긴 값은 35자 식별자로 보낸다. 배포 명세·체크포인트는 원본 판본과 서명으로 대조한다. split-v2 응답이나 학습 재개 검사에 이 단축 규칙을 적용하지 않는다.
+
 #### 신규 대전 학습과 추론의 동등성 검사
 
 `[설계결정]` 같은 지점·시각·관측·계획과 버전의 로컬 정책, 저장 후 복원, split-v2 출력을 비교한다. 아래는 **운영 전 구현·검증 조건**이며 현행 서버의 보장 범위와 구분한다.
 
 | 대조 항목 | 현행 경로와 전환 조건 |
 |---|---|
-| T 배차 복원 | [모델 로더](../../src/ai_backend/api/independent_artifacts.py)는 서울 T에만 [주기 복원](../../src/ai_backend/inference/split_truck.py)을 적용한다. 신규 T는 양 지역 모두 저장한 `spec.dispatch`에서 주기를 복원하고 해당 지역의 근무표와 결합한다. 복원 불가·불일치 시 해당 모델 전환을 보류한다. R4로 학습한 T를 매 10분 개입으로 바꾸지 않는다. |
+| T 배차 복원 | [모델 로더](../../src/ai_backend/api/independent_artifacts.py)는 서울 T에만 [주기 복원](../../src/ai_backend/inference/split_truck.py)을 적용한다. 신규 T는 양 지역 모두 저장한 `spec.dispatch`에서 주기를 복원하고 해당 지역의 근무표와 결합한다. 탐색 전략·작업 분할 방식은 FieldOps 실행 조건과 배포 전에 대조한다. T는 개입률만 정하며 작업 분할을 지시하지 않는다. 복원 불가·불일치 시 해당 모델 전환을 보류한다. R4로 학습한 T를 매 10분 개입으로 바꾸지 않는다. |
 | 차량·계획 | 57번째 열은 적용 시각의 편성이다. 마감 시점 `activeTruckCount`와 적재·여유가 학습의 업무 중 차량 집합과 같은 의미인지 백엔드와 대조한다. 확인된 0대 위임과 입력 누락을 구별한다. [중복 행동과 이전 계획의 불균형 표시](../models/reinforcement.md#t-관측과-허용-행동의-공통-기준)를 검사한다. K·충돌 처리와 배차 주기는 선정 판본과 맞춘다. 재사용한 `currentPlan`에는 최초 충돌 표시를 추정하지 않는다. 새 K가 충돌 판단을 바꾸면 [충돌 검산](../experiments/plan.md#대전-cap-예외와-재고-충돌-선정)부터 영향을 확인한다. |
 | 정기·긴급 | 07시 근무 시작, 휴게, 자정 이후 야간조와 01시 종료, R5 정기 사이 긴급 사례를 확인한다. 비정기 위임이 일반 신규 배차를 열지 않도록 FieldOps와 함께 검증한다. |
 | 지급·반납 | [E0-A와 규칙 대체](../../src/ai_backend/inference/split.py) 모두 같은 겨울 대여 제한을 적용한다. 구판 대전 후보망의 `RACKS`를 신규 환경에 계승하지 않는다. K를 초과한 정상 재고와 추가 반납, 마감 이후 거래의 차기 회차 반영을 확인한다. |

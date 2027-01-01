@@ -1,12 +1,20 @@
 """Prediction v1.0 응답. 성공으로 전송하기 전에 요청 원본과 범위·소속·수량을 대조한다."""
 
 from datetime import timedelta
+from hashlib import sha256
 from math import isclose
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, TypeAdapter, model_validator
+from pydantic import (
+    Field,
+    FieldSerializationInfo,
+    TypeAdapter,
+    field_serializer,
+    model_validator,
+)
 
 from .prediction_input import (
+    STORED_ID_MAX_LENGTH,
     Band,
     Count,
     Identifier,
@@ -112,6 +120,16 @@ class PolicyResult(Round):
     policy_version: Identifier | None
     forecast_version: Identifier | None
     policy_until: Kst
+
+    @field_serializer("forecast_version", "policy_version", when_used="json")
+    def public_version(
+        self, version: str | None, info: FieldSerializationInfo
+    ) -> StoredId | None:
+        """Keep the original version in Python and bound its public JSON value."""
+        if version is None or len(version) <= STORED_ID_MAX_LENGTH:
+            return version
+        prefix = "ml" if info.field_name == "forecast_version" else "rl"
+        return f"{prefix}-{sha256(version.encode()).hexdigest()[:32]}"
 
 
 class FullResponse(PolicyResult):

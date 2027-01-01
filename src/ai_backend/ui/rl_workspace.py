@@ -566,6 +566,7 @@ def rl_workspace(
                     "auto",
                     DEFAULT_DISPATCH.routing_preset,
                     DEFAULT_DISPATCH.cadence.value,
+                    DEFAULT_DISPATCH.split_mode,
                     *(panel.defaults[key] for key in panel.controls),
                 ),
             )
@@ -797,7 +798,12 @@ def rl_workspace(
                     ).props("outlined dense")
                     response = response_field()
                 dispatch = DispatchPanel()
-                for field in (dispatch.algorithm, dispatch.cadence, policy):
+                for field in (
+                    dispatch.algorithm,
+                    dispatch.cadence,
+                    dispatch.split_mode,
+                    policy,
+                ):
                     field.on_value_change(
                         lambda: dispatch.preview(get_region_id(), policy.value)
                     )
@@ -846,6 +852,7 @@ def rl_workspace(
                     device,
                     dispatch.algorithm,
                     dispatch.cadence,
+                    dispatch.split_mode,
                     *panel.controls.values(),
                 )
                 legacy_hint = ui.label(
