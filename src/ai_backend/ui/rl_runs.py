@@ -350,6 +350,13 @@ def read_latest(folder: Path, *, region: str = SEOUL) -> SavedRun | None:
     )
     if not steps:
         return None
+    return read_step(folder, steps, region=region)
+
+
+def read_step(folder: Path, steps: int, *, region: str) -> SavedRun:
+    """비교표가 가리키는 단계만 읽는다. 최신 단계로 대체하지 않는다."""
+    if folder != get_region(region).run_path(folder.name) or type(steps) is not int or steps <= 0:
+        raise ValueError("잘못된 실행 경로 또는 단계")
     path = folder / f"step-{steps:09d}"
     manifest = path / "manifest.json"
     marker = path / "COMPLETE"
