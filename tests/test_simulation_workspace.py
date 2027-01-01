@@ -348,6 +348,17 @@ def test_offline_validation_playback_and_preset(monkeypatch):
     asyncio.run(check())
 
 
+def test_t08_comparison_keeps_fixed_split_once():
+    from ai_backend.rebalancing.fieldops.routing_settings import routing_settings
+    from ai_backend.ui.routing_workspace import split_strategies
+
+    presets = {key: routing_settings(key) for key in ("R02", "T08")}
+    for mode in ("adaptive", "fixed", "both"):
+        result = split_strategies(presets, mode)
+        assert result["T08"] == presets["T08"]
+        assert len(result) == (3 if mode == "both" else 2)
+
+
 def test_routing_workspace_preview_run_and_details(tmp_path, monkeypatch):
     from datetime import date
     from threading import Lock

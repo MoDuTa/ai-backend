@@ -170,7 +170,8 @@ def test_independent_training_and_baselines_share_dispatch(
 
 
 @pytest.mark.parametrize("region", ["seoul", "daejeon"])
-def test_e0a_training_from_calendar(tmp_path, monkeypatch, region):
+@pytest.mark.parametrize("preset", ["R10", "T08"])
+def test_e0a_training_from_calendar(tmp_path, monkeypatch, region, preset):
     pytest.importorskip("torch")
     pytest.importorskip("gymnasium")
     from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
@@ -181,7 +182,7 @@ def test_e0a_training_from_calendar(tmp_path, monkeypatch, region):
     monkeypatch.chdir(tmp_path)
     req = replace(
         fixture_inputs(monkeypatch, tmp_path, region),
-        dispatch=DispatchSettings("R10", "R5"),
+        dispatch=DispatchSettings(preset, "R5"),
     )
     for invalid in [
         {"model_id": "model-" + "a" * 64},
@@ -213,14 +214,24 @@ def test_e0a_training_from_calendar(tmp_path, monkeypatch, region):
     assert saved.request(12).dispatch == req.dispatch
     from ai_backend.ui.independent_workspace import _dispatch_label
 
-    assert "R10 · R5" in _dispatch_label(saved)
+    assert f"{preset} · R5" in _dispatch_label(saved)
     days = saved.spec["inputs"]["days"]
     other = {"routes": {**next(iter(days.values()))["routes"], "cadence": "R2"}}
     with pytest.raises(ValueError, match="날짜별 배차"):
         DispatchSettings.from_training_days({**days, "other": other})
     with pytest.raises(ValueError, match="배차 조건"):
         DispatchSettings.from_training_days({"day": {}})
-    assert saved.spec["dispatch"]["routing_preset"] == "R10"
+    assert saved.spec["dispatch"]["routing_preset"] == preset
+    if preset == "T08":
+        for day in days.values():
+            actual = day["routes"]["routing"]
+            assert actual["split_mode"] == "fixed" and actual["split"] == 5
+            assert (actual["candidate_limit"], actual["partial_candidate_limit"]) == (
+                432,
+                108,
+            )
+            assert actual["full_ms"] == actual["partial_ms"] == 100
+            assert actual["solution_limit"] == 5
     assert saved.spec["dispatch"]["cadence"] == "R5"
     assert saved.spec["inputs"]["days"][str(req.first)]["routes"]["cadence"] == "R5"
     assert saved.spec["independent"]["simulated_fleet"]
@@ -240,7 +251,9 @@ def test_e0a_training_from_calendar(tmp_path, monkeypatch, region):
     with pytest.raises(ValueError, match="판본"):
         check_checkpoint(manifest, region)
     train_region(tmp_path, saved.request(12, device="cpu"), lambda **row: None, Event())
-    assert read_latest(run, region=region).steps == 12
+    resumed = read_latest(run, region=region)
+    assert resumed.steps == 12
+    assert resumed.spec["dispatch"] == saved.spec["dispatch"]
     stages = [row["stage"] for row in history if "stage" in row]
     ready = max(i for i, stage in enumerate(stages) if "자료와 권역 준비" in stage)
     assert stages[ready + 1] == "B·C 학습일 보상 검산 0/2"

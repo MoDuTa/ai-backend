@@ -64,6 +64,34 @@ def test_split_setting_compatibility_and_mismatch():
         replace(fixed.routing, split=3)
 
 
+def test_t08_preset_is_fixed_in_live_and_saved_dispatch():
+    from ai_backend.rebalancing.fieldops.dispatch_checkpoint import (
+        dispatch_record,
+        recorded_dispatch,
+    )
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
+
+    choice = DispatchSettings("T08")
+    assert choice.routing == replace(
+        routing_settings("R06"),
+        candidate_limit=432,
+        partial_candidate_limit=108,
+        partial_ms=100,
+        split_mode="fixed",
+    )
+    assert choice.cadence.value == "R1"
+    with pytest.raises(ValueError, match="고정 5대"):
+        DispatchSettings("T08", split_mode="adaptive")
+    days = {"day": {"routes": {"routing": choice.routing.input_signature()}}}
+    record = dispatch_record(days, None)
+    assert (
+        recorded_dispatch(record) == DispatchSettings.from_training_days(days) == choice
+    )
+    record["routing"]["split_mode"] = "adaptive"
+    with pytest.raises(ValueError, match="고정 5대"):
+        recorded_dispatch(record)
+
+
 def test_identical_pre_solver_snapshot_and_comparison():
     engine, fleet, truck = setup(service_seconds=45)
     truck.skipped_until["other"] = AT + timedelta(minutes=30)
@@ -383,13 +411,15 @@ def test_real_solver_roundtrip_on_synthetic_city(
     split = load_registered_split(region)
     publish_date_split(tmp_path, split)
     cfg = Settings("C", date.fromisoformat(day), "average", 10, region=region)
-    plan = Comparison(cfg, cfg.day, {k: routing_settings(k) for k in ("R02", "R03")})
+    plan = Comparison(
+        cfg, cfg.day, {k: routing_settings(k) for k in ("R02", "R03", "T08")}
+    )
     report = compare(tmp_path, plan, progress=lambda _: None)
     assert report["sources"][day]["policy"]["date_split"] == split.identity()
     assert report["sources"][day]["config"]["emergency_percent"] == percent
-    assert len(report["rows"]) == 2
+    assert len(report["rows"]) == 3
     assert all(r["routing"]["attempts"] for r in report["rows"])
-    assert read_result(region, report["id"])["count"] == 2
+    assert read_result(region, report["id"])["count"] == 3
     with pytest.raises(ValueError, match="변경"):
         path = area.directory("routing") / report["id"] / (day + ".jsonl.gz")
         path.write_bytes(b"invalid")

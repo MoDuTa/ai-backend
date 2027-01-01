@@ -183,6 +183,33 @@ def test_solver_applies_partial_candidate_cap_even_for_unlimited_full_round(
     assert stats["excluded_units"] == len(visits) - expected
 
 
+@pytest.mark.parametrize("full, cap", [(True, 432), (False, 108)])
+@pytest.mark.parametrize("load", [0, 15])
+def test_t08_candidate_cap_and_first_feasible_stop(full, cap, load):
+    from ai_backend.rebalancing.fieldops.snapshot import DispatchInput
+
+    # 수거 후보로 상한을 채운 뒤 만차 차량만 배치 후보 한 건을 추가한다.
+    visits = [Visit(str(i), "C01", "101", pickup=5) for i in range(450)]
+    visits.append(Visit("extra", "C01", "102", delivery=1))
+    case = DispatchInput(
+        "C01",
+        AT,
+        full,
+        BASE,
+        [Truck("T", "C01", BASE, load)],
+        {"T": ()},
+        visits,
+        {"101": BASE, "102": (37.501, 127.0)},
+        {},
+        (),
+        DispatchSettings("T08").routing,
+    )
+    stats = {}
+    case.plan(case.settings, stats=stats)
+    assert stats["nodes"] == cap + (1 if load == 15 else 0)
+    assert stats["excluded_units"] == (450 - cap) * 5 + (0 if load == 15 else 1)
+
+
 def test_routing_defaults_and_preset_isolation():
     with pytest.raises(ValueError, match="프리셋"):
         routing_settings("R00")

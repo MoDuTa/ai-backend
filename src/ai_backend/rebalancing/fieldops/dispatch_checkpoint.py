@@ -1,12 +1,12 @@
 """학습에서 고른 프리셋과 날짜별 차량 엔진이 실제 적용한 배차 조건을 대조한다."""
 
-from dataclasses import asdict, replace
+from dataclasses import asdict
 
 from .routing_settings import (
-    ROUTING_PRESETS,
     DispatchCadence,
     DispatchSettings,
     RoutingSettings,
+    matching_preset,
 )
 
 
@@ -45,12 +45,8 @@ def _effective(days: dict) -> tuple[RoutingSettings, DispatchCadence] | None:
 
 
 def _identify(settings: RoutingSettings, cadence: DispatchCadence) -> DispatchSettings:
-    for key, preset in ROUTING_PRESETS.items():
-        if (
-            replace(preset, split_mode=settings.split_mode).with_operation(settings)
-            == settings
-        ):
-            return DispatchSettings(key, cadence, split_mode=settings.split_mode)
+    if key := matching_preset(settings):
+        return DispatchSettings(key, cadence, split_mode=settings.split_mode)
     return DispatchSettings(cadence=cadence, routing_override=settings)
 
 

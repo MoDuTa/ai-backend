@@ -14,6 +14,7 @@ from .shifts import DEFAULT_EMERGENCY_PERCENT
 type Point = tuple[float, float]
 CAPACITY = 15
 DEFAULT_ROUTING_PRESET = "R02"
+T08 = "T08"
 SPLIT_MODES = MappingProxyType({"adaptive": "차량 여력 기반", "fixed": "고정 5대"})
 
 
@@ -228,6 +229,15 @@ ROUTING_PRESETS = MappingProxyType(
                 ("R12", 288, 500),
             )
         },
+        # 서울 T08 실험과 동일하게 후보 상한은 센터별 분할 노드 수로 센다.
+        T08: replace(
+            _DEFAULT,
+            split_mode="fixed",
+            candidate_limit=432,
+            partial_candidate_limit=108,
+            full_ms=100,
+            partial_ms=100,
+        ),
     }
 )
 
@@ -236,6 +246,19 @@ def routing_settings(preset: str) -> RoutingSettings:
     if not isinstance(preset, str) or preset not in ROUTING_PRESETS:
         raise ValueError(f"지원하지 않는 배차 프리셋입니다: {preset}")
     return ROUTING_PRESETS[preset]
+
+
+def matching_preset(settings: RoutingSettings) -> str | None:
+    """차량 운행 조건은 별도로 대조하되 T08의 고정 분할은 반드시 확인한다."""
+    for key, preset in ROUTING_PRESETS.items():
+        if key == T08 and settings.split_mode != preset.split_mode:
+            continue
+        if (
+            replace(preset, split_mode=settings.split_mode).with_operation(settings)
+            == settings
+        ):
+            return key
+    return None
 
 
 class DispatchCadence(StrEnum):
@@ -280,9 +303,11 @@ class DispatchSettings:
         else:
             if self.routing_preset is None:
                 object.__setattr__(self, "routing_preset", DEFAULT_ROUTING_PRESET)
-            routing_settings(self.routing_preset)
+            preset = routing_settings(self.routing_preset)
             if self.split_mode is None:
-                object.__setattr__(self, "split_mode", "adaptive")
+                object.__setattr__(self, "split_mode", preset.split_mode)
+            if self.routing_preset == T08 and self.split_mode != preset.split_mode:
+                raise ValueError("T08은 고정 5대 분할만 지원합니다.")
             if (
                 not isinstance(self.split_mode, str)
                 or self.split_mode not in SPLIT_MODES
@@ -314,12 +339,8 @@ class DispatchSettings:
                 raise ValueError("학습 날짜별 배차 조건이 서로 다릅니다.")
             first = current
         settings, cadence = first
-        for key, preset in ROUTING_PRESETS.items():
-            if (
-                replace(preset, split_mode=settings.split_mode).with_operation(settings)
-                == settings
-            ):
-                return cls(key, cadence, split_mode=settings.split_mode)
+        if key := matching_preset(settings):
+            return cls(key, cadence, split_mode=settings.split_mode)
         raise ValueError("저장된 배차 알고리즘을 현재 프리셋에서 찾을 수 없습니다.")
 
     @property

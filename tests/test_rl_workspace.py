@@ -285,8 +285,15 @@ def test_start_truck_with_rule_mileage(tmp_path, monkeypatch, region):
                 policy.set_value("T")
                 [algorithm] = user.find(marker="rl-routing-preset").elements
                 [cadence] = user.find(marker="rl-dispatch-cadence").elements
+                [split] = user.find(marker="rl-split-mode").elements
+                algorithm.set_value("T08")
+                assert not split.visible
                 algorithm.set_value("R10")
+                assert split.visible and split.value == "adaptive"
+                algorithm.set_value("T08")
                 cadence.set_value("R2")
+            await user.should_see("전체/부분 후보 상한 432/108")
+            await user.should_see("T08 · 신규 작업은 5대씩")
             await user.should_see(
                 "하루 정기 배차 30회" if region == "seoul" else "하루 정기 배차 48회"
             )
@@ -305,7 +312,7 @@ def test_start_truck_with_rule_mileage(tmp_path, monkeypatch, region):
             request = slot.policy.status.request
             assert request.region == region and request.policy == "T"
             assert request.experiment == TRUCK_EXPERIMENT
-            assert request.dispatch == DispatchSettings("R10", "R2")
+            assert request.dispatch == DispatchSettings("T08", "R2", split_mode="fixed")
             if region == "seoul":
                 assert request.seoul_balanced_t
             assert request.mileage_partner is None and request.model_id is None

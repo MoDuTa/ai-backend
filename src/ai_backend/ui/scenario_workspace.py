@@ -15,9 +15,7 @@ from ai_backend.rebalancing.evaluation.validation import Settings, validate_day
 from ai_backend.rebalancing.fieldops.routing_settings import (
     DEFAULT_DISPATCH,
     ROUTING_PRESETS,
-    SPLIT_MODES,
     DispatchCadence,
-    DispatchSettings,
 )
 from ai_backend.rebalancing.regions import get_region
 
@@ -31,7 +29,7 @@ from .experiment_settings import (
 )
 from .independent_workspace import independent_workspace
 from .policy_diagnostics import show_diagnostics
-from .rl_dispatch import saved_dispatch_label
+from .rl_dispatch import saved_dispatch_label, selected_dispatch, split_selector
 from .routing_workspace import routing_workspace
 
 SLOTS = Lock()
@@ -79,9 +77,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
 
     def baseline_choice():
         if interval.value and presets[preset.value][1] in ("none", "rule"):
-            return DispatchSettings(
-                algorithm.value, cadence.value, split_mode=split_mode.value
-            )
+            return selected_dispatch(algorithm, cadence, split_mode)
         return None
 
     def update_label():
@@ -335,11 +331,9 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
                 value=DEFAULT_DISPATCH.cadence.value,
                 label="기준 정책 배차 주기",
             ).classes("w-60")
-            split_mode = ui.select(
-                dict(SPLIT_MODES),
-                value=DEFAULT_DISPATCH.split_mode,
-                label="기준 정책 작업 분할",
-            ).classes("w-52")
+            split_mode = split_selector(algorithm, "기준 정책 작업 분할").classes(
+                "w-52"
+            )
         ui.label(
             "정기 배차 시 E·F는 학습 당시 알고리즘과 주기, 분할 방식을 사용합니다. 5분 중간 점검은 R1에서만 가능합니다."
         ).classes("subtle")
