@@ -20,7 +20,7 @@ function createRoadReplay(map, records, locations, pane, colors) {
     function delta() {
       let value = 0, shift = 0, chunk;
       do {
-        if (cursor >= line.length || shift > 30) throw new Error('Invalid route geometry');
+        if (cursor >= line.length || shift >= 30) throw new Error('Invalid route geometry');
         chunk = line.charCodeAt(cursor++) - 63;
         if (chunk < 0 || chunk > 63) throw new Error('Invalid route geometry');
         value |= (chunk & 31) << shift;
@@ -31,8 +31,10 @@ function createRoadReplay(map, records, locations, pane, colors) {
     while (cursor < line.length) {
       lat += delta();
       lon += delta();
+      if (Math.abs(lat) > 90e6 || Math.abs(lon) > 180e6) throw new Error('Invalid route geometry');
       points.push(map.project([lat / 1e6, lon / 1e6], 0));
     }
+    if (points.length < 2) throw new Error('Invalid route geometry');
     return points;
   }
 
@@ -40,7 +42,15 @@ function createRoadReplay(map, records, locations, pane, colors) {
     const key = start * locations.length + end;
     if (geometries.has(key)) return geometries.get(key);
     const line = encoded.get(key);
-    const points = line ? decode(line) : [map.project(locations[start], 0), map.project(locations[end], 0)];
+    let points;
+    if (line) {
+      try {
+        points = decode(line);
+      } catch {
+        // The route cache is optional. Cache the straight fallback below.
+      }
+    }
+    points ??= [map.project(locations[start], 0), map.project(locations[end], 0)];
     const path = [points[0]];
     const distances = [0];
     for (const point of points.slice(1)) {

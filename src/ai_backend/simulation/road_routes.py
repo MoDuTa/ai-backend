@@ -16,6 +16,13 @@ from ai_backend.storage.filesystem import FileStore
 DEFAULT_GRAPH = "seoul-bike-20261226-a2c53a0b-osrm26.11"
 DRIVE_ROADS = Path("experiments/reinforcement/seoul/road_routes")
 BATCH = re.compile(r"(?:seed|routes)-([0-9a-f]{64})\.parquet")
+# Each latitude/longitude pair has two terminated values. Keep the format
+# check cheap here; the renderer also checks the decoded coordinates.
+POLYLINE6_PAIRS = re.compile(r"(?:[_-~]{0,5}[?-^][_-~]{0,5}[?-^]){2,}")
+
+
+def _is_encoded_route(value):
+    return isinstance(value, str) and POLYLINE6_PAIRS.fullmatch(value) is not None
 
 
 def latest_road_day(cache: Path) -> date | None:
@@ -82,10 +89,12 @@ def replay_roads(cache: Path, day: date, snapshot_day: date | None, stations, tr
             continue
         if (origin, end) in permitted:
             key = locations[origin][0] * size + locations[end][0]
-            if key in used and isinstance(row["polyline6"], str) and row["polyline6"]:
+            if key in used and _is_encoded_route(row["polyline6"]):
                 routes[key] = row["polyline6"]
     if not routes:
-        return {"road_warning": "대여소 좌표와 일치하는 도로망 경로가 없습니다."}
+        return {
+            "road_warning": "사용 가능한 도로망 경로가 없어 직선 경로로 재생합니다."
+        }
 
     covered = sum(key in routes for key in moving)
     return {
@@ -150,7 +159,7 @@ def attach_cached_roads(cache: Path, drive: Path | None, views):
             seen.add(entry.name)
             for row in rows:
                 key = row["origin"], row["destination"], row["coordinates"]
-                if key in needed and row["geometry"]:
+                if key in needed and _is_encoded_route(row["geometry"]):
                     cached[key] = row["geometry"]
         if needed <= cached.keys():
             break
