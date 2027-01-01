@@ -14,6 +14,63 @@ from ai_backend.inference.split import create_split_app
 from ai_backend.inference.split_demo import demo_resolver
 
 
+@pytest.mark.parametrize(("tenant", "region"), [("001", "seoul"), ("002", "daejeon")])
+def test_partial_station_csv_holds_only_unmapped_rows(tenant, region, monkeypatch):
+    from ai_backend.api.independent_bundle import BundleResolver
+    from ai_backend.inference.split_demo import demo_files
+
+    for code in ("001", "002"):
+        monkeypatch.setenv(
+            "MODUTA_AI_TOKEN_SHA256_" + code,
+            sha256(headers(code)["X-Internal-Token"].encode()).hexdigest(),
+        )
+    files = demo_files(tenant, region, AT)
+    key = f"models/{region}/active.json"
+    pointer = json.loads(files[key])
+    day = pointer["stations"]["day"]
+    path = f"stations/{tenant}/{day}.csv"
+    number = "103" if region == "seoul" else "ST0004"
+    files[path] += (
+        f"{tenant},unknown,,c,20,36,127,{day}T00:00:00+09:00\n"
+        f"{tenant},missing-center,{number},,20,36,127,{day}T00:00:00+09:00\n"
+    ).encode()
+    pointer["stations"]["sha256"] = sha256(files[path]).hexdigest()
+    files[key] = json.dumps(pointer).encode()
+    resolver = BundleResolver(lambda k, limit: files[k], clock=lambda: AT, split=True)
+    resolver.synthetic = True
+    with TestClient(
+        create_split_app(resolver, clock=lambda: AT), headers=headers(tenant)
+    ) as client:
+        for kind in ("forecast", "mileage", "truck"):
+            data = sample(tenant, kind)
+            for name in ("unknown", "missing-center"):
+                data["stations"].append(dict(data["stations"][0], stationId=name))
+            response = client.post(f"/api/v2/tenants/{tenant}/{kind}", json=data)
+            assert response.status_code == 200, response.text
+            good, *held = response.json()["stations"]
+            assert good[kind]["available"]
+            assert [r[kind]["reason"] for r in held] == ["STATION_NOT_FOUND"] * 2
+
+
+def test_split_table_rejects_ambiguous_numbers_but_keeps_unique_station():
+    from ai_backend.api.independent_artifacts import split_stations
+    from ai_backend.inference.stations import parse_table
+
+    def load(rows):
+        data = "stationId,stationNo,centerId,capacity,latitude,longitude,changedAt\n"
+        for values in rows:
+            data += values + ",20,36,127,2024-02-28T00:00:00+09:00\n"
+        table = parse_table("001", AT.date(), data.encode())
+        return split_stations(table, AT, {}, {"101", "102", "103"})[0]
+
+    rows = ["a,101,x", "b,0101,y", "c,102,", "d,103,x", "e,,x"]
+    assert list(load(rows)) == ["d"]
+    with pytest.raises(ValueError, match="서비스 ID"):
+        load(rows + ["d,104,y"])
+    with pytest.raises(ValueError, match="연결할 수"):
+        load(rows[:3])
+
+
 def demo_client(monkeypatch, *, with_truck=True):
     for tenant in ("001", "002"):
         monkeypatch.setenv(
