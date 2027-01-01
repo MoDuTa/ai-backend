@@ -505,7 +505,7 @@ def _matrix(
                 experiment,
                 dispatch=dispatch,
                 resources=scenario,
-                daily_budget=meta["daily_budget"],
+                daily_budget=meta.get("daily_budget", False),
             )
             if prepared.holidays != variants["T"].holidays:
                 raise ValueError("공휴일 판본이 달라졌습니다.")

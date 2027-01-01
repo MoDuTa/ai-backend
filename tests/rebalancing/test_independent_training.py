@@ -1015,7 +1015,8 @@ def check_table(batch, region, *, scheduled):
         assert csv_row["마감 미결(건)"] == ("0" if r["terminal"] else "")
 
 
-def test_matrix_cancel_during_preparation(monkeypatch):
+@pytest.mark.parametrize("budget_setting", [{}, {"daily_budget": True}])
+def test_matrix_cancel_during_preparation(monkeypatch, budget_setting):
     from contextlib import nullcontext
     from dataclasses import asdict
     from types import SimpleNamespace
@@ -1041,8 +1042,13 @@ def test_matrix_cancel_during_preparation(monkeypatch):
             raise InterruptedError("비교 중단")
 
     prepared = SimpleNamespace(holidays=(), add=lambda day, *_: added.append(day))
+
+    def prepare(*args, daily_budget, **kwargs):
+        assert daily_budget is budget_setting.get("daily_budget", False)
+        return prepared
+
     monkeypatch.setattr(compare, "DayCache", lambda _: Cache())
-    monkeypatch.setattr(compare, "IndependentDays", lambda *a, **kw: prepared)
+    monkeypatch.setattr(compare, "IndependentDays", prepare)
     with pytest.raises(InterruptedError, match="비교 중단"):
         compare._matrix(
             SimpleNamespace(get=load),
@@ -1052,7 +1058,11 @@ def test_matrix_cancel_during_preparation(monkeypatch):
             None,
             None,
             {"T": prepared},
-            {"matrix": {scenario.label: asdict(scenario)}, "purpose": "development"},
+            {
+                "matrix": {scenario.label: asdict(scenario)},
+                "purpose": "development",
+                **budget_setting,
+            },
             progress,
             dispatch=None,
         )
