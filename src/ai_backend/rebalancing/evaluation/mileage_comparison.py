@@ -95,6 +95,15 @@ def _measure(engine, signature, day, name, progress):
         offer_unavailable_at=budget["offer_unavailable_at"],
         exhausted_at=budget["exhausted_at"],
     )
+    if "daily" in budget:
+        cap = budget["daily"]
+        daily.update(
+            day_limit=cap["limit"],
+            day_remaining=cap["closing_remaining"],
+            day_paid=cap["approved_points"],
+            day_below_100_at=cap["below_100_at"],
+            day_denied=cap["denied"],
+        )
     for kind in (EventKind.RENTAL, EventKind.RETURN):
         key = kind.name.lower()
         daily[key + "_points"] = report["mileage"][key]["approved_points"] + sum(
@@ -185,13 +194,14 @@ def summarize(rows, days):
     return totals
 
 
-def compare_rules(drive, *, progress=print, reuse=True):
+def compare_rules(drive, *, progress=print, reuse=True, daily_budget=False):
     area = get_region(SEOUL)
     split = verify_registered_split(drive, SEOUL)
     days = selected(split)
     context = {
         "version": VERSION,
         "split": split.identity(),
+        "daily_budget": daily_budget,
         "code_sha256": code_hash(),
         "ortools": ortools.__version__,
     }
@@ -215,7 +225,13 @@ def compare_rules(drive, *, progress=print, reuse=True):
             record_usage([day], "training", SEOUL)
             with DayCache([day]) as store:
                 prepared = IndependentDays(
-                    drive, area, [day], "main", store, Experiment(lead_minutes=2)
+                    drive,
+                    area,
+                    [day],
+                    "main",
+                    store,
+                    Experiment(lead_minutes=2),
+                    daily_budget=daily_budget,
                 )
                 forecast = inputs.load_average(drive, day)
                 raw = audit.load_day(inputs, drive, day, area.directory("cache"))
@@ -266,6 +282,10 @@ def read_comparison(key):
     if (
         result["version"] != VERSION
         or result["id"] != key
+        or any(
+            ("day_limit" in row) is not result.get("daily_budget", False)
+            for row in result["rows"]
+        )
         or result["summary"] != summarize(result["rows"], result["days"])
     ):
         raise ValueError("규칙 비교 판본 또는 합계가 다릅니다.")
@@ -286,6 +306,11 @@ def daily_csv(result):
         "abandonments",
         "monthly_limit",
         "opening_remaining",
+        "day_limit",
+        "day_paid",
+        "day_remaining",
+        "day_below_100_at",
+        "day_denied",
         "potential_points",
         "approved_points",
         "next_month_points",
@@ -308,11 +333,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--drive", required=True, type=Path)
     parser.add_argument(
+        "--daily-budget", action="store_true", help="지자체 일일 한도 적용"
+    )
+    parser.add_argument(
         "--fresh", action="store_true", help="완료일 캐시를 읽거나 쓰지 않고 재실행"
     )
     args = parser.parse_args()
     result = compare_rules(
-        args.drive, reuse=not args.fresh, progress=lambda msg: print(msg, flush=True)
+        args.drive,
+        reuse=not args.fresh,
+        progress=lambda msg: print(msg, flush=True),
+        daily_budget=args.daily_budget,
     )
     path = folder() / result["id"]
     path.with_suffix(".csv").write_bytes(daily_csv(result))

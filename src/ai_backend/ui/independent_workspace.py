@@ -101,6 +101,14 @@ def _exposure(batch, condition, policy):
 
 def _headings(batch):
     headings = HEADINGS
+    if batch.get("daily_budget"):
+        headings = headings | {
+            "day_limit": "일일 한도(P)",
+            "day_paid": "자정 전 승인(P)",
+            "day_remaining": "일일 잔액(P)",
+            "day_below_100_at": "일일 잔액 100P 미만 시각",
+            "day_denied": "일일 한도 거절(건)",
+        }
     if batch.get("region") == SEOUL:
         headings = headings | SEOUL_EXPOSURE | {"return_failures": "첫 반납 실패(보조)"}
     if "routing_preset" in batch.get("dispatch", {}):
@@ -133,6 +141,14 @@ def daily_rows(batch):
     for row in batch["rows"]:
         values = {**row["overlap"], **row, "settlement_status": settlement_status(row)}
         values.update(batch.get("resources", {}))
+        if cap := row.get("daily"):
+            values.update(
+                day_limit=cap["limit"],
+                day_paid=cap["approved_points"],
+                day_remaining=cap["closing_remaining"],
+                day_below_100_at=cap["below_100_at"] or "없음",
+                day_denied=cap["denied"],
+            )
         if (config := batch.get("dispatch")) and "routing_preset" in config:
             values.update(
                 routing_preset=config["routing_preset"] or "직접 설정",
@@ -252,7 +268,17 @@ def _campaign_report(report):
         )
 
 
+def _budget_label(batch):
+    if batch.get("daily_budget"):
+        ui.label(
+            "지자체 일일 한도 ON · 월 잔액을 남은 일수로 나눔 · 모의 비교용, C0 제외"
+        )
+    else:
+        ui.label("지자체 일일 한도 OFF · 기존 월 예산 적용")
+
+
 def _report(batch, open_saved):
+    _budget_label(batch)
     if "campaign" in batch:
         _campaign_report(batch["campaign"])
     uid = batch["batch_id"]
@@ -607,6 +633,7 @@ def _execute(
     sweep="selected",
     episode_days=None,
     campaign_source=None,
+    daily_budget=False,
 ):
     from ai_backend.rebalancing.evaluation.independent_comparison import (
         compare_independent,
@@ -633,6 +660,7 @@ def _execute(
             truck=truck,
             sweep=sweep,
             **({"campaign_source": campaign_source} if campaign_source else {}),
+            **({"daily_budget": True} if daily_budget else {}),
             **({"episode_days": episode_days} if episode_days else {}),
             progress=progress,
         )
@@ -683,6 +711,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         resource.set_value("standard")
         stress.set_value(False)
         model.set_options({}, value=None)
+        daily_cap.set_value(False)
         history.set_options({}, value=None)
         output.clear()
         status.set_text("목록을 갱신하세요.")
@@ -703,6 +732,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         truck.set_value("")
         model.set_value(saved.run_id)
         stress.set_value(False)
+        daily_cap.set_value(batch.get("daily_budget", False))
         resource.set_value(ResourceScenario.restore(region, batch["resources"]).label)
         status.set_text(
             "기록의 모델과 실험 설정을 복사했습니다. 입력 자료는 실행 시 다시 확인합니다."
@@ -808,7 +838,8 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                     reference,
                     sweep.value if truck.value else "selected",
                     length or None,
-                    *((source,) if source else ()),
+                    source,
+                    daily_cap.value,
                 )
                 if key and length:
                     key = "episode-" + key
@@ -913,6 +944,10 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                 else "대전은 모의 차량 1대를 유지합니다. T 제외 시 자원 진단은 42건입니다. "
             )
             + "수락 0배에서도 원래 이용에 따른 적립은 유지됩니다."
+        ).classes("subtle")
+        daily_cap = ui.checkbox("지자체 일일 한도 적용", value=False)
+        ui.label(
+            "기본은 월 예산만 적용합니다. 켜면 매일 자정에 월 잔액을 오늘 포함 남은 일수로 나눕니다. 학습과 서울 C0는 그대로 유지합니다."
         ).classes("subtle")
         stress = ui.checkbox(
             "공급 60%·100%, 이동 지연 30% 포함"
@@ -1044,6 +1079,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         output = ui.column().classes("w-full gap-3")
         controls = (
             model,
+            daily_cap,
             truck,
             sweep,
             history,
@@ -1242,6 +1278,7 @@ def _matrix_report(batch):
 
 
 def _episodes_report(batch):
+    _budget_label(batch)
     if "campaign" in batch:
         _campaign_report(batch["campaign"])
     ui.label(

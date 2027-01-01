@@ -24,7 +24,7 @@ def _history():
     }
 
 
-def _execute(slot, drive, reuse, stop, queue):
+def _execute(slot, drive, reuse, stop, queue, daily_budget=False):
     if not slot.acquire(blocking=False):
         raise ValueError("이미 다른 시뮬레이션이 실행 중입니다.")
     try:
@@ -34,7 +34,12 @@ def _execute(slot, drive, reuse, stop, queue):
                 raise InterruptedError("규칙 비교를 중단했습니다.")
             queue.put(text)
 
-        return compare_rules(drive, progress=progress, reuse=reuse)
+        return compare_rules(
+            drive,
+            progress=progress,
+            reuse=reuse,
+            **({"daily_budget": True} if daily_budget else {}),
+        )
     finally:
         slot.release()
 
@@ -48,6 +53,11 @@ def _show(report):
         f"서울 · {report['routing']} / {report['cadence']} · 시드 {report['seed']} · 학습일 진단용"
     )
     ui.label(" · ".join(report["days"])).classes("subtle")
+    ui.label(
+        "지자체 일일 한도 ON · 자정 기준 균등 배분"
+        if report.get("daily_budget")
+        else "지자체 일일 한도 OFF · 기존 월 예산 적용"
+    )
     summary = report["summary"]
     if any(m["unsettled_days"] for m in summary.values()):
         ui.label(
@@ -121,6 +131,7 @@ def rule_workspace(get_drive, slot):
         stop.set()
         panel.clear()
         history.set_options({}, value=None)
+        daily_cap.set_value(False)
         status.set_text("")
 
     def tick():
@@ -151,7 +162,7 @@ def rule_workspace(get_drive, slot):
                     raise ValueError("공유 Drive를 먼저 연결하세요.")
                 cancel.set_visibility(True)
                 result = await run.io_bound(
-                    _execute, slot, drive, reuse.value, stop, queue
+                    _execute, slot, drive, reuse.value, stop, queue, daily_cap.value
                 )
                 if current != version:
                     return
@@ -201,6 +212,10 @@ def rule_workspace(get_drive, slot):
         ).classes("subtle")
         with ui.row().classes("items-center"):
             start = ui.button("학습일 14일 비교", on_click=lambda: action("run"))
+            daily_cap = ui.checkbox("지자체 일일 한도 적용", value=False)
+            ui.label(
+                "켜면 매일 자정의 월 잔액을 오늘 포함 남은 일수로 나눕니다."
+            ).classes("subtle")
             reuse = ui.checkbox("입력과 코드가 같은 완료일 재사용", value=True)
             cancel = ui.button("중단", on_click=lambda: stop.set()).props("outline")
             cancel.set_visibility(False)
@@ -212,7 +227,7 @@ def rule_workspace(get_drive, slot):
             view = ui.button("결과 보기", on_click=lambda: action("read")).props(
                 "outline"
             )
-        controls = [start, reuse, refresh, history, view]
+        controls = [start, reuse, daily_cap, refresh, history, view]
         status = ui.label().props('role="status"')
         panel = ui.column().classes("w-full")
         ui.timer(0.5, tick)

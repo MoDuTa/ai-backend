@@ -351,6 +351,7 @@ def _budget_evidence(report):
         "opening_remaining": budget["opening_remaining"],
         "remaining_after_settlement": budget["opening_remaining"] - approved,
         "exhausted_at": budget["exhausted_at"],
+        **({"daily": budget["daily"]} if "daily" in budget else {}),
         **mileage.get("seoul_thresholds", {}),
         **mileage.get("seoul_efficiency", {}),
     }
@@ -504,6 +505,7 @@ def _matrix(
                 experiment,
                 dispatch=dispatch,
                 resources=scenario,
+                daily_budget=meta["daily_budget"],
             )
             if prepared.holidays != variants["T"].holidays:
                 raise ValueError("공휴일 판본이 달라졌습니다.")
@@ -713,6 +715,8 @@ def read_batch(region, key, *, verify=True):
                 or record["condition"] != row["condition"]
                 or record["day"] != row["day"]
                 or record["seed"] != row["seed"]
+                or record.get("daily_budget", False)
+                is not batch.get("daily_budget", False)
                 or record["files"]["report.json"] != row["source_hash"]
                 or checksum(replay_dir / "report.json") != row["source_hash"]
                 or checksum(replay_dir / "timeline.jsonl.gz")
@@ -721,6 +725,10 @@ def read_batch(region, key, *, verify=True):
                 raise ValueError("지도 기록과 비교표의 조건이 다릅니다.")
             if current or matrix or batch["schema"] in (9, 10):
                 report = json.loads((replay_dir / "report.json").read_bytes())
+                if ("daily" in row) is not batch.get("daily_budget", False) or row.get(
+                    "daily"
+                ) != report["mileage"]["budget"].get("daily"):
+                    raise ValueError("재생 기록과 지자체 일일 한도 근거가 다릅니다.")
                 if (
                     region == SEOUL
                     and "above_400_minutes" in row
@@ -761,6 +769,8 @@ def list_batches(region):
                     labels[path.name] = (
                         f"{batch['created']} · {batch['model_id']} · {len(batch['campaign']['rows'])}건 · C0 포함"
                     )
+                if batch.get("daily_budget"):
+                    labels[path.name] += " · 일일 한도 ON"
                 if settings := batch.get("dispatch"):
                     labels[path.name] += (
                         f" · {settings.get('routing_preset', settings.get('preset')) or '직접 설정'} · {settings['cadence']}"
@@ -813,6 +823,7 @@ def compare_independent(
     evaluation_seed: int | None = None,
     episode_days: int | None = None,
     campaign_source: str | Path | None = None,
+    daily_budget: bool = False,
     progress=lambda message: None,
 ):
     """검증일을 임의로 교체하지 않는다. 마지막 시험 구간은 열지 않는다."""
@@ -895,6 +906,7 @@ def compare_independent(
         "region": region,
         "purpose": purpose,
         "independent_batch": batch_id,
+        "daily_budget": daily_budget,
         "created": datetime.now(KST).isoformat(timespec="seconds"),
         "model_id": run_id,
         "model_steps": steps,
@@ -1025,6 +1037,7 @@ def compare_independent(
                     delay=delay,
                     resources=resources,
                     dispatch=dispatch,
+                    daily_budget=daily_budget,
                 )
                 if set(spec["holidays"]) != {d.isoformat() for d in prepared.holidays}:
                     raise ValueError("공휴일 판본이 달라졌습니다.")

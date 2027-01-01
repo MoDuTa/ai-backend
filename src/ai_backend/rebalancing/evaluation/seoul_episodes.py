@@ -341,7 +341,14 @@ def evaluate(
     days = tuple(d for group in groups for d in group)
     with DayCache(days) as cache:
         prepared = IndependentDays(
-            drive, area, days, meta["purpose"], cache, experiment, dispatch=dispatch
+            drive,
+            area,
+            days,
+            meta["purpose"],
+            cache,
+            experiment,
+            dispatch=dispatch,
+            daily_budget=meta.get("daily_budget", False),
         )
         if {d.isoformat() for d in prepared.holidays} != set(holidays) or (
             variants and variants["T"].holidays != prepared.holidays
@@ -381,6 +388,8 @@ def list_reports():
             try:
                 batch = read(path.name)
                 suffix = " · C0 포함" if "campaign" in batch else ""
+                if batch.get("daily_budget"):
+                    suffix += " · 일일 한도 ON"
                 labels["episode-" + path.name] = (
                     f"{batch['created']} · 서울 {batch['length']}일 이월 진단 · {batch['model_id']}{suffix}"
                 )
