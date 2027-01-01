@@ -15,6 +15,13 @@ def _routing_record(raw):
     return {"split_mode": "adaptive", **raw} if isinstance(raw, dict) else raw
 
 
+def comparable_routes(routes):
+    """저장된 차량 입력을 바꾸지 않고 구형 분할 방식만 복원한다."""
+    if not isinstance(routes, dict) or "routing" not in routes:
+        return routes
+    return {**routes, "routing": _routing_record(routes["routing"])}
+
+
 def _effective(days: dict) -> tuple[RoutingSettings, DispatchCadence] | None:
     # 차량 위치·근무표는 날짜에 따라 달라도 탐색 조건과 배차 주기는 동일해야 한다.
     first = next(iter(days.values())).get("routes")
