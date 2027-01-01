@@ -63,6 +63,7 @@ class IndependentDays:
         training=False,
         dispatch: DispatchSettings = DEFAULT_DISPATCH,
         campaign: SeoulCampaign | None = None,
+        daily_budget: bool = False,
     ):
         self.root = Path(drive) / "config" / "rebalancing"
         self.area = area
@@ -88,6 +89,9 @@ class IndependentDays:
         ):
             raise ValueError("C0는 서울 지정일 하루 평가 전용입니다.")
         self.campaign = campaign
+        if type(daily_budget) is not bool or (daily_budget and training):
+            raise ValueError("지자체 일일 한도는 비교 평가 전용입니다.")
+        self.daily_budget = daily_budget
         months = {
             at.strftime("%Y-%m")
             for day in days
@@ -222,6 +226,8 @@ class IndependentDays:
             limits = SEOUL_LIMITS
         else:
             limits = planned_limits(self.area.id, data.initial.at, self.plans)
+            if self.daily_budget:
+                limits = replace(limits, city_daily=True)
         engine, fleet = routed_engine(
             data,
             forecast,

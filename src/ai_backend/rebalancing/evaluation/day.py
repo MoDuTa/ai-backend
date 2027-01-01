@@ -152,6 +152,8 @@ def run_day(
     mileage = {kind: Counter() for kind in responses}
     limited_by = Counter()
     opening_budget = engine.budget
+    daily = getattr(engine, "daily_budget", None)
+    daily_stop = start.at if daily and daily.remaining < 100 else None
     seoul = (
         SeoulPayments(start.at, opening_budget)
         if engine.mileage_assumptions.get("seoul")
@@ -251,6 +253,10 @@ def run_day(
             seoul.record(result.events, result.payments)
         for payment in result.payments:
             responses[payment.kind][payment.route + "_paid"] += payment.approved
+            if daily and payment.approved:
+                daily = replace(daily, remaining=daily.remaining - payment.approved)
+                if daily.remaining < 100 and daily_stop is None:
+                    daily_stop = payment.at
             mileage[payment.kind]["potential_points"] += payment.potential
             if budget and payment.approved:
                 budget = replace(budget, remaining=budget.remaining - payment.approved)
@@ -363,6 +369,14 @@ def run_day(
             "utilization": ratio(closing.limit - closing.remaining, closing.limit),
             "offer_unavailable_at": stopped_at.isoformat() if stopped_at else None,
         }
+        if daily:
+            budget_report["daily"] = {
+                "limit": daily.limit,
+                "approved_points": approved_points,
+                "closing_remaining": daily.remaining,
+                "below_100_at": daily_stop.isoformat() if daily_stop else None,
+                "denied": limited_by.get("city_daily", 0),
+            }
     # 자정 상태와 당일 원장은 실제 시각 기준으로 동결한다. 정산분은 마지막 보상에만 합친다.
     counts_at_midnight = engine.mileage_counts
     balance = engine.balance
