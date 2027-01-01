@@ -48,7 +48,13 @@ def predictor_hash(predictor: str) -> str:
 
 
 def execution_version(
-    region: str, purpose: str, predictor: str, kind: str, *, history=False, truck_comparison=False
+    region: str,
+    purpose: str,
+    predictor: str,
+    kind: str,
+    *,
+    history=False,
+    truck_comparison=False,
 ) -> dict:
     """학습·재개·추론·하루 검증이 공유하는 의미 단위의 판본. Torch/Gym 없이 조회한다."""
     check_purpose(purpose)
@@ -98,7 +104,11 @@ def execution_version(
         return {
             **result,
             "policy_version": "independent-truck-v1",
-            **({"model_period_mode": "retrospective-targets-v1"} if predictor.startswith("model-c:") else {}),
+            **(
+                {"model_period_mode": "retrospective-targets-v1"}
+                if predictor.startswith("model-c:")
+                else {}
+            ),
             "environment_version": independent_city,
             "observation_schema_version": "seoul-truck-57-v2"
             if region == "seoul"
@@ -248,7 +258,8 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
             if (rule == "C0") != ("seoul_campaign" in day):
                 raise ValueError("T의 C0 지정 명단과 학습 상대가 다릅니다.")
             if predictor.startswith("model-c:") and (
-                day.get("forecast_inference") != "dynamic-v1" or not day.get("profiles_sha256")
+                day.get("forecast_inference") != "dynamic-v1"
+                or not day.get("profiles_sha256")
             ):
                 raise ValueError("T 동적 모델 C의 일별 피처 판본이 없습니다.")
         model = day.get("forecast_model")

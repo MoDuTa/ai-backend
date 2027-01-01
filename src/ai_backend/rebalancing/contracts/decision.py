@@ -135,7 +135,9 @@ class PolicyInput:
     def __post_init__(self) -> None:
         _count(self.safety_stock)
         if self.mileage_averages is not None:
-            object.__setattr__(self, "mileage_averages", MappingProxyType(dict(self.mileage_averages)))
+            object.__setattr__(
+                self, "mileage_averages", MappingProxyType(dict(self.mileage_averages))
+            )
         if self.rostered_trucks is not None:
             counts = dict(self.rostered_trucks)
             if counts.keys() != {c.center_id for c in self.snapshot.centers}:

@@ -291,7 +291,9 @@ def rl_workspace(
             models_dir=models_dir,
             intercept=-1.5 if independent else RESPONSE_INTERCEPT[response.value],
             mileage_partner=reference,
-            mileage_rule=partner.value if policy.value == "T" and not reference else "C1",
+            mileage_rule=partner.value
+            if policy.value == "T" and not reference
+            else "C1",
             seoul_balanced_t=region == "seoul"
             and policy.value == "T"
             and bool(balanced_t.value),
@@ -461,7 +463,6 @@ def rl_workspace(
         for elem in (
             budget,
             response,
-
             panel_box,
             policy_hint,
             legacy_hint,
@@ -475,7 +476,13 @@ def rl_workspace(
         balanced_t.set_visibility(policy.value == "T" and get_region_id() == "seoul")
         balanced_t.set_enabled(not running)
         selectable = policy.value != "E0-A"
-        for elem in (predictor, load_models, inspect_exclusions, exclusions, model_hint):
+        for elem in (
+            predictor,
+            load_models,
+            inspect_exclusions,
+            exclusions,
+            model_hint,
+        ):
             elem.set_visibility(selectable)
         forecast_hint.set_visibility(not independent)
         for elem in (predictor, load_models):
@@ -891,6 +898,8 @@ def rl_workspace(
                 )
                 forecast_hint = ui.label().classes("subtle")
                 policy.on_value_change(lambda: controls())
+                predictor.on_value_change(lambda: controls())
+                partner.on_value_change(lambda: controls())
                 with ui.column().classes("w-full gap-1 rounded-lg border p-3"):
                     with ui.row().classes("w-full items-center justify-between"):
                         ui.label("표준화 통계").classes("font-semibold")

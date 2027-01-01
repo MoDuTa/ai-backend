@@ -660,11 +660,15 @@ def read_batch(region, key, *, verify=True):
                 raise ValueError("비용 CSV와 비교표가 다릅니다.")
         for row in batch["rows"]:
             record = read_manifest(row["replay_id"], region)
-            if record.get("forecast") != batch.get("forecast") or record.get("dispatch") != batch.get("dispatch") or (
-                batch["schema"] in _WITH_DISPATCH
-                and (
-                    not isinstance(row.get("dispatch_rounds"), dict)
-                    or row["dispatch_rounds"] != record.get("dispatch_rounds")
+            if (
+                record.get("forecast") != batch.get("forecast")
+                or record.get("dispatch") != batch.get("dispatch")
+                or (
+                    batch["schema"] in _WITH_DISPATCH
+                    and (
+                        not isinstance(row.get("dispatch_rounds"), dict)
+                        or row["dispatch_rounds"] != record.get("dispatch_rounds")
+                    )
                 )
             ):
                 raise ValueError("지도 기록과 비교표의 배차 설정이 다릅니다.")
@@ -982,11 +986,26 @@ def compare_independent(
                 runs, _ = list_model_runs(models_dir, drive, region=region)
                 folder = next((r.folder for r in runs if r.identity == selected), None)
                 if folder is None:
-                    raise ValueError("T 학습에 사용한 모델 C를 찾지 못했습니다. 동일 판본을 복원하세요.")
-                scratch = Path(stack.enter_context(TemporaryDirectory(prefix="rl-t-validation-")))
-                source = truck_model_source(folder, selected, drive, area, days, purpose, audit, scratch, label="T 검증일")
+                    raise ValueError(
+                        "T 학습에 사용한 모델 C를 찾지 못했습니다. 동일 판본을 복원하세요."
+                    )
+                scratch = Path(
+                    stack.enter_context(TemporaryDirectory(prefix="rl-t-validation-"))
+                )
+                source = truck_model_source(
+                    folder,
+                    selected,
+                    drive,
+                    area,
+                    days,
+                    purpose,
+                    audit,
+                    scratch,
+                    label="T 검증일",
+                )
                 meta["forecast"] = {
-                    "version": joint.predictor_version, "model": selected,
+                    "version": joint.predictor_version,
+                    "model": selected,
                     "algorithm": source.metadata["algorithm"],
                     "model_period_mode": "retrospective-targets-v1",
                     "months": source.months,
@@ -994,7 +1013,15 @@ def compare_independent(
             for day in days:
                 progress(f"{day} 입력 확인")
                 audit.begin(day)
-                forecast = truck_forecast(source, inputs, drive, region, day, "validation", history=model.width == 28)
+                forecast = truck_forecast(
+                    source,
+                    inputs,
+                    drive,
+                    region,
+                    day,
+                    "validation",
+                    history=model.width == 28,
+                )
                 data = audit.load_day(inputs, drive, day, area.directory("cache"))
                 audit.inspect(data, selected=forecast)
                 originals.add(day, data, forecast)

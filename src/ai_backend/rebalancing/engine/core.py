@@ -486,8 +486,13 @@ class SimulationEngine:
             "forecast_inference": getattr(self._predictor, "inference_mode", None),
             "forecast_model": getattr(self._predictor, "metadata", {}).get("model"),
             "profiles_sha256": getattr(self._predictor, "profiles_sha256", None),
-            **({"mileage_average_sha256": self._predictor.mileage_average.profiles_sha256}
-               if getattr(self._predictor, "mileage_average", None) is not None else {}),
+            **(
+                {
+                    "mileage_average_sha256": self._predictor.mileage_average.profiles_sha256
+                }
+                if getattr(self._predictor, "mileage_average", None) is not None
+                else {}
+            ),
             "initial_forecast_sha256": digest(sorted(observation.forecasts.items())),
             "initial_ranges_sha256": digest(sorted(observation.ranges.items())),
             "inventory": [self._planner.safety_stock, self._planner.spare_capacity],
@@ -654,7 +659,10 @@ class SimulationEngine:
             )
             average = getattr(self._predictor, "mileage_average", None)
             if average is not None:
-                self._observation = replace(self._observation, mileage_averages=average.predict(visible, full_plan=False))
+                self._observation = replace(
+                    self._observation,
+                    mileage_averages=average.predict(visible, full_plan=False),
+                )
             if window and at == self._first:
                 self._recover = full_plan and not self._observation.projections
         return self._observation
@@ -662,13 +670,20 @@ class SimulationEngine:
     def _campaign_offers(self):
         if not isinstance(self._policy, SeoulCampaign):
             raise TypeError("서울 C0 학습에는 지정 명단과 C0 원장이 필요합니다.")
-        return {key: action.mileage for key, action in self._policy.decide(self.observe()).items()}
+        return {
+            key: action.mileage
+            for key, action in self._policy.decide(self.observe()).items()
+        }
 
     def step_campaign_truck(self, actions):
         # T의 개입률만 허용한다. 지급액은 명단으로 다시 결정한다.
         decision = SeparateDecision(
             self._campaign_offers(),
-            {key: row.intervention for key, row in actions.items() if row.intervention is not None},
+            {
+                key: row.intervention
+                for key, row in actions.items()
+                if row.intervention is not None
+            },
         )
         plan = self._plan_actions(decision.actions())
         with self._mutating():

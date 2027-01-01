@@ -79,7 +79,9 @@ def _check_inputs(data, region, day, seed, main, *, historical=False):
         or (limits["per_trip"], limits["daily"], limits["monthly"]) != (300, 600, 6000)
     ):
         raise ValueError("진단 지역의 고정 월 예산표와 개인 한도가 필요합니다.")
-    average = data["predictor"] == "HistoricalAveragePredictor" and not data.get("forecast_model")
+    average = data["predictor"] == "HistoricalAveragePredictor" and not data.get(
+        "forecast_model"
+    )
     dynamic = (
         data["predictor"] == "DynamicForecast"
         and data.get("forecast_inference") == "dynamic-v1"

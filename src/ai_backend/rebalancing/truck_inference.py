@@ -87,8 +87,11 @@ class TruckInference:
         if (
             spec["policy"]["policy"] != "T"
             or record["sha256"]["policy.pt"] != checksum
-            or (not spec["predictor_version"].startswith("model-c:")
-                and spec["predictor_version"] != get_region(region).inputs().average_version)
+            or (
+                not spec["predictor_version"].startswith("model-c:")
+                and spec["predictor_version"]
+                != get_region(region).inputs().average_version
+            )
         ):
             raise ValueError("선택한 T 모델·가중치·예측기 판본을 확인하세요.")
         if not any(sum(u["actions"]) > u["forced_actions"] for u in record["updates"]):

@@ -91,9 +91,12 @@ class RunRequest:
         area = get_region(self.region)
         area.run_path(self.run_id)
         if self.mileage_rule not in truck_rules(self.region) or (
-            self.mileage_rule != "C1" and (self.policy != "T" or self.mileage_partner is not None)
+            self.mileage_rule != "C1"
+            and (self.policy != "T" or self.mileage_partner is not None)
         ):
-            raise ValueError("선택한 지역·학습 정책에서 지원하지 않는 T 마일리지 규칙입니다.")
+            raise ValueError(
+                "선택한 지역·학습 정책에서 지원하지 않는 T 마일리지 규칙입니다."
+            )
         if self.mileage_partner is not None:
             if self.policy != "T" or not isinstance(
                 self.mileage_partner, MileageReference
@@ -165,7 +168,9 @@ class RunRequest:
             "split": self.split_version,
             "seed": self.seed,
             "model": self.model_id,
-            **({"mileage_rule": self.mileage_rule} if self.mileage_rule != "C1" else {}),
+            **(
+                {"mileage_rule": self.mileage_rule} if self.mileage_rule != "C1" else {}
+            ),
             "partner": self.mileage_partner.metadata()
             if self.mileage_partner
             else None,
@@ -332,7 +337,9 @@ class SavedRun:
             seoul_balanced_t=self.spec.get("ppo", {}).get("seoul_balanced_t", False),
             mileage_history=self.policy == "E0-A"
             and self.spec["policy"].get("version") == 8,
-            mileage_rule=rule_name(self.spec["mileage_partner"]) if self.policy == "T" else "C1",
+            mileage_rule=rule_name(self.spec["mileage_partner"])
+            if self.policy == "T"
+            else "C1",
             mileage_partner=MileageReference.parse(self.spec["mileage_partner"])
             if self.policy == "T"
             else None,

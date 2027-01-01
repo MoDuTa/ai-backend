@@ -399,40 +399,6 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
                     training=request.policy == "E0-A",
                     dispatch=request.dispatch,
                 )
-            campaigns = {}
-            if request.mileage_rule == "C0":
-                from ai_backend.rebalancing.evaluation.campaign_comparison import (
-                    CampaignComparison,
-                )
-
-                report(stage="서울 C0 전년도 거치율 명단 준비")
-                campaigns = CampaignComparison(drive, days, prepared.holidays, "estimate").campaigns
-            with archive_batch(), (TemporaryDirectory(prefix="rl-t-") if request.model_id else nullcontext()) as tmp:
-                source = None
-                if request.model_id:
-                    report(stage="T 모델 C와 월별 피처 판본 확인")
-                    _, paths = prediction_models(request.models_dir, drive, region.id)
-                    if request.model_id not in paths:
-                        raise ValueError("선택한 지역에서 동일한 모델 C를 찾지 못했습니다.")
-                    source = truck_model_source(paths[request.model_id], request.model_id, drive, region,
-                                                days, request.purpose, audit, Path(tmp), label="T 학습일")
-                for day in days:
-                    if stop.is_set():
-                        raise _Paused
-                    report(stage=f"{region.label} · {day} 자료와 권역 준비")
-                    with measure("prepare_day"):
-                        audit.begin(day)
-                        with measure("read_files"):
-                            forecast = truck_forecast(source, inputs, drive, region.id, day, "training",
-                                history=request.mileage_partner is not None and region.id == "seoul")
-                            data = audit.load_day(
-                                inputs, drive, day, region.directory("cache")
-                            )
-                        audit.inspect(data, selected=forecast)
-                        prepared.add(day, data, forecast)
-                    timing.info["day_cache_bytes"] = store.size
-                    report(cache_bytes=store.size)
-
             if request.mileage_partner is not None:
                 from ai_backend.rebalancing.truck_partner import FixedMileage
 
@@ -443,10 +409,73 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
                     purpose=request.purpose,
                     split=identity,
                     days=days,
-                    layout=store.layout,
                     holidays=prepared.holidays,
                     device=device,
                 )
+            campaigns = {}
+            if request.mileage_rule == "C0":
+                from ai_backend.rebalancing.evaluation.campaign_comparison import (
+                    CampaignComparison,
+                )
+
+                report(stage="서울 C0 전년도 거치율 명단 준비")
+                campaigns = CampaignComparison(
+                    drive, days, prepared.holidays, "estimate"
+                ).campaigns
+            with (
+                archive_batch(),
+                (
+                    TemporaryDirectory(prefix="rl-t-")
+                    if request.model_id
+                    else nullcontext()
+                ) as tmp,
+            ):
+                source = None
+                if request.model_id:
+                    report(stage="T 모델 C와 월별 피처 판본 확인")
+                    _, paths = prediction_models(request.models_dir, drive, region.id)
+                    if request.model_id not in paths:
+                        raise ValueError(
+                            "선택한 지역에서 동일한 모델 C를 찾지 못했습니다."
+                        )
+                    source = truck_model_source(
+                        paths[request.model_id],
+                        request.model_id,
+                        drive,
+                        region,
+                        days,
+                        request.purpose,
+                        audit,
+                        Path(tmp),
+                        label="T 학습일",
+                    )
+                for day in days:
+                    if stop.is_set():
+                        raise _Paused
+                    report(stage=f"{region.label} · {day} 자료와 권역 준비")
+                    with measure("prepare_day"):
+                        audit.begin(day)
+                        with measure("read_files"):
+                            forecast = truck_forecast(
+                                source,
+                                inputs,
+                                drive,
+                                region.id,
+                                day,
+                                "training",
+                                history=partner is not None
+                                and partner.policy.historical_mileage,
+                            )
+                            data = audit.load_day(
+                                inputs, drive, day, region.directory("cache")
+                            )
+                        audit.inspect(data, selected=forecast)
+                        prepared.add(day, data, forecast)
+                    timing.info["day_cache_bytes"] = store.size
+                    report(cache_bytes=store.size)
+
+            if partner and partner.layout != store.layout:
+                raise ValueError("고정 E0-A와 T의 지점·센터 구성이 다릅니다.")
             before = perf_counter()
 
             def diagnostic(done, total):
@@ -491,7 +520,9 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
         if independent:
             with measure("build_day"):
                 if campaigns:
-                    engine = prepared.build(day, seed, "C0", comparison_campaign=campaigns[day])[0]
+                    engine = prepared.build(
+                        day, seed, "C0", comparison_campaign=campaigns[day]
+                    )[0]
                 else:
                     engine = prepared.engine(day, seed)
                 engine.measure = measure

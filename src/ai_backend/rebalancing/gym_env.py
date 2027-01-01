@@ -137,7 +137,8 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         if fixed_mileage is not None and self.space is not ActionSpace.TRUCK:
             raise ValueError("고정 마일리지 상대 정책은 T 학습에서만 사용합니다.")
         if mileage_rule not in ("C0", "C1", "C2", "C3") or (
-            mileage_rule != "C1" and (self.space is not ActionSpace.TRUCK or fixed_mileage is not None)
+            mileage_rule != "C1"
+            and (self.space is not ActionSpace.TRUCK or fixed_mileage is not None)
         ):
             raise ValueError("T 학습용 마일리지 정책을 확인하세요.")
         self.mileage_rule = mileage_rule
@@ -326,9 +327,7 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
             # 두 결정 모두 같은 마감 상태에서 계산한 뒤 엔진을 한 번만 전진한다.
             state = self._engine.observe()
             if self.fixed_mileage is None:
-                offers = {
-                    k: a.mileage for k, a in self._rule.decide(state).items()
-                }
+                offers = {k: a.mileage for k, a in self._rule.decide(state).items()}
             else:
                 offers = self.fixed_mileage.policy.evaluate(state).offers
             actions = SeparateDecision(

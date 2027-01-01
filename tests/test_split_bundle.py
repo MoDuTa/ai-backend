@@ -520,3 +520,34 @@ def test_seoul_split_bundle_loads_history_and_gates_intermediate_round():
         "svc-001"
     ]
     assert result[0] == "RULE" and result[2].intervention_percent is None
+
+
+def test_average_only_truck_server_blocks_retrospective_model():
+    from ai_backend.api.independent_artifacts import Release, _truck_policy
+    from ai_backend.inference.split_demo import demo_files
+    from ai_backend.rebalancing.version import check_checkpoint, execution_version
+
+    files = demo_files("001", "seoul", AT, with_truck=True)
+    release = json.loads(files["models/seoul/active.json"])
+    path = "models/seoul/policy/truck/t/manifest.json"
+    record = json.loads(files[path])
+    spec = record["spec"]
+    model = "model-" + "a" * 64
+    spec["predictor_version"] = "model-c:" + model
+    spec["execution"] = execution_version(
+        "seoul", "main", spec["predictor_version"], "T"
+    )
+    for day in spec["inputs"]["days"].values():
+        day.update(
+            forecast_model=model,
+            forecast_inference="dynamic-v1",
+            profiles_sha256="1" * 64,
+        )
+    check_checkpoint(record, "seoul", "main")
+    files[path] = json.dumps(record).encode()
+    release["truck"]["sha256"] = sha256(files[path]).hexdigest()
+    with pytest.raises(ValueError, match="트럭 정책 판본"):
+        _truck_policy(
+            lambda key, limit: files[key],
+            Release.model_validate_json(json.dumps(release)),
+        )

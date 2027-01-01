@@ -358,13 +358,21 @@ class ModelCSource:
         )
 
 
-def truck_model_source(folder, model_id, drive, region, days, purpose, audit, scratch, *, label):
+def truck_model_source(
+    folder, model_id, drive, region, days, purpose, audit, scratch, *, label
+):
     """회고 T 학습과 검증 모두 동일한 동적 입력과 마감을 사용한다."""
     from .input_versions import check_feature_periods
 
     source = ModelCSource(
-        folder, region.inputs().datasets(drive), scratch, days,
-        region=region.id, lead_minutes=audit.lead_minutes, dynamic=True, drive=drive,
+        folder,
+        region.inputs().datasets(drive),
+        scratch,
+        days,
+        region=region.id,
+        lead_minutes=audit.lead_minutes,
+        dynamic=True,
+        drive=drive,
     )
     if source.metadata["model"] != model_id:
         raise ValueError("선택 후 모델 C 판본이 변경되었습니다.")

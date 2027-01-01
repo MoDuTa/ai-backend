@@ -11,7 +11,7 @@ from ai_backend.ui.rl_runs import RunRequest, read_latest
 from ai_backend.ui.rl_training import train_region
 
 
-def fixture_inputs(monkeypatch, drive, region):
+def fixture_inputs(monkeypatch, drive, region, *, station_key=str):
     from ai_backend.rebalancing import independent_run, regions
     from ai_backend.rebalancing.adapters.base import CityDay
     from ai_backend.rebalancing.contracts import Demand, NetworkSnapshot, StationState
@@ -25,7 +25,8 @@ def fixture_inputs(monkeypatch, drive, region):
     day = date(year, 1, 2)
     publish_date_split(drive, load_registered_split(region))
     locations = {
-        str(i): (37.5, 127.0 + i * 0.001) for i in range(11 if region == "seoul" else 2)
+        station_key(i): (37.5, 127.0 + i * 0.001)
+        for i in range(11 if region == "seoul" else 2)
     }
 
     def city(root, d, cache):
@@ -42,8 +43,8 @@ def fixture_inputs(monkeypatch, drive, region):
                     f"{d}-success",
                     at + timedelta(minutes=15),
                     at + timedelta(minutes=23),
-                    "0",
-                    "1",
+                    station_key(0),
+                    station_key(1),
                 ),
             ),
             (),
@@ -1424,3 +1425,165 @@ def test_seoul_overflow_display_keeps_unknown_separate_from_zero():
         "above_400_minutes": 0,
     }
     assert not _exposure(dict(batch, region="daejeon"), "baseline", "C")
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_truck_dynamic_training_and_matrix(
+    tmp_path, monkeypatch, monthly_model, region
+):
+    """실제 Parquet 조회, 동적 예측과 CPU PPO를 연결한다. 6개 회귀 출력만 고정한다."""
+    import json
+    import os
+
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    pytest.importorskip("gymnasium")
+    pytest.importorskip("torch")
+    from ai_backend.rebalancing import regions
+    from ai_backend.rebalancing.evaluation import independent_comparison as compare
+    from ai_backend.rebalancing.evaluation import supervised
+    from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT
+    from ai_backend.training import model_catalog
+    from ai_backend.training.model_c_metrics import ScoringFeatures
+    from ai_backend.ui import rl_training
+
+    monkeypatch.chdir(tmp_path)
+
+    def key(index):
+        return str(index + 1) if region == "seoul" else f"ST{index + 100:04d}"
+
+    req = fixture_inputs(monkeypatch, tmp_path, region, station_key=key)
+    area = regions.get_region(region)
+    inputs = replace(area.inputs(), training_sets=lambda _: tmp_path)
+    monkeypatch.setitem(regions._REGIONS, region, replace(area, inputs=lambda: inputs))
+    selected = replace(
+        monthly_model,
+        training_months=("2024-10",),
+        validation_months=("2024-11",),
+        manifest={"region": region, "max_minutes": 120, "category_values": {}},
+    )
+    mid = "model-" + "a" * 64
+    monkeypatch.setattr(type(selected), "identity", mid)
+    monkeypatch.setattr(supervised, "read_model_run", lambda *args: selected)
+    monkeypatch.setattr(supervised, "snapshot_model", lambda *args: selected)
+    monkeypatch.setattr(
+        rl_training, "prediction_models", lambda *args: ({}, {mid: tmp_path})
+    )
+    days = compare.validation_days(region)
+    if os.environ.get("MODUTA_MATRIX_14_DAYS") != "1":
+        days = days[0], days[-1]
+        monkeypatch.setattr(compare, "validation_days", lambda region: days)
+    for month in sorted({d.strftime("%Y-%m") for d in (req.first, *days)}):
+        folder = selected.horizon.dataset_root(tmp_path) / selected.profile / month
+        folder.mkdir(parents=True)
+        (folder / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "region": region,
+                    "month": folder.name,
+                    "max_minutes": 120,
+                    "dataset_id": "sample",
+                }
+            )
+        )
+        numbers = [key(i) for i in range(11 if region == "seoul" else 2)]
+        stamps = [
+            datetime.combine(day, time()) + timedelta(minutes=10 * i)
+            for day in (req.first, *days)
+            if day.strftime("%Y-%m") == month
+            for i in range(144)
+        ]
+        pq.write_table(
+            pa.table(
+                {
+                    "station_no": numbers * len(stamps),
+                    "prediction_at_kst": [at for at in stamps for _ in numbers],
+                }
+            ),
+            folder / "features.parquet",
+        )
+    scorer = ScoringFeatures(
+        "x.station_no",
+        "",
+        1,
+        lambda batch: {k: np.zeros(batch.num_rows) for k in selected.horizon.targets},
+    )
+    monkeypatch.setattr(supervised, "restore_lightgbm", lambda *args: scorer)
+
+    def train(request):
+        train_region(tmp_path, request, lambda **row: None, Event())
+        return read_latest(area.run_path(request.run_id), region=region)
+
+    mileage = train(replace(req, mileage_history=region == "seoul"))
+    truck = replace(
+        req,
+        policy="T",
+        run_id="truck",
+        experiment=TRUCK_EXPERIMENT,
+        model_id=mid,
+        mileage_rule="C2" if region == "seoul" else "C1",
+    )
+    assert not truck.shared_statistics_allowed
+    saved = train(truck)
+    resume = saved.request(146, device="cpu")
+    assert resume.model_id == mid and resume.mileage_rule == truck.mileage_rule
+    with pytest.raises(ValueError, match="학습 조건"):
+        train(replace(resume, model_id=None))
+    final = train(resume)
+    assert final.steps == 146
+    assert final.spec["inputs"]["days"][str(req.first)]["forecast_model"] == mid
+    assert final.spec["execution"]["model_period_mode"] == "retrospective-targets-v1"
+
+    def compare_pair():
+        return compare.compare_independent(
+            tmp_path,
+            region,
+            mileage.run_id,
+            mileage.steps,
+            mileage.checksum,
+            purpose="development",
+            truck={
+                "run_id": final.run_id,
+                "steps": final.steps,
+                "checksum": final.checksum,
+            },
+        )
+
+    monkeypatch.setattr(model_catalog, "list_model_runs", lambda *args, **kw: ([], []))
+    with pytest.raises(ValueError, match="모델 C를 찾지"):
+        compare_pair()
+    monkeypatch.setattr(
+        model_catalog, "list_model_runs", lambda *args, **kw: ([selected], [])
+    )
+    batch = compare.read_batch(region, compare_pair())
+    assert batch["forecast"]["model"] == mid
+    assert len(batch["rows"]) == 6 * len(days)
+
+
+@pytest.mark.parametrize("rule", ["C0", "C2", "C3"])
+def test_truck_seoul_rules(tmp_path, monkeypatch, rule):
+    pytest.importorskip("gymnasium")
+    pytest.importorskip("torch")
+    from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT
+    from ai_backend.rebalancing.regions import get_region
+
+    monkeypatch.chdir(tmp_path)
+    req = fixture_inputs(monkeypatch, tmp_path, "seoul")
+    truck = replace(req, policy="T", mileage_rule=rule, experiment=TRUCK_EXPERIMENT)
+    with pytest.raises(ValueError, match="마일리지 규칙"):
+        replace(truck, region="daejeon")
+    assert (
+        truck.statistics_cache(tmp_path, None).selection
+        != replace(truck, mileage_rule="C1").statistics_cache(tmp_path, None).selection
+    )
+    train_region(tmp_path, truck, lambda **row: None, Event())
+    record = read_latest(get_region("seoul").run_path(truck.run_id), region="seoul")
+    assert record.request(20).mileage_rule == rule
+    if rule == "C0":
+        assert "서울 C0" in record.budget_label
+        assert (
+            record.spec["inputs"]["days"][str(req.first)]["seoul_campaign"]["source"]
+            == "inactive"
+        )
