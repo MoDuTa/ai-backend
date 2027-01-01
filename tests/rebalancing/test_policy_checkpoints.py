@@ -287,6 +287,95 @@ def test_auto_falls_back_and_explicit_cuda_stops_before_collection(run, monkeypa
         resolve_device("cuda")
 
 
+def test_evaluation_code_only_can_change_on_resume(run, monkeypatch):
+    from ai_backend.rebalancing import policy_checkpoints
+
+    args = {"settings": SETTINGS, "checkpoint": run}
+    train_mileage(environment(), steps=3, **args)
+    original = policy_checkpoints._code_hash
+    monkeypatch.setattr(
+        policy_checkpoints,
+        "_code_hash",
+        lambda *, training_only=False: (
+            original(training_only=True) if training_only else "1" * 64
+        ),
+    )
+    train_mileage(environment(), steps=6, resume=True, **args)
+    monkeypatch.setattr(policy_checkpoints, "_code_hash", lambda **kw: "2" * 64)
+    with pytest.raises(ValueError, match="training_sha256"):
+        train_mileage(environment(), steps=9, resume=True, **args)
+
+
+@pytest.mark.parametrize(
+    "old, verified",
+    [
+        (
+            "8f85e26022a9649eaa450fc04e28e10795e96b7d4993198b8d633ac21fcf1fc8",
+            "8dc1632d41b109c22c30dba08a851cee4059b05bf52228be1cff992789bf7966",
+        ),
+        (
+            "16f28ba65abdeb7f5c4f3a5015df9fe2da1a9181f0a37c73500fc81961cc6dfe",
+            "507ca857b5fd475d95e58b88e0c4e3291759d5e0cd652644975df99a0693e5d2",
+        ),
+    ],
+)
+def test_verified_legacy_checkpoint_resume(run, monkeypatch, old, verified):
+    from ai_backend.rebalancing import policy_checkpoints
+
+    args = {"settings": SETTINGS, "checkpoint": run}
+    train_mileage(environment(), steps=3, **args)
+    read = policy_checkpoints._read
+
+    def legacy(*args, **kwargs):
+        manifest, state, saved = read(*args, **kwargs)
+        if kwargs.get("resume"):
+            manifest["spec"].pop("training_sha256")
+            manifest["spec"]["code_sha256"] = old
+        return manifest, state, saved
+
+    monkeypatch.setattr(policy_checkpoints, "_read", legacy)
+    # 향후 학습 코드 변경 뒤에도 검토된 두 판본의 대응 관계만 테스트한다.
+    monkeypatch.setattr(
+        policy_checkpoints,
+        "_code_hash",
+        lambda *, training_only=False: verified if training_only else "a" * 64,
+    )
+    train_mileage(environment(), steps=6, resume=True, **args)
+    monkeypatch.setattr(policy_checkpoints, "_code_hash", lambda **kw: "b" * 64)
+    with pytest.raises(ValueError, match="호환 근거"):
+        train_mileage(environment(), steps=9, resume=True, **args)
+
+
+@pytest.mark.parametrize(
+    "old",
+    [
+        "8f85e26022a9649eaa450fc04e28e10795e96b7d4993198b8d633ac21fcf1fc8",
+        "70c9081383f70f69ddcaee15872251f6c0e531667279e4264ff27d8a8a7f6ffd",
+    ],
+)
+def test_pre_t08_dispatch_cannot_resume_after_candidate_change(old):
+    from ai_backend.rebalancing.resume_compatibility import normalize_resume_code
+
+    current = {
+        "code_sha256": "a" * 64,
+        "training_sha256": "507ca857b5fd475d95e58b88e0c4e3291759d5e0cd652644975df99a0693e5d2",
+    }
+    previous = {"code_sha256": old}
+    with pytest.raises(ValueError, match="보호 작업"):
+        normalize_resume_code(previous, current)
+    assert previous == {"code_sha256": old}
+
+
+def test_unknown_legacy_code_cannot_resume():
+    from ai_backend.rebalancing.resume_compatibility import normalize_resume_code
+
+    with pytest.raises(ValueError, match="code_sha256"):
+        normalize_resume_code(
+            {"code_sha256": "f" * 64},
+            {"code_sha256": "b" * 64, "training_sha256": "c" * 64},
+        )
+
+
 def test_resume_accepts_torch_build_change_but_not_version_change(run, monkeypatch):
     args = {"settings": SETTINGS, "checkpoint": run}
     monkeypatch.setattr(torch, "__version__", "2.16.0+cu132")

@@ -135,7 +135,11 @@ def execute(request, slot, clock, resolve, invoke):
             check_time()
             return cached
         runtime = _load(
-            (lambda key: select(resolve, key, request.bundle_version))
+            (
+                lambda key: select(
+                    resolve, key, request.bundle_version, base_time=request.base_time
+                )
+            )
             if select
             else resolve,
             tenantId,

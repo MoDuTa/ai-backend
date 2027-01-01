@@ -484,6 +484,52 @@ def test_daily_dispatch_split_label(routing, expected):
     assert ("정기 배차 회차" in export) == (routing is not None)
 
 
+def test_daily_dispatch_and_budget_in_table_and_csv():
+    import csv
+    from io import StringIO
+
+    from ai_backend.ui.independent_workspace import daily_csv, daily_rows
+
+    batch = {
+        "dispatch": {
+            "routing_preset": "T08",
+            "cadence": "R2",
+            "routing": {"split_mode": "fixed"},
+        },
+        "daily_budget": True,
+        "rows": [
+            {
+                "terminal": False,
+                "overlap": {},
+                "dispatch_rounds": {"scheduled": 8, "emergency": 3},
+                "daily": {
+                    "limit": 200,
+                    "approved_points": 200,
+                    "closing_remaining": 0,
+                    "below_100_at": "08:30",
+                    "denied": 4,
+                },
+            }
+        ],
+    }
+    [display] = daily_rows(batch)
+    [export] = csv.DictReader(StringIO(daily_csv(batch)))
+    for key, label, value in (
+        ("routing_preset", "배차 알고리즘", "T08"),
+        ("cadence", "배차 주기", "R2"),
+        ("split_mode", "작업 분할 방식", "고정 5대"),
+        ("scheduled", "정기 배차 회차", 8),
+        ("emergency", "긴급 후보 회차", 3),
+        ("day_limit", "일일 한도(P)", 200),
+        ("day_paid", "자정 전 승인(P)", 200),
+        ("day_remaining", "일일 잔액(P)", 0),
+        ("day_below_100_at", "일일 잔액 100P 미만 시각", "08:30"),
+        ("day_denied", "일일 한도 거절(건)", 4),
+    ):
+        assert display[key] == value
+        assert export[label] == str(value)
+
+
 def check_matrix_screen(batch):
     import asyncio
 
@@ -677,7 +723,8 @@ def test_extended_independent_training(tmp_path, monkeypatch, region):
 
 
 @pytest.mark.parametrize("region", ["daejeon", "seoul"])
-def test_independent_comparison_and_replay(tmp_path, monkeypatch, region):
+@pytest.mark.parametrize("daily_budget", [False, True])
+def test_independent_comparison_and_replay(tmp_path, monkeypatch, region, daily_budget):
     import os
 
     pytest.importorskip("torch")
@@ -708,9 +755,18 @@ def test_independent_comparison_and_replay(tmp_path, monkeypatch, region):
         saved.checksum,
         purpose="development",
         stress=extended,
+        daily_budget=daily_budget,
     )
     assert key in compare.list_batches(region)
     batch = compare.read_batch(region, key)
+    assert batch["daily_budget"] is daily_budget
+    for row in batch["rows"]:
+        assert ("daily" in row) == daily_budget
+        if daily_budget:
+            cap = row["daily"]
+            assert (
+                0 <= cap["approved_points"] == cap["limit"] - cap["closing_remaining"]
+            )
     assert batch["dispatch"] == saved.spec["dispatch"]
     assert batch["minutes"] == 120
     for totals in batch["citizen_summary"]:
@@ -1052,7 +1108,8 @@ def check_table(batch, region, *, scheduled):
         assert csv_row["마감 미결(건)"] == ("0" if r["terminal"] else "")
 
 
-def test_matrix_cancel_during_preparation(monkeypatch):
+@pytest.mark.parametrize("budget_setting", [{}, {"daily_budget": True}])
+def test_matrix_cancel_during_preparation(monkeypatch, budget_setting):
     from contextlib import nullcontext
     from dataclasses import asdict
     from types import SimpleNamespace
@@ -1078,8 +1135,13 @@ def test_matrix_cancel_during_preparation(monkeypatch):
             raise InterruptedError("비교 중단")
 
     prepared = SimpleNamespace(holidays=(), add=lambda day, *_: added.append(day))
+
+    def prepare(*args, daily_budget, **kwargs):
+        assert daily_budget is budget_setting.get("daily_budget", False)
+        return prepared
+
     monkeypatch.setattr(compare, "DayCache", lambda _: Cache())
-    monkeypatch.setattr(compare, "IndependentDays", lambda *a, **kw: prepared)
+    monkeypatch.setattr(compare, "IndependentDays", prepare)
     with pytest.raises(InterruptedError, match="비교 중단"):
         compare._matrix(
             SimpleNamespace(get=load),
@@ -1089,7 +1151,11 @@ def test_matrix_cancel_during_preparation(monkeypatch):
             None,
             None,
             {"T": prepared},
-            {"matrix": {scenario.label: asdict(scenario)}, "purpose": "development"},
+            {
+                "matrix": {scenario.label: asdict(scenario)},
+                "purpose": "development",
+                **budget_setting,
+            },
             progress,
             dispatch=None,
         )

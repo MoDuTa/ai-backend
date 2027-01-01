@@ -10,6 +10,7 @@ import pytest
 from ai_backend.rebalancing.adapters.seoul_average import AVERAGE_VERSION
 from ai_backend.rebalancing.evaluation import holdout
 from ai_backend.rebalancing.evaluation import replay_comparison as rc
+from ai_backend.rebalancing.evaluation.replay_metrics import ReplayMetrics
 
 
 def day():
@@ -27,6 +28,56 @@ def day():
         {"id": k, "district": "동" if k != "c" else None, "center": k} for k in rows
     ]
     return report, stations
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_replay_readouts_keep_first_attempts_stock_and_observed_cost(legacy):
+    def event(at, station, before, after, outcome, *, kind="RENTAL", retry=False):
+        return {
+            "at": at,
+            "station": station,
+            "before": before,
+            "after": after,
+            "outcome": outcome,
+            "kind": kind,
+            "retry": retry,
+        }
+
+    metrics = ReplayMetrics(
+        [
+            {"id": "a", "inventory": 1, "operating": True},
+            {"id": "b", "inventory": None, "operating": True},
+            {"id": "c", "inventory": 0, "operating": False},
+        ]
+    )
+    metrics.step(
+        {
+            "until": 600,
+            "events": [
+                event(61, "a", 1, 0, "applied"),
+                event(120, "a", 0, 0, "empty"),
+                event(121, "b", None, None, "unknown_inventory"),
+                event(170, "a", 0, 0, "empty", retry=True),
+                event(305, "a", 0, 1, "applied", kind="RETURN"),
+            ],
+            "payments": [{"at": 305, "approved": 100}],
+            **({} if legacy else {"distance_m": 1500}),
+        }
+    )
+    steps = metrics.frames(
+        {
+            "first_rental": {"attempts": 2, "failures": 1},
+            "reward": {"seoul": {"distance_km": 1.6}},
+            "settlement": {"reward": {"distance_km": 0.1}},
+        }
+    )
+    assert steps[0] == (0, 0, 0, 1, 0, 0)
+    assert steps[1][:5] == (0, 0, 0, 1, 0)
+    assert steps[2][:5] == (2, 1, 1, 1, 0)
+    assert steps[6][:5] == (2, 1, 0, 1, 100)
+    assert steps[9][-1] == (None if legacy else 0)
+    assert steps[10][-1] == (None if legacy else 1500)
+    assert steps[-1] == (2, 1, 0, 1, 100, 1500)
 
 
 def test_rate_uses_first_attempt_totals_and_keeps_empty_places():
@@ -49,7 +100,7 @@ def test_incompatible_replay_rejected(monkeypatch):
     with pytest.raises(ValueError, match="서로 다른"):
         rc.compare_replays("a", "a")
 
-    def read(key, region):
+    def read(key, region, **_options):
         return ({"day": key}, None, None, None)
 
     monkeypatch.setattr(rc, "read_replay", read)
@@ -58,7 +109,7 @@ def test_incompatible_replay_rejected(monkeypatch):
 
 
 def test_legacy_replay_has_a_hard_rack_limit(monkeypatch):
-    def read(key, region):
+    def read(key, region, **_options):
         signature = {} if key == "old" else {"return_limit": "unlimited"}
         return (
             {

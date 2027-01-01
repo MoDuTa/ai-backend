@@ -54,6 +54,8 @@ class IndependentRuntime:
     truck: Callable[[PolicyInput], Mapping[str, TruckIntervention]] | None = None
     versions: Mapping[str, str] | None = None
     center_map: Mapping[str, str] | None = None
+    # 기준판은 유효하지만 이 모델의 학습 범위에 없는 서비스 대여소 ID.
+    unsupported_station_ids: frozenset[str] = frozenset()
     station_day: date | None = None
     stations_changed_at: datetime | None = None
     calendar_years: frozenset[int] = frozenset()
@@ -64,8 +66,20 @@ class IndependentRuntime:
         missing = [name for name in required if getattr(self, name) is None]
         if slot.year not in self.calendar_years:
             missing.append("calendar")
+        mapped = {s.source_id for s in self.stations.values()}
         for name in ("forecast", "average"):
-            ready = getattr(getattr(self, name), "ready_at", None)
+            model = getattr(self, name)
+            # 보류된 지점의 표본만 남아 있으면 해당 API를 준비 완료로 알리지 않는다.
+            if callable(getattr(type(model), "coverage_at", None)):
+                options = (
+                    {"full_plan": slot.hour % 2 == 0 and slot.minute == 0}
+                    if name == "average"
+                    else {}
+                )
+                if mapped.isdisjoint(model.coverage_at(slot, **options)):
+                    missing.append(name)
+                continue
+            ready = getattr(model, "ready_at", None)
             if ready is not None and not ready(slot):
                 missing.append(name)
         return missing

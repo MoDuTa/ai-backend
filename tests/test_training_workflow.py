@@ -1306,14 +1306,21 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
             await user.should_see("실행 중단 · 이어 실행 가능")
             assert button.enabled
 
+            # 정지 결과가 워커에서 돌아온 후에만 화면 갱신을 검사한다.
+            # 부하가 큰 CI에서 파일 쓰기 시간이 NiceGUI의 기본 확인 시간을 넘을 수 있다.
+            stopped_ready = asyncio.Event()
+            loop = asyncio.get_running_loop()
+
             def stopped(record):
                 record.update(attempt=5, status="stopped", publishing=False)
                 monkeypatch.setattr(type(job), "read_activity", unavailable)
+                loop.call_soon_threadsafe(stopped_ready.set)
                 return training_pipeline.WorkflowOutcome(None, 5)
 
             monkeypatch.setattr(workflow_ui, "execute_workflow_result", stopped)
             user.find(kind=ui.button, content="이어 실행").click()
-            await user.should_see("5회차 정지 완료 · 최신 상태 확인 불가")
+            await asyncio.wait_for(stopped_ready.wait(), 5)
+            await user.should_see("5회차 정지 완료 · 최신 상태 확인 불가", retries=30)
             await user.should_see("선택한 실행 기록을 읽을 수 없습니다.")
             await user.should_not_see("워크플로우 실패")
 

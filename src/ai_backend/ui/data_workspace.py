@@ -67,6 +67,7 @@ from ai_backend.ui.daejeon_policy import policy_picker
 from ai_backend.ui.generation_progress import GenerationProgress, duration, size_mb
 from ai_backend.ui.monthly_selection import MonthlySelection
 from ai_backend.ui.tab_state import TabState
+from ai_backend.ui.workspace_elements import empty_state, workspace_heading
 
 DRIVE_STORAGE_KEY = "moduta-drive-root"
 STAGE_LABELS = {
@@ -381,9 +382,10 @@ def dataset_workspace(
     regional_preferences = {SEOUL: preferred, DAEJEON: set()}
     completed: set[tuple[str, str]] = set()
     feature_boxes: list[ui.checkbox] = []
+    entry_buttons: dict[str, ui.button] = {}
     with ui.element("main").classes("catalog-layout"):
         with ui.element("section").classes("dashboard-card"):
-            ui.html("<h2>데이터 목록 및 생성</h2>").classes("catalog-title")
+            workspace_heading("데이터 목록 및 생성", "dataset")
             with ui.row().classes("w-full items-center gap-2"):
                 drive_field = (
                     ui.input("공유 Drive의 bike-ai 폴더", value=str(drive or ""))
@@ -463,13 +465,22 @@ def dataset_workspace(
         with ui.element("section").classes("dashboard-card"):
             detail = ui.column().classes("w-full gap-3")
 
+    def set_selected_key(key: str | None) -> None:
+        nonlocal selected_key
+        if selected_key is not None and selected_key in entry_buttons:
+            entry_buttons[selected_key].props("aria-pressed=false")
+        selected_key = key
+        if key is not None and key in entry_buttons:
+            entry_buttons[key].props("aria-pressed=true")
+
     def clear_detail() -> None:
-        nonlocal selected_key, preview_picker
-        selected_key = preview_picker = None
+        nonlocal preview_picker
+        set_selected_key(None)
+        preview_picker = None
         detail.clear()
         with detail:
-            ui.html("<h2>데이터 상세</h2>").classes("catalog-title")
-            ui.label("목록에서 데이터를 선택하세요.").classes("subtle")
+            workspace_heading("데이터 상세", "description")
+            empty_state("목록에서 데이터를 선택하세요.", "ads_click")
 
     def recipe_names(recipe: CustomFeature) -> tuple[str, ...]:
         return recipe_paths.get(recipe.key, recipe.files)
@@ -510,14 +521,14 @@ def dataset_workspace(
     async def show_detail(
         entry: CatalogEntry, *, preferred_file: str | None = None
     ) -> None:
-        nonlocal selected_key, preview_picker
+        nonlocal preview_picker
         if entry not in entries or region_field.value != selected_region:
             return
-        selected_key = entry.selection_key
+        set_selected_key(entry.selection_key)
         preview_picker = None
         detail.clear()
         with detail:
-            ui.html("<h2>데이터 상세</h2>").classes("catalog-title")
+            workspace_heading("데이터 상세", "description")
             ui.label(entry.name).classes("text-lg font-bold break-words")
             ui.label(entry.description).classes("text-sm leading-relaxed")
             if entry.metadata_only:
@@ -681,6 +692,7 @@ def dataset_workspace(
 
     def show_entries() -> None:
         table.clear()
+        entry_buttons.clear()
         linked = (
             {
                 connected_root / name
@@ -701,12 +713,16 @@ def dataset_workspace(
                 for label in ("데이터", "구분", "수록 기간", "파일"):
                     ui.label(label)
             if not visible:
-                ui.label("표시할 데이터가 없습니다.").classes("subtle p-3")
+                with ui.element("div").classes("w-full p-2"):
+                    empty_state("표시할 데이터가 없습니다.", "folder_open")
             for entry in visible:
                 with ui.element("div").classes("catalog-list-row"):
-                    ui.button(entry.name, on_click=partial(show_detail, entry)).props(
-                        "flat no-caps align=left"
-                    ).classes("justify-start text-left min-w-0")
+                    pressed = str(entry.selection_key == selected_key).lower()
+                    entry_buttons[entry.selection_key] = (
+                        ui.button(entry.name, icon="description", on_click=partial(show_detail, entry))
+                        .props(f"flat no-caps align=left aria-pressed={pressed}")
+                        .classes("catalog-choice min-w-0")
+                    )
                     suffix = ""
                     if not entry.registered:
                         suffix = (

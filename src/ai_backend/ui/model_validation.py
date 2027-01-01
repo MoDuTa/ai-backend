@@ -54,6 +54,7 @@ from ai_backend.ui.q04 import q04_panel
 from ai_backend.ui.realtime_validation import realtime_validation_panel
 from ai_backend.ui.rl_compatibility import model_period, saved_model
 from ai_backend.ui.training_job import EvaluationJob
+from ai_backend.ui.workspace_elements import empty_state, workspace_heading
 
 
 def scan_validation_sources(
@@ -118,6 +119,7 @@ def validation_workspace(
     stored: dict[str, tuple[str, dict]] = {}
     new_reports: dict[str, tuple[str, dict]] = {}
     selected: ModelRun | None = None
+    model_buttons: dict[str, ui.button] = {}
     scanning = False
     busy = False
     update_submit: Callable[[], None] | None = None
@@ -125,7 +127,7 @@ def validation_workspace(
     with ui.element("main").classes("catalog-layout validation-layout"):
         with ui.element("section").classes("dashboard-card"):
             with ui.row().classes("w-full items-center justify-between gap-2"):
-                ui.html("<h2>모델 목록</h2>").classes("catalog-title")
+                workspace_heading("모델 목록", "view_list")
                 refresh = ui.button("모델 새로고침", icon="refresh").props(
                     "outline no-caps"
                 )
@@ -191,9 +193,12 @@ def validation_workspace(
 
     def select_model(item: ModelRun) -> None:
         nonlocal selected
-        if busy or scanning:
+        if busy or scanning or item.identity not in model_buttons:
             return
+        if selected and selected.identity in model_buttons:
+            model_buttons[selected.identity].props("aria-pressed=false")
         selected = item
+        model_buttons[item.identity].props("aria-pressed=true")
         draw_detail()
         draw_results(saved_key(item))
 
@@ -212,18 +217,23 @@ def validation_workspace(
             if matches_filters(item)
         ]
         model_list.clear()
+        model_buttons.clear()
         with model_list:
             if not visible:
-                ui.label("조건에 맞는 모델이 없습니다.").classes("subtle p-3")
+                with ui.element("div").classes("w-full p-2"):
+                    empty_state("조건에 맞는 모델이 없습니다.", "filter_alt_off")
             for item in visible:
-                with ui.column().classes(
-                    "w-full gap-0 border-b border-slate-200 px-2 py-1"
-                ):
-                    ui.button(
-                        names[item.identity], on_click=partial(select_model, item)
-                    ).props("flat no-caps align=left").classes(
-                        "w-full text-left break-all"
-                    ).mark(f"select-{item.identity}")
+                with ui.column().classes("model-list-row w-full gap-1"):
+                    pressed = str(selected is not None and selected.identity == item.identity).lower()
+                    model_buttons[item.identity] = (
+                        ui.button(
+                            names[item.identity], icon="analytics",
+                            on_click=partial(select_model, item),
+                        )
+                        .props(f"flat no-caps align=left aria-pressed={pressed}")
+                        .classes("catalog-choice w-full min-w-0")
+                        .mark(f"select-{item.identity}")
+                    )
                     check = saved_model(item)
                     ui.badge(check.label, color="teal" if check.compatible else "grey-7").classes("mx-3")
                     ui.label(
@@ -252,9 +262,9 @@ def validation_workspace(
         detail.clear()
         item = selected
         with detail:
-            ui.html("<h2>모델 상세정보</h2>").classes("catalog-title")
+            workspace_heading("모델 상세정보", "query_stats")
             if item is None:
-                ui.label("목록에서 검증할 모델을 선택하세요.").classes("subtle")
+                empty_state("목록에서 검증할 모델을 선택하세요.", "ads_click")
                 return
             ui.label(f"실행 제목 · {item.title}").classes("font-bold break-all")
             check = saved_model(item)

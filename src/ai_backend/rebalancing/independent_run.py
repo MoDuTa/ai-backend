@@ -20,6 +20,7 @@ from .evaluation.p68 import Criteria
 from .fieldops.routing_settings import DEFAULT_DISPATCH, DispatchSettings
 from .fieldops.supply import FleetPlan, seoul_fleet_path
 from .joint_policy import IndependentPolicy
+from .mileage_rules import RULES, SeoulRule
 from .policies import ForecastMileage, NoMileage
 from .regions import SEOUL
 from .resource_scenario import ResourceScenario
@@ -62,6 +63,7 @@ class IndependentDays:
         training=False,
         dispatch: DispatchSettings = DEFAULT_DISPATCH,
         campaign: SeoulCampaign | None = None,
+        daily_budget: bool = False,
     ):
         self.root = Path(drive) / "config" / "rebalancing"
         self.area = area
@@ -87,6 +89,9 @@ class IndependentDays:
         ):
             raise ValueError("C0는 서울 지정일 하루 평가 전용입니다.")
         self.campaign = campaign
+        if type(daily_budget) is not bool or (daily_budget and training):
+            raise ValueError("지자체 일일 한도는 비교 평가 전용입니다.")
+        self.daily_budget = daily_budget
         months = {
             at.strftime("%Y-%m")
             for day in days
@@ -202,6 +207,17 @@ class IndependentDays:
             options["independent_policy"] = model.policy
         elif policy in ("B", "C"):
             options["policy"] = NoMileage() if policy == "B" else ForecastMileage()
+        elif policy in RULES:
+            if (
+                self.area.id != SEOUL
+                or self.training
+                or carry is not None
+                or model is not None
+            ):
+                raise ValueError(
+                    "서울 규칙 비교는 모델 없는 독립일 제한 예산 실험입니다."
+                )
+            options["policy"] = SeoulRule(policy)
         elif policy is not None:
             raise ValueError("지원하지 않는 독립 비교 정책입니다.")
         if self.training:
@@ -210,6 +226,8 @@ class IndependentDays:
             limits = SEOUL_LIMITS
         else:
             limits = planned_limits(self.area.id, data.initial.at, self.plans)
+            if self.daily_budget:
+                limits = replace(limits, city_daily=True)
         engine, fleet = routed_engine(
             data,
             forecast,

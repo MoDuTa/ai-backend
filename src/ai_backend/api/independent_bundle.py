@@ -1,17 +1,19 @@
-"""A13 · 인증된 Prediction v2. 지역별 active.json만 읽고 운영 원장은 쓰지 않는다."""
+"""Prediction v2. 지역별 승인 모델과 분리 API의 변경일 기준판을 읽는다."""
 
 import logging
 import os
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import dataclass, field
-from datetime import datetime
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from threading import RLock
 
+from ai_backend.inference.stations import APPLY, StationTable, local_updates, s3_updates
+
 from .independent import KST, IndependentRuntime, active_slot, create_independent_app
-from .independent_artifacts import Reader, Release, load_release
-from .independent_input import REGIONS, SLOT
+from .independent_artifacts import Reader, Release, load_release, split_stations
+from .independent_input import LEAD, REGIONS, SLOT
 
 LOG = logging.getLogger(__name__)
 
@@ -39,18 +41,21 @@ def _bounded(stream, limit):
     return raw
 
 
-def s3_reader(bucket: str, *, client=None) -> Reader:
-    """호출 인증과 분리한 IAM 역할을 사용한다. S3 List/Put 권한은 불필요하다."""
-    if client is None:
-        import boto3
-        from botocore.config import Config
+def _s3_client():
+    import boto3
+    from botocore.config import Config
 
-        client = boto3.client(
-            "s3",
-            config=Config(
-                connect_timeout=2, read_timeout=5, retries={"total_max_attempts": 2}
-            ),
-        )
+    return boto3.client(
+        "s3",
+        config=Config(
+            connect_timeout=2, read_timeout=5, retries={"total_max_attempts": 2}
+        ),
+    )
+
+
+def s3_reader(bucket: str, *, client=None) -> Reader:
+    if client is None:
+        client = _s3_client()
 
     def read(key: str, limit: int, *, version_id=None) -> bytes:
         kwargs = {"VersionId": version_id} if version_id else {}
@@ -77,6 +82,8 @@ class _Region:
     active: IndependentRuntime | None = None
     versions: dict[str, Release] = field(default_factory=dict)
     slot: datetime | None = None
+    views: dict[tuple[date, str], IndependentRuntime] = field(default_factory=dict)
+    last_publication: tuple[date, date, str] | None = None
 
 
 def _coverage(runtime: IndependentRuntime, slot: datetime, common: set[str]):
@@ -104,6 +111,9 @@ def _coverage(runtime: IndependentRuntime, slot: datetime, common: set[str]):
 def _preserves_coverage(
     active: IndependentRuntime, candidate: IndependentRuntime, slot: datetime
 ) -> bool:
+    # 모델 미지원으로 매핑에서 빠진 지점은 아래 교집합에 남지 않는다.
+    if not candidate.unsupported_station_ids.isdisjoint(active.stations):
+        return False
     if set(candidate.missing_at(slot)).difference(active.missing_at(slot)):
         return False
     common = active.stations.keys() & candidate.stations.keys()
@@ -114,38 +124,108 @@ class BundleResolver:
     """기준 시각 2분 전 경계에서만 교체한다. 진행 중인 요청은 같은 객체를 유지한다."""
 
     def __init__(
-        self, read: Reader, *, clock: Callable[[], datetime] | None = None, split=False
+        self,
+        read: Reader,
+        *,
+        clock: Callable[[], datetime] | None = None,
+        split=False,
+        station_updates: Callable[[str, date, date], StationTable | None] | None = None,
     ):
         self.split = split
         self.synthetic = False
         self.read = read
+        self.station_updates = station_updates if split else None
         self.clock = clock or (lambda: datetime.now(KST))
         self.regions = {key: _Region() for key in REGIONS}
 
     def _slot(self):
         return active_slot(self.clock())
 
-    def select(self, tenant, version):
+    def select(self, tenant, version, *, base_time=None):
         zone = self.regions[tenant]
         with zone.lock:
-            active = self(tenant)
-            if active is None or active.version == version:
-                return active
+            active = self._model(tenant)
             if (
                 zone.previous
                 and zone.previous.version == version
                 and self.clock() < zone.expires
             ):
-                return zone.previous
-            # 호출자가 409와 503을 구분하도록 정상 운영 중인 현재 판본을 넘긴다.
-            return active
+                active = zone.previous
+            return self._view(tenant, active, base_time or self._slot())
 
     def __call__(self, tenant: str) -> IndependentRuntime | None:
+        with self.regions[tenant].lock:
+            slot = self._slot()
+            return self._view(tenant, self._model(tenant), slot)
+
+    def _view(self, tenant, model, slot):
+        """모델 유예와 별개로, 늦게 도착한 요청도 원래 회차의 기준판을 사용한다."""
+        if model is None or self.station_updates is None:
+            return model
+        zone = self.regions[tenant]
+        day = (slot.astimezone(KST) - APPLY).date()
+        if model.station_day > day:
+            return None
+        key = day, model.version
+        if key in zone.views:
+            return zone.views[key]
+        try:
+            table = self.station_updates(tenant, day, model.station_day)
+            if zone.last_publication:
+                applied, published, digest = zone.last_publication
+                if table and table.day == published and table.digest != digest:
+                    raise ValueError("게시된 기준판이 덮어써졌습니다.")
+                if (
+                    day >= applied
+                    and published > model.station_day
+                    and (table is None or table.day < published)
+                ):
+                    raise ValueError("적용된 기준판이 사라졌습니다.")
+            view = model
+            if table:
+                refs, network, changed, unsupported = split_stations(
+                    table,
+                    slot - LEAD,
+                    model.center_map,
+                    set(model.mileage.layout.station_ids),
+                )
+                view = replace(
+                    model,
+                    stations=refs,
+                    unsupported_station_ids=unsupported,
+                    station_day=table.day,
+                    stations_changed_at=changed,
+                    offer_network=network,
+                )
+                if not zone.last_publication or table.day > zone.last_publication[1]:
+                    zone.last_publication = day, table.day, table.digest
+                LOG.info(
+                    "기준판 적용 tenant=%s day=%s sha256=%s",
+                    tenant,
+                    table.day,
+                    table.digest,
+                )
+            zone.views[key] = view
+            return view
+        except Exception as exc:  # noqa: BLE001 - 미확인 기준판으로 정책을 만들지 않는다.
+            LOG.warning(
+                "분리 기준판 조회 실패 tenant=%s error=%s", tenant, type(exc).__name__
+            )
+            return None
+
+    def _model(self, tenant: str) -> IndependentRuntime | None:
         zone = self.regions[tenant]
         with zone.lock:
             slot = self._slot()
             if zone.previous and self.clock() >= zone.expires:
                 zone.previous = None
+            through = (slot - APPLY).date()
+            keep = {m.version for m in (zone.active, zone.previous) if m}
+            zone.views = {
+                k: v
+                for k, v in zone.views.items()
+                if k[0] >= through - timedelta(days=1) and k[1] in keep
+            }
             if zone.slot == slot:
                 return zone.active
             key = f"models/{REGIONS[tenant]}/active.json"
@@ -155,18 +235,25 @@ class BundleResolver:
                     raise ValueError("시험 전용 묶음과 운영 묶음은 교환할 수 없습니다.")
                 if candidate.format != ("split-v2" if self.split else "independent-v1"):
                     raise ValueError("실행 계약과 게시 판본이 다릅니다.")
+                if self.station_updates and candidate.stations.day > through:
+                    raise ValueError("승인 기준판의 적용 시각 전입니다.")
                 earlier = zone.versions.get(candidate.version)
                 if earlier and earlier != candidate:
                     raise ValueError("게시 완료한 판본 번호를 재사용할 수 없습니다.")
                 if not zone.active or zone.active.version != candidate.version:
                     prepared = load_release(self.read, tenant, candidate, slot=slot)
-                    # 첫 기동의 부분 제공은 허용하되, 기존에 가능했던 기능을 잃는 교체는 보류한다.
-                    if zone.active and not _preserves_coverage(
-                        zone.active, prepared, slot
-                    ):
-                        raise ValueError(
-                            "후보가 현재 회차의 기존 추론 기능을 제공하지 못합니다."
-                        )
+                    if zone.active:
+                        # 승인 당시의 파일만 비교하면 일별 사본에서 새로 연결된 지점의
+                        # 예측이나 과거 평균이 사라져도 모델을 교체하게 된다.
+                        before = self._view(tenant, zone.active, slot)
+                        after = self._view(tenant, prepared, slot)
+                        if after is None or (
+                            before is not None
+                            and not _preserves_coverage(before, after, slot)
+                        ):
+                            raise ValueError(
+                                "후보가 현재 회차의 기존 추론 기능을 제공하지 못합니다."
+                            )
                     # 최종 포인터 조회 중에도 회차가 바뀔 수 있다. 읽기와 비교를 마친
                     # 뒤 회차를 확인해야 새 회차의 제공 범위를 기존 판본과 다시 비교한다.
                     latest = Release.model_validate_json(self.read(key, 65536))
@@ -194,8 +281,14 @@ def create_resolver(*, clock=None, split=False):
     bucket = os.environ.get("MODUTA_MODEL_BUCKET")
     if bool(root) == bool(bucket):
         raise ValueError("로컬 검증 루트와 S3 버킷 중 하나만 설정하세요.")
-    reader = local_reader(Path(root)) if root else s3_reader(bucket)
-    return BundleResolver(reader, clock=clock, split=split)
+    if root:
+        reader = local_reader(Path(root))
+        updates = local_updates(Path(root), reader)
+    else:
+        client = _s3_client()
+        reader = s3_reader(bucket, client=client)
+        updates = s3_updates(client, bucket)
+    return BundleResolver(reader, clock=clock, split=split, station_updates=updates)
 
 
 def create_app(*, clock=None):

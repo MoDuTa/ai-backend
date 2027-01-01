@@ -166,6 +166,143 @@ def test_stale_conditions_do_not_return_after_drive_round_trip(monkeypatch, tmp_
     asyncio.run(check())
 
 
+@pytest.mark.parametrize("chunk_limit", [32, 1000])
+def test_stored_comparison_limits_individual_browser_messages(monkeypatch, chunk_limit):
+    import json
+    import re
+    from types import SimpleNamespace
+
+    from ai_backend.ui import replay_compare
+
+    monkeypatch.setattr(replay_compare, "REPLAY_CHUNK_SIZE", chunk_limit)
+    calls = []
+
+    async def ready():
+        return None
+
+    async def run_javascript(command, *, timeout):
+        calls.append(command)
+        return True
+
+    monkeypatch.setattr(replay_compare.ui, "run_javascript", run_javascript)
+    payload = {"trips": ["추정 경로" * 8]}
+    asyncio.run(
+        replay_compare._install_comparison_map(
+            SimpleNamespace(id=1, initialized=ready),
+            payload,
+            "renderReplay",
+            {"bike": "#58cdff"},
+            "renderOperations",
+            "renderRoads",
+            fallback_label=SimpleNamespace(id=9),
+        )
+    )
+    assert "(renderOperations),null,(renderRoads),getHtmlElement(9)" in calls[-1]
+    if chunk_limit == 1000:
+        assert len(calls) == 1 and '"trips"' in calls[0]
+        return
+    pieces = [
+        json.loads(re.search(r"\.push\((.*)\); return", command)[1])
+        for command in calls[:-1]
+    ]
+    assert len(pieces) > 1 and all(len(piece) <= chunk_limit for piece in pieces)
+    assert json.loads("".join(pieces)) == payload
+    assert "delete map.modutaReplayPayload" in calls[-1]
+
+
+def test_comparison_explains_daily_settlement_and_selected_time_cost(monkeypatch):
+    from ai_backend.ui import replay_compare
+
+    monkeypatch.setattr(
+        replay_compare,
+        "saved_options",
+        lambda _: ({"left": "기준", "right": "비교"}, 0),
+    )
+    monkeypatch.setattr(replay_compare, "_default_pair", lambda *_: ("left", "right"))
+    monkeypatch.setattr(replay_compare, "history", lambda _: ([], 0))
+    monkeypatch.setattr(replay_compare, "_totals", lambda *_: None)
+    monkeypatch.setattr(replay_compare, "_breakdown", lambda *_: None)
+
+    meta = [
+        {"policy": {"kind": kind}, "scenario": "시연", "day": "2025-09-24", "seed": 1}
+        for kind in ("rule", "learned")
+    ]
+
+    def comparison(*args, **kwargs):
+        return {
+            "warnings": [],
+            "meta": meta,
+            "maps": [
+                {
+                    "stations": [],
+                    "trips": [],
+                    "caption": side,
+                    "comparison_frames": [],
+                    "road_routes": [(1, "encoded")],
+                    "road_covered": covered,
+                    "road_uncached": 1,
+                }
+                for side, covered in (("기준", 2), ("비교", 3))
+            ],
+            "groups": [],
+            "costs": [{"operating_krw": 550}, {"operating_krw": 475}],
+        }
+
+    async def initialized(_map):
+        return True
+
+    def javascript(_command, **kwargs):
+        if "timeout" in kwargs:
+            return initialized(None)
+        return None
+
+    monkeypatch.setattr(replay_compare, "compare_replays", comparison)
+    monkeypatch.setattr(ui.leaflet, "initialized", initialized)
+    monkeypatch.setattr(ui, "run_javascript", javascript)
+
+    def page():
+        mode = ui.toggle(["하루 재생", "비교·판정"], value="하루 재생").mark(
+            "cost-comparison-mode"
+        )
+        replay_compare.comparison_workspace(
+            mode, regional_map("seoul"), "renderReplay", {}
+        )
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            [mode] = user.find(marker="cost-comparison-mode").elements
+            with user:
+                mode.set_value("비교·판정")
+            user.find(kind=ui.button, content="두 지도 비교").click()
+            await user.should_see("동시 재생 준비 완료")
+            await user.should_see("선택 시각까지 누적 승인액과 차량 주행거리")
+            await user.should_see(
+                "하루 운영비 추정(종료 정산 포함) · 기준 550원 · 비교 475원 · 비교 − 기준 -75원"
+            )
+            await user.should_see("자정 이후 종료 정산은 하루 합계에 반영합니다.")
+            await user.should_see("도로망 캐시 일치 2건 · 캐시 미일치 1건")
+            await user.should_see("도로망 캐시 일치 3건 · 캐시 미일치 1건")
+
+    asyncio.run(check())
+
+
+def test_replay_reset_sends_clock_update_with_no_active_map(monkeypatch):
+    from types import SimpleNamespace
+
+    from ai_backend.ui import replay_playback
+
+    labels = []
+    commands = []
+    clock = SimpleNamespace(id=7, set_text=labels.append)
+    monkeypatch.setattr(replay_playback.ui, "run_javascript", commands.append)
+    replay_playback.show_replay_frame((), clock, 0)
+
+    assert labels == ["00:00"]
+    assert len(commands) == 1 and "getHtmlElement(7)" in commands[0]
+    assert "clock.textContent = '00:00'" in commands[0]
+
+
 @pytest.mark.parametrize("delay_at", ["map_init", "browser_response", "region"])
 def test_drive_change_during_replay(tmp_path, monkeypatch, delay_at):
     drive = tmp_path / "A"
@@ -180,6 +317,9 @@ def test_drive_change_during_replay(tmp_path, monkeypatch, delay_at):
             "excluded": 0,
             "snapshot_month": root.name,
             "snapshot_published_on": "2022-01-01",
+            "road_routes": [(1, "encoded")],
+            "road_covered": 1,
+            "road_uncached": 1,
         }
 
     async def initialize(_map):
@@ -237,6 +377,7 @@ def test_drive_change_during_replay(tmp_path, monkeypatch, delay_at):
             load.click()
             await user.should_see("재생 준비 완료")
             await user.should_see(f"대여소 위치 기준 {drive.name}")
+            await user.should_see("도로망 캐시 일치 1건 · 캐시 미일치 1건")
             assert slider.enabled
 
     monkeypatch.setattr(workspace.run, "io_bound", read_day)
@@ -342,7 +483,9 @@ def test_offline_validation_playback_and_preset(monkeypatch):
             await user.should_see("새 검증에는 공유 Drive 연결이 필요합니다.")
             user.find(kind=ui.button, content="저장 결과 재생").click()
             await user.should_see("모의 결과 · 검증 기록")
-            await user.should_see("주황색 트럭·동선")
+            await user.should_see("보라색 트럭·동선")
+            await user.should_see("일반 자전거 이동")
+            await user.should_see("대여소 변경·우회")
             await user.should_see("다른 하루 불러오기")
 
     asyncio.run(check())

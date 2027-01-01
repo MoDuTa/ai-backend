@@ -102,7 +102,44 @@ def _verified(
     return body
 
 
-def _stations(read: Reader, release: Release, cutoff: datetime):
+def split_stations(table, cutoff: datetime, center_map, supported):
+    """승인 모델에 연결되는 고유 공개 번호만 서비스 ID와 주변 대여소에 반영한다."""
+    stations, locations = {}, {}
+    unsupported = set()
+    latest = None
+    for service, item in table.rows.items():
+        row = item.fields
+        lat, lon = float(row["latitude"]), float(row["longitude"])
+        changed = item.changed_at
+        if (
+            not -90 <= lat <= 90
+            or not -180 <= lon <= 180
+            or datetime.fromisoformat(row["changedAt"]).tzinfo is None
+            or changed >= cutoff
+            or changed.astimezone(cutoff.tzinfo).date() > table.day
+        ):
+            raise ValueError("대여소 기준판의 좌표·변경 시각을 확인하세요.")
+        source = table.number(service, item.center, cutoff)
+        if source is None or not item.center.strip():
+            continue
+        if source not in supported:
+            unsupported.add(service)
+            continue
+        stations[service] = StationRef(
+            source, center_map.get(item.center, item.center), int(row["capacity"])
+        )
+        locations[source] = (lat, lon)
+        latest = max(latest, changed) if latest else changed
+    if not stations:
+        raise ValueError("모델에 연결할 수 있는 대여소가 없습니다.")
+    limit = (
+        ReturnLimit.UNLIMITED if REGIONS[table.tenant] == "seoul" else ReturnLimit.RACKS
+    )
+    network = OfferNetwork(return_options(locations, 300), limit)
+    return stations, network, latest, frozenset(unsupported)
+
+
+def _stations(read: Reader, release: Release, cutoff: datetime, supported):
     path = f"stations/{release.tenant_id}/{release.stations.day}.csv"
     data = _verified(
         read,
@@ -111,6 +148,11 @@ def _stations(read: Reader, release: Release, cutoff: datetime):
         8 * MIB,
         version_id=release.stations.version_id,
     )
+    if release.format == "split-v2":
+        from ai_backend.inference.stations import parse_table
+
+        table = parse_table(release.tenant_id, release.stations.day, data)
+        return split_stations(table, cutoff, release.center_map, supported)
     table = csv.DictReader(io.StringIO(data.decode("utf-8-sig")))
     if not table.fieldnames or len(set(table.fieldnames)) != len(table.fieldnames):
         raise ValueError("대여소 기준판 열을 확인하세요.")
@@ -119,9 +161,7 @@ def _stations(read: Reader, release: Release, cutoff: datetime):
     for row in table:
         service, source = (
             row["stationId"],
-            row["stationNo"]
-            if release.format == "split-v2" or "stationNo" in row
-            else row["sourceStationId"],
+            row["stationNo"] if "stationNo" in row else row["sourceStationId"],
         )
         lat, lon = float(row["latitude"]), float(row["longitude"])
         changed = datetime.fromisoformat(row["changedAt"])
@@ -145,7 +185,8 @@ def _stations(read: Reader, release: Release, cutoff: datetime):
             latest_change = changed
         locations[source] = (lat, lon)
     limit = ReturnLimit.UNLIMITED if release.region == "seoul" else ReturnLimit.RACKS
-    return stations, OfferNetwork(return_options(locations, 300), limit), latest_change
+    network = OfferNetwork(return_options(locations, 300), limit)
+    return stations, network, latest_change, frozenset()
 
 
 def verify_offer(model, release: Release, stations):
@@ -226,7 +267,7 @@ def _restore_deployed_policy(read, root, manifest, model):
     model.eval().requires_grad_(False)
 
 
-def _mileage(read: Reader, release: Release, stations):
+def _mileage(read: Reader, release: Release):
     ref = release.mileage
     root = f"models/{release.region}/policy/mileage/{ref.version}"
     manifest = json.loads(
@@ -245,11 +286,6 @@ def _mileage(read: Reader, release: Release, stations):
         or type(manifest["steps"]) is not int
         or manifest["steps"] <= 0
         or policy_spec(layout, ActionSpace.MILEAGE, width) != policy
-        or not {s.source_id for s in stations.values()} <= set(layout.station_ids)
-        or (
-            not split
-            and not {s.center_id for s in stations.values()} <= set(layout.center_ids)
-        )
     ):
         raise ValueError("E0-A 본 실험과 대여소·관측·행동 판본이 다릅니다.")
     with torch.device("cpu"):
@@ -259,9 +295,6 @@ def _mileage(read: Reader, release: Release, stations):
             state_width=width,
         )
     _restore_deployed_policy(read, root, manifest, model)
-    # 저장 시점의 기준 응답만 학습 달력으로 재현하고, 실제 요청에는 운영 달력만 쓴다.
-    verify_offer(model, release, stations)
-    model.holidays = _calendar(read, release)
     return model
 
 
@@ -510,8 +543,24 @@ def load_release(read: Reader, tenant: str, release: Release, *, slot: datetime)
         raise ValueError("지자체와 추론 묶음이 다릅니다.")
     if release.stations.day > (slot - LEAD).date():
         raise ValueError("미래 대여소 기준판입니다.")
-    stations, network, latest_change = _stations(read, release, slot - LEAD)
-    sources = {ref.source_id for ref in stations.values()}
+    mileage = _mileage(read, release)
+    # 일별 매핑에서 빠진 지점의 과거 평균·예측 행도 승인된 모델 범위 안에서 검증한다.
+    sources = set(mileage.layout.station_ids)
+    stations, network, latest_change, unsupported = _stations(
+        read, release, slot - LEAD, sources
+    )
+    if release.format != "split-v2":
+        if not {s.source_id for s in stations.values()} <= sources or not {
+            s.center_id for s in stations.values()
+        } <= set(mileage.layout.center_ids):
+            raise ValueError("E0-A 본 실험과 대여소·센터가 다릅니다.")
+        sources = {ref.source_id for ref in stations.values()}
+    # 승인 기준판의 시험 지점을 임의로 바꾸거나 검산을 생략하지 않는다.
+    if release.probe.station_id not in stations:
+        raise ValueError("승인 기준판의 검산 대여소를 매핑할 수 없습니다.")
+    verify_offer(mileage, release, stations)
+    # 검산은 학습 달력으로 재현하고 실제 요청에는 운영 달력을 적용한다.
+    mileage.holidays = _calendar(read, release)
     average = _Average(
         _verified(
             read,
@@ -527,9 +576,10 @@ def load_release(read: Reader, tenant: str, release: Release, *, slot: datetime)
         version=release.version,
         versions=versions,
         stations=stations,
+        unsupported_station_ids=unsupported,
         station_day=release.stations.day,
         stations_changed_at=latest_change,
-        mileage=_mileage(read, release, stations),
+        mileage=mileage,
         center_map=release.center_map,
         truck=_truck_policy(read, release),
         calendar_years=frozenset(map(int, release.calendars)),

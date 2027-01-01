@@ -44,23 +44,27 @@ def blocks(length):
 class Activation:
     """10분 구간 시작 잔액으로 계산한다. 구간 중 소진 시각은 원장을 따로 본다."""
 
-    def __init__(self, remaining):
+    def __init__(self, remaining, *, daily_remaining=None):
         self.remaining = remaining
+        self.daily_remaining = daily_remaining
         self.service = Counter()
         self.counts = Counter(
             available_steps=0, proposal_steps=0, funded_steps=0, candidate_steps=0
         )
 
     def record(self, result):
-        self.counts["available_steps"] += int(
-            self.remaining is None or self.remaining >= 100
+        # 회차 시작 시점에 두 원장에서 모두 감당할 수 있는 금액으로 판정한다.
+        available = min(
+            (v for v in (self.remaining, self.daily_remaining) if v is not None),
+            default=None,
         )
+        self.counts["available_steps"] += int(available is None or available >= 100)
         amounts = {a.mileage.points for a in result.plan.decision.actions.values()} - {
             0
         }
         self.counts["proposal_steps"] += bool(amounts)
         self.counts["funded_steps"] += any(
-            self.remaining is None or p <= self.remaining for p in amounts
+            available is None or p <= available for p in amounts
         )
         self.counts["candidate_steps"] += any(
             o.candidate and o.aware for o in result.opportunities
@@ -74,6 +78,9 @@ class Activation:
         self.remaining = (
             result.closing_budget.remaining if result.closing_budget else None
         )
+        # 매일 새 계측기를 만든다. 자정 직후 다음 날 배정액을 전날 회차에 쓰지 않는다.
+        if self.daily_remaining is not None:
+            self.daily_remaining -= result.approved_points
 
 
 def _play(
@@ -106,7 +113,11 @@ def _play(
     if dispatch_record({str(day): signature}, prepared.dispatch) != meta["dispatch"]:
         raise ValueError("서울 연속 검증 배차 판본 불일치")
     initial = engine.balance
-    activation = Activation(engine.budget.remaining if engine.budget else None)
+    monthly, daily = engine.budget, engine.daily_budget
+    activation = Activation(
+        monthly.remaining if monthly else None,
+        daily_remaining=daily.remaining if daily else None,
+    )
     collector = SampleCollector(engine, signature=signature, originals=originals)
 
     def observe(result):
@@ -341,7 +352,14 @@ def evaluate(
     days = tuple(d for group in groups for d in group)
     with DayCache(days) as cache:
         prepared = IndependentDays(
-            drive, area, days, meta["purpose"], cache, experiment, dispatch=dispatch
+            drive,
+            area,
+            days,
+            meta["purpose"],
+            cache,
+            experiment,
+            dispatch=dispatch,
+            daily_budget=meta.get("daily_budget", False),
         )
         if {d.isoformat() for d in prepared.holidays} != set(holidays) or (
             variants and variants["T"].holidays != prepared.holidays
@@ -381,6 +399,8 @@ def list_reports():
             try:
                 batch = read(path.name)
                 suffix = " · C0 포함" if "campaign" in batch else ""
+                if batch.get("daily_budget"):
+                    suffix += " · 일일 한도 ON"
                 labels["episode-" + path.name] = (
                     f"{batch['created']} · 서울 {batch['length']}일 이월 진단 · {batch['model_id']}{suffix}"
                 )

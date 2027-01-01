@@ -1,6 +1,7 @@
 """A05 · 같은 지역 예산으로 비교하되 정책별로 독립된 승인·잠재액을 이어 간다."""
 
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
@@ -137,6 +138,59 @@ def test_r2_display_hidden_on_exhaustion_but_nominal_still_settled(region):
     assert not exhausted.choices and exhausted.approved_points == 0
     assert denied.city_potential == 200
     assert exhausted.payments[0].reason == "city_monthly"
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_municipal_daily_cap_only_debits_approved_and_survives_restore(region):
+    limits = planned_limits(region, JAN, [plan(), plan(FEB, amount=2800)])
+    original = MileageLedger(JAN, ["ride"], limits=limits, region=region)
+    assert original.daily_budget is None
+    assert "city_daily" not in original.snapshot().to_dict()["limits"]
+    limits = replace(limits, city_daily=True)
+    book = MileageLedger(JAN, ["ride"], limits=limits, region=region)
+    assert book.daily_budget.limit == 10000 // 31
+    book.settle(event(JAN), 200)
+    paid = book.settle(event(JAN + 6 * MIN, kind=EventKind.RETURN), 200)
+    assert [(p.approved, p.reason) for p in paid] == [
+        (200, "approved"),
+        (0, "city_daily"),
+    ]
+    saved = roundtrip(book.snapshot())
+    assert saved.city_potential == 300 and saved.city_spent == 200
+    book = MileageLedger(
+        saved.at, ["ride"], limits=limits, region=region, opening=saved
+    )
+    assert book.budget.remaining == 9800 and book.daily_budget.remaining == 122
+    assert book.quote("ride", EventKind.RENTAL, "A", saved.at, 200) == 0
+    assert book.quote("ride", EventKind.RENTAL, "A", saved.at, 100) == 100
+    with pytest.raises(ValueError, match="자정"):
+        MileageLedger(
+            saved.at,
+            ["ride"],
+            limits=limits,
+            region=region,
+            opening=replace(saved, city_day_opening_spent=None),
+        )
+    book.advance(JAN + timedelta(days=1))
+    assert book.daily_budget.remaining == 9800 // 30
+    book.advance(FEB - MIN)
+    assert book.daily_budget.remaining == 9800
+    book.advance(FEB)
+    assert book.daily_budget.remaining == 100
+    book.advance(FEB.replace(month=3))
+    assert book.daily_budget is None and book.limits.allocation_pending
+
+
+def test_midnight_approval_uses_next_day_cap():
+    late = FEB - 6 * MIN
+    limits = replace(
+        planned_limits("seoul", late, [plan(), plan(FEB, amount=2800)]), city_daily=True
+    )
+    book = MileageLedger(late, ["ride"], limits=limits)
+    book.settle(event(late), 200)
+    paid = book.settle(event(FEB, kind=EventKind.RETURN), 100)
+    assert [p.approved for p in paid] == [0, 100]
+    assert book.budget.remaining == 2700 and book.daily_budget.remaining == 0
 
 
 def test_midnight_uses_new_allocation_and_discards_previous_balance():
