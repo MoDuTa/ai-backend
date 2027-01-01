@@ -166,6 +166,48 @@ def test_stale_conditions_do_not_return_after_drive_round_trip(monkeypatch, tmp_
     asyncio.run(check())
 
 
+@pytest.mark.parametrize("chunk_limit", [32, 1000])
+def test_stored_comparison_limits_individual_browser_messages(monkeypatch, chunk_limit):
+    import json
+    import re
+    from types import SimpleNamespace
+
+    from ai_backend.ui import replay_compare
+
+    monkeypatch.setattr(replay_compare, "REPLAY_CHUNK_SIZE", chunk_limit)
+    calls = []
+
+    async def ready():
+        return None
+
+    async def run_javascript(command, *, timeout):
+        calls.append(command)
+        return True
+
+    monkeypatch.setattr(replay_compare.ui, "run_javascript", run_javascript)
+    payload = {"trips": ["추정 경로" * 8]}
+    asyncio.run(
+        replay_compare._install_comparison_map(
+            SimpleNamespace(id=1, initialized=ready),
+            payload,
+            "renderReplay",
+            {"bike": "#58cdff"},
+            None,
+            None,
+        )
+    )
+    if chunk_limit == 1000:
+        assert len(calls) == 1 and '"trips"' in calls[0]
+        return
+    pieces = [
+        json.loads(re.search(r"\.push\((.*)\); return", command)[1])
+        for command in calls[:-1]
+    ]
+    assert len(pieces) > 1 and all(len(piece) <= chunk_limit for piece in pieces)
+    assert json.loads("".join(pieces)) == payload
+    assert "delete map.modutaReplayPayload" in calls[-1]
+
+
 @pytest.mark.parametrize("delay_at", ["map_init", "browser_response", "region"])
 def test_drive_change_during_replay(tmp_path, monkeypatch, delay_at):
     drive = tmp_path / "A"

@@ -24,6 +24,7 @@ from .replay_playback import REPLAY_TICK_SECONDS, REPLAY_TRANSITION_MS
 LINK_MAPS = (
     Path(__file__).with_name("replay_compare_clock.js").read_text(encoding="utf-8")
 )
+REPLAY_CHUNK_SIZE = 256_000
 
 CHECKS = {
     "fewer_failures": "첫 실패 감소",
@@ -235,6 +236,38 @@ def _live_readouts(meta, regional_price):
                         )
                 ids.append(cells)
     return ids
+
+
+async def _install_comparison_map(view, payload, renderer, colors, operations, roads):
+    """Keep large route and event payloads out of a single socket message."""
+    await view.initialized()
+    target = f"getElement({view.id})?.map"
+    data = json.dumps(
+        payload, ensure_ascii=True, separators=(",", ":"), allow_nan=False
+    )
+    extras = f",({operations}),null" if operations else ""
+    if extras and roads:
+        extras += f",({roads})"
+    if len(data) <= REPLAY_CHUNK_SIZE:
+        command = f"({renderer})({target},{data},{json.dumps(colors)},1{extras})"
+    else:
+        for start in range(0, len(data), REPLAY_CHUNK_SIZE):
+            chunk = json.dumps(data[start : start + REPLAY_CHUNK_SIZE])
+            if not await ui.run_javascript(
+                f"(() => {{const map={target}; if (!map) return false; "
+                f"if ({start} === 0) map.modutaReplayPayload=[]; "
+                f"map.modutaReplayPayload.push({chunk}); return true;}})()",
+                timeout=30,
+            ):
+                raise RuntimeError("비교 지도 자료를 전달하지 못했습니다.")
+        command = (
+            f"(() => {{const map={target}; if (!map) return false; "
+            "const parts=map.modutaReplayPayload; delete map.modutaReplayPayload; "
+            f"return ({renderer})(map,JSON.parse(parts.join('')),{json.dumps(colors)},1{extras});"
+            "})()"
+        )
+    if not await ui.run_javascript(command, timeout=90):
+        raise RuntimeError("비교 지도 초기화에 실패했습니다.")
 
 
 def _purpose_label(entry):
@@ -481,18 +514,9 @@ def comparison_workspace(
                 _totals(result["groups"], result["costs"], city.label)
                 _breakdown(result["groups"], maps)
         for view, payload in zip(maps, payloads, strict=True):
-            await view.initialized()
-            data = json.dumps(
-                payload, ensure_ascii=True, separators=(",", ":"), allow_nan=False
+            await _install_comparison_map(
+                view, payload, renderer, colors, operations, road_renderer
             )
-            extras = f",({operations}),null" if operations else ""
-            if extras and road_renderer:
-                extras += f",({road_renderer})"
-            if not await ui.run_javascript(
-                f"({renderer})(getElement({view.id})?.map,{data},{json.dumps(colors)},1{extras})",
-                timeout=90,
-            ):
-                raise RuntimeError("비교 지도 초기화에 실패했습니다.")
         await ui.run_javascript(
             f"({LINK_MAPS})([getElement({maps[0].id}).map,getElement({maps[1].id}).map],"
             f"{json.dumps(timeline, separators=(',', ':'))},"
