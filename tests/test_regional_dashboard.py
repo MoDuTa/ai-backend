@@ -407,16 +407,19 @@ def test_daejeon_tuning_refit_and_region_switch(monthly, tmp_path):
                 [field] = user.find(marker=key).elements
                 with user:
                     field.set_value(value)
-            user.find(kind=ui.button, content="튜닝 시작").click()
+            start_tuning = user.find(kind=ui.button, content="튜닝 시작")
+            [tuning_button] = start_tuning.elements
+            start_tuning.click()
             await user.should_see("탐색 완료", retries=800)
-            [apply] = user.find(marker="apply-trial").elements
-            for _ in range(150):
-                if apply.enabled:
-                    break
-                await asyncio.sleep(0.1)
-            assert apply.enabled
             await user.should_see(marker="tuning-progress")
             await user.should_see("회차·Trial별 소요 시간")
+            # 탐색 결과가 표시된 뒤에도 대시보드에서 시작한 작업이 끝날 때까지 기다린다.
+            async with asyncio.timeout(15):
+                while tuning_button.props.get("loading"):
+                    await asyncio.sleep(0.1)
+                [apply] = user.find(marker="apply-trial").elements
+                while not apply.enabled:
+                    await asyncio.sleep(0.1)
             user.find(marker="apply-trial").click()
             await user.should_see(marker="restore-study-data")
             user.find(kind=ui.button, content="학습 시작").click()
