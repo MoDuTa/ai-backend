@@ -7,6 +7,17 @@ from .joint_policy import IndependentPolicy
 from .regions import validate_run_id
 
 
+def truck_rules(region):
+    if region == "seoul":
+        return {"C1": "C1 · 기존 수요 규칙", "C0": "C0 · 서울시 정책 (전년도 추정)", "C2": "C2 · 거치율", "C3": "C3 · 한계효과"}
+    return {"C1": "C1 · 기존 수요 규칙"}
+
+
+def rule_name(metadata):
+    name = metadata["policy"]
+    return "C1" if name in ("C", "E0-A") else name
+
+
 @dataclass(frozen=True)
 class MileageReference:
     run_id: str
@@ -28,7 +39,7 @@ class MileageReference:
 
     @classmethod
     def parse(cls, data):
-        if data == {"policy": "C"}:
+        if data in ({"policy": p} for p in ("C", "C0", "C1", "C2", "C3")):
             return None
         if (
             not isinstance(data, dict)

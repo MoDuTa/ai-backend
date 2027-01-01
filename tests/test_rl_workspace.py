@@ -301,7 +301,14 @@ def test_start_truck_with_rule_mileage(tmp_path, monkeypatch, region):
             [partner] = user.find(
                 kind=ui.select, content="T 학습 중 마일리지 정책"
             ).elements
-            assert partner.value == "rule"
+            assert partner.value == "C1"
+            expected = {"C0", "C1", "C2", "C3"} if region == "seoul" else {"C1"}
+            assert set(partner.options) == expected
+            [predictor] = user.find(kind=ui.select, content="학습용 수요 예측기").elements
+            assert predictor.visible and predictor.enabled
+            if region == "seoul":
+                with user:
+                    partner.set_value("C3")
             if region == "seoul":
                 [balance] = user.find(marker="rl-seoul-balanced").elements
                 assert balance.visible and not balance.value
@@ -316,6 +323,7 @@ def test_start_truck_with_rule_mileage(tmp_path, monkeypatch, region):
             if region == "seoul":
                 assert request.seoul_balanced_t
             assert request.mileage_partner is None and request.model_id is None
+            assert request.mileage_rule == ("C3" if region == "seoul" else "C1")
 
     asyncio.run(check())
 

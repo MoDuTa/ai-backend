@@ -11,7 +11,11 @@ from ai_backend.rebalancing.engine.mileage import DEFAULT_MONTHLY_BUDGET
 from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT, Experiment
 from ai_backend.rebalancing.fieldops.routing_settings import DEFAULT_DISPATCH
 from ai_backend.rebalancing.regions import SEOUL, get_region, supported
-from ai_backend.rebalancing.truck_partner import MileageReference
+from ai_backend.rebalancing.truck_partner import (
+    MileageReference,
+    rule_name,
+    truck_rules,
+)
 
 from .experiment_settings import (
     LABELS,
@@ -118,7 +122,7 @@ def _details(saved: SavedRun):
             counterpart = (
                 f"고정 E0-A · {ref.run_id} · {ref.steps:,}단계"
                 if ref
-                else "규칙 지급 C"
+                else truck_rules(spec["region"])[rule_name(spec["mileage_partner"])]
             )
             forced = sum(row["forced_actions"] for row in saved.updates)
             choices = sum(sum(row["actions"]) for row in saved.updates) - forced
@@ -265,11 +269,11 @@ def rl_workspace(
         )
         independent = policy.value in ("E0-A", "T")
         reference = None
-        if policy.value == "T" and partner.value != "rule":
+        if policy.value == "T" and partner.value not in truck_rules(region):
             reference = partners.get(partner.value)
             if not reference or runs[reference.run_id].spec["purpose"] != purpose.value:
                 raise ValueError("같은 용도의 고정 E0-A 또는 규칙 지급 C를 선택하세요.")
-        if not independent and not predictor.value:
+        if policy.value != "E0-A" and not predictor.value:
             raise ValueError("예측기를 선택하세요.")
         split, rows = dates.selection()
         return RunRequest(
@@ -282,11 +286,12 @@ def rl_workspace(
             region=region,
             budget=None if independent else _integer(budget.value),
             model_id=None
-            if independent or predictor.value == "average"
+            if policy.value == "E0-A" or predictor.value == "average"
             else predictor.value,
             models_dir=models_dir,
             intercept=-1.5 if independent else RESPONSE_INTERCEPT[response.value],
             mileage_partner=reference,
+            mileage_rule=partner.value if policy.value == "T" and not reference else "C1",
             seoul_balanced_t=region == "seoul"
             and policy.value == "T"
             and bool(balanced_t.value),
@@ -456,14 +461,9 @@ def rl_workspace(
         for elem in (
             budget,
             response,
-            predictor,
-            load_models,
-            inspect_exclusions,
-            exclusions,
+
             panel_box,
-            forecast_hint,
             policy_hint,
-            model_hint,
             legacy_hint,
         ):
             elem.set_visibility(not independent)
@@ -474,14 +474,18 @@ def rl_workspace(
         mileage_history.set_enabled(not running)
         balanced_t.set_visibility(policy.value == "T" and get_region_id() == "seoul")
         balanced_t.set_enabled(not running)
+        selectable = policy.value != "E0-A"
+        for elem in (predictor, load_models, inspect_exclusions, exclusions, model_hint):
+            elem.set_visibility(selectable)
+        forecast_hint.set_visibility(not independent)
         for elem in (predictor, load_models):
-            elem.set_enabled(not running and not independent)
+            elem.set_enabled(not running and selectable)
         dates.set_enabled(not running)
         start.set_enabled(enabled and dates.can_train)
         prepare.set_enabled(enabled and dates.can_train)
         check_cache.set_enabled(enabled and dates.can_train)
-        can_share = (independent or predictor.value == "average") and (
-            policy.value != "T" or partner.value == "rule"
+        can_share = (not selectable or predictor.value == "average") and (
+            policy.value != "T" or partner.value in truck_rules(get_region_id())
         )
         if not can_share:
             share.set_value(False)
@@ -595,7 +599,7 @@ def rl_workspace(
             last_status = last_saved = None
             runs.clear()
             partners.clear()
-            partner.set_options({"rule": "규칙 지급 C"}, value="rule")
+            partner.set_options(truck_rules(get_region_id()), value="C1")
             picker.set_options({}, value=None)
             picker.set_visibility(False)
             warning.set_visibility(False)
@@ -636,7 +640,7 @@ def rl_workspace(
                 if s.policy == "E0-A" and s.has_date_split
             }
         )
-        partner_options = {"rule": "규칙 지급 C"}
+        partner_options = truck_rules(get_region_id())
         for key, ref in partners.items():
             label = PURPOSE_LABELS[runs[ref.run_id].spec["purpose"]]
             partner_options[key] = (
@@ -770,15 +774,15 @@ def rl_workspace(
                 policy_hint = ui.label().classes("subtle")
                 partner = (
                     ui.select(
-                        {"rule": "규칙 지급 C"},
-                        value="rule",
+                        truck_rules(get_region_id()),
+                        value="C1",
                         label="T 학습 중 마일리지 정책",
                     )
                     .props("outlined dense")
                     .classes("w-full")
                 )
                 truck_hint = ui.label(
-                    "T · 57열 · 개입률 0·50·100% · 적용 2분 전 마감 · 시민 반응 R2(서울 반납 M1, 그 외 M0, 최대 효용) · 과거 평균과 월 예산표 사용. 기본 실험은 규칙 지급 C입니다. 고정 E0-A는 같은 지역·용도·날짜표와 지점 구성이 필요하며 T 학습일 안에서 학습한 모델만 선택하세요."
+                    "T · 57열 · 개입률 0·50·100% · 적용 2분 전 마감 · 시민 반응 R2(서울 반납 M1, 그 외 M0, 최대 효용) · 과거 평균 또는 120분 모델 C 선택. 기본 지급은 C1이며 C0는 서울시 별도 적립 기준, 나머지는 월 예산표를 사용합니다. 고정 E0-A는 같은 지역·용도·날짜표와 지점 구성이 필요하며 T 학습일 안에서 학습한 모델만 선택하세요."
                 ).classes("subtle")
                 assumptions = ui.label().classes("text-amber-900 font-semibold")
                 purpose = purpose_field().classes("w-full")
