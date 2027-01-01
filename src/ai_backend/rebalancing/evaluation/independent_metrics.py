@@ -12,6 +12,7 @@ import numpy as np
 from ..date_split import DateRole, load_registered_split
 from ..engine import SimulationEngine, Trip
 from ..engine.citizens import SECONDS_PER_METER
+from ..mileage_rules import RULES
 from .day import STEPS, ratio
 from .p68 import Criteria
 from .request_samples import (
@@ -248,6 +249,10 @@ class SampleCollector:
             or seed != self.inputs["citizen_seed"]
             or (
                 policy not in MATRIX_POLICIES
+                and not (
+                    policy in RULES
+                    and self.inputs["citizen_response"]["region"] == "seoul"
+                )
                 and not (policy == "C0" and self.inputs.get("seoul_campaign"))
             )
         ):

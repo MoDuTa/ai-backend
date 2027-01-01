@@ -522,6 +522,10 @@ class SimulationEngine:
         return self._ledger.budget
 
     @property
+    def daily_budget(self) -> CityBudget | None:
+        return getattr(self._ledger, "daily_budget", None)
+
+    @property
     def policy_budget(self) -> CityBudget | None:
         """적용 시점의 실제 승인 가능액과 분리한 정책 마감 직전 잔액."""
         return self._cutoff_budget if self._window else self.budget

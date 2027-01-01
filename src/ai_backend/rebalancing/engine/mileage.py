@@ -93,10 +93,13 @@ class PlannedLimits(MileageLimits):
     month: str
     # (대상 월, 지역 배정액 또는 미배정, 전국 계획 해시). 입력 순서와 무관하게 정렬한다.
     schedule: tuple[tuple[str, int | None, str], ...]
+    city_daily: bool = False
 
     def __post_init__(self):
         MileageLimits.__post_init__(self)
         _identifier(self.region)
+        if type(self.city_daily) is not bool:
+            raise ValueError("지자체 일일 한도 설정은 ON/OFF만 허용합니다.")
         amounts = {}
         for month, amount, digest in self.schedule:
             if month in amounts:
@@ -142,6 +145,8 @@ def _limits_data(limits: MileageLimits) -> dict:
     data = asdict(limits)
     if isinstance(limits, PlannedLimits):
         data["schedule"] = [list(row) for row in limits.schedule]
+        if not limits.city_daily:
+            data.pop("city_daily", None)
     return data
 
 
@@ -220,6 +225,7 @@ class MileageState:
     region: str | None = None
     limits: MileageLimits | None = None
     seoul: SeoulMileage | None = None
+    city_day_opening_spent: int | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -234,6 +240,11 @@ class MileageState:
             ],
             "synthetic_riders": self.synthetic_riders,
             "city_spent": self.city_spent,
+            **(
+                {"city_day_opening_spent": self.city_day_opening_spent}
+                if self.city_day_opening_spent is not None
+                else {}
+            ),
             "city_potential": self.city_potential,
             "pending": {
                 key: {
@@ -290,6 +301,7 @@ class MileageState:
             data["region"],
             _restore_limits(data["limits"]) if data["limits"] else None,
             SeoulMileage(**data["seoul"]) if "seoul" in data else None,
+            data.get("city_day_opening_spent"),
         )
 
 
@@ -395,6 +407,19 @@ class MileageLedger:
         self._finished = set(opening.finished)
         self._history = {k: Counter(v) for k, v in opening.history.items()}
         self._validate_opening()
+        self._day_opening = opening.city_day_opening_spent
+        if isinstance(limits, PlannedLimits) and limits.city_daily:
+            if synthetic:
+                self._day_opening = self._city
+            if self._day_opening is None:
+                raise ValueError("일일 한도 복원에 필요한 자정 집행액이 없습니다.")
+            _count(self._day_opening)
+            if self._day_opening > self._city:
+                raise ValueError("자정 집행액이 현재 월 집행액을 초과합니다.")
+            # 복원 시 당일 집행액이 한도를 넘었으면 CityBudget에서 거부한다.
+            _ = self.daily_budget
+        elif self._day_opening is not None:
+            raise ValueError("일일 한도 설정과 저장한 자정 집행액이 다릅니다.")
         self._missing_departures = 0
         self._normal_returns = 0
         self.assumptions = {
@@ -524,7 +549,19 @@ class MileageLedger:
                 self._city = self._potential = 0
                 if isinstance(self.limits, PlannedLimits):
                     self.limits = self.limits.for_month(at.strftime("%Y-%m"))
+            if self._day_opening is not None:
+                self._day_opening = self._city
         self.at = at
+
+    @property
+    def daily_budget(self) -> CityBudget | None:
+        """모의 검증 전용. 자정 잔액을 오늘을 포함한 남은 달력 일수로 나눈다."""
+        monthly = self.limits.city_monthly
+        if self._day_opening is None or monthly is None:
+            return None
+        days = monthrange(self.at.year, self.at.month)[1] - self.at.day + 1
+        limit = (monthly - self._day_opening) // days
+        return CityBudget(limit, limit - (self._city - self._day_opening))
 
     @property
     def budget(self) -> CityBudget | None:
@@ -567,6 +604,7 @@ class MileageLedger:
             self.region,
             self.limits,
             self._seoul,
+            self._day_opening,
         )
 
     def quote(
@@ -596,9 +634,15 @@ class MileageLedger:
             ),
         )
 
-    def _insufficient(self, amount):
+    def _insufficient(self, amount) -> str | None:
         budget = self.limits.city_monthly
-        return budget is not None and budget - self._city < amount
+        if budget is not None and budget - self._city < amount:
+            return "city_monthly"
+        if self._day_opening is not None:
+            daily = self.daily_budget
+            if daily is not None and daily.remaining < amount:
+                return "city_daily"
+        return None
 
     def mark_unscheduled(self, key: str, reason: str) -> None:
         """외부 유출 또는 재탐색까지 끝난 반납 보류만 예약 검사에서 구분한다."""
@@ -750,8 +794,9 @@ class MileageLedger:
             eligible = 0 if denied else min(amount, self.limits.per_trip - potential)
             potential += eligible
             # 지자체는 감액 전 방향별 금액 전부를 감당해야 한다. 한도는 실제 적립분만 소진한다.
-            if denied or self._insufficient(amount):
-                award, why = 0, denied or "city_monthly"
+            denied = denied or self._insufficient(amount)
+            if denied:
+                award, why = 0, denied
             else:
                 available = {
                     "trip": self.limits.per_trip - approved,

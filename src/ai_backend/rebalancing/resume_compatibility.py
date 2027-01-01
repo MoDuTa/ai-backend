@@ -1,0 +1,45 @@
+"""전체 코드 해시만 남은 체크포인트는 확인한 이전 판본과 학습 코드 조합만 허용한다."""
+
+import re
+
+# 이 파일은 검증용 대응표를 포함하므로 자기 참조를 피하려고 학습 해시에서 제외한다.
+# #155 전후에는 R02·R1도 다른 차량의 보호 방문으로 인해 출발 후보가 달라질 수 있다.
+# 이전 대응을 새 해시로 일괄 변경하지 않는다. 같은 배차 구현끼리만 허용한다.
+_BEFORE_T08 = "8dc1632d41b109c22c30dba08a851cee4059b05bf52228be1cff992789bf7966"
+_WITH_T08 = "507ca857b5fd475d95e58b88e0c4e3291759d5e0cd652644975df99a0693e5d2"
+LEGACY_TRAINING_HASHES = {
+    # develop 4f640a86, 규칙 비교 6bbf94c3
+    "8f85e26022a9649eaa450fc04e28e10795e96b7d4993198b8d633ac21fcf1fc8": _BEFORE_T08,
+    "70c9081383f70f69ddcaee15872251f6c0e531667279e4264ff27d8a8a7f6ffd": _BEFORE_T08,
+    # develop 48b4b2d7~8d76c6bc. 검증 일일 한도는 학습에 적용되지 않는다.
+    "16f28ba65abdeb7f5c4f3a5015df9fe2da1a9181f0a37c73500fc81961cc6dfe": _WITH_T08,
+}
+
+
+def normalize_resume_code(previous, current):
+    """전체 해시는 기록에 보존한다. 비교용 사본에서만 평가 코드 차이를 허용한다."""
+    old = previous.get("code_sha256")
+    new = current.get("code_sha256")
+    expected = current.get("training_sha256")
+    if not all(
+        isinstance(h, str) and re.fullmatch("[a-f0-9]{64}", h)
+        for h in (old, new, expected)
+    ):
+        raise ValueError("학습을 재개할 코드 해시 근거가 없습니다.")
+    if "training_sha256" not in previous:
+        if old == new or LEGACY_TRAINING_HASHES.get(old) == expected:
+            previous["training_sha256"] = expected
+        elif LEGACY_TRAINING_HASHES.get(old) == _BEFORE_T08 and expected == _WITH_T08:
+            raise ValueError(
+                "재개 조건이 다릅니다: code_sha256 · 보호 작업의 배차 후보 선정 방식이 "
+                "변경되었습니다. 저장 당시 코드로 재개하세요."
+            )
+        else:
+            raise ValueError(
+                "재개 조건이 다릅니다: code_sha256 · 학습 코드 호환 근거가 없는 구판입니다."
+            )
+    if previous["training_sha256"] != expected:
+        raise ValueError(
+            "재개 조건이 다릅니다: training_sha256 · 학습 코드가 변경되었습니다."
+        )
+    previous["code_sha256"] = new

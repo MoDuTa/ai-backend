@@ -210,10 +210,13 @@ def test_t08_candidate_cap_and_first_feasible_stop(full, cap, load):
     assert stats["excluded_units"] == (450 - cap) * 5 + (0 if load == 15 else 1)
 
 
-@pytest.mark.parametrize("full, cap", [(True, 432), (False, 108)])
-def test_t08_locked_pickup_cannot_start_another_truck(full, cap):
+@pytest.mark.parametrize("full", [True, False])
+@pytest.mark.parametrize("preset", ["R02", "T08"])
+def test_locked_pickup_cannot_start_another_truck(full, preset):
     from ai_backend.rebalancing.fieldops.routing import solve
 
+    settings = DispatchSettings(preset, "R1").routing
+    cap = settings.candidate_limit_for(full)
     # 두 빈 차량 중 T1은 A에 고정되고 B는 건너뛴 상태다. T2는 B에서만 출발할 수 있다.
     first = Truck("T1", "C01", BASE, skipped_until={"B": AT + timedelta(minutes=30)})
     locked = Visit("A", "C01", "A", pickup=5, imminent=True)
@@ -231,7 +234,7 @@ def test_t08_locked_pickup_cannot_start_another_truck(full, cap):
         {v.station_no for v in urgent},
         AT,
         full,
-        routing_settings("T08"),
+        settings,
         stats=stats,
     )
     assert stats["nodes"] == cap + 1

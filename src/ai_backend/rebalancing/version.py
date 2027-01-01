@@ -249,10 +249,30 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
             raise ValueError("학습 입력과 모델 C 예측기 해시가 다릅니다.")
 
 
-def code_hash() -> str:
+# 검증 화면·결과 계산 전용 파일만 제외한다. 공유하는 환경·원장·배차·입력은 계속 검사한다.
+_EVALUATION_ONLY = frozenset(
+    {
+        "resume_compatibility.py",
+        "mileage_rules.py",
+        "evaluation/mileage_comparison.py",
+        "evaluation/independent_comparison.py",
+        "evaluation/independent_metrics.py",
+        "evaluation/policy_analysis.py",
+        "evaluation/seoul_episodes.py",
+        "evaluation/campaign_comparison.py",
+        "evaluation/economics.py",
+        "evaluation/replay_comparison.py",
+    }
+)
+
+
+def code_hash(*, training_only: bool = False) -> str:
     base = Path(__file__).parent
     digest = sha256()
     for path in sorted(base.rglob("*.py")):
-        digest.update(path.relative_to(base).as_posix().encode())
+        relative = path.relative_to(base).as_posix()
+        if training_only and relative in _EVALUATION_ONLY:
+            continue
+        digest.update(relative.encode())
         digest.update(path.read_text(encoding="utf-8").encode())
     return digest.hexdigest()
