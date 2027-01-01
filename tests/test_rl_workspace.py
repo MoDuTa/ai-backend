@@ -678,11 +678,32 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
     assert dispatch["routing"]["speed_kmh"] == 17
     assert dispatch["routing"]["service_seconds"] == 40
     assert dispatch["ortools_version"]
+    from ai_backend.rebalancing import policy_checkpoints
+    from ai_backend.rebalancing.resume_compatibility import LEGACY_TRAINING_HASHES
+
+    # 구판의 전체 해시가 등록된 경우에만 화면 사전 검사를 통과해 배차 검사까지 간다.
     with monkeypatch.context() as changed:
         import ortools
 
+        old, compatible = next(iter(LEGACY_TRAINING_HASHES.items()))
+        legacy = replace(saved, spec=dict(saved.spec, code_sha256=old))
+        del legacy.spec["training_sha256"]
+        changed.setattr(rl_training, "read_latest", lambda *a, **kw: legacy)
+        changed.setattr(
+            policy_checkpoints,
+            "_code_hash",
+            lambda *, training_only=False: compatible if training_only else "1" * 64,
+        )
         changed.setattr(ortools, "__version__", "different")
         with pytest.raises(ValueError, match="OR-Tools"):
+            rl_training.train_region(
+                tmp_path, saved.request(4), lambda **kw: None, stop
+            )
+        assert (
+            "training_sha256" not in legacy.spec and legacy.spec["code_sha256"] == old
+        )
+        legacy.spec["code_sha256"] = "f" * 64
+        with pytest.raises(ValueError, match="호환 근거"):
             rl_training.train_region(
                 tmp_path, saved.request(4), lambda **kw: None, stop
             )
@@ -720,7 +741,21 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
     assert log[-1]["saved"] == 2
     stop.clear()
     log.clear()
-    rl_training.train_region(tmp_path, saved.request(4, device="cpu"), report, stop)
+    with monkeypatch.context() as changed:
+        changed.setattr(policy_checkpoints, "_code_hash", lambda **kw: "2" * 64)
+        with pytest.raises(ValueError, match="training_sha256"):
+            rl_training.train_region(
+                tmp_path, saved.request(4), lambda **kw: None, stop
+            )
+        # 평가 코드만 변경하면 실제 이어 학습까지 허용한다.
+        changed.setattr(
+            policy_checkpoints,
+            "_code_hash",
+            lambda *, training_only=False: (
+                saved.spec["training_sha256"] if training_only else "2" * 64
+            ),
+        )
+        rl_training.train_region(tmp_path, saved.request(4, device="cpu"), report, stop)
     assert any(row.get("device_label") == "CPU" for row in log)
     assert [x["collected"] for x in log if "collected" in x] == [2, 2, 3, 4]
     assert log[-1]["saved"] == 4

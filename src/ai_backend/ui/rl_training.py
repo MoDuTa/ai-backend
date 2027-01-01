@@ -281,6 +281,7 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
         train_truck,
     )
     from ai_backend.rebalancing.policy_checkpoints import CheckpointRun, _code_hash
+    from ai_backend.rebalancing.resume_compatibility import normalize_resume_code
     from ai_backend.rebalancing.training_device import device_label, resolve_device
     from ai_backend.rebalancing.version import state_width_for
 
@@ -324,10 +325,14 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
             raise ValueError(
                 "저장 단계의 학습 조건이 바뀌었습니다. 목록을 새로고침하세요."
             )
-        if saved.spec["code_sha256"] != _code_hash():
-            raise ValueError(
-                "저장한 학습 코드와 현재 버전이 다릅니다. 새 실행을 시작하세요."
-            )
+        # 복원 단계와 같은 기준으로 검사하고 저장한 전체 해시는 보존한다.
+        normalize_resume_code(
+            saved.spec.copy(),
+            {
+                "code_sha256": timing.info["code_sha256"] if timing else _code_hash(),
+                "training_sha256": _code_hash(training_only=True),
+            },
+        )
         if (saved.spec.get("dispatch") or {}).get(
             "ortools_version"
         ) != ortools.__version__:
