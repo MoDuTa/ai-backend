@@ -451,6 +451,39 @@ def check_matrix(tmp_path, monkeypatch, region, ref, truck):
         compare.read_batch(region, key)
 
 
+@pytest.mark.parametrize(
+    "routing, expected",
+    [
+        (None, "차량 여력 기반"),
+        ({}, "차량 여력 기반"),
+        ({"split_mode": "adaptive"}, "차량 여력 기반"),
+        ({"split_mode": "fixed"}, "고정 5대"),
+    ],
+)
+def test_daily_dispatch_split_label(routing, expected):
+    import csv
+    from io import StringIO
+
+    from ai_backend.ui.independent_workspace import (
+        _dispatch_summary,
+        daily_csv,
+        daily_rows,
+    )
+
+    row = {"terminal": False, "overlap": {}}
+    if routing is None:
+        config = {"preset": "R02", "cadence": "R1"}
+    else:
+        config = {"routing_preset": "R02", "cadence": "R1", "routing": routing}
+        row["dispatch_rounds"] = {"scheduled": 8}
+    batch = {"dispatch": config, "rows": [row]}
+    [display] = daily_rows(batch)
+    [export] = csv.DictReader(StringIO(daily_csv(batch)))
+    assert display["split_mode"] == export["작업 분할 방식"] == expected
+    assert _dispatch_summary(config) == f"학습·평가 배차 R02 · R1 · {expected} 분할"
+    assert ("정기 배차 회차" in export) == (routing is not None)
+
+
 def check_matrix_screen(batch):
     import asyncio
 
@@ -469,7 +502,7 @@ def check_matrix_screen(batch):
             await user.open("/")
             await user.should_see("6개 정책 성능 분석")
             await user.should_see("시민 반응과 마일리지 효율")
-            await user.should_see("학습·평가 배차 R10 · R1")
+            await user.should_see("학습·평가 배차 R10 · R1 · 차량 여력 기반 분할")
             await user.should_see("기본 편성의 규칙 C 대비 T+E0-A")
             user.find(kind=ui.button, content="선택한 하루 지도 재생").click()
             await asyncio.sleep(0.1)
@@ -994,6 +1027,7 @@ def check_table(batch, region, *, scheduled):
         assert csv_row["재생 ID"] == r["replay_id"]
         assert csv_row["배차 알고리즘"] == batch["dispatch"]["routing_preset"]
         assert csv_row["배차 주기"] == batch["dispatch"]["cadence"]
+        assert csv_row["작업 분할 방식"] == "차량 여력 기반"
         assert (
             int(csv_row["정기 배차 회차"])
             == r["dispatch_rounds"]["scheduled"]
