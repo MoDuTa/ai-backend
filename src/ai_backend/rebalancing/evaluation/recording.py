@@ -13,6 +13,7 @@ from ..engine import EventKind, Outcome
 from ..engine.citizens import PROFILES
 from ..regions import SEOUL, get_region
 from ..version import ENVIRONMENT_VERSION, execution_version
+from .replay_metrics import ReplayMetrics
 
 FILES = ("timeline.jsonl.gz", "report.json")
 
@@ -171,6 +172,10 @@ def _stored_manifest(key, region):
         or meta["local_only"] is not True
         or meta["id"] != key
         or set(meta["files"]) != set(FILES)
+        or (
+            meta.get("phase") == "demo"
+            and (meta["schema"] != 2 or meta.get("purpose") != "development")
+        )
     ):
         raise ValueError("재생 형식 또는 실행 ID가 다릅니다.")
     day = meta.get("day")
@@ -425,6 +430,7 @@ class Recorder:
         self.write(
             {
                 "until": self.seconds(step.snapshot.at),
+                "distance_m": round(step.reward.seoul.distance_km * 1000),
                 "events": events,
                 "rides": rides,
                 "vehicles": vehicles,
@@ -487,7 +493,7 @@ def replay(key, region=SEOUL):
     return read_replay(key, region, operations=region == SEOUL)[-1]
 
 
-def read_replay(key, region=SEOUL, *, operations=False):
+def read_replay(key, region=SEOUL, *, operations=False, comparison=False):
     """비교 화면에서도 같은 사본의 설정·지표·지점과 지도 자료를 함께 읽는다."""
     meta = read_manifest(key, region)
     label = get_region(region).label
@@ -498,6 +504,7 @@ def read_replay(key, region=SEOUL, *, operations=False):
     report = json.loads((folder / "report.json").read_bytes())
     with gzip.open(folder / "timeline.jsonl.gz", "rt", encoding="utf-8") as stream:
         head = json.loads(stream.readline())
+        metrics = ReplayMetrics(head["stations"]) if comparison else None
         stations = []
         changes = []
         index = {}
@@ -536,6 +543,8 @@ def read_replay(key, region=SEOUL, *, operations=False):
             row = json.loads(line)
             if row["until"] != count * 600:
                 raise ValueError("재생 구간이 누락되었습니다.")
+            if metrics is not None:
+                metrics.step(row)
             for e in row["events"]:
                 station = index.get(e["station"])
                 if station is None:
@@ -553,7 +562,8 @@ def read_replay(key, region=SEOUL, *, operations=False):
             rentals = (
                 e
                 for e in row["events"]
-                if e["kind"] == EventKind.RENTAL.name and e["outcome"] == Outcome.APPLIED
+                if e["kind"] == EventKind.RENTAL.name
+                and e["outcome"] == Outcome.APPLIED
             )
             for ride in row["rides"]:
                 event = next(rentals, {})
@@ -642,6 +652,11 @@ def read_replay(key, region=SEOUL, *, operations=False):
             "changes": changes,
             "trucks": trucks,
             "offers": [],
+            **(
+                {"comparison_frames": metrics.frames(report)}
+                if metrics is not None
+                else {}
+            ),
             **(
                 {
                     "operations": {

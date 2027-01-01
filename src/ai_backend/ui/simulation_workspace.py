@@ -807,7 +807,13 @@ def _replay_workspace(
                 .bind_visibility_from(mode, "value", value="비교·판정")
             ):
                 pause_pair, clear_conditions = comparison_workspace(
-                    mode, city, RENDERER, MAP_COLORS, get_drive
+                    mode,
+                    city,
+                    RENDERER,
+                    colors,
+                    get_drive,
+                    operations=SEOUL_OPERATIONS if operations else None,
+                    road_renderer=ROAD_RENDERER if operations else None,
                 )
             mode.on_value_change(pause_pair)
     ui.timer(REPLAY_TICK_SECONDS, tick)

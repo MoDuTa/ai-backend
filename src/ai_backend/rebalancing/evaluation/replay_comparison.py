@@ -1,11 +1,13 @@
 """같은 지역의 하루 기록 두 건에서 첫 시도·재탐색·운영 비용을 비교한다."""
 
 from collections import Counter, defaultdict
+from datetime import date
 
 from ..regions import SEOUL, get_region
 from .comparison import DIRECTIONS, _rates
 from .day import ratio
 from .recording import read_replay
+from .replay_metrics import SEOUL_COST_PER_KM
 
 
 def improvement(before, after):
@@ -58,9 +60,9 @@ def aggregate(report, stations, region=SEOUL):
     }
 
 
-def _costs(report):
+def _costs(report, region):
     score = report["reward"]["seoul"]
-    return {
+    result = {
         "distance": score["distance_km"],
         "points": report["mileage"].get(
             "episode_approved_points", report["mileage"]["approved_points"]
@@ -69,13 +71,20 @@ def _costs(report):
         "moves": sum(report["citizens"][k]["completed"] for k in DIRECTIONS),
         "above_racks": report.get("return_capacity", {}).get("accepted_above_racks"),
     }
+    if region == SEOUL:
+        result["operating_krw"] = (
+            result["points"] + score["distance_km"] * SEOUL_COST_PER_KM
+        )
+    return result
 
 
 def check_replay_inputs(first, second, region=SEOUL, *, strict=False):
     """일별 집계와 지도 비교가 같은 실행 조건 판정을 사용한다."""
-    if first.get("schema") != second.get("schema") or first.get(
-        "purpose"
-    ) != second.get("purpose"):
+    if (
+        first.get("schema") != second.get("schema")
+        or first.get("purpose") != second.get("purpose")
+        or (first.get("phase") == "demo") != (second.get("phase") == "demo")
+    ):
         raise ValueError("같은 재생 판본과 실행 용도의 기록만 비교할 수 있습니다.")
     versions = {
         meta["execution"]["observation_schema_version"]
@@ -174,20 +183,32 @@ def check_replay_inputs(first, second, region=SEOUL, *, strict=False):
     return warnings
 
 
-def compare_replays(left, right, region=SEOUL):
+def compare_replays(left, right, region=SEOUL, *, road_cache=None):
     if left == right:
         raise ValueError("서로 다른 두 기록을 선택하세요.")
-    a, b = read_replay(left, region), read_replay(right, region)
+    a, b = (
+        read_replay(key, region, operations=region == SEOUL, comparison=True)
+        for key in (left, right)
+    )
     first, second = a[0], b[0]
     warnings = check_replay_inputs(first, second, region)
     if a[2] != b[2]:
         raise ValueError("대여소·초기 재고·수요 또는 지급 조건이 다릅니다.")
     if any(r["steps"] != 144 or r["balance_error"] for _, r, _, _ in (a, b)):
         raise ValueError("완주 또는 자전거 수량 보존을 확인할 수 없습니다.")
+    maps = [a[3], b[3]]
+    if road_cache is not None and region == SEOUL:
+        from ai_backend.simulation.road_routes import replay_roads
+
+        day = date.fromisoformat(first["day"])
+        for view in maps:
+            view.update(
+                replay_roads(road_cache, day, None, view["stations"], view["trips"])
+            )
     return {
         "meta": (first, second),
         "warnings": warnings,
         "groups": [aggregate(r, s, region) for _, r, s, _ in (a, b)],
-        "costs": [_costs(r) for _, r, _, _ in (a, b)],
-        "maps": [a[3], b[3]],
+        "costs": [_costs(r, region) for _, r, _, _ in (a, b)],
+        "maps": maps,
     }

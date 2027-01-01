@@ -1,18 +1,29 @@
 """두 지도는 같은 하루를 보여준다. 채택 판정에는 별도의 일괄 검증만 사용한다."""
 
 import json
+from pathlib import Path
 
 from nicegui import run, ui
 
+from ai_backend.core.settings import SIMULATION_CACHE
+from ai_backend.features.regions import SEOUL
 from ai_backend.rebalancing.evaluation.holdout import blockers, history
-from ai_backend.rebalancing.evaluation.recording import saved_options
+from ai_backend.rebalancing.evaluation.recording import read_manifest, saved_options
 from ai_backend.rebalancing.evaluation.replay_comparison import (
+    check_replay_inputs,
     compare_replays,
     improvement,
 )
+from ai_backend.rebalancing.evaluation.replay_metrics import SEOUL_COST_PER_KM
 from ai_backend.rebalancing.regions import get_region
+from ai_backend.simulation.road_routes import attach_cached_roads
 
 from .policy_condition_results import condition_workspace
+from .replay_playback import REPLAY_TICK_SECONDS, REPLAY_TRANSITION_MS
+
+LINK_MAPS = (
+    Path(__file__).with_name("replay_compare_clock.js").read_text(encoding="utf-8")
+)
 
 CHECKS = {
     "fewer_failures": "첫 실패 감소",
@@ -169,6 +180,63 @@ def _totals(groups, costs, city_label):
             ui.label(f"{label}  {x[key]:{fmt}} → {y[key]:{fmt}}{unit}")
 
 
+def _policy_label(meta):
+    kind = meta["policy"]["kind"]
+    return {"rule": "규칙 정책", "none": "마일리지 없음"}.get(kind, "AI 정책")
+
+
+def _default_pair(options, region):
+    records = []
+    for key in options:
+        try:
+            records.append((key, read_manifest(key, region)))
+        except (KeyError, OSError, TypeError, ValueError):
+            continue
+    reference = [(k, m) for k, m in records if m["policy"]["kind"] == "rule"]
+    candidates = [
+        (k, m) for k, m in records if m["policy"]["kind"] not in ("rule", "none")
+    ]
+    fallback = None
+    for key, first in reference:
+        for target, second in candidates:
+            if first["day"] != second["day"]:
+                continue
+            try:
+                warnings = check_replay_inputs(first, second, region)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not warnings:
+                return key, target
+            if fallback is None:
+                fallback = key, target
+    return fallback or (next(iter(options), None), None)
+
+
+def _live_readouts(meta, regional_price):
+    ids = []
+    with ui.element("div").classes("w-full grid grid-cols-1 sm:grid-cols-3 gap-2"):
+        for title, detail in (
+            ("대여 실패율", "선택 시각까지 최초 실패 / 판정 가능한 요청"),
+            ("고갈 대여소", "선택 시각에 재고 0대 / 재고 확인 운영 대여소"),
+            (
+                "운영비 추정" if regional_price else "운영량",
+                "당일 누적 승인액과 차량 주행거리",
+            ),
+        ):
+            with ui.column().classes("rounded-lg border p-3 gap-1"):
+                ui.label(title).classes("font-bold")
+                ui.label(detail).classes("subtle text-xs")
+                cells = []
+                for label in [*map(_policy_label, meta), "비교 − 기준"]:
+                    with ui.row().classes("w-full justify-between gap-1 text-sm"):
+                        ui.label(label)
+                        cells.append(
+                            ui.label("—").classes("font-semibold tabular-nums").id
+                        )
+                ids.append(cells)
+    return ids
+
+
 def _purpose_label(entry):
     return {"main": "본 실험", "development": "개발용 · 참고 전용"}.get(
         entry.get("purpose"), "용도 미기록 · 참고 전용"
@@ -211,43 +279,66 @@ def _decision(entry):
     ui.label(f"일괄 실행 ID {entry['run_id']}").classes("subtle")
 
 
-def comparison_workspace(mode, city, renderer, colors, get_drive=lambda: None):
+def comparison_workspace(
+    mode,
+    city,
+    renderer,
+    colors,
+    get_drive=lambda: None,
+    *,
+    operations=None,
+    road_renderer=None,
+):
     mileage_only = get_region(city.region).mileage_only
     playing = busy = False
+    advancing = False
     maps = []
     records = {}
     slider = clock = play = None
 
-    def pause():
+    def set_playing(value):
         nonlocal playing
-        playing = False
+        playing = value
         if play is not None:
-            play.set_text("재생")
+            play.set_text("일시정지" if playing else "재생")
+            play.props("icon=pause" if playing else "icon=play_arrow")
+
+    def pause():
+        if playing and slider is not None:
+            frame()
+        set_playing(False)
 
     def tick():
+        nonlocal advancing
         if playing and mode.value == "비교·판정":
-            slider.set_value(min(1440, slider.value + 5))
+            advancing = True
+            try:
+                slider.set_value(min(1440, slider.value + 5))
+            finally:
+                advancing = False
+            frame(smooth=True)
             if slider.value >= 1440:
-                pause()
+                set_playing(False)
 
-    def frame():
-        minute = int(slider.value)
-        clock.set_text(f"{minute // 60:02d}:{minute % 60:02d}")
-        ui.run_javascript(
-            ";".join(
-                f"getElement({m.id})?.map?.modutaReplay?.frame({minute})" for m in maps
+    def frame(*, smooth=False):
+        if maps:
+            duration = REPLAY_TRANSITION_MS if smooth else 0
+            ui.run_javascript(
+                f"getElement({maps[0].id})?.map?.modutaReplayPair?.("
+                f"{int(slider.value)},{duration},getHtmlElement({clock.id}))"
             )
-        )
+
+    def seek():
+        if not advancing:
+            frame()
 
     def toggle():
-        nonlocal playing
         if playing:
-            pause()
+            set_playing(False)
         else:
             if slider.value >= 1440:
                 slider.set_value(0)
-            playing = True
-            play.set_text("일시정지")
+            set_playing(True)
 
     def show_decision():
         verdict.clear()
@@ -261,15 +352,7 @@ def comparison_workspace(mode, city, renderer, colors, get_drive=lambda: None):
         try:
             options, errors = saved_options(city.region)
             keys = list(options)
-            baseline, candidate = ("C", "E") if mileage_only else ("E", "F")
-            first = next(
-                (k for k in keys if f" · {baseline} · " in options[k]),
-                next(iter(keys), None),
-            )
-            second = next(
-                (k for k in keys if k != first and f" · {candidate} · " in options[k]),
-                next((k for k in keys if k != first), None),
-            )
+            first, second = _default_pair(options, city.region)
             for control, default in ((left, first), (right, second)):
                 control.set_options(
                     options,
@@ -297,44 +380,79 @@ def comparison_workspace(mode, city, renderer, colors, get_drive=lambda: None):
             status.set_text(f"목록 확인 실패 · {exc}")
 
     def reset_view():
-        for m in maps:
-            city.fit(m)
+        if maps:
+            city.fit(maps[0])
 
     async def render(result):
         nonlocal slider, clock, play
         payloads = result.pop("maps")
+        timeline = [payload.pop("comparison_frames") for payload in payloads]
         with body:
             if result["warnings"]:
                 ui.label("참고 비교 · " + " / ".join(result["warnings"])).classes(
                     "text-amber-900 font-semibold"
                 )
-            ui.label(f"{city.label} 전체 · 하루 합계 (기준 → 비교)").classes(
-                "font-bold"
-            )
-            _totals(result["groups"], result["costs"], city.label)
-            with ui.row().classes("w-full items-center"):
-                play = ui.button("재생", on_click=toggle).props("outline").disable()
-                clock = ui.label("00:00").classes("font-mono")
+            ui.label(f"{city.label} 전체 · 선택 시각 비교").classes("font-bold")
+            cell_ids = _live_readouts(result["meta"], city.region == SEOUL)
+            if city.region == SEOUL:
+                base_cost, comparison_cost = [
+                    r["operating_krw"] for r in result["costs"]
+                ]
+                ui.label(
+                    f"하루 운영비 추정 · 기준 {base_cost:,.0f}원 · 비교 {comparison_cost:,.0f}원"
+                    f" · 비교 − 기준 {comparison_cost - base_cost:+,.0f}원"
+                ).classes("font-semibold text-sm")
+                ui.label(
+                    f"모의 운영비 = 승인 1P당 1원 + 주행거리 × {SEOUL_COST_PER_KM}원/km. "
+                    "비용 차이는 반올림 전 금액으로 계산합니다. "
+                    "차량 거리는 직전 10분 마감 기준이며, 구간 거리가 없는 이전 기록은 하루 합계에서 확인할 수 있습니다."
+                ).classes("subtle text-xs")
+            with ui.row().classes("replay-controls w-full items-center"):
+                play = (
+                    ui.button("재생", icon="play_arrow", on_click=toggle)
+                    .props("unelevated")
+                    .disable()
+                )
+                clock = ui.label("00:00").classes("replay-clock font-mono")
                 slider = (
-                    ui.slider(min=0, max=1440, value=0, step=1, on_change=frame)
+                    ui.slider(min=0, max=1440, value=0, step=1, on_change=seek)
                     .classes("flex-1 min-w-40")
                     .disable()
                 )
                 ui.button(f"{city.label} 전체", on_click=reset_view).props("flat")
-            with ui.element("div").classes(
-                "w-full grid grid-cols-1 lg:grid-cols-2 gap-3"
+            if operations:
+                with ui.row().classes("items-center gap-4 text-xs"):
+                    for key, label in (
+                        ("bike", "일반 자전거 이동"),
+                        ("detour", "대여소 변경·우회"),
+                    ):
+                        with ui.row().classes("items-center gap-1.5"):
+                            ui.element("span").classes("rounded-full").style(
+                                f"width:9px;height:9px;background:{colors[key]}"
+                            ).props('aria-hidden="true"')
+                            ui.label(label)
+            with (
+                ui.element("div")
+                .classes("w-full grid grid-cols-2 gap-3 overflow-x-auto")
+                .style("grid-template-columns:repeat(2,minmax(310px,1fr))")
             ):
-                for side, meta in zip(("기준", "비교"), result["meta"], strict=True):
+                for side, meta, payload in zip(
+                    ("기준", "비교"), result["meta"], payloads, strict=True
+                ):
                     with ui.column().classes("w-full min-w-0 gap-1"):
                         ui.label(
-                            f"{side} · {meta['scenario']} · {meta['day']} · 시드 {meta['seed']}"
+                            f"{side} · {_policy_label(meta)} · {meta['scenario']} · {meta['day']} · 시드 {meta['seed']}"
                         ).classes("font-bold")
+                        if payload.get("road_routes"):
+                            ui.label(
+                                f"도로망 추정 {payload['road_covered']:,}건 · 직선 추정 {payload['road_uncached']:,}건"
+                            ).classes("subtle text-xs")
                         with (
                             ui.column()
                             .classes("replay-map-box w-full")
                             .style("height:46vh")
                         ):
-                            maps.append(city.create())
+                            maps.append(city.create(operations=bool(operations)))
 
             def layers():
                 args = json.dumps([bikes.value, routes.value, trucks.value])
@@ -346,48 +464,60 @@ def comparison_workspace(mode, city, renderer, colors, get_drive=lambda: None):
                 )
 
             with ui.row().classes("items-center"):
-                bikes = ui.switch("파랑 · 자전거", value=True, on_change=layers)
+                bikes = ui.switch("시민 이동", value=True, on_change=layers)
                 routes = ui.switch(
-                    "이동 경로 / 자주색 우회", value=True, on_change=layers
+                    "전체 추정 경로와 우회", value=False, on_change=layers
                 )
-                trucks = ui.switch("주황 · 트럭 동선", value=True, on_change=layers)
-                ui.label("실제 경로가 아닌 좌표 간 추정 위치").classes("subtle")
+                trucks = ui.switch("트럭 동선", value=True, on_change=layers)
+                ui.label(
+                    "자전거를 누르면 해당 이동의 출발·도착 대여소와 추정 경로가 표시됩니다."
+                ).classes("subtle")
             with ui.expansion("실행 조건과 적용 범위").classes("w-full"):
                 for name, payload in zip(("기준", "비교"), payloads, strict=True):
                     ui.label(f"{name} · {payload['caption']}")
-            _breakdown(result["groups"], maps)
+            with ui.expansion(f"{city.label} 전체 · 하루 합계와 지역별 상세").classes(
+                "w-full"
+            ):
+                _totals(result["groups"], result["costs"], city.label)
+                _breakdown(result["groups"], maps)
         for view, payload in zip(maps, payloads, strict=True):
             await view.initialized()
             data = json.dumps(
                 payload, ensure_ascii=True, separators=(",", ":"), allow_nan=False
             )
+            extras = f",({operations}),null" if operations else ""
+            if extras and road_renderer:
+                extras += f",({road_renderer})"
             if not await ui.run_javascript(
-                f"({renderer})(getElement({view.id})?.map,{data},{json.dumps(colors)},1)",
+                f"({renderer})(getElement({view.id})?.map,{data},{json.dumps(colors)},1{extras})",
                 timeout=90,
             ):
                 raise RuntimeError("비교 지도 초기화에 실패했습니다.")
-        # 같은 대여소를 살펴볼 때 두 지도의 중심과 확대 수준도 함께 옮긴다.
         await ui.run_javascript(
-            f"""(() => {{
-            const pair = [getElement({maps[0].id}).map, getElement({maps[1].id}).map];
-            let moving = false;
-            pair.forEach((m, i) => m.on('moveend', () => {{
-                if (moving) return;
-                moving = true;
-                try {{ pair[1-i].setView(m.getCenter(), m.getZoom(), {{animate:false}}); }}
-                finally {{ moving = false; }}
-            }}));
-            return true;
-        }})()""",
+            f"({LINK_MAPS})([getElement({maps[0].id}).map,getElement({maps[1].id}).map],"
+            f"{json.dumps(timeline, separators=(',', ':'))},"
+            f"{json.dumps(cell_ids)}.map(row => row.map(id => getHtmlElement(id))),"
+            f"{SEOUL_COST_PER_KM if city.region == SEOUL else 'null'})",
             timeout=30,
         )
         layers()
         slider.enable()
         play.enable()
 
+    def read_local_pair(first, second, drive):
+        result = compare_replays(
+            first, second, city.region, road_cache=SIMULATION_CACHE
+        )
+        if city.region == SEOUL:
+            attach_cached_roads(SIMULATION_CACHE, drive, result["maps"])
+        return result
+
     async def load_pair():
         nonlocal busy, play
         if busy:
+            return
+        if not left.value or not right.value:
+            status.set_text("같은 날의 기준과 비교 실행을 모두 선택하세요.")
             return
         busy = True
         pause()
@@ -399,7 +529,7 @@ def comparison_workspace(mode, city, renderer, colors, get_drive=lambda: None):
         try:
             status.set_text("두 실행의 입력과 사건을 확인하는 중…")
             result = await run.io_bound(
-                compare_replays, left.value, right.value, city.region
+                read_local_pair, left.value, right.value, get_drive()
             )
             if result is None:
                 return
@@ -466,5 +596,5 @@ def comparison_workspace(mode, city, renderer, colors, get_drive=lambda: None):
             verdict = ui.column().classes("w-full gap-2")
     refresh_conditions, clear_conditions = condition_workspace(city.region, get_drive)
     mode.on_value_change(enter)
-    ui.timer(0.6, tick)
+    ui.timer(REPLAY_TICK_SECONDS, tick)
     return pause, clear_conditions

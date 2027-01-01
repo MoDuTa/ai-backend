@@ -1,10 +1,21 @@
 """Connect local OSRM caches to matching historical Seoul replay data."""
 
+import hashlib
+import io
 import json
+import os
+import re
+from collections import Counter
 from datetime import date
 from pathlib import Path
 
 import pyarrow.parquet as pq
+
+from ai_backend.storage.filesystem import FileStore
+
+DEFAULT_GRAPH = "seoul-bike-20261226-a2c53a0b-osrm26.11"
+DRIVE_ROADS = Path("experiments/reinforcement/seoul/road_routes")
+BATCH = re.compile(r"(?:seed|routes)-([0-9a-f]{64})\.parquet")
 
 
 def latest_road_day(cache: Path) -> date | None:
@@ -71,3 +82,79 @@ def replay_roads(cache: Path, day: date, snapshot_day: date | None, stations, tr
         "road_covered": covered,
         "road_uncached": len(moving) - covered,
     }
+
+
+def _moving_pairs(view):
+    stations = view["stations"]
+    points = [(str(key), f"{lon:.7f},{lat:.7f}") for key, _, lat, lon, *_ in stations]
+    counts = Counter(
+        (a, b)
+        for start, stop, a, b, *leg in view["trips"]
+        if stop > start and a != b and (not leg or leg[0] not in ("walk", "detour"))
+    )
+    return {
+        a * len(stations) + b: (
+            (points[a][0], points[b][0], f"{points[a][1]};{points[b][1]}"),
+            count,
+        )
+        for (a, b), count in counts.items()
+    }
+
+
+def attach_cached_roads(cache: Path, drive: Path | None, views):
+    """재생에 필요한 경로만 현재 도로망 판본에서 읽는다."""
+    version = os.getenv("MODUTA_OSRM_REVISION", DEFAULT_GRAPH)
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}", version):
+        return
+    pairs = [_moving_pairs(view) for view in views]
+    needed = {key for mapping in pairs for key, _ in mapping.values()}
+    if not needed:
+        return
+    locations = [(cache, Path("shared_roads") / version)]
+    if drive is not None:
+        locations.append((drive, DRIVE_ROADS / version))
+    seen = set()
+    cached = {}
+    for root, relative in locations:
+        try:
+            folder = FileStore(root).child(relative)
+            entries = list(folder.glob("*.parquet"))
+        except (OSError, ValueError):
+            continue
+        store = FileStore(folder)
+        for entry in entries:
+            match = BATCH.fullmatch(entry.name)
+            if match is None or entry.name in seen:
+                continue
+            try:
+                raw = store.child(entry.name).read_bytes()
+                if hashlib.sha256(raw).hexdigest() != match[1]:
+                    continue
+                rows = pq.read_table(
+                    io.BytesIO(raw),
+                    columns=["origin", "destination", "coordinates", "geometry"],
+                ).to_pylist()
+            except (OSError, ValueError, KeyError):
+                continue
+            seen.add(entry.name)
+            for row in rows:
+                key = row["origin"], row["destination"], row["coordinates"]
+                if key in needed and row["geometry"]:
+                    cached[key] = row["geometry"]
+        if needed <= cached.keys():
+            break
+    for view, mapping in zip(views, pairs, strict=True):
+        updates = {
+            index: cached[key] for index, (key, _) in mapping.items() if key in cached
+        }
+        if updates:
+            routes = dict(view.get("road_routes", ()))
+            routes.update(updates)
+            covered = sum(
+                count for index, (_, count) in mapping.items() if index in routes
+            )
+            view.update(
+                road_routes=list(routes.items()),
+                road_covered=covered,
+                road_uncached=sum(count for _, count in mapping.values()) - covered,
+            )

@@ -342,7 +342,9 @@ def test_offline_validation_playback_and_preset(monkeypatch):
             await user.should_see("새 검증에는 공유 Drive 연결이 필요합니다.")
             user.find(kind=ui.button, content="저장 결과 재생").click()
             await user.should_see("모의 결과 · 검증 기록")
-            await user.should_see("주황색 트럭·동선")
+            await user.should_see("보라색 트럭·동선")
+            await user.should_see("일반 자전거 이동")
+            await user.should_see("대여소 변경·우회")
             await user.should_see("다른 하루 불러오기")
 
     asyncio.run(check())
