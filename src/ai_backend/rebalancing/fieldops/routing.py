@@ -126,7 +126,7 @@ def candidates(
     trucks: list[Truck],
     settings: RoutingSettings,
 ) -> list[Visit]:
-    """분할 후 잔여량도 별도 노드로 만든다. 한 대만 더 실을 수 있는 차량도 고려한다."""
+    """신규 수량만 분할한다. 고정 방식에서는 현재 차량 여력으로 묶음을 쪼개지 않는다."""
     out = []
     for item in work:
         for kind, qty in (
@@ -136,11 +136,15 @@ def candidates(
         ):
             if not qty:
                 continue
-            available = [
-                t.normal if kind == "delivery" else t.space
-                for t in trucks
-                if t.skipped_until.get(item.station_no, at) <= at
-            ]
+            available = (
+                []
+                if settings.split_mode == "fixed"
+                else [
+                    t.normal if kind == "delivery" else t.space
+                    for t in trucks
+                    if t.skipped_until.get(item.station_no, at) <= at
+                ]
+            )
             # 예: 10대 요청에 정상 적재 8대이면 5·3·2대로 나눠 8대까지 처리한다.
             # 현재 여력 이후의 물량도 앞선 수거·배치로 여력이 생길 수 있어 남긴다.
             available = sorted(n for n in available if n)

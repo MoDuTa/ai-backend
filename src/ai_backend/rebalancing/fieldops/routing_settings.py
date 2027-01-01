@@ -14,6 +14,7 @@ from .shifts import DEFAULT_EMERGENCY_PERCENT
 type Point = tuple[float, float]
 CAPACITY = 15
 DEFAULT_ROUTING_PRESET = "R02"
+SPLIT_MODES = MappingProxyType({"adaptive": "차량 여력 기반", "fixed": "고정 5대"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,8 +42,13 @@ class RoutingSettings:
     leg_span_cost: int = 100
     objective: str = "distance"
     partial_candidate_limit: int | None = None  # 생략하면 전체와 같은 후보 상한
+    split_mode: str = "adaptive"
 
     def __post_init__(self):
+        if not isinstance(self.split_mode, str) or self.split_mode not in SPLIT_MODES:
+            raise ValueError("작업 분할 방식을 확인하세요.")
+        if self.split_mode == "fixed" and self.split != 5:
+            raise ValueError("고정 분할은 5대 단위입니다.")
         for n in (
             self.emergency_percent,
             self.split,
@@ -92,7 +98,7 @@ class RoutingSettings:
             raise ValueError("속도와 거리 보정값을 확인하세요.")
 
     def with_operation(self, source: "RoutingSettings") -> "RoutingSettings":
-        """동일 입력에서는 탐색만 교체하고 이미 분할·선별한 물리 조건을 유지한다."""
+        """탐색과 분할 방식만 교체하고 원본의 차량 운행 조건은 유지한다."""
         return replace(
             self,
             **{
@@ -259,6 +265,7 @@ class DispatchSettings:
     routing_preset: str | None = None
     cadence: DispatchCadence = DispatchCadence.R1
     routing_override: RoutingSettings | None = None
+    split_mode: str | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "cadence", DispatchCadence(self.cadence))
@@ -267,10 +274,20 @@ class DispatchSettings:
                 self.routing_override, RoutingSettings
             ):
                 raise ValueError("배차 프리셋과 직접 설정 중 하나만 지정하세요.")
+            if self.split_mode not in (None, self.routing_override.split_mode):
+                raise ValueError("직접 설정과 작업 분할 방식이 다릅니다.")
+            object.__setattr__(self, "split_mode", self.routing_override.split_mode)
         else:
             if self.routing_preset is None:
                 object.__setattr__(self, "routing_preset", DEFAULT_ROUTING_PRESET)
             routing_settings(self.routing_preset)
+            if self.split_mode is None:
+                object.__setattr__(self, "split_mode", "adaptive")
+            if (
+                not isinstance(self.split_mode, str)
+                or self.split_mode not in SPLIT_MODES
+            ):
+                raise ValueError("작업 분할 방식을 확인하세요.")
 
     @classmethod
     def from_training_days(cls, days: dict) -> "DispatchSettings":
@@ -298,8 +315,11 @@ class DispatchSettings:
             first = current
         settings, cadence = first
         for key, preset in ROUTING_PRESETS.items():
-            if preset.with_operation(settings) == settings:
-                return cls(key, cadence)
+            if (
+                replace(preset, split_mode=settings.split_mode).with_operation(settings)
+                == settings
+            ):
+                return cls(key, cadence, split_mode=settings.split_mode)
         raise ValueError("저장된 배차 알고리즘을 현재 프리셋에서 찾을 수 없습니다.")
 
     @property
@@ -307,7 +327,9 @@ class DispatchSettings:
         if self.routing_override is not None:
             return self.routing_override
         assert self.routing_preset is not None
-        return routing_settings(self.routing_preset)
+        return replace(
+            routing_settings(self.routing_preset), split_mode=self.split_mode
+        )
 
 
 DEFAULT_DISPATCH = DispatchSettings()

@@ -715,6 +715,21 @@ def test_solver_timeout_keeps_previous_and_discloses_backlog(monkeypatch):
     assert report.unassigned == 3
 
 
+@pytest.mark.parametrize("kind", ["pickup", "delivery", "damaged"])
+@pytest.mark.parametrize(
+    ("mode", "expected"), [("fixed", [5, 5, 3]), ("adaptive", [5, 3, 5])]
+)
+def test_split_preserves_quantity_and_respects_truck_space(kind, mode, expected):
+    from ai_backend.rebalancing.fieldops.goals import Need
+    from ai_backend.rebalancing.fieldops.planning import StationWork
+    from ai_backend.rebalancing.fieldops.routing import candidates
+
+    truck = Truck("T", "C01", BASE, normal=8 if kind == "delivery" else 7)
+    item = StationWork("101", Need("rule"), (), (), **{"add_" + kind: 13})
+    visits = candidates("C01", (item,), AT, [truck], RoutingSettings(split_mode=mode))
+    assert [getattr(v, kind) for v in visits] == expected
+
+
 def test_two_trucks_split_remainder_and_never_borrow_load():
     center = CenterState("C01", 2, 8, 0, 22)
     city = NetworkSnapshot(AT, (A,), (center,))

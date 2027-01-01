@@ -14,7 +14,20 @@ from ai_backend.rebalancing.evaluation.routing_comparison import (
     read_result,
     saved_runs,
 )
-from ai_backend.rebalancing.fieldops.routing_settings import routing_settings
+from ai_backend.rebalancing.fieldops.routing_settings import (
+    SPLIT_MODES,
+    routing_settings,
+)
+
+
+def split_strategies(strategies, mode):
+    if mode == "both":
+        return {
+            f"{key} · {label}": replace(cfg, split_mode=split)
+            for key, cfg in strategies.items()
+            for split, label in SPLIT_MODES.items()
+        }
+    return {key: replace(cfg, split_mode=mode) for key, cfg in strategies.items()}
 
 
 def _pct(value):
@@ -147,7 +160,7 @@ def routing_workspace(region, get_drive, read_inputs, lock):
         return Comparison(
             settings,
             date.fromisoformat(end.value) if end.value else settings.day,
-            strategies,
+            split_strategies(strategies, split_mode.value),
             int(repeat.value),
             int(samples.value) if mode.value == "snapshot" else 0,
         )
@@ -277,6 +290,11 @@ def routing_workspace(region, get_drive, read_inputs, lock):
                 .props("use-chips")
                 .classes("min-w-64")
             )
+            split_mode = ui.select(
+                {**SPLIT_MODES, "both": "두 방식 비교"},
+                value="adaptive",
+                label="비교용 작업 분할",
+            ).classes("w-48")
             end = ui.input("종료일 · 생략 시 하루").props("type=date")
             repeat = ui.number(
                 "반복 횟수", value=1, min=1, max=30, precision=0

@@ -2,10 +2,66 @@ from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 
 import pytest
-from test_vehicle_routing import AT, setup
+from test_vehicle_routing import AT, B, setup
 
 from ai_backend.rebalancing.fieldops.routing_settings import routing_settings
 from ai_backend.rebalancing.fieldops.snapshot import DispatchInput, compare_snapshot
+
+
+def test_repartition_fresh_only_and_replay_preserves_original():
+    from ai_backend.rebalancing.evaluation.routing_metrics import replay
+    from ai_backend.rebalancing.fieldops.planning import Visit
+
+    engine, fleet, _ = setup((B,), normal=7)
+    captured = []
+    fleet.capture = captured.append
+    engine.step()
+    case = DispatchInput.loads(captured[0])
+    assert [v.pickup for v in case.pending] == [5, 3, 2]
+    fixed = replace(case.settings, split_mode="fixed")
+    original = Visit("old", case.center, B.station_no, pickup=1)
+    extra = replace(case, pending=[*case.pending, original])
+    changed = extra.with_strategy(fixed)
+    assert [v.pickup for v in changed.pending] == [5, 5, 1]
+    assert changed.pending[-1] == original
+    assert changed.with_strategy(case.settings) == extra
+    assert case.dumps() == captured[0]
+    assert replay(captured[0], fixed)["normal_unassigned"] == 5
+    assert replay(captured[0], case.settings)["normal_unassigned"] == 2
+    with pytest.raises(ValueError, match="신규 작업"):
+        replace(case, generated_count=None).with_strategy(fixed)
+
+
+def test_split_setting_compatibility_and_mismatch():
+    from ai_backend.rebalancing.fieldops.dispatch_checkpoint import (
+        dispatch_record,
+        evaluation_dispatch,
+    )
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
+
+    cfg = DispatchSettings("R06", "R3")
+    routes = {"routing": cfg.routing.input_signature(), "cadence": "R3"}
+    days = {"2025-01-02": {"routes": routes}}
+    record = dispatch_record(days, cfg)
+    del record["routing"]["split_mode"], routes["routing"]["split_mode"]
+    spec = {"inputs": {"days": days}, "dispatch": record}
+    assert evaluation_dispatch(spec)[0] == cfg
+    fixed = replace(cfg, split_mode="fixed")
+    with pytest.raises(ValueError, match="선택한 배차"):
+        dispatch_record(days, fixed)
+    routes["routing"]["split_mode"] = "fixed"
+    with pytest.raises(ValueError, match="학습 입력"):
+        evaluation_dispatch(spec)
+    spec["dispatch"] = dispatch_record(days, fixed)
+    assert (
+        evaluation_dispatch(spec)[0]
+        == DispatchSettings.from_training_days(days)
+        == fixed
+    )
+    with pytest.raises(ValueError, match="분할"):
+        replace(cfg, split_mode="other")
+    with pytest.raises(ValueError, match="5대"):
+        replace(fixed.routing, split=3)
 
 
 def test_identical_pre_solver_snapshot_and_comparison():

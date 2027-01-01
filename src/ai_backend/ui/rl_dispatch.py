@@ -8,6 +8,7 @@ from nicegui import ui
 from ai_backend.rebalancing.fieldops.routing_settings import (
     DEFAULT_DISPATCH,
     ROUTING_PRESETS,
+    SPLIT_MODES,
     DispatchCadence,
     DispatchSettings,
 )
@@ -32,7 +33,7 @@ def _cadence_label(cadence):
 
 
 def dispatch_label(dispatch):
-    return f"배차 알고리즘 {dispatch.routing_preset or '직접 설정'} · 배차 주기 {_cadence_label(dispatch.cadence)}"
+    return f"배차 알고리즘 {dispatch.routing_preset or '직접 설정'} · 배차 주기 {_cadence_label(dispatch.cadence)} · {SPLIT_MODES[dispatch.split_mode]} 분할"
 
 
 def saved_dispatch_label(model):
@@ -84,6 +85,16 @@ class DispatchPanel:
                 .classes("w-full")
                 .mark("rl-dispatch-cadence")
             )
+            self.split_mode = (
+                ui.select(
+                    dict(SPLIT_MODES),
+                    value=DEFAULT_DISPATCH.split_mode,
+                    label="신규 작업 분할",
+                )
+                .props("outlined dense")
+                .classes("w-full")
+                .mark("rl-split-mode")
+            )
             self.summary = ui.label().classes("text-sm font-medium text-primary")
             self.hint = ui.label().classes("subtle")
             self.warning = ui.label().classes("text-sm text-amber-900")
@@ -92,7 +103,9 @@ class DispatchPanel:
     def read(self):
         if self.algorithm.value not in ROUTING_PRESETS:
             raise ValueError("배차 알고리즘을 선택하세요.")
-        return DispatchSettings(self.algorithm.value, self.cadence.value)
+        return DispatchSettings(
+            self.algorithm.value, self.cadence.value, split_mode=self.split_mode.value
+        )
 
     def preview(self, region, policy):
         if region not in REGIONAL_SHIFTS:

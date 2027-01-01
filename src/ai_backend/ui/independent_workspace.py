@@ -20,6 +20,7 @@ from ai_backend.rebalancing.evaluation.independent_overlap import (
     service_reversals,
 )
 from ai_backend.rebalancing.fieldops.dispatch_checkpoint import recorded_dispatch
+from ai_backend.rebalancing.fieldops.routing_settings import SPLIT_MODES
 from ai_backend.rebalancing.fieldops.supply import STAFFING_PERCENTS
 from ai_backend.rebalancing.regions import SEOUL
 from ai_backend.rebalancing.resource_scenario import (
@@ -171,7 +172,7 @@ def _dispatch_label(saved):
         settings = saved.dispatch
     except (ValueError, KeyError, TypeError):
         return "배차 조건 확인 필요"
-    return f"학습·평가 {settings.routing_preset} · {settings.cadence.value}"
+    return f"학습·평가 {settings.routing_preset} · {settings.cadence.value} · {SPLIT_MODES[settings.split_mode]} 분할"
 
 
 def _campaign_report(report):
