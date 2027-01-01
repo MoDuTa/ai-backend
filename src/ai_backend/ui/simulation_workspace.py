@@ -17,8 +17,10 @@ from ai_backend.rebalancing.evaluation.recording import replay as replay_validat
 from ai_backend.rebalancing.regions import get_region, supported
 from ai_backend.simulation.policies import compare
 from ai_backend.simulation.replay import ReplaySource, replay, source_for
+from ai_backend.simulation.road_routes import latest_road_day
 from ai_backend.ui.regional_map import RegionalMap, fullscreen_buttons, regional_map
 from ai_backend.ui.replay_compare import comparison_workspace
+from ai_backend.ui.replay_playback import REPLAY_TICK_SECONDS, show_replay_frame
 from ai_backend.ui.scenario_workspace import scenario_workspace
 
 CACHE = storage_settings.SIMULATION_CACHE
@@ -27,8 +29,18 @@ MAP_COLORS = {
     "route": "#4776cf",
     "detour": "#a82786",
 }
+SEOUL_CONTROL_COLORS = {
+    "bike": "#58cdff",
+    "route": "#599d98",
+    "detour": "#ffbd66",
+    "truck": "#aa90ff",
+}
+SEOUL_OPERATIONS = (
+    Path(__file__).with_name("seoul_operations.js").read_text(encoding="utf-8")
+)
 PIN_CSS = Path(__file__).with_name("station_pins.css").read_text(encoding="utf-8")
 RENDERER = Path(__file__).with_name("replay_map.js").read_text(encoding="utf-8")
+ROAD_RENDERER = Path(__file__).with_name("replay_roads.js").read_text(encoding="utf-8")
 METRICS = {
     "low": "부족 (대여소·분)",
     "high": "과잉 (대여소·분)",
@@ -149,6 +161,8 @@ def simulation_workspace(get_drive, models_dir=Path("data/models")):
 def _replay_workspace(
     city: RegionalMap, source: ReplaySource, get_drive, models_dir, is_active
 ):
+    operations = city.region == SEOUL
+    colors = SEOUL_CONTROL_COLORS if operations else MAP_COLORS
     periods = source.observations is not None
     validation = supported(city.region)
     modes = ["하루 재생"]
@@ -163,6 +177,7 @@ def _replay_workspace(
     map_view = None
     generation = 0
     ready = busy = playing = False
+    advancing = False
     rl_factory = os.environ.get("MODUTA_RL_POLICY_FACTORY", "").strip()
     comparison = None
     loaded_day = None
@@ -170,7 +185,26 @@ def _replay_workspace(
 
     def fit_city():
         if map_view is not None:
+            if operations:
+                map_view.run_map_method("closePopup")
             city.fit(map_view)
+
+    def zoom_cue(view):
+        if map_view is None:
+            return
+        if view == "여의도":
+            map_view.run_map_method("closePopup")
+            map_view.run_map_method(
+                "setView", [37.5275, 126.9235], 14, {"animate": False}
+            )
+        elif ready:
+            ui.run_javascript(
+                f"getElement({map_view.id})?.map?.modutaReplay?.focusNearest([37.5271,126.9328])"
+            )
+        else:
+            map_view.run_map_method(
+                "setView", [37.5271, 126.9328], 16.25, {"animate": False}
+            )
 
     def update_travel_layers():
         if ready and map_view is not None:
@@ -179,18 +213,24 @@ def _replay_workspace(
                 f"{json.dumps(bikes.value)}, {json.dumps(routes.value)}, {json.dumps(trucks.value)})"
             )
 
-    def render_frame():
-        minute = int(slider.value)
-        clock.set_text(f"{minute // 60:02d}:{minute % 60:02d}")
-        if ready and map_view:
-            ui.run_javascript(
-                f"getElement({map_view.id}).map.modutaReplay?.frame({minute})"
-            )
+    def render_frame(*, smooth=False):
+        views = (map_view,) if ready and map_view is not None else ()
+        show_replay_frame(views, clock, int(slider.value), smooth=smooth)
+
+    def seek():
+        if not advancing:
+            render_frame()
+
+    def set_playing(value):
+        nonlocal playing
+        playing = value
+        play.set_text("일시정지" if playing else "재생")
+        play.props("icon=pause" if playing else "icon=play_arrow")
 
     def pause():
-        nonlocal playing
-        playing = False
-        play.set_text("재생")
+        if playing:
+            render_frame()
+        set_playing(False)
 
     def saved_controls(active):
         for control in (day, replay_policy, load):
@@ -198,20 +238,25 @@ def _replay_workspace(
         actual.set_visibility(active)
 
     def toggle():
-        nonlocal playing
         if playing:
-            pause()
+            # Let the current transition finish so the marker does not jump.
+            set_playing(False)
         elif ready:
             if slider.value >= 1440:
                 slider.set_value(0)
-            playing = True
-            play.set_text("일시정지")
+            set_playing(True)
 
     def tick():
+        nonlocal advancing
         if playing:
-            slider.set_value(min(1440, slider.value + speed.value))
+            advancing = True
+            try:
+                slider.set_value(min(1440, slider.value + speed.value))
+            finally:
+                advancing = False
+            render_frame(smooth=True)
             if slider.value >= 1440:
-                pause()
+                set_playing(False)
         try:
             while True:
                 status.set_text(f"{updates.get_nowait()} 정책 비교 중…")
@@ -259,7 +304,7 @@ def _replay_workspace(
         nonlocal map_view
         if map_view is None:
             with map_box:
-                map_view = city.create()
+                map_view = city.create(operations=operations)
         else:
             map_view.run_map_method("invalidateSize")
 
@@ -459,8 +504,15 @@ def _replay_workspace(
                 payload = json.dumps(
                     result, ensure_ascii=True, separators=(",", ":"), allow_nan=False
                 )
+                control_view = (
+                    f",({SEOUL_OPERATIONS}),getHtmlElement({control_metrics.id})"
+                    if operations
+                    else ""
+                )
+                road_view = f",({ROAD_RENDERER})" if result.get("road_routes") else ""
                 installed = await ui.run_javascript(
-                    f"({RENDERER})(getElement({map_view.id})?.map,{payload},{json.dumps(MAP_COLORS)},{request})",
+                    f"({RENDERER})(getElement({map_view.id})?.map,{payload},"
+                    f"{json.dumps(colors)},{request}{control_view}{road_view})",
                     timeout=60,
                 )
                 if not current() or not installed:
@@ -475,6 +527,11 @@ def _replay_workspace(
                 trucks.set_visibility(bool(result.get("trucks")))
                 detour_legend.set_visibility(
                     selected_policy in ("fixed", "rl", "saved")
+                    or operations
+                    and any(
+                        len(t) > 4 and t[4] == "rerouted"
+                        for t in result.get("trips", ())
+                    )
                 )
                 offer_details.clear()
                 if trace is not None:
@@ -502,12 +559,19 @@ def _replay_workspace(
                             pagination=8,
                         ).classes("w-full")
                 render_frame()
+                road_caption = ""
+                if result.get("road_routes"):
+                    road_caption = f" · 도로망 추정 {result['road_covered']:,}건"
+                    if result["road_uncached"]:
+                        road_caption += f" · 직선 추정 {result['road_uncached']:,}건"
+                elif result.get("road_warning"):
+                    road_caption = " · " + result["road_warning"]
                 day_caption.set_text(
                     caption
                     or f"{selected} · {POLICIES.get(selected_policy, '실제 이력')} · 운행 {result['mapped_trips']:,}건"
                     f" · 시각·위치 미연결 {result['excluded']:,}건 제외"
                     f"　|　대여소 위치 기준 {result['snapshot_month']} (게시일 {result['snapshot_published_on']})"
-                    f" {result.get('warning', '')}"
+                    f"{road_caption} {result.get('warning', '')}"
                 )
                 status.set_text("재생 준비 완료")
         except (
@@ -528,7 +592,9 @@ def _replay_workspace(
 
     with ui.column().classes("simulation-layout"):
         with ui.row().classes("w-full items-center justify-between"):
-            ui.label(city.title).classes("simulation-title font-bold")
+            ui.label("서울 자전거 관제 지도" if operations else city.title).classes(
+                "simulation-title font-bold"
+            )
             mode = ui.toggle(
                 modes,
                 value="하루 재생",
@@ -541,8 +607,9 @@ def _replay_workspace(
             .bind_visibility_from(mode, "value", value="하루 재생")
         ) as replay_card:
             with ui.row().classes("items-center"):
+                road_day = latest_road_day(CACHE) if operations else None
                 day = ui.input(
-                    "재생일 (KST)", value=source.first_day.isoformat()
+                    "재생일 (KST)", value=(road_day or source.first_day).isoformat()
                 ).props("type=date outlined dense")
                 replay_policy = ui.select(
                     {"actual": "실제 이력"}, value="actual", label="재생할 정책"
@@ -552,11 +619,12 @@ def _replay_workspace(
                     "다른 하루 불러오기", on_click=lambda: saved_controls(False)
                 ).props("outline")
                 actual.set_visibility(False)
-                ui.button(
-                    f"{city.label} 전체 보기",
-                    icon="center_focus_strong",
-                    on_click=fit_city,
-                ).props("outline")
+                if not operations:
+                    ui.button(
+                        f"{city.label} 전체 보기",
+                        icon="center_focus_strong",
+                        on_click=fit_city,
+                    ).props("outline")
                 bikes = ui.switch(
                     "이동 자전거 표시", value=True, on_change=update_travel_layers
                 )
@@ -564,7 +632,9 @@ def _replay_workspace(
                     "추정 이동 경로", value=False, on_change=update_travel_layers
                 )
                 trucks = ui.switch(
-                    "주황색 트럭·동선", value=True, on_change=update_travel_layers
+                    "보라색 트럭·동선" if operations else "주황색 트럭·동선",
+                    value=True,
+                    on_change=update_travel_layers,
                 )
                 trucks.set_visibility(False)
                 fullscreen_buttons()
@@ -576,16 +646,28 @@ def _replay_workspace(
             day_caption = ui.label().classes("font-semibold")
             with (
                 ui.row()
-                .classes("w-full items-center gap-x-5 gap-y-1 text-sm")
+                .classes("w-full items-center gap-x-4 gap-y-1 text-sm")
                 .props('role="group" aria-label="지도 범례"')
             ):
+                flows = (
+                    (("empty", "재고 0대"), ("failure", "첫 대여 실패"))
+                    if operations
+                    else (
+                        ("rental", "대여가 더 많음"),
+                        ("return", "반납이 더 많음"),
+                        ("equal", "대여·반납 같음 (0건 포함)"),
+                    )
+                )
                 for key, label in (
-                    ("bike", "이동 중인 자전거 (추정 위치)"),
+                    (
+                        "bike",
+                        "일반 자전거 이동"
+                        if operations
+                        else "이동 중인 자전거 (추정 위치)",
+                    ),
                     ("route", "대여소 간 추정 경로"),
-                    ("detour", "우회·재탐색"),
-                    ("rental", "대여가 더 많음"),
-                    ("return", "반납이 더 많음"),
-                    ("equal", "대여·반납 같음 (0건 포함)"),
+                    ("detour", "대여소 변경·우회" if operations else "우회·재탐색"),
+                    *flows,
                 ):
                     if key == "rental":
                         ui.label("최근 5분 대여소").classes("font-semibold")
@@ -595,33 +677,71 @@ def _replay_workspace(
                             detour_legend.set_visibility(False)
                         if key in ("bike", "detour"):
                             ui.element("span").classes("rounded-full").style(
-                                f"width:13px;height:13px;background:{MAP_COLORS[key]};"
+                                f"width:13px;height:13px;background:{colors[key]};"
                                 "border:2px solid white;box-shadow:0 0 0 1px #92a7c6"
                             ).props('aria-hidden="true"')
                         elif key == "route":
                             item.bind_visibility_from(routes, "value")
                             ui.element("span").style(
-                                f"width:23px;border-top:2px dashed {MAP_COLORS[key]}"
+                                f"width:23px;border-top:2px dashed {colors[key]}"
+                            ).props('aria-hidden="true"')
+                        elif operations:
+                            ui.element("span").classes(
+                                f"control-key control-key-{key}"
                             ).props('aria-hidden="true"')
                         else:
                             ui.element("span").classes("station-pin legend-pin").props(
                                 f'data-flow="{key}" aria-hidden="true"'
                             )
                         ui.label(label)
-            map_box = ui.column().classes("w-full replay-map-box")
-            with ui.row().classes("items-center w-full"):
-                play = ui.button("재생", on_click=toggle).props("outline").disable()
-                clock = ui.label("00:00").classes("font-mono")
-                slider = (
-                    ui.slider(min=0, max=1440, step=1, value=0, on_change=render_frame)
-                    .classes("flex-1")
+            with ui.row().classes("replay-controls items-center w-full"):
+                play = (
+                    ui.button("재생", icon="play_arrow", on_click=toggle)
+                    .props("unelevated")
                     .disable()
                 )
-                speed = ui.select(
-                    {1: "1분씩", 5: "5분씩", 15: "15분씩"}, value=5, label="재생 간격"
-                ).classes("w-24")
+                clock = ui.label("00:00").classes("replay-clock font-mono")
+                slider = (
+                    ui.slider(min=0, max=1440, step=1, value=0, on_change=seek)
+                    .classes("flex-1 min-w-32")
+                    .disable()
+                )
+                speed = (
+                    ui.select(
+                        {1: "천천히", 5: "기본", 15: "빠르게"},
+                        value=5,
+                        label="재생 속도",
+                    )
+                    .props("outlined dense")
+                    .classes("w-28")
+                )
+            if operations:
+                with ui.row().classes("control-map-bar w-full items-center"):
+                    with ui.row().classes("control-map-cues items-center gap-1"):
+                        for name, icon, handler in (
+                            ("서울 전체", "crop_free", fit_city),
+                            ("여의도", "place", lambda: zoom_cue("여의도")),
+                            (
+                                "여의나루역",
+                                "my_location",
+                                lambda: zoom_cue("여의나루역"),
+                            ),
+                        ):
+                            ui.button(
+                                name, icon=icon, color=None, on_click=handler
+                            ).props("flat dense")
+                    control_metrics = ui.element("div").classes(
+                        "control-map-metrics-slot"
+                    )
+            map_box = ui.column().classes("w-full replay-map-box")
+            if operations:
+                ui.label(
+                    "도로망 캐시가 있는 운행은 도로를 따라 재생하며, 기록 시각으로 이동 위치를 추정합니다. "
+                    "고갈과 첫 대여 실패는 재고·실패 사건이 있는 저장 결과에서 확인할 수 있습니다."
+                ).classes("subtle replay-hint")
             ui.label(
-                "대여소를 클릭하거나 Tab으로 선택한 뒤 Enter를 누르면 당일 누적 대여·반납 건수를 볼 수 있습니다."
+                "자전거를 누르면 출발·도착 대여소와 추정 경로가 보입니다. 지도를 확대하면 이동 방향 화살표가 표시됩니다. "
+                "대여소는 클릭하거나 Tab으로 선택한 뒤 Enter를 눌러 누적 이용량을 확인할 수 있습니다."
             ).classes("subtle replay-hint")
             offer_details = ui.column().classes("w-full").classes("empty:hidden")
         replay_card.on(
@@ -690,7 +810,7 @@ def _replay_workspace(
                     mode, city, RENDERER, MAP_COLORS, get_drive
                 )
             mode.on_value_change(pause_pair)
-    ui.timer(0.6, tick)
+    ui.timer(REPLAY_TICK_SECONDS, tick)
 
     def pause_all():
         pause()
