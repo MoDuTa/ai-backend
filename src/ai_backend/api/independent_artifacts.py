@@ -19,6 +19,7 @@ import pyarrow.parquet as pq
 import torch
 from pydantic import Field
 
+from ai_backend.inference.split_forecast import TARGETS, BatchPredictor, EncodedLightGBM
 from ai_backend.rebalancing.adapters.base import return_options
 from ai_backend.rebalancing.contracts import Demand, StationForecast, Usage
 from ai_backend.rebalancing.contracts.independent import MileageStation, MileageView
@@ -31,7 +32,6 @@ from ai_backend.rebalancing.observations import HISTORY_WIDTH, SlotLayout
 from ai_backend.rebalancing.policy_checkpoints import _restore_policy
 from ai_backend.rebalancing.predictors import HistoricalAveragePredictor
 from ai_backend.rebalancing.version import check_checkpoint
-from ai_backend.training.prediction_horizons import PredictionHorizon
 
 from .independent import IndependentRuntime
 from .independent_input import LEAD, REGIONS, StationRef
@@ -46,7 +46,6 @@ class Reader(Protocol):
 
 Version = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$")]
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
-TARGETS = PredictionHorizon(120).targets
 MIB = 1024 * 1024
 
 
@@ -321,11 +320,11 @@ class _Average:
 
 
 class _Forecast:
-    """마감 전에 고정한 LightGBM 인코딩 행을 서비스 시각에만 사용한다."""
+    """회차별로 입력을 확인하고 선택한 모델에 대여소 배치를 전달한다."""
+
+    predictor: BatchPredictor
 
     def __init__(self, read: Reader, release: Release, sources):
-        from lightgbm import Booster
-
         ref = release.forecast
         root = f"models/{release.region}/forecast/{ref.version}"
         manifest = json.loads(_verified(read, root + "/manifest.json", ref.sha256, MIB))
@@ -341,17 +340,12 @@ class _Forecast:
         ):
             raise ValueError("120분 모델 C의 지역·형식·공유 범위를 확인하세요.")
         files = manifest["sha256"]
-        self.models = []
-        for target in TARGETS:
-            filename = target + ".txt"
-            raw = _verified(read, root + "/" + filename, files[filename], 128 * MIB)
-            model = Booster(model_str=raw.decode())
-            if model.feature_name() != columns or model.num_model_per_iteration() != 1:
-                raise ValueError("모델 C의 열 순서 또는 출력 수가 다릅니다.")
-            self.models.append(model)
-        raw = _verified(
-            read, root + "/features.parquet", files["features.parquet"], 256 * MIB
-        )
+
+        def checked(filename, limit):
+            return _verified(read, root + "/" + filename, files[filename], limit)
+
+        self.predictor = EncodedLightGBM(checked, columns)
+        raw = checked("features.parquet", 256 * MIB)
         table = pq.read_table(io.BytesIO(raw))
         metadata = table.schema.metadata or {}
         if (
@@ -420,9 +414,9 @@ class _Forecast:
         data = self.data[[items[key] for key in keys]]
         if self.dynamic:
             self.dynamic.fill(snapshot, keys, items, data)
-        values = zip(
-            *(m.predict(data, num_threads=1) for m in self.models), strict=True
-        )
+        values = self.predictor.predict(data)
+        if values.shape != (len(keys), len(TARGETS)):
+            raise ValueError("모델 C의 대여·반납 출력 크기가 다릅니다.")
         output = {}
         for key, row in zip(keys, values, strict=True):
             nums = list(map(float, row))

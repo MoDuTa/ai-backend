@@ -538,9 +538,8 @@ def test_t4_isolates_bad_history_from_forecasts_and_neighbors(configured, case):
         pa.table({"usageHistory": [[[0, 0]] * 6, history]}),
     )
     model.data = np.zeros((2, 7))
-    model.models = [Mock() for _ in range(6)]
-    for booster in model.models:
-        booster.predict.side_effect = lambda data, **_: np.ones(len(data))
+    model.predictor = Mock()
+    model.predictor.predict.side_effect = lambda data: np.ones((len(data), 6))
     rt = deployed("001")
     rt = replace(
         rt,
@@ -554,7 +553,7 @@ def test_t4_isolates_bad_history_from_forecasts_and_neighbors(configured, case):
     assert response.status_code == 200, response.text
     good, second = response.json()["stations"]
     assert good["forecast"]["available"]
-    data = model.models[0].predict.call_args.args[0]
+    data = model.predictor.predict.call_args.args[0]
     assert data[0, 6] == 1
     if case in ("matched", "unknown"):
         assert second["forecast"]["available"]
