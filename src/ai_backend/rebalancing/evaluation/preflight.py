@@ -143,13 +143,16 @@ class Preflight:
         elif self.report["phase"] != "training":
             check_policy_dates(training_days, self.days)
 
-    def model(self, metadata, first_day, label, *, independent=False):
+    def model(self, metadata, first_day, label, *, independent=False, retrospective=False):
         self.report["model_c"] = metadata
+        if retrospective:
+            self.report["model_period_mode"] = "retrospective-targets-v1"
         missing = check_model_period(
             metadata,
             first_day,
             label,
             independent=independent,
+            retrospective=retrospective,
             lead_minutes=self.lead_minutes,
         )
         self.report["model_missing"] = missing

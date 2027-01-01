@@ -166,6 +166,25 @@ def test_model_available_only_after_tracking_and_publication(tmp_path, monkeypat
         "모델 사용 가능 시각"
     ]
     assert not check_model_period(manifest, first_day, "본 실험", lead_minutes=0)
+    assert not check_model_period(
+        manifest, first_day, "회고 T", lead_minutes=2, retrospective=True
+    )
+    with pytest.raises(PeriodConflict):
+        check_model_period(manifest, date(2025, 7, 31), "회고 T", retrospective=True)
+    with pytest.raises(PeriodConflict):
+        check_model_period(
+            {
+                **manifest,
+                "period_evidence": {
+                    **evidence,
+                    "available_at": evidence["artifact_available_at"],
+                },
+            },
+            first_day,
+            "회고 T",
+            lead_minutes=2,
+            retrospective=True,
+        )
     client = tracking_client(tracking)
     assert client.get_run(manifest["mlflow_run_id"]).info.status == "FINISHED"
     assert read_run_export(path)["info"]["status"] == "FINISHED"
@@ -183,7 +202,9 @@ def test_study_and_saved_model_record_actual_boundaries(tmp_path, monkeypatch, r
         "lightgbm", ranges={}, fixed_settings={"rounds": 1, "num_threads": 1}
     )
     events = []
-    study = tune_model_c(datasets, choice, space, region=region, n_trials=1, on_progress=events.append)
+    study = tune_model_c(
+        datasets, choice, space, region=region, n_trials=1, on_progress=events.append
+    )
     assert events[-1].model_count == 6 and events[-1].region == region
     assert events[-1].study_uuid == study.user_attrs["study_uuid"]
     report = study_summary(study)
@@ -193,7 +214,9 @@ def test_study_and_saved_model_record_actual_boundaries(tmp_path, monkeypatch, r
     shared = read_shared_study(drive, report["study_uuid"], digest, region=region)
     origin = trial_origin(shared, shared["ranking"][0]["trial"])
     assert origin["target_boundaries"] == report["target_boundaries"]
-    assert {"execution_id", "updated_at_utc", "artifact_available_at"}.isdisjoint(shared)
+    assert {"execution_id", "updated_at_utc", "artifact_available_at"}.isdisjoint(
+        shared
+    )
     started = datetime.now(KST)
     fitted = train_model_c(
         datasets,
@@ -506,7 +529,8 @@ def test_daejeon_estimated_slots_follow_120m_split_boundary(
         horizon=HORIZON,
     ) as prepared:
         assert not any(
-            name.startswith(("estimated_slots_", "weight_")) for name in prepared.columns
+            name.startswith(("estimated_slots_", "weight_"))
+            for name in prepared.columns
         )
         rows = [row for row in prepared.target_boundaries if row["minutes"] == 120]
     assert {row["partition"] for row in rows} == {"training", "validation"}
