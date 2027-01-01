@@ -10,6 +10,19 @@
 2. [시뮬레이션 조건](simulation/rebalancing.md#독립형-환경)과 [검증일](experiments/training-strategy.md#독립형-검증일)을 맞춘 뒤 [구현 순서](experiments/plan.md#커밋-순서)와 [비교·채택 기준](experiments/plan.md#독립형-정책-비교)을 확인합니다.
 3. [분리 추론 API](inference/prediction-v2.md)는 기본 24열 E0-A와 57열 T를 사용합니다. [서울 28열 선택 실험](models/reinforcement.md#서울-과거-평균-28열)은 별도 판본입니다. [공통 실행기와 판본](inference/architecture.md#분리-api-전환-작업)에서 기존 v1 26열 계약과 구분합니다.
 
+### 대전 타슈 신규 독립형 설계
+
+[이슈 #140](https://github.com/MoDuTa/ai-backend/issues/140)의 00~14는 대전 **E0-A·T 신규 환경의 확정 설계**입니다. [구현 순서와 인수 조건](experiments/plan.md#대전-독립형-구현과-회귀-검증)에서 시작하세요. 기존 대전 F의 번호, 공통 A 단계, 서울 실험 번호와 구분합니다. 서울과 대전은 [기본 정책과 판단 원리](models/reinforcement.md#00-기존-구현과-적용-범위)를 공유하고, 대전은 #125의 운영환경과 대전 자료로 따로 학습합니다. 신규 환경 구현·실험값 선정·본학습·성능 검증·운영 승인은 남아 있습니다.
+
+| 확인할 내용 | 기준 문서 |
+|---|---|
+| 00·05·09·09-1 · 기존 구현과 차이, 두 정책의 입력·보상·진단 | [모델 결정과 판본](models/reinforcement.md#대전-독립형-정책-계약) |
+| 01~03·06~08 · 재고·시간·시민·외삼동 배차, 14-1·2 · 이월과 연체 | [운영일과 상태 전이](simulation/rebalancing.md#대전-독립형-운영일) |
+| 04·14-3 · V4, B v2, 실제 재고의 사용 범위 | [데이터와 관측 마감](data/daejeon.md#독립형-정책의-입력-경계) |
+| 10~10-4-1 · 기간 보호, 학습량, 정규화, 재개 | [학습과 체크포인트](experiments/training-strategy.md#대전-독립형-학습과-재개) |
+| 07·10-5·11~11-7·14-4~6 · 사전 선정, 검산, 정책 비교와 보류 | [실험 순서와 판정](experiments/plan.md#대전-독립형-사전-실험과-채택) · [예정량과 결과 기록](experiments/reports/daejeon-rl.md#검증-계획) |
+| 12·13 · 구현과 배포의 경계 | [현행 도구의 제약](platform/guide.md#대전-신규-환경-실행-전-확인) · [추론 전환 조건](inference/architecture.md#대전-독립형-배포-전-대조) |
+
 ## 무엇을 어디에 기록할까
 
 | 분야 | 기준 문서 | 변경하는 시점 |
