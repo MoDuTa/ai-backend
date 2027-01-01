@@ -25,6 +25,7 @@ from ai_backend.inference.split_forecast import (
     BatchPredictor,
     EncodedLightGBM,
     LiveModel,
+    row_index,
 )
 from ai_backend.rebalancing.adapters.base import return_options
 from ai_backend.rebalancing.contracts import Demand, StationForecast, Usage
@@ -366,21 +367,17 @@ class _Forecast:
                 manifest,
                 split=True,
             )
-            self.predictor = LiveModel(component)
         else:
             self.predictor = EncodedLightGBM(checked, columns)
         raw = checked("features.parquet", 256 * MIB)
         table = pq.read_table(io.BytesIO(raw))
         metadata = table.schema.metadata or {}
-        if (
+        if not live and (
             metadata.get(b"region") != release.region.encode()
             or metadata.get(b"run_id") != ref.version.encode()
         ):
             raise ValueError("인코딩 피처의 지역과 모델 판본이 다릅니다.")
-        ids, times, arrived = [
-            table[key].to_pylist()
-            for key in ("sourceStationId", "predictionAt", "availableAt")
-        ]
+        self.rows = row_index(table, sources)
         self.dynamic = None
         if live or manifest["format"] == "lightgbm-live-120m-v2":
             from ai_backend.inference.split_features import LiveColumns
@@ -388,9 +385,14 @@ class _Forecast:
             self.dynamic = LiveColumns(
                 release.region, columns, manifest.get("neighbors", {}), table
             )
+        if live:
+            self.predictor = LiveModel(component, table, self.dynamic)
+            # 정적 열은 Arrow로 공유하고, 동적 열을 채울 요청별 사본만 할당한다.
+            self.data = np.broadcast_to(np.nan, (table.num_rows, len(columns)))
+            return
         self.data = np.column_stack(
             [
-                np.full(len(ids), np.nan)
+                np.full(table.num_rows, np.nan)
                 if self.dynamic and col in self.dynamic.selected
                 else table[col].to_numpy()
                 for col in columns
@@ -398,23 +400,6 @@ class _Forecast:
         ).astype(np.float64, copy=False)
         if np.isinf(self.data).any():
             raise ValueError("무한대 피처를 사용할 수 없습니다.")
-        self.rows = {}
-        for i, (key, at, observed) in enumerate(zip(ids, times, arrived, strict=True)):
-            items = self.rows.setdefault(at, {})
-            if (
-                key not in sources
-                or key in items
-                or not isinstance(at, datetime)
-                or at.utcoffset() != release.probe.at.utcoffset()
-                or at.minute % 10
-                or at.second
-                or at.microsecond
-                or observed >= at - LEAD
-            ):
-                raise ValueError("모델 C 입력의 마감 또는 대여소·시각 키 오류입니다.")
-            items[key] = i
-        if not self.rows:
-            raise ValueError("모델 C 피처가 없습니다.")
 
     def coverage_at(self, at) -> set[str]:
         return set(self.rows.get(at, ()))
@@ -435,10 +420,11 @@ class _Forecast:
         if not keys:
             return {}
         # 정적 인코딩 행은 공유하되 요청마다 별도 사본에 이번 회차 실적을 쓴다.
-        data = self.data[[items[key] for key in keys]]
+        indices = [items[key] for key in keys]
+        data = self.data[indices]
         if self.dynamic:
             self.dynamic.fill(snapshot, keys, items, data)
-        values = self.predictor.predict(data)
+        values = self.predictor.predict(data, indices)
         if values.shape != (len(keys), len(TARGETS)):
             raise ValueError("모델 C의 대여·반납 출력 크기가 다릅니다.")
         output = {}

@@ -1,22 +1,25 @@
 """분리 API의 모델 C 배치 추론. 모든 판본은 같은 순서로 6개 구간 값을 반환한다."""
 
 from collections.abc import Callable
+from datetime import datetime, timedelta
 from threading import Lock
 from typing import Protocol
 
 import numpy as np
 import pyarrow as pa
 
+from ai_backend.api.independent_input import LEAD
 from ai_backend.training.prediction_horizons import PredictionHorizon
 
 from .artifacts import Component
+from .features import _encode
 
 TARGETS = PredictionHorizon(120).targets
 type ReadFile = Callable[[str, int], bytes]
 
 
 class BatchPredictor(Protocol):
-    def predict(self, data: np.ndarray) -> np.ndarray:
+    def predict(self, data: np.ndarray, indices: list[int]) -> np.ndarray:
         """학습 열 순서의 입력을 받아 [대여소 수, 6] 행렬을 반환한다."""
         ...
 
@@ -36,22 +39,88 @@ class EncodedLightGBM:
                 raise ValueError("모델 C의 열 순서 또는 출력 수가 다릅니다.")
             self.models.append(model)
 
-    def predict(self, data):
+    def predict(self, data, indices):
         with self.lock:
             return np.column_stack(
                 [m.predict(data, num_threads=1) for m in self.models]
             )
 
 
+def encode_static(table, manifest, dynamic):
+    """공개 가능한 원본 값만 받아 학습 범주 사전으로 한 번 인코딩한다."""
+    metadata = table.schema.metadata or {}
+    if (
+        metadata.get(b"region") != manifest["region"].encode()
+        or metadata.get(b"run_id") != manifest["run_id"].encode()
+        or metadata.get(b"local_only") != b"false"
+        or not table.num_rows
+    ):
+        raise ValueError(
+            "실시간 피처의 지역·학습 실행 ID·공유 범위·행 수를 확인하세요."
+        )
+    static = set(manifest["feature_columns"]) - dynamic.selected.keys()
+    keys = {"sourceStationId", "predictionAt", "availableAt"}
+    if dynamic.history is not None:
+        keys.add("usageHistory")
+    if (
+        set(table.column_names) != keys | static
+        or len(set(table.column_names)) != table.num_columns
+    ):
+        raise ValueError("실시간 피처는 식별 열과 필요한 정적 열만 포함해야 합니다.")
+    return {name: _encode(name, table[name].to_pylist(), manifest) for name in static}
+
+
+def row_index(table, sources=None):
+    """게시 전과 서버 로딩 시 같은 시각 경계·키 검사를 적용한다."""
+    result = {}
+    for i, (key, at, observed) in enumerate(
+        zip(
+            table["sourceStationId"].to_pylist(),
+            table["predictionAt"].to_pylist(),
+            table["availableAt"].to_pylist(),
+            strict=True,
+        )
+    ):
+        if (
+            not isinstance(key, str)
+            or not key.strip()
+            or (sources is not None and key not in sources)
+            or not isinstance(at, datetime)
+            or at.utcoffset() != timedelta(hours=9)
+            or at.minute % 10
+            or at.second
+            or at.microsecond
+            or not isinstance(observed, datetime)
+            or observed.utcoffset() is None
+            or observed >= at - LEAD
+        ):
+            raise ValueError("모델 C 입력의 마감 또는 대여소·시각 키 오류입니다.")
+        items = result.setdefault(at, {})
+        if key in items:
+            raise ValueError("모델 C의 대여소·시각 키가 중복되었습니다.")
+        items[key] = i
+    if not result:
+        raise ValueError("모델 C 피처가 없습니다.")
+    return result
+
+
 class LiveModel:
     """학습·재검증과 동일한 알고리즘별 변환기로 여섯 타깃을 처리한다."""
 
-    def __init__(self, component: Component):
+    def __init__(self, component: Component, table, dynamic):
         self.component = component
         self.columns = component.manifest["feature_columns"]
+        self.static = encode_static(table, component.manifest, dynamic)
 
-    def predict(self, data):
-        batch = pa.record_batch([pa.array(col) for col in data.T], names=self.columns)
+    def predict(self, data, indices):
+        take = pa.array(indices, type=pa.int64())
+        arrays = [
+            self.static[name].take(take)
+            if name in self.static
+            else _encode(name, data[:, col], self.component.manifest)
+            for col, name in enumerate(self.columns)
+        ]
+        batch = pa.record_batch(arrays, names=self.columns)
         with self.component.predict_lock:
             result = self.component.scorer.predict(batch)
         if result.keys() != set(TARGETS):

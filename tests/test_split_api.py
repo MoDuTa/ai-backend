@@ -539,7 +539,7 @@ def test_t4_isolates_bad_history_from_forecasts_and_neighbors(configured, case):
     )
     model.data = np.zeros((2, 7))
     model.predictor = Mock()
-    model.predictor.predict.side_effect = lambda data: np.ones((len(data), 6))
+    model.predictor.predict.side_effect = lambda data, indices: np.ones((len(data), 6))
     rt = deployed("001")
     rt = replace(
         rt,

@@ -130,12 +130,68 @@ def _mileage(source: Path, stage: Path, record: dict) -> dict:
     }
 
 
+def _add_live_inputs(stage: Path, record: dict, features: Path, neighbors: Path | None):
+    from .artifacts import LIVE_FORMAT, MIB
+
+    if features.stat().st_size > 256 * MIB:
+        raise ValueError("분리 API의 피처 파일은 256 MiB 이하여야 합니다.")
+    _copy(features, stage / "features.parquet", _digest(features))
+    record["sha256"]["features.parquet"] = _digest(stage / "features.parquet")
+    record["format"] = LIVE_FORMAT
+    if neighbors is not None:
+        record["neighbors"] = json.loads(neighbors.read_bytes())
+
+
+def _check_live(stage: Path, data: bytes):
+    import numpy as np
+    import pyarrow.parquet as pq
+
+    from .artifacts import MIB, Reference, restore_component
+    from .split_features import LiveColumns
+    from .split_forecast import LiveModel, row_index
+
+    if len(data) > 16 * MIB:
+        raise ValueError("분리 API 명세의 크기가 16 MiB를 초과했습니다.")
+    record = json.loads(data)
+    ref = Reference(version=record["version"], sha256=sha256(data).hexdigest())
+    region = record["region"]
+    table = pq.read_table(stage / "features.parquet")
+    row_index(table)
+    columns = record["feature_columns"]
+    dynamic = LiveColumns(region, columns, record.get("neighbors", {}), table)
+
+    def read(name, limit):
+        path = stage / name
+        if path.stat().st_size > limit:
+            raise ValueError(f"배포 파일 크기 초과 · {name}")
+        return path.read_bytes()
+
+    component = restore_component(read, "", region, "forecast", ref, record, split=True)
+    model = LiveModel(component, table, dynamic)
+    result = model.predict(np.zeros((1, len(columns))), [0])
+    if result.shape != (1, 6) or not np.isfinite(result).all():
+        raise ValueError("분리 API 모델의 시험 예측값을 확인하세요.")
+
+
 def build_package(
-    source: Path, output_dir: Path, region: str, kind: str, version: str
+    source: Path,
+    output_dir: Path,
+    region: str,
+    kind: str,
+    version: str,
+    *,
+    split_features: Path | None = None,
+    neighbors: Path | None = None,
 ) -> Path:
     """output_dir 아래에 S3와 동일한 상대 경로를 만든다. 판본은 재사용하지 않는다."""
     if region not in REGIONS or kind not in PREFIXES:
         raise ValueError("지원하지 않는 지역 또는 모델 종류입니다.")
+    if (split_features is not None and kind != "forecast") or (
+        neighbors is not None and split_features is None
+    ):
+        raise ValueError(
+            "분리 API 피처와 이웃 정보는 forecast 패키지에 함께 지정하세요."
+        )
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}", version):
         raise ValueError("판본은 영숫자로 시작하는 40자 이내 영숫자·밑줄·붙임표입니다.")
     destination = output_dir / "models" / region / PREFIXES[kind] / version
@@ -177,11 +233,15 @@ def build_package(
             "local_only": False,
             "source_manifest_sha256": digest,
         }
+        if split_features is not None:
+            _add_live_inputs(stage, package, split_features, neighbors)
         data = json.dumps(
             package, ensure_ascii=False, allow_nan=False, sort_keys=True
         ).encode()
         (stage / "manifest.json").write_bytes(data)
-        if kind == "forecast":
+        if split_features is not None:
+            _check_live(stage, data)
+        elif kind == "forecast":
             _check_forecast(stage)
         (stage / "COMPLETE").write_bytes(sha256(data).hexdigest().encode("ascii"))
         publish_directory(stage, destination)
@@ -195,6 +255,12 @@ def main() -> None:
     parser.add_argument("--region", choices=REGIONS, required=True)
     parser.add_argument("--kind", choices=PREFIXES, required=True)
     parser.add_argument("--version", required=True)
+    parser.add_argument(
+        "--split-features", type=Path, help="분리 API용 원본 정적 피처 Parquet"
+    )
+    parser.add_argument(
+        "--neighbors", type=Path, help="동적 이웃 피처가 참조할 연결표 JSON"
+    )
     args = parser.parse_args()
     try:
         path = build_package(**vars(args))

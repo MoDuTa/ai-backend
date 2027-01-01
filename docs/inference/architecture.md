@@ -431,6 +431,16 @@ uv run --locked pytest -q tests/test_prediction_api.py tests/test_full_plan.py t
 
 기존 두 LightGBM 판본은 수치 인코딩과 파일명을 유지한다. 새 `model-c-live-120m-v3`는 `split-v2` 전용이며 지역별로 LightGBM·XGBoost·CatBoost·Random Forest 중 하나를 사용한다. 타깃별 파일을 개별 구현으로 다시 읽을 때 발생하는 인코딩 차이를 줄이기 위해 [공통 복원기](../../src/ai_backend/inference/artifacts.py)와 학습 평가용 변환기를 사용한다. `COMPLETE`와 승인한 명세 해시, 120분 구간과 타깃 6개, 파일명·체크섬·열 순서와 시험 예측을 확인한다. Random Forest는 학습 실행 ID와 scikit-learn 판본이 맞는 skops 파일만 읽는다. 요청·응답 형식은 같다.
 
+학습 PC에서 다음과 같이 분리 API용 예측 후보를 만든다. `--split-features`를 생략하면 기존 v1 패키지를 만든다. 이 명령은 로컬 후보를 만들며 S3 게시와 활성화는 별도 승인 절차로 진행한다.
+
+```powershell
+uv run python -m ai_backend.inference.package --kind forecast --region seoul --version c01 --source <학습결과> --output-dir <후보폴더> --split-features <정적피처.parquet> --neighbors <이웃.json>
+```
+
+- 원본 Parquet의 파일 메타데이터는 `region`, 학습 명세와 같은 `run_id`, `local_only=false`를 갖는다. 배포용 `version`과 학습 실행 ID는 별개다. `sourceStationId`는 문자열, `predictionAt`은 KST 10분 경계, `availableAt`은 정책 적용 2분 전보다 이른 시각이다. 대여소와 회차 조합은 고유해야 한다.
+- 식별·시각 열 외에는 학습에 사용한 정적 열의 **인코딩 전 값**만 넣는다. 예를 들어 `station_no`에는 학습 때 사용한 원본 문자열을 넣는다. 학습 사전으로 LightGBM·Random Forest의 코드를 복원하고 XGBoost는 저장된 범주형 자료형을 적용한다. CatBoost는 저장된 문자열 변환과 결측 토큰을 사용한다. 최근 실적·이웃 집계는 요청마다 다시 계산한다. T4·N-D는 추가로 `usageHistory`가 필요하며 이웃을 쓰지 않으면 `--neighbors`를 생략한다.
+- 생성기는 [패키지 검사](../../src/ai_backend/inference/package.py)에서 같은 복원기로 첫 행과 모의 동적 값의 시험 추론을 수행한다. 합성 검증 범위는 [알고리즘별 회귀 시험](../../tests/test_split_forecast.py)에 있다. 실제 기간의 정적 행 생성과 승인 대상 대여소의 전 구간 확보율 검증은 별도다.
+
 ### 배포 묶음 점검
 
 - `python -m ai_backend.inference.server --mode split`으로 실행한다. 기존 v1과 통합 v2는 각각 `--mode v1`, `--mode v2`다. 분리형은 inference·rl·api-models 의존성을 설치한다.
