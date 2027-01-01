@@ -80,111 +80,11 @@ from ai_backend.ui.training_settings_form import (
 from ai_backend.ui.training_settings_state import TrainingSettingsState
 from ai_backend.ui.tuning_workspace import TuningWorkspace
 from ai_backend.ui.workflow_workspace import workflow_workspace
+from ai_backend.ui.workspace_elements import workspace_heading
 
 TITLE = "모두타 학습 관리"
 PRIMARY = "#087765"
-STYLE = """
-<style>
-    :root { --ink: #142837; --muted: #5b6d7b; --line: #e2ebee; --mint: #e8f6f1; }
-    body { background: #eff4f5; color: var(--ink); font-family: 'Noto Sans KR', 'Malgun Gothic', sans-serif; }
-    .nicegui-content { padding: 0; gap: 0; }
-    .dashboard-header {
-        display: flex; gap: 16px; align-items: center; justify-content: space-between;
-        width: 100%; padding: 16px clamp(14px, 3vw, 38px);
-        background: #fff; border-bottom: 1px solid var(--line);
-    }
-    .dashboard-brand, .dashboard-actions, .panel-heading {
-        display: flex; gap: 10px; align-items: center;
-    }
-    .dashboard-brand, .dashboard-actions { flex-wrap: wrap; }
-    .dashboard-brand h1 {
-        margin: 0; font-size: clamp(1.05rem, 2vw, 1.45rem); font-weight: 750;
-        line-height: 1.3; letter-spacing: -.035em;
-    }
-    .brand-mark, .step-icon {
-        background: var(--mint); color: #087765; display: inline-flex;
-        align-items: center; justify-content: center; border-radius: 10px;
-    }
-    .brand-mark { width: 38px; height: 38px; }
-    .dashboard-card {
-        min-width: 0; background: #fff; border: 1px solid #dfe8eb; border-radius: 16px;
-        padding: clamp(14px, 1.6vw, 23px); box-shadow: 0 3px 18px #153a4510;
-        display: flex; flex-direction: column; gap: 17px;
-    }
-    .panel-heading { justify-content: space-between; min-height: 32px; }
-    .panel-heading h2 {
-        margin: 0; font-size: 1.3rem; font-weight: 700;
-        line-height: 1.35; letter-spacing: -.04em;
-    }
-    .subtle { color: var(--muted); font-size: .83rem; }
-    .period-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-    .period-field { width: 100%; min-width: 0; }
-    .steps { display: flex; flex-direction: column; }
-    .step-row {
-        width: 100%; display: flex; flex-wrap: nowrap; align-items: center; gap: 10px;
-        min-height: 62px; border-top: 1px solid var(--line);
-    }
-    .step-row:last-child { border-bottom: 1px solid var(--line); }
-    .step-icon { width: 35px; height: 35px; flex: 0 0 35px; }
-    .step-name { flex: 1; min-width: 0; font-weight: 650; }
-    .training-state { background: #f3f8f7; border-radius: 10px; padding: 12px; }
-    .metrics-row {
-        display: grid; grid-template-columns: minmax(0, 1.1fr) repeat(2, minmax(0, 1fr));
-        align-items: center; gap: 8px; padding: 8px 0; border-top: 1px solid var(--line);
-    }
-    .metrics-value { font-weight: 700; color: #09665b; }
-    .dashboard-tabs { background: #fff; border-bottom: 1px solid var(--line); }
-    .dashboard-panels, .dashboard-panels .q-tab-panel { background: transparent; padding: 0; }
-    .catalog-layout {
-        width: 100%; max-width: 1580px; margin: 0 auto; display: grid;
-        padding: clamp(12px, 2.6vw, 34px); gap: 20px;
-        grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); align-items: start;
-    }
-    .validation-layout { grid-template-columns: minmax(220px, .8fr) minmax(0, 1.55fr); }
-    .training-layout { max-width: 1360px; grid-template-columns: minmax(0, 2fr) minmax(290px, 1fr); }
-    /* This tab scrolls with the page. Quasar's inner scroll container otherwise traps sticky positioning. */
-    @media (min-width: 851px) {
-        .dashboard-panels > .q-panel:has(.training-layout) { overflow: visible; }
-    }
-    .training-column { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 18px; }
-    .training-aside { position: sticky; top: 16px; align-self: start; max-height: calc(100vh - 32px); overflow-y: auto; }
-    .training-results { grid-column: 1; }
-    .training-month-grid, .training-target-grid {
-        display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(132px, 100%), 1fr));
-    }
-    .training-month, .training-target {
-        display: flex; align-items: center; justify-content: space-between; gap: 4px;
-        border: 1px solid var(--line); border-radius: 8px; padding: 8px;
-    }
-    .training-target { flex-direction: column; align-items: start; }
-    .training-validation-month { color: #07594b; font-size: .76rem; }
-    .training-summary-line { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
-    .training-summary-line > :last-child { text-align: right; overflow-wrap: anywhere; }
-    .training-config-json { max-height: 200px; overflow: auto; white-space: pre-wrap; font: .8rem monospace; }
-    @media (max-width: 850px) { .training-aside { position: static; max-height: none; } }
-    .catalog-title h2 { margin: 0; font-size: 1.28rem; font-weight: 700; letter-spacing: -.04em; }
-    .catalog-list { border: 1px solid var(--line); border-radius: 11px; overflow: hidden; }
-    .catalog-list-row {
-        width: 100%; display: grid; grid-template-columns: minmax(0, 1.5fr) 3.2rem minmax(0, 1.2fr) 2.4rem;
-        align-items: center; gap: 6px; min-height: 44px; padding: 4px 10px;
-    }
-    .catalog-list-row + .catalog-list-row, .preview-row { border-top: 1px solid var(--line); }
-    .catalog-list-head { background: #f4f7f8; font-weight: 650; }
-    .preview-row {
-        width: 100%; display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr);
-        gap: 10px; padding: 8px 0; font-size: .85rem;
-    }
-    @media (max-width: 1000px) {
-        .comparison-card { grid-column: 1 / -1; }
-    }
-    @media (max-width: 850px) {
-        .catalog-layout { grid-template-columns: minmax(0, 1fr); }
-    }
-    @media (max-width: 610px) {
-        .dashboard-header { flex-wrap: wrap; }
-    }
-</style>
-"""
+DASHBOARD_CSS = Path(__file__).with_name("dashboard.css").read_text(encoding="utf-8")
 
 
 async def _checked_study_location(study, candidates, selection_state) -> str:
@@ -218,7 +118,7 @@ def dashboard(
     training_job = training_job if training_job is not None else TrainingJob()
     watch_connection()
     ui.colors(primary=PRIMARY)
-    ui.add_head_html(STYLE)
+    ui.add_css(DASHBOARD_CSS)
     configured = str(drive or "")
     if state and state.string("configured") != configured:
         state.values.clear()
@@ -418,13 +318,15 @@ def dashboard(
         if not busy:
             update_summary()
 
-    with ui.element("header").classes("dashboard-header"):
+    with (
+        ui.element("header").classes("dashboard-header"),
+        ui.element("div").classes("dashboard-header-inner"),
+    ):
         with ui.element("div").classes("dashboard-brand"):
             with ui.element("div").classes("brand-mark"):
-                ui.icon("pedal_bike", size="25px")
+                ui.icon("pedal_bike", size="25px").props('aria-hidden="true"')
             ui.html(f"<h1>{TITLE}</h1>")
         with ui.element("div").classes("dashboard-actions"):
-            ui.label("모델 C").classes("subtle")
             # 재접속하면 진행 중인 지역으로 열고, Drive 조회 시 실제 지역 목록을 확인한다.
             initial_region = running_region or SEOUL
             minutes = (
@@ -433,8 +335,8 @@ def dashboard(
                     value=initial_horizon.max_minutes,
                     label="최대 예측 시간",
                 )
-                .props("outlined dense")
-                .classes("w-44")
+                .props("outlined dense dark color=white")
+                .classes("dashboard-picker")
                 .mark("training-horizon")
             )
             region_field = (
@@ -443,13 +345,14 @@ def dashboard(
                     value=initial_region,
                     label="지역",
                 )
-                .props("outlined dense options-dense")
-                .classes("w-40")
+                .props("outlined dense options-dense dark color=white")
+                .classes("dashboard-picker")
             )
     with (
+        ui.element("nav").classes("dashboard-navigation").props('aria-label="학습 관리 메뉴"'),
         ui.tabs()
-        .props("align=left no-caps")
-        .classes("w-full dashboard-tabs px-4") as tabs
+        .props("align=left no-caps inline-label")
+        .classes("w-full dashboard-tabs") as tabs,
     ):
         catalog_tab = ui.tab("catalog", label="데이터 목록·생성", icon="folder_open")
         training_tab = ui.tab("training", label="학습", icon="model_training")
@@ -1133,9 +1036,7 @@ def dashboard(
         ):
             controls = ui.element("div").classes("training-column")
             with ui.element("aside").classes("dashboard-card training-aside"):
-                with ui.element("div").classes("panel-heading"):
-                    ui.html("<h2>실행 요약</h2>")
-                    ui.icon("fact_check", size="23px").classes("text-primary")
+                workspace_heading("실행 요약", "fact_check")
 
                 def summary_row(label: str, value: str = "") -> ui.label:
                     with ui.element("div").classes("training-summary-line"):
@@ -1251,7 +1152,7 @@ def dashboard(
                 settings_panel()
                 with ui.element("section").classes("dashboard-card"):
                     with ui.element("div").classes("panel-heading"):
-                        ui.html("<h2>검증 기준</h2>")
+                        workspace_heading("검증 기준", "rule")
                     selection_metric = (
                         ui.select(
                             {key: key.upper() for key in SELECTION_METRICS},
@@ -1270,7 +1171,7 @@ def dashboard(
                 target_algorithms = []
                 with ui.element("section").classes("dashboard-card"):
                     with ui.element("div").classes("panel-heading"):
-                        ui.html("<h2>학습 대상</h2>")
+                        workspace_heading("학습 대상", "gps_fixed")
                         ui.label().classes("subtle").bind_text_from(
                             minutes,
                             "value",

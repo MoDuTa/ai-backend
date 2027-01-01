@@ -12,6 +12,9 @@ from ai_backend.features.regions import DAEJEON, REGION_LABELS, SEOUL
 _BASEMAP_JS = (
     Path(__file__).with_name("regional_basemap.js").read_text(encoding="utf-8")
 )
+_SEOUL_VECTOR_JS = (
+    Path(__file__).with_name("seoul_vector_basemap.js").read_text(encoding="utf-8")
+)
 
 
 @dataclass(frozen=True)
@@ -52,7 +55,7 @@ class RegionalMap:
             "fitBounds", self.bounds, {"padding": [10, 10], "animate": False}
         )
 
-    def create(self):
+    def create(self, *, operations=False):
         view = (
             ui.leaflet(
                 center=self.center,
@@ -68,6 +71,8 @@ class RegionalMap:
             .classes("w-full h-full rounded-lg")
             .mark(f"map-{self.region}")
         )
+        if operations:
+            view.classes("seoul-control-map")
         view.clear_layers()
         # 경계 외부의 타일과 재생 마커를 가리고 시 외곽선을 그린다.
         world = [[-85, -180], [-85, 180], [85, 180], [85, -180]]
@@ -79,7 +84,7 @@ class RegionalMap:
                 {
                     **style,
                     "fillRule": "evenodd",
-                    "fillColor": "#edf1f3",
+                    "fillColor": "#0a1520" if operations else "#edf1f3",
                     "fillOpacity": 1,
                     "stroke": False,
                     "interactive": True,
@@ -95,7 +100,7 @@ class RegionalMap:
                     **style,
                     "fill": False,
                     "weight": 2,
-                    "color": "#486976",
+                    "color": "#47747b" if operations else "#486976",
                     "interactive": False,
                 },
             ],
@@ -103,9 +108,13 @@ class RegionalMap:
 
         def initialize():
             source = json.dumps(MAPS[self.region].source)
+            vector = (
+                f",({_SEOUL_VECTOR_JS})" if operations and self.region == SEOUL else ""
+            )
             ui.run_javascript(
                 f"({_BASEMAP_JS})(getElement({view.id})?.map,"
-                f"{self.geography},{self.roads},{json.dumps(self.bounds)},{source})"
+                f"{self.geography},{self.roads},{json.dumps(self.bounds)},{source},"
+                f"{json.dumps(operations)}{vector})"
             )
             self.fit(view)
 

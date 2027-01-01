@@ -48,6 +48,7 @@ from ai_backend.ui.tuning_form import (
 from ai_backend.ui.workflow_comparison import WorkflowComparison
 from ai_backend.ui.workflow_experiments import ExperimentForm
 from ai_backend.ui.workflow_queue_panel import QueuePanel
+from ai_backend.ui.workspace_elements import workspace_heading
 
 STATES = {
     "pending": "대기",
@@ -120,7 +121,7 @@ def workflow_workspace(
     feature_request = 0
     with ui.element("main").classes("catalog-layout"):
         with ui.element("section").classes("dashboard-card"):
-            ui.html("<h2>워크플로우 실행</h2>").classes("catalog-title")
+            workspace_heading("워크플로우 실행", "account_tree")
             ui.label(f"실행자 · {operator.label}").classes("subtle")
             if daejeon:
                 ui.label(
@@ -307,7 +308,7 @@ def workflow_workspace(
                 lambda key: reload(key),
             )
             ui.separator()
-            ui.html("<h2>실행 기록</h2>").classes("catalog-title")
+            workspace_heading("실행 기록", "history")
             jobs = (
                 ui.select({}, label="워크플로우")
                 .mark("workflow-record")

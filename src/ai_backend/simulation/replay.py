@@ -13,6 +13,7 @@ from ai_backend.preprocessing.station_transit_map import Snapshot
 
 from . import DAY, EPOCH, daejeon, seoul
 from .return_policy import PolicyTrace
+from .road_routes import replay_roads
 
 
 class DailyTrips(Protocol):
@@ -82,6 +83,7 @@ def replay(
     source = source_for(region)
     if source is None:
         raise ValueError(f"운행 재생을 지원하지 않는 지역입니다. {region}")
+    road_cache = cache
     cache = regional_output(cache, region)
     if trace is None:
         if region == DAEJEON and snapshot_day is not None:
@@ -168,6 +170,20 @@ def replay(
                         }
                     )
         offers.sort(key=lambda row: row["time"])
+    station_rows = [
+        [
+            key if isinstance(key, str) else int(key),
+            str(row.station_name),
+            row.latitude,
+            row.longitude,
+        ]
+        for key, row in points.iterrows()
+    ]
+    roads = (
+        replay_roads(road_cache, day, snapshot.basis_date, station_rows, display)
+        if region == SEOUL and trace is None
+        else {}
+    )
     return {
         "region": region,
         "warning": trips.attrs.get("warning", ""),
@@ -175,17 +191,10 @@ def replay(
         "snapshot_published_on": snapshot.published_on.isoformat()
         if snapshot.published_on
         else "미확인",
-        "stations": [
-            [
-                key if isinstance(key, str) else int(key),
-                str(row.station_name),
-                row.latitude,
-                row.longitude,
-            ]
-            for key, row in points.iterrows()
-        ],
+        "stations": station_rows,
         "trips": display,
         "mapped_trips": len(mapped),
         "offers": offers,
         "excluded": len(trips) - len(mapped),
+        **roads,
     }

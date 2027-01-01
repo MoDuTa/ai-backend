@@ -27,6 +27,7 @@ from .rl_dispatch import DispatchPanel, dispatch_label
 from .rl_runs import RunRequest, SavedRun, list_runs, prediction_models
 from .rl_training import INSTALL, available
 from .training_job import JOB_BUSY_MESSAGE
+from .workspace_elements import workspace_heading
 
 POLICIES = {
     "E0-A": "E0-A · 독립 마일리지",
@@ -759,7 +760,7 @@ def rl_workspace(
         with ui.column().classes("w-full gap-5 min-w-0"):
             with ui.element("section").classes("dashboard-card w-full"):
                 with ui.row().classes("panel-heading w-full items-center"):
-                    ui.html("<h2>재배치 정책 학습</h2>")
+                    workspace_heading("재배치 정책 학습", "psychology")
                     badge = ui.badge("지역 확인 중", color="primary").props("outline")
                 policy = (
                     ui.toggle(POLICIES, value="E")
@@ -922,7 +923,7 @@ def rl_workspace(
                 hint = ui.label().classes("subtle break-all")
             with ui.element("section").classes("dashboard-card w-full"):
                 with ui.row().classes("panel-heading w-full items-center"):
-                    ui.html("<h2>저장 모델</h2>")
+                    workspace_heading("저장 모델", "folder_open")
                     ui.button("새로고침", icon="refresh", on_click=refresh).props(
                         "flat dense"
                     )
@@ -954,7 +955,7 @@ def rl_workspace(
                 ).classes("subtle")
         with ui.element("aside").classes("dashboard-card training-aside"):
             with ui.row().classes("panel-heading items-center"):
-                ui.html("<h2>학습 현황</h2>")
+                workspace_heading("학습 현황", "insights")
                 ui.icon("monitor_heart", size="sm", color="primary")
             caption = ui.label("모델과 학습 기간을 선택하세요.").classes("subtle")
             hardware = ui.label().classes("text-sm font-semibold text-primary")

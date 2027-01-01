@@ -13,6 +13,7 @@ from ..engine import EventKind, Outcome
 from ..engine.citizens import PROFILES
 from ..regions import SEOUL, get_region
 from ..version import ENVIRONMENT_VERSION, execution_version
+from .replay_metrics import ReplayMetrics
 
 FILES = ("timeline.jsonl.gz", "report.json")
 
@@ -171,6 +172,10 @@ def _stored_manifest(key, region):
         or meta["local_only"] is not True
         or meta["id"] != key
         or set(meta["files"]) != set(FILES)
+        or (
+            meta.get("phase") == "demo"
+            and (meta["schema"] != 2 or meta.get("purpose") != "development")
+        )
     ):
         raise ValueError("재생 형식 또는 실행 ID가 다릅니다.")
     day = meta.get("day")
@@ -425,6 +430,7 @@ class Recorder:
         self.write(
             {
                 "until": self.seconds(step.snapshot.at),
+                "distance_m": round(step.reward.seoul.distance_km * 1000),
                 "events": events,
                 "rides": rides,
                 "vehicles": vehicles,
@@ -484,10 +490,10 @@ class Recorder:
 
 def replay(key, region=SEOUL):
     """검증된 파일에서만 Leaflet용 시간순 배열을 구성한다. 이동과 실제 성공 건수는 분리한다."""
-    return read_replay(key, region)[-1]
+    return read_replay(key, region, operations=region == SEOUL)[-1]
 
 
-def read_replay(key, region=SEOUL):
+def read_replay(key, region=SEOUL, *, operations=False, comparison=False):
     """비교 화면에서도 같은 사본의 설정·지표·지점과 지도 자료를 함께 읽는다."""
     meta = read_manifest(key, region)
     label = get_region(region).label
@@ -498,9 +504,12 @@ def read_replay(key, region=SEOUL):
     report = json.loads((folder / "report.json").read_bytes())
     with gzip.open(folder / "timeline.jsonl.gz", "rt", encoding="utf-8") as stream:
         head = json.loads(stream.readline())
+        metrics = ReplayMetrics(head["stations"]) if comparison else None
         stations = []
         changes = []
         index = {}
+        operating = []
+        rental_failures = []
         for s in head["stations"]:
             if s["location"] is None:
                 continue
@@ -515,6 +524,8 @@ def read_replay(key, region=SEOUL):
                 ]
             )
             changes.append([])
+            if operations:
+                operating.append(s.get("operating") is not False)
         trucks = defaultdict(list)
         trips = []
         points = 0
@@ -532,13 +543,37 @@ def read_replay(key, region=SEOUL):
             row = json.loads(line)
             if row["until"] != count * 600:
                 raise ValueError("재생 구간이 누락되었습니다.")
+            if metrics is not None:
+                metrics.step(row)
             for e in row["events"]:
-                if e["outcome"] == "applied" and e["station"] in index:
-                    changes[index[e["station"]]].append(
-                        [e["at"], e["after"], e["kind"]]
-                    )
+                station = index.get(e["station"])
+                if station is None:
+                    continue
+                if e["outcome"] == Outcome.APPLIED:
+                    changes[station].append([e["at"], e["after"], e["kind"]])
+                elif (
+                    operations
+                    and e["kind"] == EventKind.RENTAL.name
+                    and e.get("retry") is False
+                    and e["outcome"] in (Outcome.EMPTY, Outcome.CLOSED)
+                ):
+                    rental_failures.append([e["at"], station])
+            # The recorder appends each ride in applied-rental event order.
+            rentals = (
+                e
+                for e in row["events"]
+                if e["kind"] == EventKind.RENTAL.name
+                and e["outcome"] == Outcome.APPLIED
+            )
             for ride in row["rides"]:
-                leg(*ride)
+                event = next(rentals, {})
+                changed = (
+                    operations
+                    and event.get("at") == ride[0]
+                    and event.get("station") == ride[2]
+                    and (event.get("diverted") or event.get("retry"))
+                )
+                leg(*ride, kind="rerouted" if changed else "ride")
             for choice in row["choices"]:
                 if choice["accepted"]:
                     leg(
@@ -619,6 +654,21 @@ def read_replay(key, region=SEOUL):
             "changes": changes,
             "trucks": trucks,
             "offers": [],
+            **(
+                {"comparison_frames": metrics.frames(report)}
+                if metrics is not None
+                else {}
+            ),
+            **(
+                {
+                    "operations": {
+                        "operating": operating,
+                        "rental_failures": rental_failures,
+                    }
+                }
+                if operations
+                else {}
+            ),
             "caption": f"모의 결과 · {meta['day']} · {meta['scenario']} · {dispatch} · {capacity} · 지도 {len(stations):,}/{report['stations']:,}곳 · "
             f"초기화 {report['coverage']['initialized']:,}곳 · {budget_label} · "
             f"차량 {report['reward']['seoul']['distance_km']:,.1f}km · 시드 {meta['seed']} · 반응 {_response_label(meta)} · {model}{policy_label} · {key[:8]}",
