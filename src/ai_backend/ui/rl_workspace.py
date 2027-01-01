@@ -22,6 +22,7 @@ from .experiment_settings import (
     purpose_field,
     response_field,
 )
+from .rl_actions import action_panel
 from .rl_calendar import LearningCalendar
 from .rl_dispatch import DispatchPanel, dispatch_label
 from .rl_runs import RunRequest, SavedRun, list_runs, prediction_models
@@ -531,6 +532,7 @@ def rl_workspace(
             with detail:
                 if saved.policy in ("E0-A", "T"):
                     learning_dashboard(saved, list(runs.values()), picker.set_value)
+                    action_panel(saved)
                 if not saved.has_date_split:
                     ui.label(
                         "날짜표 판본이 없어 이어서 학습할 수 없습니다. 새 학습을 시작하세요."

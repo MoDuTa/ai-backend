@@ -31,6 +31,7 @@ from ai_backend.rebalancing.resource_scenario import (
     comparison_scenarios,
 )
 
+from .replay_actions import replay_actions
 from .rl_dispatch import dispatch_label
 from .rl_runs import list_runs
 
@@ -641,6 +642,7 @@ def _details(batch, open_saved):
         await open_saved(pick.value)
 
     ui.button("선택한 하루 지도 재생", icon="map", on_click=replay)
+    replay_actions(batch, pick)
 
 
 def _execute(
