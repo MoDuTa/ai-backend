@@ -148,7 +148,13 @@ def test_deployment_build_uses_the_displayed_steps_and_keeps_saved_result(
         builds.append(inputs)
         target.mkdir(parents=True)
         (target / "COMPLETE").touch()
-        return target, {"mapped": 1, "forecast": 1, "average": 1, "unmapped": 0}
+        return target, {
+            "mapped": 1,
+            "forecast": 1,
+            "average": 1,
+            "unmapped": 0,
+            "mileage_center_unmapped": 1,
+        }
 
     def saved_packages(*args):
         del args
@@ -199,6 +205,7 @@ def test_deployment_build_uses_the_displayed_steps_and_keeps_saved_result(
                     _field(user, ui.input, label).set_value(value)
             user.find(kind=ui.button, content="패키지 생성 및 검증").click()
             await user.should_see("패키지 생성 완료", retries=100)
+            await user.should_see("마일리지 센터 미연결 1곳")
             await user.should_see("저장된 패키지 목록 갱신 실패", retries=100)
             await user.should_see(str(target))
             assert _field(user, ui.select, "배포 판본").value == target.name

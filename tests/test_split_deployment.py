@@ -118,7 +118,13 @@ def test_build_and_restore_from_catalog(tmp_path, monkeypatch, region, tenant, t
     folder, coverage = build_split_bundle(output, region, "test-001", inputs)
     assert folder == output / region / "test-001"
     assert (folder / "COMPLETE").is_file()
-    assert coverage == {"mapped": 1, "forecast": 1, "average": 1, "unmapped": 0}
+    assert coverage == {
+        "mapped": 1,
+        "forecast": 1,
+        "average": 1,
+        "unmapped": 0,
+        "mileage_center_unmapped": 0,
+    }
     manifest = verify_deployment_package(folder)
     assert manifest.release["tenantId"] == tenant
     assert manifest.approval_reference == "검토 이슈 #1"
@@ -134,6 +140,57 @@ def test_build_and_restore_from_catalog(tmp_path, monkeypatch, region, tenant, t
     policy.write_bytes(b"bad")
     with pytest.raises(ValueError, match="SHA-256"):
         release_at(folder, inputs.slot)
+
+
+@pytest.mark.parametrize(
+    ("region", "tenant", "second", "outside"),
+    [("seoul", "001", "102", "103"), ("daejeon", "002", "ST0004", "ST0005")],
+)
+def test_center_coverage(tmp_path, monkeypatch, region, tenant, second, outside):
+    monkeypatch.chdir(tmp_path)
+    inputs = candidate_inputs(tmp_path, region, tenant, truck=False)
+    forecast = json.loads((inputs.forecast.folder / "manifest.json").read_bytes())
+    forecast["category_values"]["station_no"].append(second)
+    write_record(inputs.forecast.folder, forecast)
+    inputs = _select_forecast(tmp_path, inputs, region)
+
+    checkpoint = inputs.mileage.folder
+    policy = json.loads((checkpoint / "manifest.json").read_bytes())
+    policy["spec"]["policy"]["station_ids"].append(second)
+    write_record(checkpoint, policy)
+    checksum = digest(checkpoint / "manifest.json")
+    (checkpoint / "COMPLETE").write_text(checksum, encoding="ascii")
+    inputs = replace(inputs, mileage=ModelSource(checkpoint, checksum))
+
+    with inputs.stations.open("a", encoding="utf-8", newline="") as csv_file:
+        day = inputs.station_day
+        csv_file.write(
+            f"{tenant},svc-secondary,{second},new-center,20,36.2,127.2,{day}T00:00:00+09:00\n"
+            f"{tenant},svc-outside,{outside},new-center,20,36.3,127.3,{day}T00:00:00+09:00\n"
+        )
+    for path, id_columns in (
+        (inputs.features, ("sourceStationId", "station_no")),
+        (inputs.average, ("sourceStationId",)),
+    ):
+        original = pq.read_table(path)
+        added = original
+        for column in id_columns:
+            index = original.schema.get_field_index(column)
+            added = added.set_column(index, column, pa.array([second] * len(added)))
+        pq.write_table(pa.concat_tables([original, added]), path)
+
+    folder, coverage = build_split_bundle(
+        tmp_path / "deployments", region, "cc", inputs
+    )
+    assert coverage == {
+        "mapped": 2,
+        "forecast": 2,
+        "average": 2,
+        "unmapped": 1,
+        "mileage_center_unmapped": 1,
+    }
+    _, restored = release_at(folder, inputs.slot)
+    assert restored == coverage
 
 
 def test_build_and_restore_truck_with_seoul_campaign(tmp_path, monkeypatch):

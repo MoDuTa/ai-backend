@@ -297,7 +297,7 @@ try {
 |---|---|
 | 대여소 기준정보 | 백엔드의 `YYYY-MM-DD.csv` 전체 기준판. [변경일 적용 규칙](../inference/prediction-v2.md#관측-마감과-적용-시각)을 따릅니다. |
 | 운영 피처 | 선택한 모델의 학습 실행 ID 및 시각별 정적 값이 있는 Parquet. [운영 피처 계약](../inference/architecture.md#분리-api-전환-작업)을 따릅니다. |
-| 배차용 과거 평균 | `sourceStationId`, `isoWeekday`, `slot`, `rentals`, `returns` 열과 `region`, `month`, `history_through` 메타데이터가 있는 Parquet. 검증월 전까지 관측한 자료로 만듭니다. |
+| 배차용 과거 평균 | `sourceStationId`, `isoWeekday`, `slot`, `rentals`, `returns` 열과 `region`, `month`, `history_through` 메타데이터가 있는 Parquet. 검증월 전까지 관측한 자료로 만듭니다. `isoWeekday`는 월요일 1부터 일요일 7까지이고, `slot`은 한국 시각 기준 `시 × 6 + 분 // 10`으로 계산한 0~143입니다. |
 | 공휴일 | 연도별 특일 API 전체 응답을 담은 `YYYY.json` 파일 또는 그 파일을 모은 디렉터리. |
 | 센터 매핑 | 백엔드 센터 ID를 학습 센터 ID에 연결하는 JSON 객체. 두 ID가 같으면 생략할 수 있습니다. |
 | 이웃 관계 | 학습 피처가 요구하는 SD·OD·DC의 지역별 관계 JSON. 사용하는 모델에 맞춥니다. |

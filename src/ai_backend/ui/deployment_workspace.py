@@ -196,8 +196,9 @@ def deployment_workspace(models: Path, drive, region: str, output: Path):
 
     def show_coverage(coverage):
         return (
-            f"연결 대여소 {coverage['mapped']:,}곳 · 수요 예측 {coverage['forecast']:,}곳"
+            f"대여소 ID 연결 {coverage['mapped']:,}곳 · 수요 예측 {coverage['forecast']:,}곳"
             f" · 배차용 평균 {coverage['average']:,}곳 · 모델 범위 밖 {coverage['unmapped']:,}곳"
+            f" · 마일리지 센터 미연결 {coverage['mileage_center_unmapped']:,}곳"
         )
 
     def update_controls():

@@ -180,6 +180,7 @@ def release_at(folder: Path, slot: datetime):
     sources = {row.source_id for row in runtime.stations.values()}
     forecast = runtime.forecast.coverage_at(slot) & sources
     dispatch = runtime.average.coverage_at(slot, full_plan=True) & sources
+    policy_centers = set(runtime.mileage.layout.center_ids)
     if not forecast or not dispatch:
         raise ValueError("지정 회차에 예측·배차 입력을 연결할 대여소가 필요합니다.")
     return release, {
@@ -187,6 +188,9 @@ def release_at(folder: Path, slot: datetime):
         "forecast": len(forecast),
         "average": len(dispatch),
         "unmapped": len(runtime.unsupported_station_ids),
+        "mileage_center_unmapped": sum(
+            row.center_id not in policy_centers for row in runtime.stations.values()
+        ),
     }
 
 
