@@ -537,3 +537,79 @@ def test_daejeon_estimated_slots_follow_120m_split_boundary(
     for row in rows:
         assert row["target_end"] == row["split_end"]
         assert row.get("include_estimated_zeros", False) is retained
+
+
+@pytest.mark.parametrize("region", [SEOUL, DAEJEON])
+def test_retrospective_t_requires_each_month_and_recognizes_verified_empty_month(
+    tmp_path, monkeypatch, region
+):
+    import duckdb
+
+    from ai_backend.rebalancing.evaluation.periods import InsufficientInput
+    from ai_backend.rebalancing.evaluation.preflight import Preflight
+    from ai_backend.rebalancing.regions import get_region
+    from ai_backend.training.period_evidence import target_boundaries
+
+    monkeypatch.chdir(tmp_path)
+    days = (date(2025, 4, 2),)
+    training = ("2025-01", "2025-02")
+    validation = ("2025-03",)
+    cutoffs = dict.fromkeys(training + validation, date(2025, 3, 1))
+    cutoffs["2025-03"] = date(2025, 4, 1)
+    paths = {}
+    with duckdb.connect() as db:
+        for month, point in zip(training + validation, (None, 1, 2), strict=True):
+            path = tmp_path / f"{month}.parquet"
+            pq.write_table(
+                pa.table(
+                    {
+                        "prediction_at_kst": [
+                            datetime.fromisoformat(f"{month}-15T18:00:00")
+                        ],
+                        "target_rental_60_120": pa.array([point], type=pa.int32()),
+                        "target_return_60_120": pa.array([point], type=pa.int32()),
+                    }
+                ),
+                path,
+            )
+            paths[month] = path
+        rows = target_boundaries(
+            db, paths, cutoffs, training, ((60, 120),), estimates=None
+        )
+
+    assert rows[0]["empty_month"] == "2025-01" and "target_end" not in rows[0]
+    metadata = {
+        "training_months": training,
+        "validation_months": validation,
+        "period_evidence": {"schema_version": 1, "targets": rows[1:]},
+    }
+    area = get_region(region)
+    warning = "120분 학습 정답 경계 (2025-01)"
+    with (
+        pytest.raises(InsufficientInput, match="2025-01"),
+        Preflight(area, days, "training", "main", "main", lead_minutes=2) as audit,
+    ):
+        audit.model(metadata, days[0], "T 학습일", retrospective=True)
+    with Preflight(
+        area, days, "training", "development", "dev", lead_minutes=2
+    ) as audit:
+        audit.model(metadata, days[0], "T 학습일", retrospective=True)
+    assert json.loads(audit.path.read_bytes())["model_missing"] == [warning]
+
+    metadata["period_evidence"]["targets"] = rows
+    with Preflight(area, days, "training", "main", "complete", lead_minutes=2) as audit:
+        audit.model(metadata, days[0], "T 학습일", retrospective=True)
+    assert not audit.report["model_missing"]
+
+    optuna = add_optuna_boundaries(
+        [], {"training_months": list(training), "targets": rows}, validation
+    )
+    assert optuna["targets"][0] == {**rows[0], "partition": "optuna_training"}
+    metadata.update(tuning_months=validation)
+    metadata["period_evidence"] = {
+        **optuna,
+        "targets": rows + optuna["targets"][1:],
+    }
+    assert check_model_period(metadata, days[0], "회고 T", retrospective=True) == [
+        "120분 Optuna 학습 정답 경계 (2025-01)"
+    ]
