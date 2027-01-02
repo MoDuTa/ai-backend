@@ -76,7 +76,7 @@ def _verified(read: Read, key: str, limit: int, expected: str) -> bytes:
     return data
 
 
-def _forecast_files(record: dict, *, split=False) -> dict:
+def forecast_files(record: dict, *, split=False) -> dict:
     columns = record["feature_columns"]
     categorical = record["categorical"]
     algorithm = record["algorithm"]
@@ -238,7 +238,7 @@ def restore_component(
     ):
         raise ValueError("패키지 지역·판본·공유 조건이 다릅니다.")
     if kind == "forecast":
-        files = _forecast_files(record, split=split)
+        files = forecast_files(record, split=split)
         limit = 256 * MIB
     else:
         if (

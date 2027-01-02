@@ -371,13 +371,14 @@ def _model_roots(models_dir: Path, drive: Path | None, region: str) -> list[tupl
     return roots
 
 
-def list_model_runs(
+def discover_model_runs(
     models_dir: Path, drive: Path | None, *, region: str = SEOUL
-) -> tuple[list[ModelRun], int]:
+) -> tuple[list[ModelRun], list[str]]:
+    """파일 본문을 읽기 전에 보관 위치별 실행과 읽기 실패 사유를 조회한다."""
     roots = _model_roots(models_dir, drive, region)
-    runs: dict[str, ModelRun] = {}
+    runs = []
     seen: set[Path] = set()
-    unavailable = 0
+    errors = []
     for root, source, minutes in roots:
         parents = [root, *(root / key for key in ALGORITHMS), root / "model_c"]
         if minutes is not None:
@@ -386,32 +387,46 @@ def list_model_runs(
                 selected = artifact_path(root, SELECTED_FEATURE_MODELS)
                 if selected.is_dir():
                     parents.extend(selected / key for key in ALGORITHMS)
-            except (OSError, ValueError):
-                unavailable += 1
+            except (OSError, ValueError) as exc:
+                errors.append(f"{source} · {root} · {exc}")
         for parent in parents:
             for folder in parent.glob("run-*"):
                 if not folder.is_dir():
                     continue
-                path = folder.resolve()
-                if path in seen:
-                    continue
-                seen.add(path)
                 try:
                     artifact_path(root, *folder.relative_to(root).parts)
+                    path = folder.resolve()
+                    if path in seen:
+                        continue
+                    seen.add(path)
                     run = read_model_run(folder, source)
                     if run.region != region:
                         raise ValueError("모델과 보관 폴더의 지역이 다릅니다.")
 
                     if minutes is not None and run.horizon.max_minutes != minutes:
                         raise ValueError("공유 모델 경로와 예측 시간이 다릅니다.")
-                    identity = run.identity
-                except (OSError, KeyError, TypeError, ValueError):
-                    unavailable += 1
-                    continue
-                if identity in runs:
-                    runs[identity].report_fallbacks.append((run.folder, identity))
-                else:
-                    runs[identity] = run
+                    runs.append(run)
+                except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+                    errors.append(f"{source} · {folder} · {exc}")
+    return runs, errors
+
+
+def list_model_runs(
+    models_dir: Path, drive: Path | None, *, region: str = SEOUL
+) -> tuple[list[ModelRun], int]:
+    rows, errors = discover_model_runs(models_dir, drive, region=region)
+    runs: dict[str, ModelRun] = {}
+    unavailable = len(errors)
+    for run in rows:
+        try:
+            identity = run.identity
+        except (OSError, KeyError, TypeError, ValueError):
+            unavailable += 1
+            continue
+        if identity in runs:
+            runs[identity].report_fallbacks.append((run.folder, identity))
+        else:
+            runs[identity] = run
     return sorted(runs.values(), key=lambda run: run.version, reverse=True), unavailable
 
 

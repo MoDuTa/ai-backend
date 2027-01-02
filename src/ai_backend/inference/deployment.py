@@ -15,6 +15,7 @@ from ai_backend.checkpoint_files import direct_path
 from ai_backend.features.publish_directory import publish_directory
 from ai_backend.training.prediction_horizons import PredictionHorizon
 
+from .artifacts import SUFFIXES
 from .auth import TENANT_REGIONS
 from .package import validate_deployment_version
 
@@ -26,7 +27,8 @@ _FORECAST_FILES = {
 } | {
     f"{target}.{suffix}"
     for target in PredictionHorizon(120).targets
-    for suffix in ("txt", "cbm", "ubj", "skops")
+    for suffixes in SUFFIXES.values()
+    for suffix in suffixes
 }
 _POLICY_FILES = {"manifest.json", "policy.pt", "COMPLETE"}
 

@@ -336,20 +336,34 @@ class SavedRun:
         )
 
 
-def read_latest(folder: Path, *, region: str = SEOUL) -> SavedRun | None:
-    """미완성 임시 폴더를 제외한다. 손상된 최신 단계를 이전 것으로 대체하지 않는다."""
+def checkpoint_steps(folder: Path, *, region: str = SEOUL) -> list[int]:
     if folder != get_region(region).run_path(folder.name):
         raise ValueError("잘못된 실행 경로")
-    steps = max(
+    return sorted(
         (
             int(p.name[5:])
             for p in folder.iterdir()
             if re.fullmatch(r"step-[0-9]{9,}", p.name)
         ),
-        default=0,
+        reverse=True,
     )
+
+
+def read_latest(folder: Path, *, region: str = SEOUL) -> SavedRun | None:
+    """미완성 임시 폴더를 제외한다. 손상된 최신 단계를 이전 것으로 대체하지 않는다."""
+    steps = checkpoint_steps(folder, region=region)
     if not steps:
         return None
+    return read_step(folder, steps[0], region=region)
+
+
+def read_step(folder: Path, steps: int, *, region: str = SEOUL) -> SavedRun:
+    if (
+        folder != get_region(region).run_path(folder.name)
+        or type(steps) is not int
+        or steps <= 0
+    ):
+        raise ValueError("잘못된 실행 경로 또는 학습 단계")
     path = folder / f"step-{steps:09d}"
     manifest = path / "manifest.json"
     marker = path / "COMPLETE"
