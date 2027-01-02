@@ -57,6 +57,7 @@ from ai_backend.training.tuning_origin import trial_origin
 from ai_backend.ui.collection_workspace import collection_workspace
 from ai_backend.ui.connection import RECONNECT_SECONDS, logger, watch_connection
 from ai_backend.ui.data_workspace import dataset_workspace
+from ai_backend.ui.deployment_workspace import deployment_workspace
 from ai_backend.ui.horizon_picker import DEFAULT_UI_MINUTES, horizon_options
 from ai_backend.ui.model_c_results import progress_panel, training_failure_history
 from ai_backend.ui.model_validation import validation_workspace
@@ -112,6 +113,7 @@ def dashboard(
     workflow_dir: Path = DEFAULT_WORKFLOWS_DIR,
     tuning_dir: Path = storage_settings.OPTUNA,
     *,
+    deployments_dir: Path = storage_settings.DEPLOYMENTS,
     training_job: TrainingJob | None = None,
     state: TabState | None = None,
 ) -> None:
@@ -311,6 +313,10 @@ def dashboard(
             panel.set_visibility(area == region)
         if tabs.value == "validation" and labels is not None:
             ui.timer(0, validation_refreshers[region], once=True)
+        for area, panel in deployment_panels.items():
+            panel.set_visibility(area == region)
+        if tabs.value == "deployment" and changed:
+            ui.timer(0, deployment_refreshers[region], once=True)
 
     def set_selection(value: Selection | None) -> None:
         nonlocal selection
@@ -361,6 +367,7 @@ def dashboard(
         collection_tab = ui.tab("collection", label="자동 수집 현황", icon="sensors")
         rl_tab = ui.tab("rl", label="강화학습", icon="psychology")
         simulation_tab = ui.tab("simulation", label="시뮬레이션", icon="map")
+        deployment_tab = ui.tab("deployment", label="모델 배포", icon="inventory_2")
 
     def training_locations(region, horizon):
         local = regional_output(horizon.dataset_root(output_dir.resolve()), region)
@@ -1282,6 +1289,15 @@ def dashboard(
                 lambda: source_root if region_field.value == active_region else None,
                 models_dir,
             )
+        with ui.tab_panel(deployment_tab):
+            deployment_panels, deployment_refreshers = {}, {}
+            for area in (SEOUL, DAEJEON):
+                with ui.column().classes("w-full") as panel:
+                    deployment_panels[area] = panel
+                    panel.set_visibility(area == SEOUL)
+                    deployment_refreshers[area] = deployment_workspace(
+                        models_dir, lambda: source_root, area, deployments_dir.resolve()
+                    )
 
     async def tab_changed(event) -> None:
         nonlocal label_request
@@ -1311,6 +1327,8 @@ def dashboard(
             await refresh_rl()
         elif event.value == "workflow":
             await workflow_refreshers[active_region]()
+        elif event.value == "deployment":
+            await deployment_refreshers[active_region]()
 
     update_policy_tabs(running_region or settings_region)
     if open_collection:
@@ -1330,6 +1348,7 @@ def dashboard(
             "workflow",
             "rl",
             "simulation",
+            "deployment",
         ):
             tabs.set_value(tab)
 
@@ -1452,6 +1471,7 @@ def main() -> None:
         help="모델 C 학습 결과 폴더",
     )
     parser.add_argument("--workflow-dir", type=Path, default=DEFAULT_WORKFLOWS_DIR)
+    parser.add_argument("--deployments-dir", type=Path, default=storage_settings.DEPLOYMENTS)
     parser.add_argument(
         "--tuning-dir",
         type=Path,
@@ -1473,6 +1493,7 @@ def main() -> None:
             args.models_dir.resolve(),
             args.workflow_dir.resolve(),
             args.tuning_dir.resolve(),
+            deployments_dir=args.deployments_dir.resolve(),
             training_job=training_job,
             state=state,
         )

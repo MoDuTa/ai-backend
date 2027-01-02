@@ -189,13 +189,11 @@ def _stations(read: Reader, release: Release, cutoff: datetime, supported):
     return stations, network, latest_change, frozenset()
 
 
-def verify_offer(model, release: Release, stations):
-    probe = release.probe
-    ref = stations[probe.station_id]
+def probe_offer(model, region, ref, at):
     row = MileageStation(
         ref.source_id, ref.center_id, True, 1, ref.capacity, (Usage(0, 0),) * 3, ()
     )
-    view = MileageView(release.region, probe.at, probe.at - LEAD, (row,))
+    view = MileageView(region, at, at - LEAD, (row,))
     if model.width == HISTORY_WIDTH:
         from ai_backend.rebalancing.contracts.independent import HistoricalMileageView
 
@@ -203,7 +201,14 @@ def verify_offer(model, release: Release, stations):
         view = HistoricalMileageView(
             view.region, view.at, view.cutoff, view.stations, ()
         )
-    if model.offers(view)[ref.source_id].value != probe.expected:
+    return model.offers(view)[ref.source_id].value
+
+
+def verify_offer(model, release: Release, stations):
+    probe = release.probe
+    if probe_offer(
+        model, release.region, stations[probe.station_id], probe.at
+    ) != probe.expected:
         raise ValueError("배포 전 로컬 추론 결과와 다릅니다.")
 
 
@@ -487,7 +492,12 @@ class _Forecast:
 def _truck_policy(read, release):
     if release.truck == "RULE":
         return None
-    from ai_backend.inference.split_truck import truck_model, truck_spec
+    from ai_backend.inference.split_truck import (
+        LoadedTruckPolicy,
+        check_deployment_campaign,
+        truck_model,
+        truck_spec,
+    )
 
     ref = release.truck
     root = f"models/{release.region}/policy/truck/{ref.version}"
@@ -507,6 +517,7 @@ def _truck_policy(read, release):
         or not has_truck_choices(manifest.get("updates"))
     ):
         raise ValueError("트럭 정책 판본·학습 이력·게시 조건을 확인하세요.")
+    check_deployment_campaign(manifest["spec"])
     with torch.device("cpu"):
         model = truck_model(layout, _calendar(read, release))
     _restore_deployed_policy(read, root, manifest, model)
@@ -514,8 +525,8 @@ def _truck_policy(read, release):
     if release.region == "seoul":
         from ai_backend.inference.split_truck import scheduled_truck
 
-        return scheduled_truck(interventions, manifest["spec"])
-    return interventions
+        interventions = scheduled_truck(interventions, manifest["spec"])
+    return LoadedTruckPolicy(layout, interventions)
 
 
 def load_release(read: Reader, tenant: str, release: Release, *, slot: datetime):

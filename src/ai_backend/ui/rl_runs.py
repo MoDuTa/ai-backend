@@ -2,7 +2,7 @@
 
 import json
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -262,6 +262,7 @@ class SavedRun:
     checksum: str
     modified: float
     device_label: str = "CPU"
+    manifest_sha256: str = field(default="", compare=False, kw_only=True)
 
     @property
     def policy(self):
@@ -402,21 +403,25 @@ class SavedRun:
         )
 
 
-def read_latest(folder: Path, *, region: str = SEOUL) -> SavedRun | None:
-    """미완성 임시 폴더를 제외한다. 손상된 최신 단계를 이전 것으로 대체하지 않는다."""
+def checkpoint_steps(folder: Path, *, region: str = SEOUL) -> list[int]:
     if folder != get_region(region).run_path(folder.name):
         raise ValueError("잘못된 실행 경로")
-    steps = max(
+    return sorted(
         (
             int(p.name[5:])
             for p in folder.iterdir()
             if re.fullmatch(r"step-[0-9]{9,}", p.name)
         ),
-        default=0,
+        reverse=True,
     )
+
+
+def read_latest(folder: Path, *, region: str = SEOUL) -> SavedRun | None:
+    """미완성 임시 폴더를 제외한다. 손상된 최신 단계를 이전 것으로 대체하지 않는다."""
+    steps = checkpoint_steps(folder, region=region)
     if not steps:
         return None
-    return read_step(folder, steps, region=region)
+    return read_step(folder, steps[0], region=region)
 
 
 def read_step(
@@ -437,7 +442,8 @@ def read_step(
         if file.resolve() != file or not file.is_file():
             raise ValueError("저장 파일 누락 또는 경로 오류")
     data = manifest.read_bytes()
-    if sha256(data).hexdigest() != marker.read_text(encoding="ascii"):
+    manifest_digest = sha256(data).hexdigest()
+    if manifest_digest != marker.read_text(encoding="ascii"):
         raise ValueError("명세 체크섬 불일치")
     record = json.loads(data)
     check_checkpoint(record, region)
@@ -458,6 +464,7 @@ def read_step(
         policy_checksum,
         manifest.stat().st_mtime,
         device_label=record.get("device_label", "CPU"),
+        manifest_sha256=manifest_digest,
     )
     if saved.policy not in ("E", "F", "E0-A", "T") or not saved.days:
         raise ValueError("지원하지 않는 정책 또는 학습 날짜")

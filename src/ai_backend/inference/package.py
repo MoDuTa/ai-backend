@@ -15,6 +15,11 @@ PREFIXES = {"forecast": "forecast", "mileage": "policy/mileage"}
 REGIONS = ("seoul", "daejeon")
 
 
+def validate_deployment_version(version: str) -> None:
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}", version):
+        raise ValueError("판본은 영숫자로 시작하는 40자 이내 영숫자·밑줄·붙임표입니다.")
+
+
 def _digest(path: Path) -> str:
     with path.open("rb") as fp:
         return file_digest(fp, "sha256").hexdigest()
@@ -30,13 +35,29 @@ def _copy(path: Path, output: Path, expected: str) -> None:
 
 
 def _forecast(source: Path, stage: Path, record: dict) -> dict:
-    from ai_backend.features.sharing_policy import run_local_only
     from ai_backend.training.model_catalog import read_model_run
 
     run = read_model_run(source, "배포 후보")
-    if run.manifest != record or run.horizon.max_minutes != 120:
+    if run.manifest != record:
+        raise ValueError("배포 후보의 학습 명세가 변경되었습니다.")
+    package = forecast_manifest(run)
+    for target, path in run.files.items():
+        _copy(path, stage / package["models"][target], record["model_sha256"][target])
+    return package
+
+
+def forecast_manifest(run) -> dict:
+    """목록 조회와 실제 복사에서 같은 모델 C 판정 기준을 사용한다."""
+    from ai_backend.features.sharing_policy import run_local_only
+
+    record = run.manifest
+    if run.horizon.max_minutes != 120:
         raise ValueError("동일 실행의 120분 모델 C가 필요합니다.")
-    if run_local_only(record) or (record.get("source_study") or {}).get("local_only"):
+    if (
+        record.get("local_only") is not False
+        or run_local_only(record)
+        or (record.get("source_study") or {}).get("local_only")
+    ):
         raise ValueError("로컬 전용 모델은 배포할 수 없습니다.")
     if not isinstance(record.get("run_id"), str) or not record["run_id"].strip():
         raise ValueError("모델 C 학습 실행 ID가 필요합니다.")
@@ -44,10 +65,7 @@ def _forecast(source: Path, stage: Path, record: dict) -> dict:
     if not isinstance(hashes, dict) or hashes.keys() != run.files.keys():
         raise ValueError("타깃 6개의 학습 체크섬이 필요합니다.")
 
-    names = {}
-    for target, path in run.files.items():
-        names[target] = target + path.suffix.lower()
-        _copy(path, stage / names[target], hashes[target])
+    names = {target: target + path.suffix.lower() for target, path in run.files.items()}
 
     # 학습 UI의 설명·실행자·학습셋 경로·튜닝 이력은 제외한다.
     keys = (
@@ -80,7 +98,7 @@ def _forecast(source: Path, stage: Path, record: dict) -> dict:
         "format": "model-c-120m-v1",
         "algorithm": run.algorithm,
         "max_minutes": 120,
-        "prediction_intervals": run.horizon.intervals,
+        "prediction_intervals": [list(pair) for pair in run.horizon.intervals],
         "models": names,
         "sha256": {names[key]: value for key, value in hashes.items()},
     }
@@ -182,6 +200,7 @@ def build_package(
     *,
     split_features: Path | None = None,
     neighbors: Path | None = None,
+    expected_manifest: str | None = None,
 ) -> Path:
     """output_dir 아래에 S3와 동일한 상대 경로를 만든다. 판본은 재사용하지 않는다."""
     if region not in REGIONS or kind not in PREFIXES:
@@ -192,8 +211,7 @@ def build_package(
         raise ValueError(
             "분리 API 피처와 이웃 정보는 forecast 패키지에 함께 지정하세요."
         )
-    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}", version):
-        raise ValueError("판본은 영숫자로 시작하는 40자 이내 영숫자·밑줄·붙임표입니다.")
+    validate_deployment_version(version)
     destination = output_dir / "models" / region / PREFIXES[kind] / version
     if not direct_path(output_dir, destination) or destination.exists():
         raise FileExistsError(f"비어 있는 새 판본 경로가 필요합니다. {destination}")
@@ -208,6 +226,8 @@ def build_package(
     raw = manifest.read_bytes()
     record = json.loads(raw)
     digest = sha256(raw).hexdigest()
+    if expected_manifest is not None and digest != expected_manifest:
+        raise ValueError("선택한 원본 모델 명세가 변경되었습니다. 다시 조회하세요.")
     if not isinstance(record, dict):
         raise TypeError("모델 명세는 JSON 객체여야 합니다.")
     if record.get("local_only") is not False:

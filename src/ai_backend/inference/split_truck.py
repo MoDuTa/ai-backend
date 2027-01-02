@@ -1,7 +1,10 @@
 """독립 T의 근무표와 규칙 위임. 배차는 FieldOps에서 수행한다."""
 
 import logging
+import re
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from datetime import date
 
 from ai_backend.api.full_plan import _identifier
 from ai_backend.api.independent_runtime import _forecast, _truck
@@ -9,15 +12,57 @@ from ai_backend.api.prediction_input import next_boundary
 from ai_backend.rebalancing.contracts import (
     Mileage,
     PolicyDecision,
+    PolicyInput,
     StationAction,
     TruckIntervention,
 )
 from ai_backend.rebalancing.engine.operating import operating_basis
+from ai_backend.rebalancing.engine.seoul_campaign import campaign_period
 from ai_backend.rebalancing.fieldops.goals import policy_goals
 from ai_backend.rebalancing.fieldops.routing_settings import DispatchCadence
 from ai_backend.rebalancing.fieldops.shifts import REGIONAL_SHIFTS, TashuSchedule
 from ai_backend.rebalancing.fieldops.supply import seoul_roster
-from ai_backend.rebalancing.observations import TRUCK_WIDTH
+from ai_backend.rebalancing.observations import TRUCK_WIDTH, SlotLayout
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedTruckPolicy:
+    layout: SlotLayout
+    interventions: Callable[[PolicyInput], Mapping[str, TruckIntervention]]
+
+    def __call__(self, state: PolicyInput) -> Mapping[str, TruckIntervention]:
+        return self.interventions(state)
+
+
+def check_deployment_campaign(spec: dict) -> None:
+    """공통 체크포인트 검사 후, 배포에 남길 서울 C0 근거의 내용도 확인한다."""
+    if spec["mileage_partner"]["policy"] != "C0":
+        return
+    for day, inputs in spec["inputs"]["days"].items():
+        signature = inputs["seoul_campaign"]
+        if (
+            not isinstance(signature, dict)
+            or signature.get("policy") != "C0-seoul-v1"
+            or signature.get("day") != day
+            or not isinstance(signature.get("source"), str)
+            or not signature["source"].strip()
+            or any(
+                type(signature.get(key)) is not int or signature[key] < 0
+                for key in ("excess", "shortage")
+            )
+            or not isinstance(signature.get("targets_sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", signature["targets_sha256"])
+        ):
+            raise ValueError(f"T의 C0 캠페인 근거가 올바르지 않습니다. 학습일 {day}")
+        try:
+            recorded_day = date.fromisoformat(day)
+            if recorded_day.isoformat() != day:
+                raise ValueError("ISO 날짜가 필요합니다.")
+            campaign_period(recorded_day)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"T의 C0 캠페인 학습일이 올바르지 않습니다. {day}"
+            ) from exc
 
 
 @dataclass(frozen=True)
