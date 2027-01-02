@@ -105,6 +105,7 @@ class ModelRun:
     report_fallbacks: list[tuple[Path, str]] = field(
         default_factory=list, compare=False, repr=False
     )
+    manifest_sha256: str = field(default="", compare=False, kw_only=True)
 
     @property
     def region(self) -> str:
@@ -304,7 +305,10 @@ def read_json(path: Path) -> dict:
 
 def read_model_run(folder: Path, source: str) -> ModelRun:
     artifact_dir = artifacts_directory(folder)
-    manifest = read_json(artifact_dir / "manifest.json")
+    raw_manifest = (artifact_dir / "manifest.json").read_bytes()
+    manifest = json.loads(raw_manifest.decode("utf-8-sig"))
+    if not isinstance(manifest, dict):
+        raise TypeError("JSON 객체를 읽을 수 없습니다. manifest.json")
     columns = manifest["feature_columns"]
     profile = manifest["profile"]
     if (
@@ -364,6 +368,7 @@ def read_model_run(folder: Path, source: str) -> ModelRun:
         parse_months(manifest.get("validation_months", [])),
         files,
         manifest,
+        manifest_sha256=sha256(raw_manifest).hexdigest(),
     )
 
 

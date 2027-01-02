@@ -85,7 +85,7 @@ def _forecast_candidate(run: ModelRun) -> DeploymentCandidate:
     folder = run.artifact_dir
     reason = None
     weights = ()
-    manifest_digest = ""
+    manifest_digest = run.manifest_sha256
     try:
         if run.manifest.get("region") != run.region:
             raise ValueError("학습 명세에 지역이 필요합니다.")
@@ -93,9 +93,12 @@ def _forecast_candidate(run: ModelRun) -> DeploymentCandidate:
         forecast_files(dict(record, format=LIVE_FORMAT), split=True)
         manifest = folder / "manifest.json"
         marker = folder / "COMPLETE"
-        if not direct_path(folder, manifest) or not direct_path(folder, marker):
+        if (
+            not manifest_digest
+            or not direct_path(folder, manifest)
+            or not direct_path(folder, marker)
+        ):
             raise ValueError("모델 명세 또는 완료 표시 경로 오류")
-        manifest_digest = checksum(manifest)
         if (
             marker.exists()
             and marker.read_text(encoding="ascii").strip() != manifest_digest
@@ -201,7 +204,7 @@ def policy_candidate(
         blocked_reason=reason,
         steps=saved.steps,
         available_steps=available,
-        manifest_sha256=checksum(folder / "manifest.json"),
+        manifest_sha256=saved.manifest_sha256,
     )
 
 
