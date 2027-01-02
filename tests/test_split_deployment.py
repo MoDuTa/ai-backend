@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 from datetime import date, timedelta
 from hashlib import sha256
+from shutil import copytree
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -11,6 +12,7 @@ import pytest
 from test_inference_package import _forecast_candidate, digest, write_record
 from test_split_bundle import AT
 
+from ai_backend.features.regions import regional_output
 from ai_backend.inference.deployment import verify_deployment_package
 from ai_backend.inference.split_demo import demo_files
 from ai_backend.inference.split_package import (
@@ -19,6 +21,8 @@ from ai_backend.inference.split_package import (
     build_split_bundle,
     release_at,
 )
+from ai_backend.ui.deployment_models import list_deployment_models
+from ai_backend.ui.deployment_workspace import _to_source
 
 
 def candidate_inputs(tmp_path, region, tenant, *, truck=True):
@@ -88,14 +92,30 @@ def candidate_inputs(tmp_path, region, tenant, *, truck=True):
     )
 
 
+def _select_forecast(tmp_path, inputs, region):
+    models = tmp_path / "models"
+    folder = regional_output(models, region) / "run-01" / "artifacts"
+    copytree(inputs.forecast.folder, folder)
+    candidates, errors = list_deployment_models(models, region=region)
+    assert not errors
+    [model] = candidates
+    assert model.kind == "forecast"
+    assert model.folder == folder
+    assert model.manifest_sha256 == digest(folder / "manifest.json")
+    return replace(inputs, forecast=_to_source(model, None))
+
+
 @pytest.mark.parametrize(
     ("region", "tenant", "truck"), [("seoul", "001", True), ("daejeon", "002", False)]
 )
-def test_build_and_restore(tmp_path, region, tenant, truck):
+def test_build_and_restore_from_catalog(tmp_path, monkeypatch, region, tenant, truck):
+    monkeypatch.chdir(tmp_path)
     inputs = candidate_inputs(tmp_path, region, tenant, truck=truck)
+    inputs = _select_forecast(tmp_path, inputs, region)
     output = tmp_path / "deployments"
     folder, coverage = build_split_bundle(output, region, "test-001", inputs)
     assert folder == output / region / "test-001"
+    assert (folder / "COMPLETE").is_file()
     assert coverage == {"mapped": 1, "forecast": 1, "average": 1, "unmapped": 0}
     manifest = verify_deployment_package(folder)
     assert manifest.release["tenantId"] == tenant
@@ -114,17 +134,25 @@ def test_build_and_restore(tmp_path, region, tenant, truck):
         release_at(folder, inputs.slot)
 
 
-def test_failed_build_keeps_output_clear(tmp_path):
-    inputs = candidate_inputs(tmp_path, "seoul", "001")
+@pytest.mark.parametrize(("region", "tenant"), [("seoul", "001"), ("daejeon", "002")])
+@pytest.mark.parametrize(
+    ("changed_file", "error"),
+    [("manifest", "명세가 변경"), ("weight", "체크섬 불일치")],
+)
+def test_reject_forecast_changed_after_selection(
+    tmp_path, monkeypatch, region, tenant, changed_file, error
+):
+    monkeypatch.chdir(tmp_path)
+    inputs = candidate_inputs(tmp_path, region, tenant, truck=False)
+    inputs = _select_forecast(tmp_path, inputs, region)
+    source = inputs.forecast.folder
+    record = json.loads((source / "manifest.json").read_bytes())
+    if changed_file == "manifest":
+        write_record(source, {**record, "run_title": "조회 후 변경"})
+    else:
+        (source / next(iter(record["models"].values()))).write_bytes(b"changed")
+
     output = tmp_path / "deployments"
-    with pytest.raises(ValueError, match="명세가 변경"):
-        build_split_bundle(
-            output,
-            "seoul",
-            "test-001",
-            replace(
-                inputs,
-                forecast=replace(inputs.forecast, manifest_sha256="0" * 64),
-            ),
-        )
+    with pytest.raises(ValueError, match=error):
+        build_split_bundle(output, region, "test-001", inputs)
     assert list(output.iterdir()) == []

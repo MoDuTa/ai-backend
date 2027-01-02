@@ -85,7 +85,7 @@ def _forecast_candidate(run: ModelRun) -> DeploymentCandidate:
     folder = run.artifact_dir
     reason = None
     weights = ()
-    digest = ""
+    manifest_digest = ""
     try:
         if run.manifest.get("region") != run.region:
             raise ValueError("학습 명세에 지역이 필요합니다.")
@@ -95,15 +95,18 @@ def _forecast_candidate(run: ModelRun) -> DeploymentCandidate:
         marker = folder / "COMPLETE"
         if not direct_path(folder, manifest) or not direct_path(folder, marker):
             raise ValueError("모델 명세 또는 완료 표시 경로 오류")
-        digest = checksum(manifest)
-        if marker.exists() and marker.read_text(encoding="ascii").strip() != digest:
+        manifest_digest = checksum(manifest)
+        if (
+            marker.exists()
+            and marker.read_text(encoding="ascii").strip() != manifest_digest
+        ):
             raise ValueError("모델 명세의 완료 체크섬 불일치")
         weights = tuple(
             (path, run.manifest["model_sha256"][target])
             for target, path in run.files.items()
         )
-        for path, digest in weights:
-            _check_file(folder, path, digest, 256 * MIB)
+        for path, weight_digest in weights:
+            _check_file(folder, path, weight_digest, 256 * MIB)
     except _INVALID as exc:
         reason = str(exc) or type(exc).__name__
 
@@ -133,7 +136,7 @@ def _forecast_candidate(run: ModelRun) -> DeploymentCandidate:
         metrics=metrics,
         weights=weights,
         blocked_reason=reason,
-        manifest_sha256=digest,
+        manifest_sha256=manifest_digest,
     )
 
 
