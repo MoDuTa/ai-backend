@@ -474,6 +474,109 @@ def test_resume_conditions_and_evaluation_hash(tmp_path):
     assert _identity(changed) != _identity(spec)
 
 
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("truck", [False, True])
+def test_v001_resume_guards(tmp_path, monkeypatch, region, truck):
+    from test_independent_training import fixture_inputs
+
+    from ai_backend.rebalancing.day_cache import DayCache
+    from ai_backend.rebalancing.independent_run import IndependentDays
+
+    drive = tmp_path / "v001"
+    drive.mkdir()
+    request = fixture_inputs(monkeypatch, drive, region)
+    area = get_region(region)
+    inputs = area.inputs()
+    day = request.days[0]
+    evidence = {
+        "region": region,
+        "input_sha256": "d" * 64,
+        "preflight_sha256": "c" * 64,
+    }
+    if not truck:
+        evidence["budget_mode"] = TRAINING_BUDGET_MODE
+    run = CheckpointRun(
+        "v001-check",
+        area.input_version,
+        inputs.average_version,
+        area.mapping_version,
+        region,
+        date_split=load_registered_split(region, "v001"),
+        drive=drive,
+        independent=evidence,
+    )
+    with DayCache(request.days) as store:
+        prepared = IndependentDays(
+            drive,
+            area,
+            request.days,
+            request.purpose,
+            store,
+            request.experiment,
+            training=not truck,
+        )
+        prepared.add(
+            day,
+            inputs.load_day(drive, day, area.directory("cache")),
+            inputs.load_average(drive, day),
+        )
+
+        def setup():
+            env = RebalancingEnv(
+                request.days,
+                store.layout,
+                prepared.engine,
+                space=ActionSpace.TRUCK if truck else ActionSpace.MILEAGE,
+                state_width=57 if truck else 24,
+                holidays=prepared.holidays,
+                experiment=request.experiment,
+            )
+            model = (TruckModel if truck else MileageModel)(
+                store.layout, state_width=env.state_width
+            )
+            return env, model
+
+        env, model = setup()
+        spec = run.prepare(env, SETTINGS, 42, False)
+        env.reset(seed=42)
+        action = np.zeros(len(store.layout.station_ids), dtype=np.uint8)
+        assert not env.step(action)[-1]["blocked_actions"]
+        opt, rng = make_state(model, seed=42)
+        run.save(
+            spec, env, model, opt, rng, [action], [synthetic_update(1, env.space.width)]
+        )
+
+        other, restored = setup()
+        current = run.prepare(other, SETTINGS, 42, True)
+        optimizer = torch.optim.Adam(restored.parameters())
+        stream = torch.Generator().manual_seed(55)
+
+        def restore(target):
+            return run.restore(target, other, restored, optimizer, stream, 2)
+
+        changes = {
+            "training_sha256": "f" * 64,
+            "predictor_version": "changed",
+            "inputs": {**current["inputs"], "max_steps": 12},
+            "dispatch": {**current["dispatch"], "cadence": "R5"},
+        }
+        if truck:
+            changes["mileage_partner"] = {"policy": "E0-A"}
+        for key, value in changes.items():
+            with pytest.raises(ValueError, match="배차" if key == "dispatch" else key):
+                restore({**current, key: value})
+        prefix, _ = restore(current)
+        np.testing.assert_array_equal(prefix, [action])
+        np.testing.assert_array_equal(env.current.joined(), other.current.joined())
+        np.testing.assert_array_equal(env.action_masks(), other.action_masks())
+        assert torch.equal(rng.get_state(), stream.get_state())
+        weights = restored.state_dict()
+        for name, tensor in model.state_dict().items():
+            assert torch.equal(tensor, weights[name])
+        for before, after in zip(next_delta(opt), next_delta(optimizer), strict=True):
+            assert torch.equal(before, after)
+
+
 def test_seoul_current_format_replay(tmp_path):
     from test_policy_checkpoints import environment
 
