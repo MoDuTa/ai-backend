@@ -408,3 +408,48 @@ def test_r5_emergency_does_not_bypass_shift_or_break_deadline(hour):
     sim, fleet = build(at, stock=100, distance=350, cadence="R5", schedule=SCHEDULE)
     assert not sim.step().new_assignments
     assert fleet.metrics["distance_m"] == 0
+
+
+def test_roster_supply_and_prior_dispatch_cannot_mix(tmp_path, monkeypatch):
+    from test_independent_training import fixture_inputs
+
+    from ai_backend.rebalancing.date_split import load_registered_split
+    from ai_backend.rebalancing.day_cache import DayCache
+    from ai_backend.rebalancing.independent_run import IndependentDays
+    from ai_backend.rebalancing.regions import get_region
+    from ai_backend.rebalancing.version import execution_version
+
+    fixture_inputs(monkeypatch, tmp_path, "daejeon")
+    split = load_registered_split("daejeon", "v002")
+    day = split.comparison_days()[0]
+    spec = execution_version(
+        "daejeon", "development", "average", "T", split=split.identity()
+    )
+    assert spec["dispatch"] == "tashu-oesam-v1"
+    with DayCache([day]) as store:
+        args = (
+            tmp_path,
+            get_region("daejeon"),
+            [day],
+            "development",
+            store,
+            Experiment(lead_minutes=2),
+        )
+        res = TashuResources("daejeon", tashu_roster="TRK-01")
+        with pytest.raises(ValueError, match="TRK"):
+            IndependentDays(*args, resources=res)
+        prepared = IndependentDays(*args, resources=res, date_split=split, supply=100)
+        assert prepared.dispatch == TASHU_DISPATCH
+        prepared.add(
+            day,
+            make(at=FIRST.replace(year=day.year, month=day.month, day=day.day)),
+            FIXED,
+        )
+        sim, fleet, _ = prepared.build(day, 42, "C")
+        assert fleet.schedule.name == "TRK-01"
+        assert res.verify(str(day), sim.input_signature()) == 4
+        assert fleet.rostered_trucks(DAY.replace(hour=15)) == {"ST1220": 4}
+        with pytest.raises(ValueError, match="T08"):
+            IndependentDays(
+                *args, dispatch=DispatchSettings(), training=True, date_split=split
+            )

@@ -515,13 +515,16 @@ def test_calendar_previews_roles_and_passes_only_training_days(tmp_path, monkeyp
     monkeypatch.setattr(rl_workspace, "available", lambda: True)
     seoul = load_registered_split("seoul")
     daejeon = load_registered_split("daejeon")
-    for split in (seoul, daejeon):
+    for split in (seoul, daejeon, load_registered_split("daejeon", "v002")):
         publish_date_split(tmp_path, split)
     region = "seoul"
     captured = []
 
-    def train(drive, request, report, stop):
+    options = []
+
+    def train(drive, request, report, stop, **kw):
         captured.append(request)
+        options.append(kw)
 
     monkeypatch.setattr(rl_training, "run_worker", train)
 
@@ -574,10 +577,52 @@ def test_calendar_previews_roles_and_passes_only_training_days(tmp_path, monkeyp
             region = "daejeon"
             await user.should_see("학습 24일 · 건너뜀 7일", retries=40)
             assert first.value == "2026-01"
+            [version] = user.find(kind=ui.select, marker="rl-split-version").elements
+            with user:
+                version.set_value("v002")
+            await user.should_see("공유 날짜표 v002", retries=40)
+            await user.should_see("학습 22일 · 건너뜀 9일")
+            await user.should_see("2026-01-11 · 검증 직전일 · 다음 날 운행·정산 중첩")
             await user.should_not_see(marker="rl-date-2025-11-01")
             region = "seoul"
             await user.should_see("학습 0일 · 건너뜀 30일", retries=40)
             assert first.value == "2025-11"
+            region = "daejeon"
+            await user.should_see("공유 날짜표 v002", retries=40)
+            assert version.value == "v002"
+            [policy] = user.find(kind=ui.toggle).elements
+            [roster] = user.find(
+                kind=ui.select, content="신규 실행 · 선정 편성"
+            ).elements
+            [conflict] = user.find(
+                kind=ui.select, content="신규 실행 · 선정 재고 충돌 처리"
+            ).elements
+            [capacities] = user.find(
+                kind=ui.textarea,
+                content="대전 01시 · 선정 지점별 K (JSON) · 재개 시에도 입력",
+            ).elements
+            with user:
+                policy.set_value("T")
+                roster.set_value("TRK-01")
+                conflict.set_value("I02")
+                capacities.set_value('{"ST0002":12}')
+                [partner] = user.find(
+                    kind=ui.select, content="T 학습 중 마일리지 정책"
+                ).elements
+                assert not partner.enabled and partner.value == "rule"
+            start.click()
+            for _ in range(40):
+                if len(captured) == 2 and not slot.occupied:
+                    break
+                await asyncio.sleep(0.05)
+            assert len(captured) == 2
+            assert (
+                captured[1].split_version == "v002"
+                and captured[1].dispatch.routing_preset == "T08"
+            )
+            assert options[1]["capacities"] == {"ST0002": 12}
+            assert options[1]["roster"] == "TRK-01" and options[1]["conflict"] == "I02"
+            assert "capacities" not in options[0]
 
     asyncio.run(check())
 

@@ -41,6 +41,8 @@ from ai_backend.rebalancing.evaluation.citizen_analysis import citizen_evidence
 from ai_backend.rebalancing.evaluation.day import run_day
 from ai_backend.rebalancing.evaluation.seoul_continuity import TashuContinuation
 from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT, Experiment
+from ai_backend.rebalancing.independent_run import IndependentDays
+from ai_backend.rebalancing.regions import get_region
 from ai_backend.rebalancing.resource_scenario import (
     ResourceScenario,
     comparison_scenarios,
@@ -447,6 +449,22 @@ def test_approval_prioritizes_rental_with_personal_caps(
         max(0, expected - 200),
     ]
     assert payments[-1].reason == reason
+
+
+@pytest.mark.parametrize("policy", ["E0-A", "T"])
+def test_learning_path_forbids_daily_cap(tmp_path, policy):
+    with pytest.raises(ValueError, match="평가 전용"):
+        IndependentDays(
+            tmp_path,
+            get_region(DJ),
+            [FIRST.date()],
+            "development",
+            None,
+            Experiment(lead_minutes=2),
+            training_policy=policy,
+            training=policy == "E0-A",
+            daily_budget=True,
+        )
 
 
 def test_actual_points_are_counted_for_both_policies_but_only_cost_e0a():

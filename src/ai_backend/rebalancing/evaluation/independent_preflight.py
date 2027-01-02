@@ -38,11 +38,13 @@ def _digest(data):
     return sha256(_encoded(data)).hexdigest()
 
 
-def _split(region, days, purpose, seed):
+def _split(region, days, purpose, seed, version="v001"):
     if purpose not in ("development", "main") or type(seed) is not int:
         raise ValueError("진단 목적과 정수 시드를 확인하세요.")
-    split = load_registered_split(region)
+    split = load_registered_split(region, version)
     split.require_training_days(days)
+    if split.calendar and len(set(days)) != len(days):
+        raise ValueError("검산일 중복")
     if purpose == "main" and (
         not 7 <= len(days) <= 14 or len({day.weekday() < 5 for day in days}) < 2
     ):
@@ -54,7 +56,9 @@ def _check_inputs(data, region, day, seed, main, *, historical=False):
     if (
         data["citizen_seed"] != seed
         or data["citizen_response"]
-        != ResourceScenario(region).response(seed).settings()
+        != ResourceScenario(region)
+        .response(seed, operating=bool(data.get("operating_day")))
+        .settings()
     ):
         raise ValueError(
             "지역별 R2 시민 반응과 시드를 확인하세요. 구판과 다르면 B/C 진단부터 다시 실행하세요."
@@ -78,7 +82,27 @@ def _check_inputs(data, region, day, seed, main, *, historical=False):
         or (limits["per_trip"], limits["daily"], limits["monthly"]) != (300, 600, 6000)
     ):
         raise ValueError("진단 지역의 고정 월 예산표와 개인 한도가 필요합니다.")
-    if data["predictor"] != "HistoricalAveragePredictor" or not data["profiles_sha256"]:
+    operating = data.get("operating_day")
+    if operating and (
+        region != "daejeon"
+        or operating["start"] != datetime.combine(day, time(1), KST).isoformat()
+        or operating["mode"] != "independent"
+        or operating["history"]
+        != ("U0" if limits.get("budget_mode") == TRAINING_BUDGET_MODE else "U2")
+        or operating["dj"] != 5
+        or data["excess_percent"] != 200
+        or data["shorten_ranges"]
+        or data["return_limit"] != "unlimited"
+        or limits.get("city_daily")
+        or data["lead_minutes"] != 2
+    ):
+        raise ValueError("대전 독립일 B/C 입력 조건이 다릅니다.")
+    if operating:
+        from ..fieldops.supply import verify_tashu_routes
+
+        verify_tashu_routes(data.get("routes"), str(day))
+    expected = "OperatingAverage" if operating else "HistoricalAveragePredictor"
+    if data["predictor"] != expected or not data["profiles_sha256"]:
         raise ValueError("B/C 공통 과거 평균 입력이 필요합니다.")
     if main:
         if data["lead_minutes"] != 2 or not data["opening_sha256"]:
@@ -86,9 +110,18 @@ def _check_inputs(data, region, day, seed, main, *, historical=False):
         evidence = data.get("opening_evidence")
         if not isinstance(evidence, dict):
             raise ValueError("본 진단에 전날 23:58 관측 근거가 없습니다.")
-        issues = opening_issues(
-            evidence, datetime.combine(day, time(), KST) - LEAD, historical=historical
-        )
+        if operating and not evidence.get("first_stock_count"):
+            issues = (
+                []
+                if not evidence.get("assumed_receipt")
+                else ["대전 첫 회차 보류 근거 오류"]
+            )
+        else:
+            issues = opening_issues(
+                evidence,
+                datetime.combine(day, time(1 if operating else 0), KST) - LEAD,
+                historical=historical and not operating,
+            )
         if issues:
             raise ValueError(" · ".join(issues))
         routes = data["routes"]
@@ -110,6 +143,9 @@ def _baseline(engine, name):
     potential = 0
     seen = set()
     scores = []
+    operating = bool(getattr(engine, "operating_day", None))
+    fresh = {t.trip_id for t in engine.input_trips} if operating else set()
+    signals = Counter()
 
     def check(result, balance):
         nonlocal potential
@@ -120,6 +156,8 @@ def _baseline(engine, name):
             if key in seen:
                 raise ValueError("한 거래에서 같은 방향을 중복 심사했습니다.")
             seen.add(key)
+            if operating and row.trip_id in fresh:
+                signals["new_approved"] += row.approved
             approved[row.trip_id] += row.approved
             potential += row.potential
             if not 0 <= row.approved <= row.requested or approved[row.trip_id] > 300:
@@ -144,8 +182,23 @@ def _baseline(engine, name):
 
     def collect(result):
         decision = result.plan.decision
-        if decision.actions != rule.decide(decision.observation):
+        expected = rule.decide(decision.observation)
+        if getattr(engine, "operating_day", None):
+            from ..engine.operating import available_offers
+
+            expected = available_offers(decision.observation.snapshot.at, expected)
+        if decision.actions != expected:
             raise ValueError(f"기준선 {name}의 지급·배차 규칙과 다릅니다.")
+        if operating:
+            from ..observations import TRUCK_WIDTH, encode_observation
+
+            city = encode_observation(decision.observation, state_width=TRUCK_WIDTH)
+            signals["truck_choices"] += sum(
+                status == "choice" for status, _ in city.truck_status
+            )
+            signals["offers"] += sum(
+                bool(a.mileage.points) for a in decision.actions.values()
+            )
         scores.append(check(result, result.balance))
 
     report = run_day(engine, mock=False, on_step=collect)
@@ -172,6 +225,15 @@ def _baseline(engine, name):
     ):
         raise ValueError("판정 가능한 최초 대여·과거 평균 기준 표본이 없습니다.")
     return {
+        **(
+            {
+                "signals": {
+                    k: signals[k] for k in ("offers", "new_approved", "truck_choices")
+                }
+            }
+            if operating
+            else {}
+        ),
         "steps": len(scores),
         "terms": terms,
         "losses": losses,
@@ -197,19 +259,103 @@ def _check_signals(results, criteria):
     for policy in ("B", "C"):
         rows = [pair[policy] for pair in results.values()]
         if (
-            sum(row["first_rental"]["attempts"] for row in rows) < criteria.min_count
+            sum(row["first_rental"]["attempts"] for row in rows)
+            < (
+                max(1000, criteria.min_count)
+                if "signals" in rows[0]
+                else criteria.min_count
+            )
             or not any(row["step_stddev"] for row in rows)
             or not any(row["terms"]["distance_km"] for row in rows)
         ):
             raise ValueError(
                 f"{policy}의 학습일 공통 표본·보상 신호·차량 실적을 확인하세요."
             )
+    if any("signals" in pair["C"] for pair in results.values()) and (
+        any(
+            pair["B"]["signals"]["offers"] or pair["B"]["signals"]["new_approved"]
+            for pair in results.values()
+        )
+        or not any(
+            pair["C"]["signals"]["new_approved"] and pair["C"]["signals"]["offers"]
+            for pair in results.values()
+        )
+    ):
+        raise ValueError("대전 신규 요청의 B 무지급과 C 승인 신호를 확인하세요.")
     if not any(pair["C"]["terms"]["approved_points"] for pair in results.values()):
         raise ValueError("C에서 실제 승인된 지급 신호가 없습니다.")
 
 
+def _check_operating(inputs, results):
+    histories = {r["operating_day"]["history"] for r in inputs.values()}
+    if (
+        len(histories) != 1
+        or len(
+            {
+                (
+                    r["operating_day"]["conflict"],
+                    r["routes"]["schedule"]["roster"],
+                    r["operating_basis_sha256"],
+                )
+                for r in inputs.values()
+            }
+        )
+        != 1
+    ):
+        raise ValueError("대전 검산 원장·충돌·편성이 섞였습니다.")
+    from ..fieldops.supply import verify_tashu_routes
+
+    for day, r in inputs.items():
+        verify_tashu_routes(r["routes"], day, calibration=True)
+    if histories == {"U2"} and not any(
+        pair["C"]["signals"]["truck_choices"] for pair in results.values()
+    ):
+        raise ValueError("대전 T의 선택 가능한 정기 회차가 없습니다.")
+
+
+def check_paired_ledgers(mileage, truck):
+    """두 정책에서 따로 등록한 U0·U2 진단의 원장 외 입력을 대조한다."""
+    if (
+        any(mileage[k] != truck[k] for k in ("split", "purpose", "seed", "criteria"))
+        or mileage["inputs"].keys() != truck["inputs"].keys()
+    ):
+        raise ValueError("U0·U2 검산의 날짜·시드·판정표가 다릅니다.")
+    for day, a in mileage["inputs"].items():
+        b = truck["inputs"][day]
+        if (
+            a["operating_day"]["history"] != "U0"
+            or b["operating_day"]["history"] != "U2"
+            or a["operating_day"]["conflict"] != b["operating_day"]["conflict"]
+            or any(
+                a[k] != b[k]
+                for k in (
+                    "operating_basis_sha256",
+                    "trips_sha256",
+                    "profiles_sha256",
+                    "citizen_response",
+                    "routes",
+                    "opening_sha256",
+                    "network_sha256",
+                    "carry_in_sha256",
+                )
+            )
+        ):
+            raise ValueError("U0·U2 검산의 입력·편성 또는 원장이 다릅니다.")
+
+
 def _check_saved_row(row, data, *, legacy=False):
     terms = row["terms"]
+    if data.get("operating_day"):
+        signals = row.get("signals", {})
+        if (
+            any(
+                type(signals.get(k)) is not int or signals[k] < 0
+                for k in ("offers", "new_approved", "truck_choices")
+            )
+            or signals["new_approved"] > terms["approved_points"]
+            or row["unsettled_trips"]
+        ):
+            raise ValueError("대전 검산의 신규 승인·배차 기회·종료 미결을 확인하세요.")
     if not legacy:
         daily = row.get("potential_points")
         extra = row.get("settlement_potential")
@@ -224,6 +370,14 @@ def _check_saved_row(row, data, *, legacy=False):
     budget = row["budget"]
     if data["limits"].get("budget_mode") == TRAINING_BUDGET_MODE:
         valid_budget = budget is None
+    elif data.get("operating_day"):
+        from .operating_budget import check_calendar_budget
+
+        check_calendar_budget(budget, terms["approved_points"])
+        valid_budget = (
+            budget["limit"] == data["limits"]["city_monthly"]
+            and budget["settlement_approved"] == row["settlement_approved"]
+        )
     else:
         valid_budget = (
             budget is not None
@@ -256,25 +410,37 @@ def run_independent_preflight(
     registration: Path,
     purpose: str = "development",
     historical: bool = False,
+    split_version: str = "v001",
     progress: Callable[[int, int], None] | None = None,
 ) -> dict:
     """B/C를 같은 날짜·시드로 실행한다. 다른 설정으로 기존 판정표를 덮어쓸 수 없다."""
     if not isinstance(criteria, Criteria):
         raise TypeError("검증 전에 판정 기준을 명시하세요.")
     days = tuple(days)
-    split = _split(region, days, purpose, seed)
+    split = _split(region, days, purpose, seed, split_version)
+    if split.get("calendar"):
+        from ..date_split import DateRole
+        from .periods import check_operating_dates
+
+        check_operating_dates(
+            load_registered_split(region, split_version), days, DateRole.TRAIN
+        )
     inputs, results, budget = {}, {}, {}
     main = purpose == "main"
-    if historical and not main:
+    if historical and (not main or split.get("calendar")):
         raise ValueError("과거 실험의 자정 보류 판본은 독립 본 진단에만 등록합니다.")
     for i, day in enumerate(sorted(days)):
         key = day.isoformat()
         results[key] = {}
         for index, policy in enumerate(("B", "C"), 1):
             engine = factory(day, seed, policy)
-            if engine.snapshot.at != datetime.combine(day, time(), KST):
+            if engine.snapshot.at != datetime.combine(
+                day, time(1 if split.get("calendar") else 0), KST
+            ):
                 raise ValueError("진단 날짜와 초기 재고 시각이 다릅니다.")
             data = engine.input_signature(include_opening_evidence=main)
+            if bool(data.get("operating_day")) != bool(split.get("calendar")):
+                raise ValueError("운영일과 날짜표가 다릅니다.")
             _check_inputs(data, region, day, seed, main, historical=historical)
             if inputs.setdefault(key, data) != data:
                 raise ValueError(f"{day} B/C 입력·차량 설정이 다릅니다.")
@@ -287,6 +453,8 @@ def run_independent_preflight(
                 progress(2 * i + index, 2 * len(days))
     if main:
         _check_signals(results, criteria)
+        if split.get("calendar"):
+            _check_operating(inputs, results)
     # 개인별 지급 내역, 호출 시각, 경과 시간은 저장·재개 식별에 쓰지 않는다.
     record = {
         "version": VERSION,
@@ -340,9 +508,12 @@ def load_independent_preflight(
         # 이전 개발 체크포인트는 정산 잠재액이 미기록인 상태 그대로 재개한다.
         legacy = record["version"] == "independent-baseline-v1" and not main
         days = tuple(date.fromisoformat(k) for k in results)
-        split = _split(region, days, record["purpose"], record["seed"])
+        split = _split(
+            region, days, record["purpose"], record["seed"], record["split"]["version"]
+        )
         if (
-            (record["version"] != VERSION and not legacy)
+            (record["version"] != VERSION and (not legacy or split.get("calendar")))
+            or (historical and split.get("calendar"))
             or record["region"] != region
             or record["split"] != split
             or record["units"] != UNITS
@@ -356,10 +527,19 @@ def load_independent_preflight(
             or any(set(pair) != {"B", "C"} for pair in results.values())
         ):
             raise ValueError("진단 지역·용도·기준선·판본을 확인하세요.")
+        if split.get("calendar"):
+            from ..date_split import DateRole
+            from .periods import check_operating_dates
+
+            check_operating_dates(
+                load_registered_split(region, split["version"]), days, DateRole.TRAIN
+            )
         criteria = Criteria(**record["criteria"])
         for day in days:
             key = day.isoformat()
             data = record["inputs"][key]
+            if bool(data.get("operating_day")) != bool(split.get("calendar")):
+                raise ValueError("저장한 운영일과 날짜표가 다릅니다.")
             _check_inputs(
                 data, region, day, record["seed"], main, historical=historical
             )
@@ -367,6 +547,8 @@ def load_independent_preflight(
                 _check_saved_row(row, data, legacy=legacy)
         if main:
             _check_signals(results, criteria)
+            if split.get("calendar"):
+                _check_operating(record["inputs"], results)
         return {**record, "sha256": digest}
     except (KeyError, TypeError, AttributeError, OSError) as err:
         raise ValueError("진단 판정표의 필수 근거가 없습니다.") from err

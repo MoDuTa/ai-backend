@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile
 
 import numpy as np
 
+from .date_split import check_calendar_inputs
 from .engine.budget import _publish_once
 
 logger = logging.getLogger(__name__)
@@ -23,6 +24,7 @@ def _digest(value) -> str:
 
 
 def _identity(spec: dict) -> str:
+    check_calendar_inputs(spec)
     # 검산 결과는 실행별 기록이다. 실제 입력은 inputs에 모든 학습일별로 들어 있다.
     inputs = {k: v for k, v in spec.items() if k not in ("run_id", "ppo", "threads")}
     if "independent" in inputs:
@@ -57,7 +59,7 @@ def _read(path: Path, selection: str) -> dict:
     return record["stats"]
 
 
-def _restore(model, stats: dict) -> None:
+def _restore(model, stats: dict, *, tashu=False) -> None:
     """전부 검증한 다음 한 번에 복사한다. 외부 파일을 torch.load로 열지 않는다."""
     import torch
 
@@ -83,7 +85,21 @@ def _restore(model, stats: dict) -> None:
         raise ValueError("유효 표본 또는 보상 통계 오류")
     for key, value in values.items():
         buffers[key].copy_(value)
-    model.check_training_coverage()
+    model.check_training_coverage(tashu=tashu)
+
+
+def coverage_notes(model):
+    if model.width != 24:
+        return {}
+    counts = model.valid_count.tolist()
+    return {
+        name: {
+            "count": 0,
+            "reason": "no_neighbors" if not counts[19] else "missing_neighbor_usage",
+        }
+        for name, count in zip(model.columns[19:], counts[19:], strict=True)
+        if not count
+    }
 
 
 def _folder(root: Path, selection: str) -> Path:
@@ -151,6 +167,19 @@ class NormalizationCache:
     def prepare(self, model, spec, calculate: Callable):
         self._check_precompute()
         key = _identity(spec)
+        tashu = bool(spec.get("execution", {}).get("calendar"))
+        if tashu:
+            from .version import CHECKPOINT_SCHEMA, check_checkpoint
+
+            check_checkpoint(
+                {"schema": CHECKPOINT_SCHEMA, "spec": spec}, spec["region"]
+            )
+            if (
+                list(model.columns) != spec["policy"]["columns"]
+                or list(model.layout.station_ids) != spec["policy"]["station_ids"]
+                or list(model.layout.center_ids) != spec["policy"]["center_ids"]
+            ):
+                raise ValueError("대전 정규화 모델 열 또는 지점 순서가 다릅니다.")
         source = "새로 계산"
         for name, root in (("로컬", self.local), ("Drive", self.drive)):
             if root is None:
@@ -159,7 +188,11 @@ class NormalizationCache:
                 path = _folder(root, self.selection) / f"{key}.json"
                 if not path.exists():
                     continue
-                _restore(model, _read(path, self.selection))
+                stats = _read(path, self.selection)
+                if tashu:
+                    _restore(model, stats, tashu=True)
+                else:
+                    _restore(model, stats)
             except _INVALID:
                 logger.warning(
                     "%s 표준화 캐시를 사용할 수 없습니다.", name, exc_info=True
@@ -170,13 +203,14 @@ class NormalizationCache:
         else:
             self._check_precompute()
             calculate()
-            model.check_training_coverage()
+            model.check_training_coverage(tashu=tashu)
 
         self._check_precompute()
         record = {
             "schema": SCHEMA,
             "selection": self.selection,
             "identity": key,
+            **({"optional_missing": coverage_notes(model)} if tashu else {}),
             "stats": {k: v.tolist() for k, v in model.normalization_buffers().items()},
         }
         record["sha256"] = _digest(record)

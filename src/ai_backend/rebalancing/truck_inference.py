@@ -39,6 +39,7 @@ class TruckInference:
     mileage: MileageReference | None
     policy: SplitPolicy
     training_partner: dict
+    preflight_sha256: str | None = None
 
     @property
     def name(self):
@@ -127,6 +128,13 @@ class TruckInference:
                 device=device,
             )
             check_training(other["spec"])
+            if split.calendar:
+                from .engine.operating import training_basis
+
+                if training_basis(spec["inputs"]["days"]) != training_basis(
+                    other["spec"]["inputs"]["days"]
+                ):
+                    raise ValueError("E0-A와 T의 학습 편성·충돌 조건·K가 다릅니다.")
             if (
                 other["spec"]["policy"]["policy"] != "E0-A"
                 or other["sha256"]["policy.pt"] != mileage.checksum
@@ -148,4 +156,5 @@ class TruckInference:
             mileage,
             policy,
             spec["mileage_partner"],
+            spec["independent"]["preflight_sha256"] if split.calendar else None,
         )

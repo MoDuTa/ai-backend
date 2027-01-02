@@ -6,7 +6,12 @@ from pathlib import Path
 
 from nicegui import run, ui
 
-from ai_backend.rebalancing.date_split import DateRole, DateSplit, SplitDay
+from ai_backend.rebalancing.date_split import (
+    DateRole,
+    DateSplit,
+    SplitDay,
+    registered_versions,
+)
 from ai_backend.rebalancing.date_split_sharing import verify_registered_split
 from ai_backend.rebalancing.regions import supported
 
@@ -28,6 +33,23 @@ def _month(row: SplitDay) -> str:
     return row.day.strftime("%Y-%m")
 
 
+def _preview(drive, region, version):
+    split = verify_registered_split(drive, region, version)
+    if not split.calendar:
+        return split, split.days
+    from ai_backend.rebalancing.evaluation.periods import operating_conflicts
+
+    conflicts = operating_conflicts(split, split.dates(DateRole.TRAIN), DateRole.TRAIN)
+    # 실제 사용 이력은 공유 날짜표의 내용 식별자를 변경하지 않는다.
+    rows = tuple(
+        SplitDay(row.day, DateRole.EXCLUDED, conflicts[row.day])
+        if row.day in conflicts
+        else row
+        for row in split.days
+    )
+    return split, rows
+
+
 class LearningCalendar:
     def __init__(
         self,
@@ -37,13 +59,14 @@ class LearningCalendar:
         self.get_drive = get_drive
         self.get_region = get_region
         self.split: DateSplit | None = None
-        self.scope: tuple[str, Path | None] | None = None
+        self.scope: tuple[str, Path | None, str] | None = None
         self.revision = 0
         self.drafts: dict[str, tuple[str, str, str]] = {}
         self.on_change: Callable[[], None] = lambda: None
         self._updating = False
         self._controls_enabled = True
         self._rows: tuple[SplitDay, ...] = ()
+        self._available: tuple[SplitDay, ...] = ()
         self._months: dict[str, str] = {}
         self._rendered_month: tuple[str, str] | None = None
         self._rendered_range: tuple[str, str, str] | None = None
@@ -55,6 +78,9 @@ class LearningCalendar:
                     icon="refresh",
                     on_click=self.reload_split,
                 ).props("flat dense no-caps")
+            self.version = ui.select(
+                ["v001"], value="v001", label="날짜표 판본", on_change=self.reload_split
+            ).mark("rl-split-version")
             with ui.row().classes("w-full gap-2"):
                 self.first = self._month_field("학습 시작 월", "rl-first-month")
                 self.last = self._month_field("학습 종료 월", "rl-last-month")
@@ -76,11 +102,17 @@ class LearningCalendar:
             .mark(marker)
         )
 
-    def _current_scope(self) -> tuple[str, Path | None]:
-        return self.get_region(), self.get_drive()
+    def _current_scope(self) -> tuple[str, Path | None, str]:
+        region = self.get_region()
+        return (
+            region,
+            self.get_drive(),
+            self.version.value if region == "daejeon" else "v001",
+        )
 
     def set_enabled(self, enabled: bool) -> None:
         self._controls_enabled = enabled
+        self.version.set_enabled(enabled)
         self.reload.set_enabled(enabled and bool(self.get_drive()))
         for field in (self.first, self.last, self.preview):
             field.set_enabled(enabled and self.split is not None)
@@ -123,7 +155,11 @@ class LearningCalendar:
         self.scope = scope
         self.revision += 1
         current = self.revision
-        region, drive = scope
+        region, drive, version = scope
+        versions = list(registered_versions(region)) if supported(region) else ["v001"]
+        self.version.set_visibility(len(versions) > 1)
+        if region == "daejeon" and self.version.options != versions:
+            self.version.set_options(versions, value=version)
         self.split = None
         self._clear_view()
         self.on_change()
@@ -132,19 +168,24 @@ class LearningCalendar:
             return
         self.note.set_text("공유 날짜표 확인 중…")
         try:
-            split = await run.io_bound(verify_registered_split, drive, region)
+            preview = await run.io_bound(_preview, drive, region, version)
         except (OSError, ValueError, TypeError, KeyError) as exc:
             if current == self.revision and scope == self._current_scope():
                 self.note.set_text(f"날짜표를 읽을 수 없습니다. {exc}")
             return
-        if split is None or current != self.revision or scope != self._current_scope():
+        if (
+            preview is None
+            or current != self.revision
+            or scope != self._current_scope()
+        ):
             return
+        split, self._available = preview
         self.split = split
         self._months = {
             _month(row): f"{row.day.year}년 {row.day.month}월" for row in split.days
         }
         default = next(
-            (_month(row) for row in split.days if row.role == DateRole.TRAIN),
+            (_month(row) for row in self._available if row.role == DateRole.TRAIN),
             next(iter(self._months)),
         )
         first, last, preview = self.drafts.get(region, (default, default, default))
@@ -183,7 +224,7 @@ class LearningCalendar:
         if self._rendered_range != (self.split.region, first, last):
             self._rendered_range = (self.split.region, first, last)
             self._rows = tuple(
-                row for row in self.split.days if _month(row) in previews
+                row for row in self._available if _month(row) in previews
             )
             self._render_summary()
         if self._rendered_month != (self.split.region, month):
