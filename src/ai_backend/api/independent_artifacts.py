@@ -499,7 +499,7 @@ class _Forecast:
 def _truck_policy(read, release):
     if release.truck == "RULE":
         return None
-    from ai_backend.inference.split_truck import truck_model, truck_spec
+    from ai_backend.inference.split_truck import LoadedTruckPolicy, truck_model, truck_spec
 
     ref = release.truck
     root = f"models/{release.region}/policy/truck/{ref.version}"
@@ -526,8 +526,8 @@ def _truck_policy(read, release):
     if release.region == "seoul":
         from ai_backend.inference.split_truck import scheduled_truck
 
-        return scheduled_truck(interventions, manifest["spec"])
-    return interventions
+        interventions = scheduled_truck(interventions, manifest["spec"])
+    return LoadedTruckPolicy(layout, interventions)
 
 
 def load_release(read: Reader, tenant: str, release: Release, *, slot: datetime):

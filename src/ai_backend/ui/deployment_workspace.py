@@ -195,11 +195,17 @@ def deployment_workspace(models: Path, drive, region: str, output: Path):
             show_details()
 
     def show_coverage(coverage):
-        return (
+        text = (
             f"대여소 ID 연결 {coverage['mapped']:,}곳 · 수요 예측 {coverage['forecast']:,}곳"
             f" · 배차용 평균 {coverage['average']:,}곳 · 모델 범위 밖 {coverage['unmapped']:,}곳"
             f" · 마일리지 센터 미연결 {coverage['mileage_center_unmapped']:,}곳"
         )
+        if "truck_mapped" in coverage:
+            text += (
+                f" · 트럭 T 연결 {coverage['truck_mapped']:,}곳"
+                f" · 트럭 T 미연결 {coverage['truck_unmapped']:,}곳"
+            )
+        return text
 
     def update_controls():
         selected_mileage = policy_selection(mileage, mileage_step)

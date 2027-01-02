@@ -1,7 +1,8 @@
 """독립 T의 근무표와 규칙 위임. 배차는 FieldOps에서 수행한다."""
 
 import logging
-from dataclasses import replace
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
 
 from ai_backend.api.full_plan import _identifier
 from ai_backend.api.independent_runtime import _forecast, _truck
@@ -9,13 +10,23 @@ from ai_backend.api.prediction_input import next_boundary
 from ai_backend.rebalancing.contracts import (
     Mileage,
     PolicyDecision,
+    PolicyInput,
     StationAction,
     TruckIntervention,
 )
 from ai_backend.rebalancing.fieldops.goals import policy_goals
 from ai_backend.rebalancing.fieldops.shifts import REGIONAL_SHIFTS
 from ai_backend.rebalancing.fieldops.supply import seoul_roster
-from ai_backend.rebalancing.observations import TRUCK_WIDTH
+from ai_backend.rebalancing.observations import TRUCK_WIDTH, SlotLayout
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedTruckPolicy:
+    layout: SlotLayout
+    interventions: Callable[[PolicyInput], Mapping[str, TruckIntervention]]
+
+    def __call__(self, state: PolicyInput) -> Mapping[str, TruckIntervention]:
+        return self.interventions(state)
 
 
 def roster(region, at, centers):

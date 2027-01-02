@@ -10,10 +10,16 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from test_inference_package import _forecast_candidate, digest, write_record
-from test_split_bundle import AT
+from test_split_bundle import AT, sample
 
+from ai_backend.api.independent_artifacts import load_release
+from ai_backend.api.independent_bundle import local_reader
 from ai_backend.features.regions import regional_output
-from ai_backend.inference.deployment import verify_deployment_package
+from ai_backend.inference.deployment import (
+    build_deployment_package,
+    verify_deployment_package,
+)
+from ai_backend.inference.split import TruckRequest
 from ai_backend.inference.split_demo import demo_files
 from ai_backend.inference.split_package import (
     BundleInputs,
@@ -21,6 +27,7 @@ from ai_backend.inference.split_package import (
     build_split_bundle,
     release_at,
 )
+from ai_backend.inference.split_truck import truck_results
 from ai_backend.rebalancing import truck_partner
 from ai_backend.rebalancing.engine.seoul_campaign import SeoulCampaign
 from ai_backend.ui.deployment_models import list_deployment_models
@@ -107,8 +114,55 @@ def _select_forecast(tmp_path, inputs, region):
     return replace(inputs, forecast=_to_source(model, None))
 
 
+def _write_policy(source, record):
+    write_record(source.folder, record)
+    checksum = digest(source.folder / "manifest.json")
+    (source.folder / "COMPLETE").write_text(checksum, encoding="ascii")
+    return replace(source, manifest_sha256=checksum)
+
+
+def _repack_truck(folder, output, update):
+    manifest = verify_deployment_package(folder)
+    release = manifest.release
+    files = {entry.key: folder / "files" / entry.key for entry in manifest.files}
+    key = f"models/{manifest.region}/policy/truck/{manifest.version}/manifest.json"
+    record = json.loads(files[key].read_bytes())
+    update(record["spec"])
+    raw = json.dumps(record).encode()
+    changed = output.parent / "changed-truck.json"
+    changed.write_bytes(raw)
+    release["truck"]["sha256"] = sha256(raw).hexdigest()
+    files[key] = changed
+    return build_deployment_package(
+        output,
+        manifest.region,
+        manifest.version,
+        files,
+        release=release,
+        approval_reference=manifest.approval_reference,
+    )
+
+
+def _truck_outcomes(folder, release, tenant, *, second=False):
+    runtime = load_release(local_reader(folder / "files"), tenant, release, slot=AT)
+    payload = sample(tenant, "truck")
+    payload["bundleVersion"] = release.version
+    if second:
+        row = dict(
+            payload["stations"][0], stationId="svc-secondary", centerId="new-center"
+        )
+        ops = payload["centers"][0]
+        work = dict(ops["stations"][0], stationId=row["stationId"])
+        payload["stations"].append(row)
+        payload["centers"].append(dict(ops, centerId=row["centerId"], stations=[work]))
+    request = TruckRequest.model_validate(payload)
+    results = truck_results(request, runtime, request.bind_runtime(runtime))
+    return {key: value[:2] for key, value in results.items()}
+
+
 @pytest.mark.parametrize(
-    ("region", "tenant", "truck"), [("seoul", "001", True), ("daejeon", "002", False)]
+    ("region", "tenant", "truck"),
+    [("seoul", "001", True), ("daejeon", "002", True), ("daejeon", "002", False)],
 )
 def test_build_and_restore_from_catalog(tmp_path, monkeypatch, region, tenant, truck):
     monkeypatch.chdir(tmp_path)
@@ -124,6 +178,7 @@ def test_build_and_restore_from_catalog(tmp_path, monkeypatch, region, tenant, t
         "average": 1,
         "unmapped": 0,
         "mileage_center_unmapped": 0,
+        **({"truck_mapped": 1, "truck_unmapped": 0} if truck else {}),
     }
     manifest = verify_deployment_package(folder)
     assert manifest.release["tenantId"] == tenant
@@ -135,6 +190,9 @@ def test_build_and_restore_from_catalog(tmp_path, monkeypatch, region, tenant, t
     release, checked = release_at(folder, inputs.slot)
     assert (release.truck != "RULE") == truck
     assert checked == coverage
+    assert _truck_outcomes(folder, release, tenant) == {
+        f"svc-{tenant}": ("T" if truck else "RULE", None)
+    }
     with pytest.raises(FileExistsError):
         build_split_bundle(output, region, "test-001", inputs)
     policy.write_bytes(b"bad")
@@ -142,31 +200,20 @@ def test_build_and_restore_from_catalog(tmp_path, monkeypatch, region, tenant, t
         release_at(folder, inputs.slot)
 
 
-@pytest.mark.parametrize(
-    ("region", "tenant", "second", "outside"),
-    [("seoul", "001", "102", "103"), ("daejeon", "002", "ST0004", "ST0005")],
-)
-def test_center_coverage(tmp_path, monkeypatch, region, tenant, second, outside):
-    monkeypatch.chdir(tmp_path)
-    inputs = candidate_inputs(tmp_path, region, tenant, truck=False)
+def _add_second_station(inputs, tenant, second):
     forecast = json.loads((inputs.forecast.folder / "manifest.json").read_bytes())
     forecast["category_values"]["station_no"].append(second)
     write_record(inputs.forecast.folder, forecast)
-    inputs = _select_forecast(tmp_path, inputs, region)
-
-    checkpoint = inputs.mileage.folder
-    policy = json.loads((checkpoint / "manifest.json").read_bytes())
+    model_source = replace(
+        inputs.forecast,
+        manifest_sha256=digest(inputs.forecast.folder / "manifest.json"),
+    )
+    policy = json.loads((inputs.mileage.folder / "manifest.json").read_bytes())
     policy["spec"]["policy"]["station_ids"].append(second)
-    write_record(checkpoint, policy)
-    checksum = digest(checkpoint / "manifest.json")
-    (checkpoint / "COMPLETE").write_text(checksum, encoding="ascii")
-    inputs = replace(inputs, mileage=ModelSource(checkpoint, checksum))
-
     with inputs.stations.open("a", encoding="utf-8", newline="") as csv_file:
-        day = inputs.station_day
         csv_file.write(
-            f"{tenant},svc-secondary,{second},new-center,20,36.2,127.2,{day}T00:00:00+09:00\n"
-            f"{tenant},svc-outside,{outside},new-center,20,36.3,127.3,{day}T00:00:00+09:00\n"
+            f"{tenant},svc-secondary,{second},new-center,20,36.2,127.2,"
+            f"{inputs.station_day}T00:00:00+09:00\n"
         )
     for path, id_columns in (
         (inputs.features, ("sourceStationId", "station_no")),
@@ -178,7 +225,25 @@ def test_center_coverage(tmp_path, monkeypatch, region, tenant, second, outside)
             index = original.schema.get_field_index(column)
             added = added.set_column(index, column, pa.array([second] * len(added)))
         pq.write_table(pa.concat_tables([original, added]), path)
+    return replace(
+        inputs, forecast=model_source, mileage=_write_policy(inputs.mileage, policy)
+    )
 
+
+@pytest.mark.parametrize(
+    ("region", "tenant", "second", "outside"),
+    [("seoul", "001", "102", "103"), ("daejeon", "002", "ST0004", "ST0005")],
+)
+def test_center_coverage(tmp_path, monkeypatch, region, tenant, second, outside):
+    monkeypatch.chdir(tmp_path)
+    inputs = _add_second_station(
+        candidate_inputs(tmp_path, region, tenant), tenant, second
+    )
+    with inputs.stations.open("a", encoding="utf-8", newline="") as csv_file:
+        csv_file.write(
+            f"{tenant},svc-outside,{outside},new-center,20,36.3,127.3,"
+            f"{inputs.station_day}T00:00:00+09:00\n"
+        )
     folder, coverage = build_split_bundle(
         tmp_path / "deployments", region, "cc", inputs
     )
@@ -188,9 +253,47 @@ def test_center_coverage(tmp_path, monkeypatch, region, tenant, second, outside)
         "average": 2,
         "unmapped": 1,
         "mileage_center_unmapped": 1,
+        "truck_mapped": 1,
+        "truck_unmapped": 1,
     }
-    _, restored = release_at(folder, inputs.slot)
+    release, restored = release_at(folder, inputs.slot)
     assert restored == coverage
+    assert _truck_outcomes(folder, release, tenant, second=True) == {
+        f"svc-{tenant}": ("T", None),
+        "svc-secondary": ("RULE", "TRUCK_FALLBACK"),
+    }
+
+
+@pytest.mark.parametrize(
+    ("region", "tenant", "second"),
+    [("seoul", "001", "102"), ("daejeon", "002", "ST0004")],
+)
+@pytest.mark.parametrize("fault", ["station", "center", "pair"])
+def test_truck_mapping(tmp_path, monkeypatch, region, tenant, second, fault):
+    monkeypatch.chdir(tmp_path)
+    inputs = candidate_inputs(tmp_path, region, tenant)
+    if fault == "pair":
+        inputs = _add_second_station(inputs, tenant, second)
+    folder, _ = build_split_bundle(tmp_path / "out", region, "r1", inputs)
+
+    def disconnect(spec):
+        layout = spec["policy"]
+        if fault == "station":
+            layout["station_ids"] = [second]
+        else:
+            # The center exists for the second row only in the paired mismatch case.
+            layout["center_ids"] = ["new-center"]
+
+    old_package = _repack_truck(folder, tmp_path / "old", disconnect)
+    record = json.loads((inputs.truck.folder / "manifest.json").read_bytes())
+    disconnect(record["spec"])
+    invalid = replace(inputs, truck=_write_policy(inputs.truck, record))
+    with pytest.raises(ValueError, match="트럭 T에 연결되는"):
+        build_split_bundle(tmp_path / "out", region, "r2", invalid)
+    assert not (tmp_path / "out" / region / "r2").exists()
+    assert (old_package / "COMPLETE").is_file()
+    with pytest.raises(ValueError, match="트럭 T에 연결되는"):
+        release_at(old_package, inputs.slot)
 
 
 def test_build_and_restore_truck_with_seoul_campaign(tmp_path, monkeypatch):
@@ -210,10 +313,7 @@ def test_build_and_restore_truck_with_seoul_campaign(tmp_path, monkeypatch):
     spec["inputs"]["days"] = {
         campaign_day.isoformat(): {**data, "seoul_campaign": campaign}
     }
-    write_record(inputs.truck.folder, original)
-    checksum = digest(manifest)
-    (inputs.truck.folder / "COMPLETE").write_text(checksum, encoding="ascii")
-    inputs = replace(inputs, truck=ModelSource(inputs.truck.folder, checksum))
+    inputs = replace(inputs, truck=_write_policy(inputs.truck, original))
 
     folder, coverage = build_split_bundle(
         tmp_path / "deployments", "seoul", "c0", inputs
