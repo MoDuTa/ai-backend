@@ -657,6 +657,8 @@ def _execute(
     episode_days=None,
     campaign_source=None,
     daily_budget=False,
+    *,
+    models_dir: Path,
 ):
     from ai_backend.rebalancing.evaluation.independent_comparison import (
         compare_independent,
@@ -682,6 +684,7 @@ def _execute(
             resources=resources,
             truck=truck,
             sweep=sweep,
+            models_dir=models_dir,
             **({"campaign_source": campaign_source} if campaign_source else {}),
             **({"daily_budget": True} if daily_budget else {}),
             **({"episode_days": episode_days} if episode_days else {}),
@@ -691,7 +694,15 @@ def _execute(
         slot.release()
 
 
-def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
+def independent_workspace(
+    region,
+    get_drive,
+    open_saved,
+    slot,
+    refresh_saved,
+    *,
+    models_dir=Path("data/models"),
+):
     version = 0
     queue = SimpleQueue()
     stop = Event()
@@ -870,6 +881,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                     length or None,
                     source,
                     daily_cap.value,
+                    models_dir=models_dir,
                 )
                 if key and length:
                     key = "episode-" + key

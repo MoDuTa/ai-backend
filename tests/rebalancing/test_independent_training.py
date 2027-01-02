@@ -1167,7 +1167,6 @@ def test_matrix_cancel_during_preparation(monkeypatch, budget_setting):
 
 def test_truck_sweeps_and_selector(tmp_path, monkeypatch):
     import asyncio
-    from threading import Lock
     from types import SimpleNamespace
 
     from nicegui import ui
@@ -1180,6 +1179,7 @@ def test_truck_sweeps_and_selector(tmp_path, monkeypatch):
         comparison_scenarios,
     )
     from ai_backend.ui import independent_workspace as workspace
+    from ai_backend.ui.scenario_workspace import scenario_workspace
 
     target = ResourceScenario("seoul", 80, 0.5)
     assert [r.staffing_percent for r in comparison_scenarios(target, "staffing")] == [
@@ -1207,8 +1207,10 @@ def test_truck_sweeps_and_selector(tmp_path, monkeypatch):
         for p in ("E0-A", "T")
     ]
     monkeypatch.setattr(workspace, "list_runs", lambda region: (runs, []))
+    models_dir = tmp_path / "custom-models"
 
     def capture(*args, **kwargs):
+        assert kwargs["models_dir"] == models_dir
         assert kwargs["truck"] == {"run_id": "T", "steps": 144, "checksum": "a" * 64}
         assert kwargs["campaign_source"] == "estimate"
         assert kwargs["sweep"] == "staffing" and not kwargs["stress"]
@@ -1217,7 +1219,7 @@ def test_truck_sweeps_and_selector(tmp_path, monkeypatch):
     monkeypatch.setattr(compare, "compare_independent", capture)
 
     def page():
-        workspace.independent_workspace("seoul", lambda: tmp_path, None, Lock(), None)
+        scenario_workspace(lambda: tmp_path, models_dir, None, region="seoul")
 
     async def check():
         async with user_simulation(page) as user:
@@ -1468,9 +1470,12 @@ def test_truck_dynamic_training_and_matrix(
     monkeypatch.setattr(type(selected), "identity", mid)
     monkeypatch.setattr(supervised, "read_model_run", lambda *args: selected)
     monkeypatch.setattr(supervised, "snapshot_model", lambda *args: selected)
-    monkeypatch.setattr(
-        rl_training, "prediction_models", lambda *args: ({}, {mid: tmp_path})
-    )
+    models_dir = tmp_path / "custom-models"
+
+    def training_models(folder, drive, region):
+        return {}, {mid: selected.folder} if folder == models_dir else {}
+
+    monkeypatch.setattr(rl_training, "prediction_models", training_models)
     days = compare.validation_days(region)
     if os.environ.get("MODUTA_MATRIX_14_DAYS") != "1":
         days = days[0], days[-1]
@@ -1523,11 +1528,12 @@ def test_truck_dynamic_training_and_matrix(
         run_id="truck",
         experiment=TRUCK_EXPERIMENT,
         model_id=mid,
+        models_dir=models_dir,
         mileage_rule="C2" if region == "seoul" else "C1",
     )
     assert not truck.shared_statistics_allowed
     saved = train(truck)
-    resume = saved.request(146, device="cpu")
+    resume = saved.request(146, device="cpu", models_dir=truck.models_dir)
     assert resume.model_id == mid and resume.mileage_rule == truck.mileage_rule
     with pytest.raises(ValueError, match="학습 조건"):
         train(replace(resume, model_id=None))
@@ -1536,7 +1542,7 @@ def test_truck_dynamic_training_and_matrix(
     assert final.spec["inputs"]["days"][str(req.first)]["forecast_model"] == mid
     assert final.spec["execution"]["model_period_mode"] == "retrospective-targets-v1"
 
-    def compare_pair():
+    def compare_pair(**options):
         return compare.compare_independent(
             tmp_path,
             region,
@@ -1549,15 +1555,16 @@ def test_truck_dynamic_training_and_matrix(
                 "steps": final.steps,
                 "checksum": final.checksum,
             },
+            **options,
         )
 
-    monkeypatch.setattr(model_catalog, "list_model_runs", lambda *args, **kw: ([], []))
+    def local_models(folder, drive, *, region):
+        return ([selected] if folder == truck.models_dir else []), []
+
+    monkeypatch.setattr(model_catalog, "list_model_runs", local_models)
     with pytest.raises(ValueError, match="모델 C를 찾지"):
         compare_pair()
-    monkeypatch.setattr(
-        model_catalog, "list_model_runs", lambda *args, **kw: ([selected], [])
-    )
-    batch = compare.read_batch(region, compare_pair())
+    batch = compare.read_batch(region, compare_pair(models_dir=truck.models_dir))
     assert batch["forecast"]["model"] == mid
     assert len(batch["rows"]) == 6 * len(days)
 
