@@ -34,6 +34,39 @@ _PPO_WITH_TRUCK_SELECTION = (
     "dddda91b967e4fd38ba6105b35a29c6e7cf8deddcc4fd00f92c268a6bc6e46b9"
 )
 
+# develop 1f921747은 이미 #165의 예측기·지급 상대 선택을 지원한다.
+# 선택 기능이 없는 구판 PPO 계열과는 서로 재개할 수 없다.
+_TRUCK_SELECTION_BEFORE_PPO = (
+    "14493402884d272b011d3e96bb9df1f6795c9652c77125b17a8cc0827b68908e"
+)
+
+
+def _allows_ppo_upgrade_after_selection(previous, current):
+    """#165 적용 후의 독립 정책만 단일 환경·FP32 그대로 #176으로 옮긴다."""
+    if (
+        previous["training_sha256"] != _TRUCK_SELECTION_BEFORE_PPO
+        or current["training_sha256"] != _PPO_WITH_TRUCK_SELECTION
+        or current.get("region") not in ("seoul", "daejeon")
+        or current.get("policy", {}).get("policy") not in ("E0-A", "T")
+    ):
+        return False
+    ppo = current.get("ppo")
+    predictor = current.get("predictor_version")
+    if (
+        not isinstance(ppo, dict)
+        or ppo.get("parallel_envs", 1) != 1
+        or ppo.get("amp_bf16", False)
+        or not isinstance(predictor, str)
+        or (predictor.startswith("model-c:") and not current.get("model_period_sha256"))
+    ):
+        return False
+    # PyTorch 빌드 표기는 호출자가 정규화한 뒤 버전까지 대조한다.
+    ignored = {"code_sha256", "training_sha256", "torch"}
+    return all(
+        previous.get(key) == current.get(key)
+        for key in (previous.keys() | current.keys()) - ignored
+    )
+
 
 def _allows_truck_selection_upgrade(previous, current):
     if (
@@ -90,7 +123,11 @@ def normalize_resume_code(previous, current):
             and previous_hash
             in _PPO_OPTIMIZATION_HASHES[: _PPO_OPTIMIZATION_HASHES.index(expected)]
         )
-        if not compatible and not _allows_truck_selection_upgrade(previous, current):
+        if not (
+            compatible
+            or _allows_truck_selection_upgrade(previous, current)
+            or _allows_ppo_upgrade_after_selection(previous, current)
+        ):
             raise ValueError(
                 "재개 조건이 다릅니다: training_sha256 · 학습 코드가 변경되었습니다."
             )

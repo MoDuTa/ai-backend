@@ -938,6 +938,55 @@ def test_truck_selection_upgrade_rejects_other_conditions(change):
         normalize_resume_code(previous, {**current, **change})
 
 
+def test_develop_selection_upgrade_requires_same_training_conditions():
+    from ai_backend.rebalancing.resume_compatibility import normalize_resume_code
+    from ai_backend.rebalancing.version import code_hash
+
+    # 1f921747의 T는 모델 C와 서울 C2를 이미 선택할 수 있었다.
+    previous = {
+        "code_sha256": "76d969d549980a96c855191100017756e4bc3e413269256669441ecc38f43f9e",
+        "training_sha256": "14493402884d272b011d3e96bb9df1f6795c9652c77125b17a8cc0827b68908e",
+        "region": "seoul",
+        "policy": {"policy": "T", "version": 6},
+        "predictor_version": "model-c:" + "a" * 64,
+        "model_period_sha256": "b" * 64,
+        "mileage_partner": {"policy": "C2"},
+        "ppo": {"epochs": 4},
+    }
+    current = {
+        **previous,
+        "code_sha256": code_hash(),
+        "training_sha256": code_hash(training_only=True),
+    }
+    normalized = previous.copy()
+    normalize_resume_code(normalized, current)
+    assert normalized == current
+    for change in (
+        {"region": "daejeon"},
+        {"policy": {"policy": "T", "version": 7}},
+        {"predictor_version": "model-c:" + "c" * 64},
+        {"model_period_sha256": "d" * 64},
+        {"mileage_partner": {"policy": "C"}},
+        {"inputs": {"days": {}}},
+        {"rewards": {"approved_points": 1}},
+        {"training_sha256": "e" * 64},
+    ):
+        with pytest.raises(ValueError, match="training_sha256"):
+            normalize_resume_code(previous.copy(), {**current, **change})
+    for invalid in (
+        {"ppo": {"parallel_envs": 2}},
+        {"ppo": {"amp_bf16": True}},
+        {"model_period_sha256": None},
+        {"policy": {"policy": "F"}},
+    ):
+        with pytest.raises(ValueError, match="training_sha256"):
+            normalize_resume_code({**previous, **invalid}, {**current, **invalid})
+    with pytest.raises(ValueError, match="training_sha256"):
+        normalize_resume_code(current.copy(), previous)
+    with pytest.raises(ValueError, match="training_sha256"):
+        normalize_resume_code({**previous, "training_sha256": "f" * 64}, current)
+
+
 @pytest.mark.parametrize(
     "width,space",
     [

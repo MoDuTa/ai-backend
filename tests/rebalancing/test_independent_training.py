@@ -333,18 +333,16 @@ def test_truck_training_from_calendar(tmp_path, monkeypatch, region):
 
 @pytest.mark.parametrize("region", ["seoul", "daejeon"])
 @pytest.mark.parametrize("policy", ["E0-A", "T"])
+@pytest.mark.parametrize("source", ["before-selection", "develop-1f921747"])
 def test_resume_after_ppo_and_truck_selection_integration(
-    tmp_path, monkeypatch, region, policy
+    tmp_path, monkeypatch, region, policy, source
 ):
-    pytest.importorskip("torch")
+    torch = pytest.importorskip("torch")
     pytest.importorskip("gymnasium")
-    from ai_backend.rebalancing import policy_checkpoints, regions
+    from ai_backend.rebalancing import policy_checkpoints, regions, version
     from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT
     from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
-    from ai_backend.rebalancing.resume_compatibility import (
-        _PPO_OPTIMIZATION_HASHES,
-        _PPO_WITH_TRUCK_SELECTION,
-    )
+    from ai_backend.rebalancing.resume_compatibility import _PPO_OPTIMIZATION_HASHES
 
     monkeypatch.chdir(tmp_path)
     request = replace(
@@ -365,20 +363,19 @@ def test_resume_after_ppo_and_truck_selection_integration(
     folder = regions.get_region(region).run_path(request.run_id) / "step-000000008"
     manifest = folder / "manifest.json"
     previous = json.loads(manifest.read_bytes())
-    previous["spec"]["training_sha256"] = _PPO_OPTIMIZATION_HASHES[0]
+    # 이전 저장본의 지문만 재현한다. 재개 시에는 실제 소스에서 두 해시를 계산한다.
+    if source == "develop-1f921747":
+        previous["spec"].update(
+            code_sha256="76d969d549980a96c855191100017756e4bc3e413269256669441ecc38f43f9e",
+            training_sha256="14493402884d272b011d3e96bb9df1f6795c9652c77125b17a8cc0827b68908e",
+        )
+    else:
+        previous["spec"]["training_sha256"] = _PPO_OPTIMIZATION_HASHES[0]
     original = json.dumps(previous).encode()
     manifest.write_bytes(original)
     (folder / "COMPLETE").write_text(sha256(original).hexdigest(), encoding="ascii")
     resume = read_latest(folder.parent, region=region).request(12, device="cpu")
 
-    code_hash = policy_checkpoints._code_hash
-    monkeypatch.setattr(
-        policy_checkpoints,
-        "_code_hash",
-        lambda *, training_only=False: (
-            _PPO_WITH_TRUCK_SELECTION if training_only else code_hash()
-        ),
-    )
     with pytest.raises(ValueError, match="학습 조건"):
         train(replace(resume, dispatch=DispatchSettings("R10", "R2")))
     area = regions.get_region(region)
@@ -390,9 +387,21 @@ def test_resume_after_ppo_and_truck_selection_integration(
         with pytest.raises(ValueError, match="training_sha256"):
             train(resume)
     assert read_latest(folder.parent, region=region).steps == 8
+    restore = policy_checkpoints.CheckpointRun.restore
+    saved = torch.load(folder / "resume.pt", weights_only=True)
+
+    def check_restore(self, spec, env, model, optimizer, rng, steps):
+        result = restore(self, spec, env, model, optimizer, rng, steps)
+        assert env.episode_schedule == previous["date_schedule"]
+        assert torch.equal(rng.get_state(), saved["rng"])
+        return result
+
+    monkeypatch.setattr(policy_checkpoints.CheckpointRun, "restore", check_restore)
     resumed = train(resume)
     assert resumed.steps == 12
-    assert resumed.spec["training_sha256"] == _PPO_WITH_TRUCK_SELECTION
+    assert resumed.updates[:-1] == previous["updates"]
+    assert resumed.spec["training_sha256"] == version.code_hash(training_only=True)
+    assert resumed.spec["code_sha256"] == version.code_hash()
     assert manifest.read_bytes() == original
 
 
