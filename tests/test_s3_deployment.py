@@ -4,6 +4,7 @@ from datetime import timedelta
 
 import pyarrow.parquet as pq
 import pytest
+from conftest import MemoryS3Error
 from test_split_bundle import AT
 from test_split_deployment import _add_second_station, candidate_inputs
 
@@ -82,6 +83,34 @@ def test_pointer_conditions_prevent_lost_update(tmp_path, memory_s3):
     with pytest.raises(DeploymentConflict, match="직전에"):
         publisher.activate(one, before, AT)
     assert client.objects["models/daejeon/active.json"][0] == b"other operator"
+
+
+@pytest.mark.parametrize(("replace_active", "status"), [(False, 409), (True, 412)])
+def test_switch_accepts_lost_response_when_pointer_matches(
+    tmp_path, memory_s3, monkeypatch, replace_active, status
+):
+    region, tenant = "daejeon", "002"
+    inputs = candidate_inputs(tmp_path, region, tenant, truck=False)
+    output = tmp_path / "deployments"
+    client = memory_s3(AT - timedelta(days=2))
+    publisher = S3Deployment(client, "test-only")
+    if replace_active:
+        one, _ = build_split_bundle(output, region, "one", inputs)
+        publisher.upload(one)
+        publisher.activate(one, publisher.read_pointer(region), AT)
+    candidate, _ = build_split_bundle(output, region, "two", inputs)
+    publisher.upload(candidate)
+
+    put = client.put_object
+
+    def lose_response(**options):
+        put(**options)
+        if options["Key"] == f"models/{region}/active.json":
+            raise MemoryS3Error(status)
+
+    monkeypatch.setattr(client, "put_object", lose_response)
+    assert publisher.activate(candidate, publisher.read_pointer(region), AT) == "two"
+    assert publisher.read_pointer(region).version == "two"
 
 
 def _resolver(client, clock):

@@ -70,3 +70,48 @@ def test_upload_needs_separate_activation_confirmation(tmp_path, monkeypatch, re
             ]
 
     asyncio.run(interact())
+
+
+def test_failed_switch_requires_refresh_of_active_version(tmp_path, monkeypatch):
+    monkeypatch.setenv("MODUTA_DEPLOY_BUCKET", "sandbox-models")
+    package = tmp_path / "v-new"
+
+    class Service:
+        pointer = ActivePointer("seoul", '"a"', "v-old", b"old")
+
+        def read_pointer(self, region):
+            return self.pointer
+
+        def archived_versions(self, region):
+            return []
+
+        def activate(self, folder, expected, slot):
+            assert expected == self.pointer
+            self.pointer = ActivePointer("seoul", '"b"', "v-new", b"new")
+            raise OSError("전환 후 S3 조회 응답 유실")
+
+    service = Service()
+
+    @contextmanager
+    def connect(bucket):
+        yield service
+
+    monkeypatch.setattr(deployment_publication, "connect_deployment", connect)
+
+    async def interact():
+        async with user_simulation(
+            lambda: deployment_publication.publication_panel("seoul", lambda: package)
+        ) as user:
+            await user.open("/")
+            user.find(kind=ui.button, content="S3 상태 조회").click()
+            await user.should_see("현재 활성 판본 v-old")
+            user.find(kind=ui.button, content="운영 판본 전환").click()
+            user.find(marker="deployment-confirm").click()
+            await user.should_see("현재 활성 판본 확인 필요")
+            await user.should_not_see("현재 활성 판본 v-old")
+            user.find(kind=ui.button, content="운영 판본 전환").click()
+            await user.should_see("S3 상태를 조회해 현재 활성 판본을 확인하세요.")
+            user.find(kind=ui.button, content="S3 상태 조회").click()
+            await user.should_see("현재 활성 판본 v-new")
+
+    asyncio.run(interact())

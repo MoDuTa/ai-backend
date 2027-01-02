@@ -237,21 +237,31 @@ class S3Deployment:
                 "검증 중 운영 회차가 바뀌었습니다. 현재 회차로 다시 확인하세요."
             )
         condition = {"IfMatch": current.etag} if current.etag else {"IfNoneMatch": "*"}
+        key = f"{_model_prefix(expected.region)}/active.json"
         try:
             self.client.put_object(
                 Bucket=self.bucket,
-                Key=f"{_model_prefix(expected.region)}/active.json",
+                Key=key,
                 Body=document,
                 ContentType="application/json",
                 ChecksumSHA256=_checksum(sha256(document).hexdigest()),
                 **condition,
             )
         except Exception as exc:
-            if _status(exc) in {404, 409, 412}:
-                raise DeploymentConflict(
-                    "전환 직전에 활성 판본이 바뀌었습니다."
-                ) from exc
-            raise
+            status = _status(exc)
+            if status not in {404, 409, 412}:
+                raise
+            if status != 404:
+                # 첫 쓰기가 성공하고 응답만 유실되면 같은 조건으로 재시도할 때 충돌한다.
+                try:
+                    stored, _ = self._get(key, POINTER_LIMIT)
+                except Exception as read_error:
+                    if _status(read_error) != 404:
+                        raise
+                else:
+                    if stored == document:
+                        return release.version
+            raise DeploymentConflict("전환 직전에 활성 판본이 바뀌었습니다.") from exc
         if self.read_pointer(expected.region).raw != document:
             raise DeploymentConflict("전환 직후 활성 판본이 바뀌었습니다.")
         return release.version

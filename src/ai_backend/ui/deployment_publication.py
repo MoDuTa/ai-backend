@@ -108,6 +108,7 @@ def publication_panel(region, selected_package):
             status.set_text(f"활성 포인터 변경 완료 · {version}")
             current.set_text(f"현재 활성 판본 {version}")
         except Exception as exc:  # noqa: BLE001 - 검증이나 포인터 경합의 실패 원인을 표시한다.
+            current.set_text("현재 활성 판본 확인 필요 · S3 상태 조회")
             status.set_text(f"운영 판본 변경 실패 · {exc}")
         finally:
             pointer = None
