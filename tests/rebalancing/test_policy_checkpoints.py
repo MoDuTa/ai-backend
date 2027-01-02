@@ -877,8 +877,15 @@ def test_dispatch_replay_rejects_incomplete_or_mismatched_history():
         pass
 
 
-def test_resume_accepts_verified_ppo_optimization(run):
-    old = "dbedcc56c7ff61edb9dfa5f3b879a0de8c50ec37756a8dfbe65c919a8a6d086b"
+@pytest.mark.parametrize(
+    "old",
+    [
+        "dbedcc56c7ff61edb9dfa5f3b879a0de8c50ec37756a8dfbe65c919a8a6d086b",
+        "3c5eb171c999927049e160032b5d01317e2fdf1d76ab3b3a1be3c34ed5013d4e",
+    ],
+    ids=["before-optimization", "before-parallel-timing-fix"],
+)
+def test_resume_accepts_verified_ppo_optimization(run, old):
     train_mileage(environment(), steps=3, settings=SETTINGS, checkpoint=run)
     folder = ROOT / "step-000000003"
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))

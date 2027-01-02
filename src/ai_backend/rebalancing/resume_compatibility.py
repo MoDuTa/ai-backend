@@ -24,6 +24,8 @@ _PPO_OPTIMIZATION_HASHES = (
     "3e13f89a5f7e9c96d2dfb50684fbdeb09169550ce58f1275d6104ba24a453e7b",
     "e50054d152719b138f36ea037a781e8466c8cd27bfa8690e3401e6c3fb70b5b6",
     "3c5eb171c999927049e160032b5d01317e2fdf1d76ab3b3a1be3c34ed5013d4e",
+    # 병렬 수집 계측만 분리한 판본이다. 이전 정책·환경 동작은 동일하다.
+    "20f49cab3c65a9d2c15ab3434bb263d8c35884b75e94c139afc85d1ab17e41f2",
 )
 
 

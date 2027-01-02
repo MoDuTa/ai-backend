@@ -69,6 +69,7 @@ class TrainingDiagnostics:
         self._samples = defaultdict(list)
         self._partial = request.completed % 144
         self._collected = []
+        self._parallel_steps = 0
         self._rss = 0
         self.info = {
             "version": "truck-timings-v1"
@@ -192,9 +193,12 @@ class TrainingDiagnostics:
         stats["wall_seconds"] += elapsed
         stats["exclusive_seconds"] += max(0.0, elapsed - child)
         stats["thread_cpu_seconds"] += cpu
-        if stage == "collect" and completed:
+        if stage in ("collect", "parallel_collect") and completed:
             self.info["collected_step"] += 1
-            if self._partial:
+            if stage == "parallel_collect":
+                # 결과 대기 시간은 다른 환경의 실행과 겹친다. 단일 날짜 표본에 넣지 않는다.
+                self._parallel_steps += 1
+            elif self._partial:
                 self._partial = (self._partial + 1) % 144
             else:
                 self._collected.append(elapsed)
@@ -218,6 +222,9 @@ class TrainingDiagnostics:
                 peak = self._torch.cuda.max_memory_allocated("cuda")
             except (RuntimeError, OSError):
                 self.info["vram_unavailable"] = True
+        parallel_seconds = self._phases.get("parallel_rollout", {}).get(
+            "wall_seconds", 0.0
+        )
         try:
             record = {
                 **self.info,
@@ -232,6 +239,11 @@ class TrainingDiagnostics:
                 "temp_free_start_bytes": self._initial_free,
                 "temp_free_min_bytes": self._free,
                 "phases": self._phases,
+                "parallel_rollout_steps_per_second": (
+                    self._parallel_steps / parallel_seconds
+                    if self._parallel_steps and parallel_seconds > 0
+                    else None
+                ),
                 "day_seconds": {
                     key: {"first": values[0], "repeated": _summary(values[1:])}
                     for key, values in self._samples.items()

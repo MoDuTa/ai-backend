@@ -304,7 +304,7 @@ def _parallel_rollout(env, model, rng, count, executor, measure):
                 for lane, city, action, future, history in zip(
                     lanes, cities, actions, futures, histories, strict=True
                 ):
-                    with measure("collect"):
+                    with measure("parallel_collect"):
                         transition = future.result()
                         lane.after_step(city, transition)
                         history.append(
