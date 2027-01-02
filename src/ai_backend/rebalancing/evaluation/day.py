@@ -4,7 +4,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
-from math import sqrt
+from math import isclose, sqrt
 from time import perf_counter
 
 from ..contracts import DemandPredictor, NetworkSnapshot
@@ -16,7 +16,7 @@ from ..engine import (
     SimulationEngine,
     StepReward,
 )
-from ..engine.citizens import SECONDS_PER_METER
+from ..engine.citizens import SECONDS_PER_METER, retry_band
 from ..engine.core import STEP
 from ..engine.inventory import cumulative_net
 from ..engine.rewards import REWARD_WEIGHTS
@@ -38,6 +38,10 @@ def _travel(counts, choice, start, stop):
     mode = "walk" if choice.kind is EventKind.RENTAL else "ride"
     if choice.retry and choice.kind is EventKind.RENTAL:
         counts["retry_walk_seconds"] += duration.total_seconds()
+        if choice.retry_draw is not None:
+            counts[f"band_{retry_band(option.meters)}_walk_seconds"] += (
+                duration.total_seconds()
+            )
     counts[mode + "_seconds"] += duration.total_seconds()
     counts[mode + "_m"] += option.meters * (duration / option.delay)
 
@@ -561,6 +565,35 @@ def run_day(
         + initial.net_inflow,
     }
     if operating:
+        audit_rows = engine.citizen_audit
+        rentals_audit = audit_rows["rental"]
+        rc = responses[EventKind.RENTAL]
+        rentals_audit.update({k: v for k, v in rc.items() if k.startswith("band_")})
+        if (
+            sum(
+                rentals_audit.get(key, 0)
+                for key in ("started", "declined", "closed", "no_candidate")
+            )
+            != rentals[Outcome.EMPTY]
+            or rentals_audit.get("started", 0) != rc["free_moves"]
+        ):
+            raise ValueError("대전 고갈 재탐색 분모·출발 건수 불일치")
+        terms = reward_report["seoul"]
+        for direction, counts in report["citizens"].items():
+            counts["audit"] = audit_rows[direction]
+            counts["detour_minutes"] -= counts.get("retry_walk_seconds", 0) / 60
+        if (
+            not isclose(
+                sum(row["detour_minutes"] for row in report["citizens"].values()),
+                terms["detour_minutes"],
+                abs_tol=1e-7,
+            )
+            or not isclose(
+                rc["retry_walk_seconds"] / 60, terms["retry_minutes"], abs_tol=1e-7
+            )
+            or terms["approved_points"] != approved_points + extra_points
+        ):
+            raise ValueError("실제 이동 시간 또는 승인액과 보상 불일치")
         report["operating_day"] = {
             "start": start.at.isoformat(),
             "end": midnight.isoformat(),

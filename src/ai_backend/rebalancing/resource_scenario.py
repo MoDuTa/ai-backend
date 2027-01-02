@@ -1,6 +1,6 @@
 """저장한 E0-A를 평가할 때만 적용하는 운영 자원 진단 조건."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date
 
 from ai_backend.features.regions import DAEJEON, SEOUL
@@ -33,7 +33,20 @@ def _sensitivities(region, behavior):
     return M0, M1 if use_m1 else M0
 
 
-def response_label(region, behavior):
+TASHU_BEHAVIORS = {
+    "regional": (M1, "distance_v1"),
+    "tashu_reference": (M0, "nearby"),
+    "alternate_return": (M0, "distance_v1"),
+    "tashu_nearby": (M1, "nearby"),
+}
+
+
+def response_label(region, behavior, *, operating=False):
+    if operating:
+        response = ResourceScenario(region, behavior=behavior).response(
+            0, operating=True
+        )
+        return f"M0/{'M1' if response.return_sensitivity == M1 else 'M0'} · {response.retry_profile}"
     pair = "/".join("M1" if v == M1 else "M0" for v in _sensitivities(region, behavior))
     return f"{pair} · {BEHAVIORS[behavior]}"
 
@@ -44,9 +57,14 @@ class ResourceScenario:
     staffing_percent: int = 100
     response_multiplier: float = 1.0
     behavior: str = "regional"
+    # 구판 asdict와 저장 형식에 새 키를 넣지 않는다.
+    tashu_roster = None
 
     def __post_init__(self):
-        if not isinstance(self.behavior, str) or self.behavior not in BEHAVIORS:
+        if not isinstance(self.behavior, str) or (
+            self.behavior not in BEHAVIORS
+            and not (self.region == DAEJEON and self.behavior in TASHU_BEHAVIORS)
+        ):
             raise ValueError("등록된 시민 반응 조건을 선택하세요.")
         if self.behavior in RETRY_BEHAVIORS and (
             self.region != SEOUL or self.response_multiplier != 1
@@ -67,9 +85,24 @@ class ResourceScenario:
         ):
             raise ValueError("시민 반응 배율은 0·0.5·1 중 하나입니다.")
 
-    def response(self, seed: int) -> CitizenResponse:
+    def response(self, seed: int, *, operating=False) -> CitizenResponse:
         """독립형 B/C 진단, 학습, 평가에서 같은 지역별 R2 조건을 사용한다."""
         # 지역 기준에서 반납만 바꾸거나, 두 방향 모두 M1로 가정해 전이 영향을 본다.
+        if operating:
+            if self.region != DAEJEON or self.behavior not in TASHU_BEHAVIORS:
+                raise ValueError("대전 운영일 시민 반응 조합을 확인하세요.")
+            returns, retry = TASHU_BEHAVIORS[self.behavior]
+            return CitizenResponse(
+                seed=seed,
+                region=self.region,
+                tashu_operating=True,
+                retry_profile=retry,
+                maximize_utility=True,
+                return_sensitivity=returns,
+                response_multiplier=self.response_multiplier,
+            )
+        if self.tashu_roster or self.behavior not in BEHAVIORS:
+            raise ValueError("대전 01시 시민 반응을 구판에서 사용할 수 없습니다.")
         rental, returns = _sensitivities(self.region, self.behavior)
         return CitizenResponse(
             seed=seed,
@@ -82,6 +115,11 @@ class ResourceScenario:
             return_sensitivity=returns,
             response_multiplier=self.response_multiplier,
         )
+
+    def comparison_label(self, operating=False):
+        if not operating:
+            return self.label
+        return f"{response_label(self.region, self.behavior, operating=True)} · 수락 {self.response_multiplier:g}배"
 
     @property
     def label(self):
@@ -150,11 +188,24 @@ class ResourceScenario:
         return sum(v.morning + v.afternoon for v in expected.values())
 
 
-def comparison_scenarios(target: ResourceScenario, sweep: str = "selected"):
+def comparison_scenarios(
+    target: ResourceScenario, sweep: str = "selected", *, operating=False
+):
     """화면의 건수와 실제 검증에 같은 조건 목록을 사용한다."""
     region = target.region
-    baseline = ResourceScenario(region)
-    normal = ResourceScenario(region, target.staffing_percent)
+    baseline = replace(
+        target, staffing_percent=100, response_multiplier=1.0, behavior="regional"
+    )
+    normal = replace(baseline, staffing_percent=target.staffing_percent)
+    if operating and sweep in ("sensitivity", "tashu_factors"):
+        if region != DAEJEON:
+            raise ValueError("대전 운영일 전용 대조입니다.")
+        names = (
+            ("regional", "tashu_reference")
+            if sweep == "sensitivity"
+            else tuple(TASHU_BEHAVIORS)
+        )
+        return tuple(replace(baseline, behavior=k) for k in names)
     if sweep == "selected":
         cases = (baseline, normal, target)
     elif sweep == "staffing" and region == SEOUL:
