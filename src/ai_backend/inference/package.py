@@ -15,6 +15,11 @@ PREFIXES = {"forecast": "forecast", "mileage": "policy/mileage"}
 REGIONS = ("seoul", "daejeon")
 
 
+def validate_deployment_version(version: str) -> None:
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}", version):
+        raise ValueError("판본은 영숫자로 시작하는 40자 이내 영숫자·밑줄·붙임표입니다.")
+
+
 def _digest(path: Path) -> str:
     with path.open("rb") as fp:
         return file_digest(fp, "sha256").hexdigest()
@@ -192,8 +197,7 @@ def build_package(
         raise ValueError(
             "분리 API 피처와 이웃 정보는 forecast 패키지에 함께 지정하세요."
         )
-    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}", version):
-        raise ValueError("판본은 영숫자로 시작하는 40자 이내 영숫자·밑줄·붙임표입니다.")
+    validate_deployment_version(version)
     destination = output_dir / "models" / region / PREFIXES[kind] / version
     if not direct_path(output_dir, destination) or destination.exists():
         raise FileExistsError(f"비어 있는 새 판본 경로가 필요합니다. {destination}")

@@ -449,6 +449,14 @@ uv run python -m ai_backend.inference.package --kind forecast --region seoul --v
 
 PyTorch가 텐서 자료형을 암묵적으로 바꾸면 로딩 자체는 성공해도 정책 점수가 달라질 수 있다. [운영 복원기](../../src/ai_backend/api/independent_artifacts.py)는 `policy.pt`를 CPU에 읽고 이름·크기·자료형을 대조한 뒤 학습과 같은 가중치·통계 검사를 적용한다. 운영에서는 평가 모드로 행동을 결정하며 재개용 옵티마이저와 난수 상태를 읽지 않는다. [합성 체크포인트 대조](../../tests/test_split_policy_compatibility.py)에서는 학습과 서버가 같은 재고에서 선택한 지급액·트럭 목표와 고갈 시 규칙 위임을 비교한다. 실제 채택 후보별 검산은 게시 전에 따로 수행한다.
 
+### 학습 플랫폼의 로컬 배포 패키지
+
+배포 후보를 다른 PC나 게시 단계에서 재검사할 수 있도록 [로컬 패키지 생성기](../../src/ai_backend/inference/deployment.py)가 준비된 파일을 지정한 출력 폴더 아래 `<지역>/<묶음 판본>/`에 복사한다. 구성 요소의 학습 ID, 구성 요소 배포 판본, 묶음 판본을 각각 유지한다. 묶음과 구성 요소 판본은 분리 API의 40자 제한을 따르며 완성된 로컬 판본 경로는 재사용하지 않는다.
+
+- `files/` 하위 경로는 운영 로더가 사용하는 S3 키와 일치한다. 서울과 대전의 모델 폴더 및 지자체별 대여소 기준판 경로를 대조한다.
+- `deployment.json`에는 스키마 판본, `split-v2` 계약, 지역, 지자체 번호, 묶음 판본, 파일별 S3 키·바이트 수·SHA-256을 기록한다. 패키지의 `COMPLETE`는 이 명세의 해시다. 준비 중 실패하면 최종 판본 폴더가 등장하지 않는다.
+- 완료 표시는 명세와 복사본의 무결성 확인에 사용한다. 구성 요소 검증과 운영 승인은 각각 별도로 진행하고, `active.json`은 승인된 조합을 전환할 때 작성한다.
+
 ### 배포 묶음 점검
 
 - `python -m ai_backend.inference.server --mode split`으로 실행한다. 기존 v1과 통합 v2는 각각 `--mode v1`, `--mode v2`다. [분리형 이미지](../../Dockerfile.split)는 `uv sync --locked --only-group inference-s3 --only-group rl`로 네 가지 회귀 알고리즘과 CPU PyTorch를 설치한다. 모델 파일 복원용 임시 디렉터리에 쓰기 권한이 필요하다. 읽기 전용 컨테이너에서는 `/tmp`에 모델 파일 크기를 고려한 임시 볼륨을 제공한다.
