@@ -1184,7 +1184,9 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root
 
 ## 여섯 정책 비교
 
-로컬에만 있는 모델 C로 T를 학습했다면 비교할 때도 대시보드의 `--models-dir`에 해당 모델이 있는 폴더를 지정한다. 14일 비교는 학습 화면과 같은 로컬 폴더와 공유 Drive에서 T 학습에 사용한 모델 ID를 찾는다.
+로컬 모델 C로 T를 학습했다면 14일 비교를 실행할 때도 대시보드의 `--models-dir`에 학습 때 사용한 **서울·대전 공통 루트**를 지정한다. 예를 들어 서울 모델이 `data/models/model_c/run-…/`에 있고 대전 모델이 `data/models/model_c/regions/daejeon/run-…/`에 있다면 두 지역 모두 `--models-dir data/models/model_c`를 사용한다.
+
+대전을 선택하면 검색 경로에 `regions/daejeon`이 자동으로 붙으므로 옵션 값에 이 경로나 개별 실행 폴더(`run-…`)를 포함하지 않는다. 14일 비교는 해당 지역의 로컬 폴더와 공유 Drive에서 T 학습에 사용한 모델 ID를 찾는다.
 
 T를 지정하면 **T가 학습한 배차 예측기**를 모든 조합에 적용한다. 모델 C가 없거나 다른 판본이면 실행을 중단한다. T 학습 상대가 C0·C2·C3여도 비교표의 C와 T는 기존 규칙 C1을 쓴다. 학습 상대의 효과는 상대만 달리해 훈련한 두 T를 각각 같은 비교에 넣어 확인한다. T를 제외한 세 정책 비교는 기존 과거 평균을 유지한다.
 
