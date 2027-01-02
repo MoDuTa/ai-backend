@@ -20,6 +20,14 @@ def validate_deployment_version(version: str) -> None:
         raise ValueError("판본은 영숫자로 시작하는 40자 이내 영숫자·밑줄·붙임표입니다.")
 
 
+def check_policy_deployment_compatibility(spec: dict) -> None:
+    """운영일 계약이 있는 정책에는 지점별 K·편성·시민 후보망이 필요하다."""
+    if spec["execution"].get("calendar"):
+        raise ValueError(
+            "대전 v002 운영일 정책은 현재 운영 묶음에서 지원하지 않습니다."
+        )
+
+
 def _digest(path: Path) -> str:
     with path.open("rb") as fp:
         return file_digest(fp, "sha256").hexdigest()

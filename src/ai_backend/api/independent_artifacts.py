@@ -20,6 +20,7 @@ import torch
 from pydantic import Field
 
 from ai_backend.inference.artifacts import LIVE_FORMAT, Reference, restore_component
+from ai_backend.inference.package import check_policy_deployment_compatibility
 from ai_backend.inference.split_forecast import (
     TARGETS,
     BatchPredictor,
@@ -252,9 +253,7 @@ def _calendar(read: Reader, release: Release) -> frozenset[date]:
 
 def _check_service_checkpoint(manifest, region):
     check_checkpoint(manifest, region, "main")
-    # 기존 배포 명세는 대전 운영일 K·편성·시민 후보망을 지정할 수 없다.
-    if manifest["spec"]["execution"].get("calendar"):
-        raise ValueError("대전 운영일 정책을 기존 운영 묶음으로 전환할 수 없습니다.")
+    check_policy_deployment_compatibility(manifest["spec"])
 
 
 def _restore_deployed_policy(read, root, manifest, model):

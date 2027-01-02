@@ -14,7 +14,13 @@ from ai_backend.features.publish_directory import publish_directory
 from .artifacts import MIB
 from .auth import TENANT_REGIONS
 from .deployment import build_deployment_package, verify_deployment_package
-from .package import _copy, _digest, build_package, validate_deployment_version
+from .package import (
+    _copy,
+    _digest,
+    build_package,
+    check_policy_deployment_compatibility,
+    validate_deployment_version,
+)
 from .stations import APPLY, MAX_BYTES
 
 
@@ -70,6 +76,7 @@ def _checkpoint_export(source: ModelSource, folder: Path, region: str, kind: str
         or sum(u["steps"] for u in record["updates"]) != steps
     ):
         raise ValueError("선택한 정책과 체크포인트의 실행 ID·학습 단계가 다릅니다.")
+    check_policy_deployment_compatibility(spec)
     # 학습 경로, 실행자, 재개 상태를 제외하고 복원에 필요한 항목을 남긴다.
     spec_keys = (
         "region",

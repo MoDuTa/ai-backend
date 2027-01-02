@@ -857,6 +857,50 @@ def test_operating_checkpoint_rejected_before_service_weights(tmp_path, truck):
         (_truck_policy if truck else _mileage)(read, release)
 
 
+@pytest.mark.parametrize("truck", [False, True])
+def test_operating_checkpoint_is_excluded_from_deployment(tmp_path, truck):
+    from ai_backend.inference.split_package import ModelSource, _checkpoint_export
+    from ai_backend.rebalancing.policy_checkpoints import _stats
+    from ai_backend.ui.deployment_models import list_deployment_models
+
+    run, env, _, model = setup_run(tmp_path, truck)
+    spec = replace(run, purpose="main").prepare(env, SETTINGS, 42, False)
+    kind = "T" if truck else "E0-A"
+    run_id = "v002-deployment"
+    folder = get_region("daejeon").run_path(run_id) / "step-000000144"
+    folder.mkdir(parents=True)
+    weights = folder / "policy.pt"
+    torch.save(model.state_dict(), weights)
+    (folder / "resume.pt").touch()
+    record = {
+        "schema": 3,
+        "local_only": True,
+        "run_id": run_id,
+        "steps": 144,
+        "spec": spec,
+        "updates": [{"steps": 144, "actions": [1, 0, 0], "forced_actions": 0}],
+        "normalization": _stats(model),
+        "sha256": {"policy.pt": sha256(weights.read_bytes()).hexdigest()},
+    }
+    raw = json.dumps(record).encode()
+    digest = sha256(raw).hexdigest()
+    (folder / "manifest.json").write_bytes(raw)
+    (folder / "COMPLETE").write_text(digest, encoding="ascii")
+
+    rows, errors = list_deployment_models(tmp_path / "models", region="daejeon")
+    assert not errors
+    [row] = rows
+    assert row.algorithm == kind
+    reason = "대전 v002 운영일 정책은 현재 운영 묶음에서 지원하지 않습니다."
+    assert row.blocked_reason == reason
+    assert row.status == "제외"
+
+    export = tmp_path / "package"
+    with pytest.raises(ValueError, match="대전 v002 운영일 정책"):
+        _checkpoint_export(ModelSource(folder, digest), export, "daejeon", kind)
+    assert not export.exists()
+
+
 def test_cache_requires_matching_optional_evidence(tmp_path):
     from ai_backend.rebalancing.normalization_cache import _digest
 

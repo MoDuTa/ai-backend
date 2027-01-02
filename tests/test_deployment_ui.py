@@ -62,8 +62,8 @@ def _candidate(tmp_path, kind, title, tag, *, steps=None):
     )
 
 
-def _page(tmp_path):
-    refresh = workspace.deployment_workspace(tmp_path, lambda: None, "seoul", tmp_path)
+def _page(tmp_path, region="seoul"):
+    refresh = workspace.deployment_workspace(tmp_path, lambda: None, region, tmp_path)
     ui.timer(0, refresh, once=True)
 
 
@@ -74,6 +74,49 @@ def _field(user, kind, label):
         if field.label == label
     ]
     return field
+
+
+def test_daejeon_v002_appears_only_in_exclusion_details(tmp_path, monkeypatch):
+    reason = "대전 v002 운영일 정책은 현재 운영 묶음에서 지원하지 않습니다."
+    old_mileage = replace(
+        _candidate(tmp_path, "mileage", "v001 마일리지", "a", steps=144),
+        region="daejeon",
+    )
+    old_truck = replace(
+        _candidate(tmp_path, "truck", "v001 트럭", "b", steps=144),
+        region="daejeon",
+    )
+    blocked = (
+        replace(
+            _candidate(tmp_path, "mileage", "v002 마일리지", "c", steps=144),
+            region="daejeon",
+            blocked_reason=reason,
+        ),
+        replace(
+            _candidate(tmp_path, "truck", "v002 트럭", "d", steps=144),
+            region="daejeon",
+            blocked_reason=reason,
+        ),
+    )
+    monkeypatch.setattr(
+        workspace,
+        "list_deployment_models",
+        lambda *args, **kwargs: ([old_mileage, old_truck, *blocked], []),
+    )
+
+    async def browse():
+        async with user_simulation(partial(_page, tmp_path, "daejeon")) as user:
+            await user.open("/")
+            await user.should_see("배포 후보 2개", retries=100)
+            user.find(kind=ui.expansion, content="제외 및 읽기 오류 2건").click()
+            for row in blocked:
+                await user.should_see(f"{row.title} · {reason}")
+            mileage = _field(user, ui.select, "마일리지 · E0-A")
+            truck = _field(user, ui.select, "트럭 재배치")
+            assert set(mileage.options) == {workspace._candidate_key(old_mileage)}
+            assert set(truck.options) == {"rule", workspace._candidate_key(old_truck)}
+
+    asyncio.run(browse())
 
 
 def test_deployment_refresh_failure_keeps_matching_selection(tmp_path, monkeypatch):
