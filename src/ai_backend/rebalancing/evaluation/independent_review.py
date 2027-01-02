@@ -7,7 +7,7 @@ from pathlib import Path
 
 from ..independent_run import preregistration
 from ..regions import get_region
-from .independent_comparison import POLICIES, read_batch, validation_days
+from .independent_comparison import POLICIES, batch_days, read_batch
 from .independent_metrics import (
     BATCH_SCHEMA,
     BOUNDARY_MISMATCH,
@@ -83,7 +83,7 @@ def _review(batch, evidence, registration):
     sensitivity = compare_sensitivity(region, rows)
     if not sensitivity["complete"] or sensitivity != batch["sensitivity"]:
         raise ValueError("동일 실험의 전체 민감도 결과가 필요합니다.")
-    dates = [(day.isoformat(), batch["seed"]) for day in validation_days(region)]
+    dates = [(day.isoformat(), batch["seed"]) for day in batch_days(batch)]
     criteria = Criteria(**registration["criteria"])
     invalid_boundaries = []
     for condition in _CASES[region]:

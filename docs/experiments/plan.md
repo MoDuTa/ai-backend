@@ -587,7 +587,7 @@ M0~M6는 모두 LightGBM입니다. 입력을 고정한 뒤 필요하면 [다른 
 
 ### 14-4 적용률의 분모
 
-정책·운영일·구성 요소별로 `정상 판단한 지점·회차 수 ÷ 판단 기회인 지점·회차 수`를 계산한다. 각각 **80% 이상**이어야 한다. 분모는 입력 검사나 추론 성공 여부로 줄이지 않는다. 제외 사유와 분자·분모를 원시 회차에서 재현할 수 있어야 한다. [현행 집계](../../src/ai_backend/rebalancing/evaluation/request_samples.py)는 결합된 행동 수를 전체 지점·회차 수로 나누므로 한쪽만 응답해도 두 정책의 성패를 구별할 수 없다. 결합·규칙 대체 전에 구성별 기회, 마스크, 선택과 제외 사유를 기록한다. 양 지역에서 쓸 수 있는 공통 집계로 구현하고 기존 지표와 판본을 구분한다. 서울의 기존 채택 기준은 별도 합의 없이 변경하지 않는다.
+정책·운영일·구성 요소별로 `정상 판단한 지점·회차 수 ÷ 판단 기회인 지점·회차 수`를 계산한다. 각각 **80% 이상**이어야 한다. 분모는 입력 검사나 추론 성공 여부로 줄이지 않는다. 제외 사유와 분자·분모를 원시 회차에서 재현할 수 있어야 한다. [구판 집계](../../src/ai_backend/rebalancing/evaluation/request_samples.py)는 결합된 행동을 세므로 한쪽만 응답해도 두 정책의 성패를 구별할 수 없다. 대전 운영일은 [구성별 판단 기록](../../src/ai_backend/rebalancing/evaluation/independent_decisions.py)에서 결합·대체 전 상태와 사유를 집계한다. 서울의 기존 판정은 유지한다.
 
 | 요소 | 판단 기회 | 성공·제외 처리 |
 |---|---|---|
@@ -595,7 +595,7 @@ M0~M6는 모두 LightGBM입니다. 입력을 고정한 뒤 필요하면 [다른 
 | T | 편성·근무와 정기 배차가 허용된 지점에서 확인된 구조적 제외를 뺀 기회 | 자발적 0%는 성공이다. 비정기·휴게·근무 외·확인된 편성 또는 업무 중 차량 0대·긴급·보호 작업·목표 도달 등 구조적 위임과 단일 강제 행동을 제외한다. 유휴 0대만으로 제외하지 않는다. 필요한 차량 상태 미확인은 분모에 남기고 실패 사유를 기록한다. |
 | 조합 | T0도 T를 검사한다. T+E0-A는 두 분모를 분리한다. | 한쪽의 높은 적용률로 다른 쪽을 상쇄하지 않는다. B는 학습 정책 적용률 대상이 없다. C와 T의 규칙 지급은 별도 규칙 적용 근거를 남긴다. |
 
-정상 판단 뒤 시민 거절·한도 거절·차량 미배정이 생겨도 추론 실패로 바꾸지 않는다. 예를 들어 T의 정기 후보 100건 중 확인된 강제 위임 20건, 필수 자료 누락 10건, 정상 결정 70건이면 적용률은 70/80=87.5%다. 구조적 제외 수와 미확인 수를 병기한다. 하루 전체 필수 분모가 0이면 미산출·보류다. [기존 조합 판정기](../../src/ai_backend/rebalancing/evaluation/policy_analysis.py)의 T0 제외와 단일 적용률만으로는 이 검사를 충족하지 못한다.
+정상 판단 뒤 시민 거절·한도 거절·차량 미배정이 생겨도 추론 실패로 바꾸지 않는다. 예를 들어 T의 정기 후보 100건 중 확인된 강제 위임 20건, 필수 자료 누락 10건, 정상 결정 70건이면 적용률은 70/80=87.5%다. 구조적 제외 수와 미확인 수를 병기한다. 하루 전체 필수 분모가 0이면 미산출·보류다. [대전 판정](../../src/ai_backend/rebalancing/evaluation/policy_analysis.py)은 T0의 T와 결합안의 두 구성을 각각 검사한다. 규칙 C 판단 근거는 학습 지급과 구분한다.
 
 **피크별 검사** · 일 전체와 별도로 회차 시각 [07,09)·[17,19) 각각에서 구성별 분자·분모와 80% 충족 여부를 기록한다. 기회가 있는 구간에서 80%에 미달하면 보류한다. 예정 기회가 있는데 자료가 없으면 판단 실패로 센다. 시간표·휴게 등으로 기회 자체가 없으면 근거와 함께 해당 구간을 비대상으로 남긴다. 예를 들어 자정 기준 120분 간격에서 퇴근 구간의 유일한 18시 회차가 휴게로 전부 제외되면 적용률은 미산출이다. 성공으로 가산하거나 R5 긴급 점검을 T 회차로 추가하지 않는다. 이 예외는 구간의 구성별 적용률에만 쓴다. 하루 분모 0 보류와 두 피크의 서비스 검사는 유지한다.
 
@@ -633,12 +633,28 @@ M0~M6는 모두 LightGBM입니다. 입력을 고정한 뒤 필요하면 [다른 
 
 **12 · 구현 인계**　[00 차이표와 정책 계약](../models/reinforcement.md#대전-독립형-정책-계약) → [입력](../data/daejeon.md#독립형-정책의-입력-경계) → [상태 전이](../simulation/rebalancing.md#대전-독립형-운영일) → [학습](training-strategy.md#대전-독립형-학습과-재개) → [판정](#대전-독립형-사전-실험과-채택) 순으로 읽는다. 다음은 구현 때 확장할 경로와 인수 조건이다. 경로 기준은 [소스](../../src/ai_backend/rebalancing)와 [테스트](../../tests/rebalancing)다. 기존 테스트 파일명은 참고 위치이며 신규 조건 통과 기록은 아니다.
 
-**먼저 해소할 구판 제약**　`8d76c6bc` 기준이다. 다음 검사는 판본별로 유지하고 신규 환경의 조건을 전달하는 경로를 함께 바꾼다.
+**[구현] 5단계 검증 범위**　[외삼동 합성 검사](../../tests/rebalancing/test_tashu_dispatch.py)는 144회 상태 전이 중 R1~R5의 정기 회차, 자정의 동일 차량·근무조, 15시 중첩과 16시 보호 작업, 휴게와 복귀 시한, R5 긴급과 T 호출 분리, 부분 갱신의 기존 작업 보존을 확인한다. [규칙 C 편성 선정](#trk-허용선과-판정표)은 별도다. TRK-02는 개발 기준이고 TRK-03은 공급 확대 진단에만 쓴다.
+
+**[구현] 6단계 검증 범위**　[독립 정책 검사](../../tests/rebalancing/test_tashu_independent.py)는 같은 마감에서 상대 전용 입력을 교체한 뒤 본인의 관측·허용 행동·로그 확률·결정적 행동·가치가 같은지 확인한다. 호출 순서를 뒤집어 결합 결과를 대조한다. 양 지역에서 50%와 100%의 보정 목표를 FieldOps 계산과 비교한다. 위임·보류·강제 0%는 정책 손실의 선택 대상에서 빠지고, 선택 가능한 0%는 남아야 한다. [판단 기록](../../src/ai_backend/rebalancing/evaluation/independent_decisions.py)의 상태별 건수를 적용률로 쓰지 않는다. 8단계에서 T0를 포함한 구성별·운영일별·피크별 기회와 대체 전 정상 판단을 대조한다.
+
+**[구현] 7단계 검증 범위**　[통계와 복구 합성 검사](../../tests/rebalancing/test_tashu_recovery.py)는 동일한 입력의 재계산·캐시 적중·저장본 복원에서 변환과 결정을 대조한다. 재생 경계는 거래 심사 대기, 보행, 배차 진행, 독립일 종료로 나눈다. 다음 관측·행동·지출, GAE와 미니배치 순서, 고정 합성 기울기의 Adam 갱신량이 일치해야 한다. [학습·재개 계약](training-strategy.md#10-3-유효값과-정규화)에 따른 실제 PPO 갱신·장시간 중단 복구와 다른 장치 간 비교는 별도 검증한다.
+
+**[구현] 8단계 검증 범위**　[조건표와 집계](../../src/ai_backend/rebalancing/evaluation/tashu_comparison.py)는 등록된 두 주를 각각 U2에서 시작하고 정책별 U4 원장을 직전 기록과 연결한다. 비교군 수가 달라지면 공통 요청도 달라지므로 조건 안에서는 전체 조합을 맞추고, 조건 사이에서는 기본과 해당 조건에 공통인 같은 두 정책의 원 요청을 다시 맞춘다. 시각·행정구는 유도 전 원 요청에서 얻고 개인 식별자는 비교표에 저장하지 않는다. 이월된 이동 초는 공통 원 요청의 이동 분포에 한 번만 반영한다. 일 한도 ON은 별도 진단으로 구분한다.
+
+[합성 검사](../../tests/rebalancing/test_tashu_evaluation.py)는 조합 누락·중복, 한도 대조, 0 기준과 미결, 피크·행정구·표본 하한, 효과 반전과 동률, 재생의 144회 판단을 검사한다. 작은 표본은 보류한다. [판정표 보정](../../src/ai_backend/rebalancing/evaluation/calibrate.py)은 선정 K·충돌 처리·편성·배차를 묶고 14일 전체 승인액과 거리의 일별 최댓값으로 상한을 다시 계산한다. [B·C 검산](../../src/ai_backend/rebalancing/evaluation/independent_preflight.py)의 지급 신호는 신규 요청만 센다. T를 함께 비교할 때 U0·U2의 등록일·원 요청·배차와 정책별 기초 원장을 대조한다. 실자료에 대한 기준 충족과 운영 승인은 별도다.
+
+**[구현] 월말 검산과 저장 결과 대조**　B를 먼저 실행하면 자정 이후 마감에서 다음 달 전망이 열려 예측기가 읽은 월 목록이 달라진다. 이 목록을 입력 식별자로 쓰면 같은 날의 C 검산과 재개가 실패한다. 대전 01시 판본의 [공통 입력 서명](../../src/ai_backend/rebalancing/engine/core.py)은 운영일과 익일의 월별 게시 근거를 고정한다. 전망값을 읽는 시점은 [B v2의 회차별 마감](../../src/ai_backend/rebalancing/adapters/daejeon_average.py)을 따른다. 판본이나 근거가 달라진 기존 기록은 새 기록으로 자동 변환하지 않는다.
+
+[비교표 검증](../../src/ai_backend/rebalancing/evaluation/independent_metrics.py)에서 기본 3·6정책과 민감도 부분 집합 모두 구별 합계와 전체, 오전·오후 합계와 피크 전체, 정책별 공통 분모와 이동 시간을 대조한다. B·T0도 공통 요청의 수와 원 모집단 대비 비율을 확인한다. 운영일 달력만 있고 비교 판본·조건표가 없는 기록은 구판으로 재해석하지 않는다. [주간 이월 검사](../../src/ai_backend/rebalancing/evaluation/tashu_comparison.py)는 정책별로 앞날 원장의 01시 마감과 다음 운영일의 월·일 한도 및 시작 잔액을 대조한다. 두 주 사이에는 잔액을 연결하지 않는다. 비교표와 CSV가 함께 잘못 집계될 수 있어 [재조회](../../src/ai_backend/rebalancing/evaluation/independent_comparison.py) 시 144회 완주·수불, 실제 거리와 작업 시간, 자료 확보율, 승인액과 주 마지막 미결 건수·금액을 일별 원본 보고서와 다시 맞춘다.
+
+**[구현] 9단계 검증 범위**　[구판 대조](../../tests/rebalancing/test_legacy_policy_parity.py)는 변경 전 `9df5674a`와 같은 합성 상태에서 서울 24·28열, 대전 구판 24열과 양 지역 T 57열·공동 F 77열의 입력, 마스크, 정규화, 고정 가중치 결정과 보상 항목을 대조한다. [대전 분리 추론](../inference/architecture.md#신규-대전-학습과-추론의-동등성-검사)은 로컬 복원과 현행 배포 허용 범위를 구별한다. [재생](../../src/ai_backend/rebalancing/evaluation/recording.py)은 날짜표·정책·지급 상대와 매 회차의 지점·구성·사유를 확인한다. 구판 사건 재생 허용 규칙을 v002로 확장하지 않는다. [지역별 결과와 한계](reports/daejeon-rl.md#독립형-최종-비교-기록)를 함께 확인한다.
+
+**구판과 대조하는 항목**　`8d76c6bc` 기준으로 발견한 제약이다. 서울과 대전 구판의 재현 조건을 유지하면서 운영일 판본을 따로 검사한다.
 
 - [학습 환경](../../src/ai_backend/rebalancing/gym_env.py), [하루 실행](../../src/ai_backend/rebalancing/evaluation/day.py), [평가 수집](../../src/ai_backend/rebalancing/evaluation/independent_metrics.py), [실행 전 검사](../../src/ai_backend/rebalancing/evaluation/preflight.py)와 B·C 검산은 자정 시작·첫 마감을 전제한다. [엔진](../../src/ai_backend/rebalancing/engine/core.py)의 날짜 변경 시 보관한 원장만으로 01시 종료를 판정할 수 없다. 시작·마감·종료·인계를 같은 운영일 기준으로 계산하고 달력일 처리와 분리한다.
-- [기존 지역 설정](../../src/ai_backend/rebalancing/regions.py), [차량 공급](../../src/ai_backend/rebalancing/fieldops/supply.py), [자원 대조](../../src/ai_backend/rebalancing/resource_scenario.py)의 `mock-1` 1대·평균 좌표·K=10·균등 3/5/7대 검사는 구형 실행에 한정한다. 신규 실행은 외삼동 위치·선정 편성·지점별 K·초기화 모드를 확인한다. 전체 이월 둘째 날부터 자기 전날 종료 상태를 검사한다. [근무표](../../src/ai_backend/rebalancing/fieldops/shifts.py)는 익일 종료·휴게·인계를 지원해야 한다.
-- [C 보정기](../../src/ai_backend/rebalancing/evaluation/calibrate.py)의 `measure_day`는 현재 선택한 배차 설정을 `IndependentDays`에 명시적으로 전달하지 않는다. 신규 대전은 [T08 전환 검산](#대전-t08-전환-검산)에서 정한 설정을 명시적으로 전달하고 일별 실제 입력과 대조한다. [구판 보정일](reports/daejeon-rl.md#규칙-c-판정표-보정)에는 8월 31일이 포함되어 있다. 구판 목록을 그대로 쓰지 말고 경계 검사 후 적격일 14일을 등록한다.
-- 같은 보정기의 `budget_evidence`는 현재 서울에만 100P 단위 내림을 적용한다. 지역명 대신 원장 판본과 기준 시각을 구분한다. 구판 대전의 1P 단위 계산과 서울의 기존 검산은 보존한다. 신규 대전 U2는 자정 100P 단위 분배와 01시 복원을 따로 검사한다. U0는 개인의 합성 자정 기초 0P와 도시 한도 해제를, U4는 정책별 직전 마감과의 연결을 검사한다. 승인·취소 없는 경우와 거래·중복 키·월 전환 사례를 각각 확인한다.
+- [기존 지역 설정](../../src/ai_backend/rebalancing/regions.py), [차량 공급](../../src/ai_backend/rebalancing/fieldops/supply.py), [자원 대조](../../src/ai_backend/rebalancing/resource_scenario.py)의 `mock-1` 1대·평균 좌표·K=10·균등 3/5/7대 검사는 구형 실행에 한정한다. 신규 실행은 외삼동 위치·선정 편성·[월별 지점별 K](../platform/guide.md#대전-v002-월별-k-표)·초기화 모드를 확인한다. [두 주 비교](../../tests/rebalancing/test_tashu_evaluation.py)에서는 두 주의 지점 수가 같고 일부 ID가 달라도 동일 선정표의 해당 월 지점만 적용해야 한다. 번호 재사용, 월 누락, 같은 월의 기준판 변경과 선정표 변경은 별도 대조한다. 전체 이월 둘째 날부터 자기 전날 종료 상태를 검사한다. [근무표](../../src/ai_backend/rebalancing/fieldops/shifts.py)는 신규 대전의 익일 종료·휴게·인계를 지원한다.
+- [C 보정기](../../src/ai_backend/rebalancing/evaluation/calibrate.py)의 `measure_day`는 신규 대전의 T08·R1·고정 분할을 `IndependentDays`에 전달하고 일별 실제 배차 서명과 대조한다. [T08 전환 검산](#대전-t08-전환-검산)의 개발용 R02 결과를 보정에 섞지 않는다. [구판 보정일](reports/daejeon-rl.md#규칙-c-판정표-보정)에는 8월 31일이 포함되어 있다. 구판 목록을 그대로 쓰지 말고 경계 검사 후 적격일 14일을 등록한다.
+- 같은 보정기의 `budget_evidence`는 서울 U2와 신규 대전 U2의 자정 집행액을 100P 단위로 내린다. 지역명 대신 원장 판본과 기준 시각을 구분한다. 구판 대전의 1P 단위 계산과 서울의 기존 검산은 보존한다. 신규 대전 U2는 자정 100P 단위 분배와 01시 복원을 따로 검사한다. U0는 개인의 합성 자정 기초 0P와 도시 한도 해제를, U4는 정책별 직전 마감과의 연결을 검사한다. 승인·취소 없는 경우와 거래·중복 키·월 전환 사례를 각각 확인한다.
 - [독립 비교](../../src/ai_backend/rebalancing/evaluation/independent_comparison.py)의 고정 날짜, T와 기존 민감도 동시 실행 제한, 서울 전용 연속 검증 및 공통 서명 검사를 확인한다. 등록한 두 주간과 해당 모드로 검사한다. 전체 이월에서 재고까지 같아야 하는 검사를 매일 반복하면 정책 효과를 오류로 거절한다. 외생 조건 대조와 정책별 전날 상태 대조를 분리한다. [평가 수집](../../src/ai_backend/rebalancing/evaluation/independent_metrics.py)의 고정 조합 검사와 6조합용 요청 대조를 확장한다. 기본 3·6조합은 유지하고 [후보별 필수 부분 집합](#11-6과-11-7-안정성부터-독립-시험까지)만 목적별로 등록한다. 필수 대조군 누락·중복·임의 조합을 거절한다.
 
 | 순서·담당 범위 | 출발 코드 | 구현 후 확인할 사례와 관련 테스트 |
@@ -650,8 +666,17 @@ M0~M6는 모두 LightGBM입니다. 입력을 고정한 뒤 필요하면 [다른 
 | 5 대전 자원·공통 배차 | `fieldops`, `evaluation/fleet.py` | 휴게·중첩·인계·복귀·R5 긴급과 중복 방지, 전체·부분 갱신의 보호 방문 소유권과 상한 밖 후보 보완, 신규 작업만 재분할. `test_shifts.py`, `test_fieldops.py`, `test_vehicle_routing.py`, `test_routing_snapshot.py` |
 | 6 독립 관측·행동 | `observations.py`, `joint_policy.py`, `fieldops/goals.py`, `policies.py` | 상대 전용 정보 교환, 순서·비활성·이웃 결측·업무 중 0·유휴 0·누락, 범위 보정 전후 중복, 이전 계획 재사용과 최초 충돌 표시, 강제 0과 위임. `test_e0a.py`, `test_truck_policy.py`, `test_independent_policy.py` |
 | 7 학습·저장 | `mileage_training.py`, `normalization_cache.py`, `policy_checkpoints.py` | 캐시 분리·형식 3·원장·진행 중 재탐색 재개 일치, 구판 분할 조회와 재개 구분·T08 고정 분할·조건 불일치 차단. `test_normalization_cache.py`, `test_policy_checkpoints.py`, `test_independent_training.py` |
-| 8 평가·재생 | `evaluation/request_samples.py`, `evaluation/independent_metrics.py`, `evaluation/independent_comparison.py`, `evaluation/policy_analysis.py` | 구판과 U2의 98P 차이·복원 검산, B·C·6조합 배차 일치, T0·결합 전 양쪽 적용률·피크 기회 없음과 누락·분모 0·단독 대비 반전·부분 집합·미결·행정구·지급·원 요청과 지도 회차. `test_calibrate.py`, `test_independent_preflight.py`, `test_independent_metrics.py`, `test_recording.py`, `test_replay_comparison.py` |
+| 8 평가·재생 | `evaluation/request_samples.py`, `evaluation/independent_metrics.py`, `evaluation/independent_comparison.py`, `evaluation/policy_analysis.py` | 구판과 U2의 98P 차이·복원 검산, B·C·6조합 배차 일치, T0·결합 전 양쪽 적용률·피크 기회 없음과 누락·분모 0·단독 대비 반전·부분 집합·미결·행정구·지급·원 요청과 지도 회차. `test_calibrate.py`, `test_independent_preflight.py`, `test_independent_metrics.py`, `test_tashu_evaluation.py`, `test_recording.py`, `test_replay_comparison.py` |
 | 9 지역 간 회귀와 연동 | [실행 가이드](../platform/guide.md#대전-신규-환경-실행-전-확인), [운영 전 대조](../inference/architecture.md#대전-독립형-배포-전-대조) | 정상 C와 장애 대체 구분, v1 공개 판본과 내부 원본 구분, 같은 입력의 서울 구판·서울 전용 판본·대전 구판 관측, 마스크, 통계, 결정, 보상, 비교와 재생을 변경 전 기록과 대조한다. `test_seoul_observations.py`, `test_seoul_trucks.py`, `test_regional_rl.py`, `tests/test_split_api.py`, `tests/test_full_plan.py`, `tests/test_inference_server.py` |
+
+**[#168](https://github.com/MoDuTa/ai-backend/issues/168) 후속 검증**　[1단계 달력](training-strategy.md#10과-10-1-날짜-보호)과 실제 운영일 전이를 구분한다.
+
+- 2단계에서 [대전 입력](../data/daejeon.md#독립형-정책의-입력-경계)과 [첫 마감](../simulation/rebalancing.md#대전-독립형-운영일)을 [합성 검사](../../tests/rebalancing/test_daejeon_operating_inputs.py)했다. 01시 초기 입력을 받는 사전 검사는 구판 자정 재고를 거절한다.
+- 3단계에서 [대전 운영일 검사](../../tests/rebalancing/test_tashu_operating_day.py)로 DJ와 I00/I02, 최초 6칸과 연속일 마지막 6칸, 두 주의 기본·전체 이월, 월 경계와 마지막 정산을 합성 대조했다.
+- 4단계에서 [시민 반응·개인 한도·보상](../../tests/rebalancing/test_tashu_citizens.py)에 같은 원장 검사를 연결했다. D-1의 60분 경계에서 남은 후보를 다시 비교하고 300m·500m, 영업 종료, 경쟁 대여와 도착 실패를 나눠 확인했다. [검산 결과](reports/daejeon-rl.md#검증-계획)는 합성 사건 기준이다. [#157](https://github.com/MoDuTa/ai-backend/pull/157)의 일·월 원장 갱신은 자정, 운영일 인계는 01시로 검사한다. 최초 준비 거래는 잔액에만 반영한다. 연속일 00~01시는 새 달력일에서 차감하고 직전 운영일 실적에 한 번만 더한다. 월말·주 마지막 120분 정산, 한도 OFF의 기존 월 예산 승인·거절·잔액을 대조한다.
+- 한도 ON의 두 합성 사례는 각각 10,000P에서 300P 승인 후 시작한다. 미결 취소만 하면 9,700P다. 같은 날 원거래의 100P가 실제 복원된 경우에만 U2·U4 01시 잔액은 9,800P다. 저장 상태 인계와 키별 거래 재구성을 따로 검산하고, 중복 복원·01시 재지급을 거절한다. 운영 환불 기능은 범위 밖이다.
+- 6~9단계의 기본 T는 B v2 과거 평균·규칙 C(P11 A) 지급이다. [#165](https://github.com/MoDuTa/ai-backend/pull/165)의 C1은 [P11 A 합성 대조](reports/daejeon-rl.md#c1과-p11-a-대조)로 30분 경계와 보류 조건을 확인한다. 서울과 대전 v001에서 모델 C 기반 T를 별도 선택한 경우에만 사용자 지정 `--models-dir`에서 학습·재개·14일 비교의 동일 모델 ID와 누락 시 중단을 검사한다. #163의 PPO 로더는 24·57열 순서, 통계·자료형과 CPU 결정 일치를, #167은 비교표와 화면·재생의 판본 및 집계 일치를 검사한다.
+- 8단계는 서울 전용 `episode_days`와 T·`stress` 동시 실행 제한을 유지하면서 공통 실행기에 대전 주간 모드와 [목적별 비교군](#11-6과-11-7-안정성부터-독립-시험까지)을 전달한다. 각 주를 독립 초기화하고 기본 이월과 전체 이월에서 정책별 종료 상태를 잇는다. DJ-A·C는 C와 E0-A에 T 후보면 T, 결합 후보면 T와 결합을 추가한다. DJ-B 전체 이월과 시민 반응 대조는 C와 단독 후보 또는 C·E0-A·T·결합을 맞춘다. 각 조건의 공통 요청을 다시 구한 뒤 같은 정책 쌍의 교집합으로 방향을 확인한다. [저장 결과 검산](../../src/ai_backend/rebalancing/evaluation/tashu_comparison.py)은 운영일별 대여·반납 시도와 포기율 분모를 민감도 대조의 두 조건·두 정책에서 맞춘다. 일 한도 ON/OFF는 모든 참여 정책이 같은 일별 분모를 써야 한다. 주간 합계가 같아도 일별 차이가 있거나 건수가 음수·불리언이거나 실패가 분모를 넘으면 거절한다.
 
 **동등성 인수 사례**　같은 합성 지점·센터 순서, 관측·편성·허용 조건, 통계와 모델 파라미터를 주고 서울 기본형과 신규 대전의 변환값, 마스크, 결정적 행동, 가치 및 같은 사건의 보상 원항을 대조한다. 지역 ID만으로 갈라지는 차이는 원인을 추적한다. 이후 운영 조건을 한 번에 하나씩 바꿔 겨울 대여 제한, 07시 규칙 위임, 01시 이월 등 의도한 차이만 생기는지 확인한다. 운영 모델을 지역 간 교차 로드하지 않는다. 새 조건의 회귀 사례는 기존 서울·대전 재현 검사와 분리한다.
 

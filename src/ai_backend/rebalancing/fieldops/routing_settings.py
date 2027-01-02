@@ -354,3 +354,4 @@ class DispatchSettings:
 
 
 DEFAULT_DISPATCH = DispatchSettings()
+TASHU_DISPATCH = DispatchSettings("T08", "R1", split_mode="fixed")

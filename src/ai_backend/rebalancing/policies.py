@@ -6,6 +6,7 @@ from enum import StrEnum
 
 from .contracts import Mileage, PolicyInput, StationAction
 from .engine.inventory import net_changes, stock_limits
+from .engine.operating import rental_allowed
 
 
 class NoMileage:
@@ -70,6 +71,9 @@ class ForecastMileage:
 
     def decide(self, observation: PolicyInput) -> dict[str, StationAction]:
         actions = {}
+        allow_rental = not observation.tashu_operating or rental_allowed(
+            observation.snapshot.at
+        )
         for station in observation.snapshot.stations:
             key = station.station_no
             projection = observation.projections.get(key)
@@ -106,6 +110,8 @@ class ForecastMileage:
                 station.capacity - observation.spare_capacity,
             )
             mileage = rule_offer(projection.after_30m, lower, upper, station.capacity)
+            if mileage.rental_points and not allow_rental:
+                mileage = Mileage.NONE
             actions[key] = StationAction(mileage)
             if self.audit is not None:
                 self.audit[mileage.value] += 1

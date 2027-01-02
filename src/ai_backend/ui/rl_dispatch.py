@@ -68,8 +68,10 @@ def saved_dispatch_label(model):
 
 
 @cache
-def _daily_rounds(region, cadence):
-    schedule = REGIONAL_SHIFTS[region]
+def _daily_rounds(region, cadence, operating=False):
+    from ai_backend.rebalancing.fieldops.shifts import tashu_schedule
+
+    schedule = tashu_schedule() if operating else REGIONAL_SHIFTS[region]
     # 지역 기본 근무표에서 정기 회차만 센다. 차량·작업 수와 무관하다.
     times = (datetime(2000, 1, 1) + timedelta(minutes=i) for i in range(0, 1440, 10))
     return sum(
@@ -122,12 +124,12 @@ class DispatchPanel:
             raise ValueError("배차 알고리즘을 선택하세요.")
         return selected_dispatch(self.algorithm, self.cadence, self.split_mode)
 
-    def preview(self, region, policy):
+    def preview(self, region, policy, operating=False):
         if region not in REGIONAL_SHIFTS:
             return
         choice = self.read()
         cfg = choice.routing
-        rounds = _daily_rounds(region, choice.cadence)
+        rounds = _daily_rounds(region, choice.cadence, operating)
         full = cfg.candidate_limit_for(True) or "무제한"
         partial = cfg.candidate_limit_for(False) or "무제한"
         self.summary.set_text(

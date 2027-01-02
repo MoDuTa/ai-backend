@@ -48,6 +48,8 @@ class SeoulMileage:
         """기지급액을 100P 칸에 비복원 추출한다. 당일 등장하지 않은 이용자도 포함한다."""
         if self.history not in ("U2", "U3"):
             raise ValueError("예산 기반 초기화만 가능합니다.")
+        if self.history == "U2":
+            return distribute_opening("seoul", seed, at, spent, upper, self.pool_size)
         units = spent // 100
         if units > upper * self.pool_size:
             raise ValueError(
@@ -60,13 +62,23 @@ class SeoulMileage:
             for slot in rng.sample(range(count * upper), tickets):
                 monthly[f"sim-{start + slot // upper}"] += 100
 
-        if self.history == "U2":
-            assign(0, self.pool_size, units)
-        else:
-            # P4의 상위 그룹과 동일한 ID 대역. 그룹별 지급 가능 총량을 넘지 않는다.
-            head = self.pool_size // 5
-            tail = self.pool_size - head
-            first = max(units - tail * upper, min(units // 2, head * upper))
-            assign(0, head, first)
-            assign(head, tail, units - first)
+        # P4의 상위 그룹과 동일한 ID 대역. 그룹별 지급 가능 총량을 넘지 않는다.
+        head = self.pool_size // 5
+        tail = self.pool_size - head
+        first = max(units - tail * upper, min(units // 2, head * upper))
+        assign(0, head, first)
+        assign(head, tail, units - first)
         return dict(monthly)
+
+
+def distribute_opening(region, seed, at, spent, upper, pool_size):
+    """U2 전체 이용자 풀에서 개인별 100P 칸을 비복원 추출한다."""
+    if spent % 100 or spent > upper * pool_size * 100:
+        raise ValueError(
+            "가상 이용자 수와 개인 지급 한도로 기초 집행액을 배분할 수 없습니다."
+        )
+    rng = Random(f"{region}-opening-v1/{seed}/{at:%Y-%m}")
+    monthly = Counter()
+    for slot in rng.sample(range(pool_size * upper), spent // 100):
+        monthly[f"sim-{slot // upper}"] += 100
+    return dict(monthly)

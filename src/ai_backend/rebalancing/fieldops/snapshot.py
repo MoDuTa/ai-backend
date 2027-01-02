@@ -44,8 +44,12 @@ class DispatchInput:
         local = replace(
             self, locations={k: self.locations[k] for k in keys if k in self.locations}
         )
+        body = asdict(local)
+        for truck in body["trucks"]:
+            if truck["work_until"] is None:
+                truck.pop("work_until")
         return json.dumps(
-            {**asdict(local), "schema": 2},
+            {**body, "schema": 2},
             default=datetime.isoformat,
             sort_keys=True,
             allow_nan=False,
@@ -65,6 +69,8 @@ class DispatchInput:
         def truck(row):
             row["route"] = visits(row["route"])
             row["position"] = tuple(row["position"])
+            if row.get("work_until"):
+                row["work_until"] = datetime.fromisoformat(row["work_until"])
             if row["duty_end"]:
                 row["duty_end"] = datetime.fromisoformat(row["duty_end"])
             row["skipped_until"] = {
@@ -163,6 +169,23 @@ class DispatchInput:
             routes[key] = within_shift(
                 truck, routes[key], self.at, self.locations, self.depot, settings
             )
+        if not self.full:
+            for truck in self.trucks:
+                if truck.work_until is None:
+                    continue
+                key = truck.truck_id
+                old = within_shift(
+                    truck,
+                    feasible_prefix(truck, self.previous[key]),
+                    self.at,
+                    self.locations,
+                    self.depot,
+                    settings,
+                )
+                # 새 선두가 뒤쪽 확정 방문의 적재·복귀 여력을 소진하면 이전 노선을 쓴다.
+                if not set(old).issubset(routes[key]):
+                    routes[key] = old
+                    status = "kept_previous"
         return routes, status
 
 

@@ -22,6 +22,7 @@ from ai_backend.rebalancing.experiment_settings import (
 from ai_backend.rebalancing.fieldops.dispatch_checkpoint import saved_dispatch
 from ai_backend.rebalancing.fieldops.routing_settings import (
     DEFAULT_DISPATCH,
+    TASHU_DISPATCH,
     DispatchSettings,
 )
 from ai_backend.rebalancing.normalization_cache import NormalizationCache
@@ -57,7 +58,7 @@ class RunRequest:
     split_id: str | None = None
     mileage_partner: MileageReference | None = None
     mileage_rule: str = "C1"
-    dispatch: DispatchSettings = DEFAULT_DISPATCH
+    dispatch: DispatchSettings | None = None
     precompute_only: bool = False
     share_statistics: bool = False
     mileage_history: bool = False
@@ -76,6 +77,25 @@ class RunRequest:
         ):
             raise ValueError("과거 평균 28열은 서울 E0-A 전용입니다.")
         check_split_version(self.split_version)
+        if (
+            self.region == "daejeon"
+            and self.split_version != "v001"
+            and self.policy not in ("E0-A", "T")
+        ):
+            raise ValueError("대전 신규 날짜표는 E0-A·T 전용입니다.")
+        operating = self.region == "daejeon" and self.split_version != "v001"
+        if operating and self.model_id is not None:
+            raise ValueError("대전 01시 운영일은 과거 평균 B v2를 사용하세요.")
+        if self.dispatch is None:
+            object.__setattr__(
+                self, "dispatch", TASHU_DISPATCH if operating else DEFAULT_DISPATCH
+            )
+        if (
+            operating
+            and isinstance(self.dispatch, DispatchSettings)
+            and self.dispatch.routing_preset != "T08"
+        ):
+            raise ValueError("대전 운영일 학습은 T08 고정 분할을 사용하세요.")
         if self.split_id is not None and not re.fullmatch(
             r"[0-9a-f]{64}", self.split_id
         ):
@@ -99,6 +119,8 @@ class RunRequest:
                 "선택한 지역·학습 정책에서 지원하지 않는 T 마일리지 규칙입니다."
             )
         if self.mileage_partner is not None:
+            if operating:
+                raise ValueError("대전 운영일 T 학습은 규칙 지급 C만 지원합니다.")
             if self.policy != "T" or not isinstance(
                 self.mileage_partner, MileageReference
             ):
@@ -180,6 +202,8 @@ class RunRequest:
             "budget": self.budget,
             "dispatch": asdict(self.dispatch),
         }
+        if self.region == "daejeon" and self.split_version != "v001":
+            selection["split_id"] = self.split_id
         if self.mileage_history:
             selection["mileage_history"] = True
         key = sha256(json.dumps(selection, sort_keys=True).encode()).hexdigest()
@@ -400,7 +424,6 @@ def read_step(
         record["local_only"] is not True
         or record["run_id"] != folder.name
         or record["steps"] != steps
-        or sum(u["steps"] for u in record["updates"]) != steps
     ):
         raise ValueError("실행 기록 불일치")
     policy_checksum = record["sha256"]["policy.pt"]

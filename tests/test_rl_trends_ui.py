@@ -17,7 +17,7 @@ def saved(region, policy, name="trial"):
             "purpose": "development",
             "policy": {"policy": policy},
             "inputs": {"days": {"2025-03-01": {}}},
-            "date_split": {"version": "v1", "split_id": "a" * 64},
+            "date_split": {"version": "v001", "split_id": "a" * 64},
             "rewards": {"cost": 2},
             "ppo": {"learning_rate": 0.003},
         },
@@ -62,7 +62,8 @@ def test_training_trends_isolate_run_scope(region, policy):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("region,policy", [("seoul", "E0-A"), ("daejeon", "T")])
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("policy", ["E0-A", "T"])
 @pytest.mark.parametrize(
     "old_code,old_torch",
     [

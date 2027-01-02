@@ -83,6 +83,13 @@ def test_registered_split_matches_study_calendar(
     test = split.dates(DateRole.TEST)
 
     assert split.region == region and split.version == "v001"
+    assert (
+        split.identity()["split_id"]
+        == {
+            SEOUL: "c4f706c3dc034f1ad44d8c755ee643e6fd68d9432e0cb56d8f299a0ffe461630",
+            DAEJEON: "5243c3bb5a67ef73a89a1b0151da738141799f3391258f7ca0c7bede6b86f227",
+        }[region]
+    )
     assert split.first == date(year, 1, 1)
     assert len(training) == training_count
     assert validation == tuple(
@@ -102,4 +109,69 @@ def test_registered_split_matches_study_calendar(
 
 def test_registered_split_does_not_fall_back_to_another_version():
     with pytest.raises(ValueError, match="등록된 날짜 분할이 없습니다"):
-        load_registered_split(DAEJEON, "v002")
+        load_registered_split(DAEJEON, "v999")
+
+
+def test_operating_calendar_protects_all_weeks_and_settlement_across_months():
+    old = load_registered_split(DAEJEON)
+    split = load_registered_split(DAEJEON, "v002")
+    assert split.coverage()["counts"] == {
+        "train": 170,
+        "validation": 56,
+        "test": 61,
+        "excluded": 17,
+    }
+    assert split.dates(DateRole.VALIDATION) == old.dates(DateRole.VALIDATION)
+    assert split.dates(DateRole.TEST) == old.dates(DateRole.TEST)
+    days = split.dates(DateRole.TRAIN)
+    assert [sum(d.month == m for d in days) for m in range(1, 9)] == [
+        22,
+        19,
+        22,
+        21,
+        21,
+        22,
+        22,
+        21,
+    ]
+    guards = split.dates(DateRole.EXCLUDED)
+    assert [d.strftime("%m%d") for d in guards] == (
+        [
+            "0111",
+            "0119",
+            "0215",
+            "0223",
+            "0315",
+            "0323",
+            "0412",
+            "0420",
+            "0520",
+            "0528",
+            "0531",
+            "0608",
+            "0712",
+            "0720",
+            "0807",
+            "0815",
+            "0831",
+        ]
+    )
+    old.require_training_days(guards)
+    for d in guards:
+        with pytest.raises(ValueError, match="중첩"):
+            split.require_training_days([days[0], d])
+    with pytest.raises(ValueError, match="중복"):
+        split.require_training_days([days[0]] * 2)
+
+
+def test_replacements_keep_original_and_reject_partial_or_wrong_season():
+    from ai_backend.rebalancing.date_split import WeekReplacement
+
+    start = date(2026, 1, 12)
+    for day, why in [
+        (start + timedelta(days=1), "결손"),
+        (date(2026, 4, 6), "결손"),
+        (date(2026, 1, 19), " "),
+    ]:
+        with pytest.raises(ValueError):
+            WeekReplacement(start, day, why)

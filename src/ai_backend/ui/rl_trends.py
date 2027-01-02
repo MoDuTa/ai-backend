@@ -120,6 +120,7 @@ def validation_points(saved):
         list_batches,
         read_batch,
     )
+    from ai_backend.rebalancing.evaluation.tashu_comparison import PROTOCOL
 
     region = saved.spec["region"]
     folder = get_region(region).run_path(saved.run_id)
@@ -153,7 +154,9 @@ def validation_points(saved):
             if batch != meta:
                 raise ValueError("검증 중 판본이 변경된 비교표")
             # 지급 모델은 규칙 배차, 트럭은 규칙 지급만 대조한다.
-            case = ResourceScenario(region).label if "matrix" in batch else "baseline"
+            case = "baseline"
+            if "matrix" in batch and batch.get("protocol") != PROTOCOL:
+                case = ResourceScenario(region).label
             metrics = batch["reports"][case]["metrics"][saved.policy]
             rows.append(
                 {

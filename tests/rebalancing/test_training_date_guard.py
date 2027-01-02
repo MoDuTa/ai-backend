@@ -177,3 +177,95 @@ def test_sparse_training_checks_model_and_all_selected_features_before_usage(
         rl_training._prepare(
             tmp_path, request, lambda **kw: None, area, inputs, None, audit
         )
+
+
+@pytest.mark.parametrize("policy", ["E0-A", "T"])
+def test_new_calendar_rejects_one_guard_before_precompute_or_resume(
+    tmp_path, monkeypatch, policy
+):
+    from ai_backend.rebalancing.date_split import check_resume_dates
+    from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT, Experiment
+    from ai_backend.rebalancing.normalization_cache import _identity
+    from ai_backend.rebalancing.version import execution_version
+
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    monkeypatch.chdir(tmp_path)
+    split = load_registered_split("daejeon", "v002")
+    date_split_sharing.publish_date_split(tmp_path, split)
+    identity = split.identity()
+    old = load_registered_split("daejeon").identity()
+    first, guard = date(2026, 5, 30), date(2026, 5, 31)
+    request = RunRequest(
+        "guard",
+        policy,
+        first,
+        guard,
+        42,
+        2,
+        region="daejeon",
+        experiment=TRUCK_EXPERIMENT if policy == "T" else Experiment(lead_minutes=2),
+        split_version=split.version,
+        split_id=identity["split_id"],
+        precompute_only=True,
+    )
+    with pytest.raises(ValueError, match="검증 직전일"):
+        rl_training.train_region(tmp_path, request, lambda **kw: None, Event())
+    spec = {
+        "date_split": identity,
+        "inputs": {"days": {str(first): {}, str(guard): {}}},
+        "torch": "2.16",
+        "region": "daejeon",
+        "execution": execution_version(
+            "daejeon", "main", "average", policy, split=identity
+        ),
+    }
+    with pytest.raises(ValueError, match="검증 직전일"):
+        check_resume_dates(spec, identity, request.days)
+    with pytest.raises(ValueError, match="검증 직전일"):
+        _identity(spec)
+    spec["inputs"]["days"].pop(str(guard))
+    check_resume_dates(spec, identity, [first])
+    with pytest.raises(ValueError, match="체크포인트의 학습일"):
+        check_resume_dates(spec, identity, [date(2026, 5, 29)])
+    with pytest.raises(ValueError, match="운영일"):
+        _identity(dict(spec, date_split=old))
+    assert _identity(spec) != _identity(
+        dict(
+            spec,
+            date_split=old,
+            execution=execution_version("daejeon", "main", "average", policy),
+        )
+    )
+    args = ("daejeon", "main", "average", policy)
+    assert execution_version(*args, split=old) == execution_version(*args)
+    assert (
+        execution_version(*args, split=identity)["environment_version"]
+        == "daejeon-independent-01h-v1"
+    )
+    with pytest.raises(ValueError, match="내용"):
+        execution_version(*args, split=dict(identity, split_id="a" * 64))
+
+
+@pytest.mark.parametrize("kind", ["E", "F"])
+def test_old_environment_rejects_operating_calendar(kind):
+    from ai_backend.rebalancing.version import check_checkpoint, execution_version
+
+    spec = {
+        "region": "daejeon",
+        "purpose": "main",
+        "policy": {"policy": kind},
+        "predictor_version": "average",
+        "execution": execution_version("daejeon", "main", "average", kind),
+        "inputs": {"days": {"2026-01-02": {}}},
+    }
+    record = {"schema": 2, "spec": spec}
+    check_checkpoint(record, "daejeon")
+    spec["date_split"] = load_registered_split("daejeon", "v001").identity()
+    check_checkpoint(record, "daejeon")
+    spec["date_split"] = dict(spec["date_split"], version="v002")
+    with pytest.raises(ValueError, match="체크포인트의 날짜표 판본"):
+        check_checkpoint(record, "daejeon")
+    spec["date_split"] = load_registered_split("daejeon", "v002").identity()
+    with pytest.raises(ValueError, match="독립 정책"):
+        check_checkpoint(record, "daejeon")

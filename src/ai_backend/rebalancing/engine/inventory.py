@@ -82,6 +82,7 @@ class InventoryPlanner:
         *,
         shorten_ranges: bool = False,
         seoul_compromise: bool = False,
+        tashu_conflict: str | None = None,
     ) -> None:
         _count(safety_stock)
         _count(spare_capacity)
@@ -91,6 +92,12 @@ class InventoryPlanner:
         # 외부 API의 2시간 기준은 그대로 두고 모의 환경에서만 단축을 허용한다.
         if shorten_ranges and seoul_compromise:
             raise ValueError("재고 단축과 서울 절충을 함께 쓸 수 없습니다.")
+        if tashu_conflict is not None and (
+            tashu_conflict not in ("I00", "I02") or shorten_ranges or seoul_compromise
+        ):
+            raise ValueError("대전 I00/I02는 재고 단축·서울 판본과 혼용할 수 없습니다.")
+        self.tashu_conflict = tashu_conflict
+        self.conflicts = {}
         self.seoul_compromise = seoul_compromise
         self.shorten_ranges = shorten_ranges
         self._ranges: dict[str, InventoryRange] = {}
@@ -100,6 +107,14 @@ class InventoryPlanner:
         self._period_end: datetime | None = None
         self._supplied = False
         self.stats: Counter[str] = Counter()
+
+    def restore_midnight(self, midnight, ranges):
+        if not self.tashu_conflict or self._period_end is not None:
+            raise ValueError("신규 대전의 첫 계획만 복원할 수 있습니다.")
+        self._period_end = midnight + timedelta(hours=2)
+        self._ranges = dict(ranges)
+        self._plans = {k: RangePlan(midnight, self._period_end, 120, 0) for k in ranges}
+        self._status = {k: RangeStatus.OPERATING for k in ranges}
 
     def has_plan(self, at: datetime) -> bool:
         """근무 시작 시 정규 계획 전체가 없거나 만료된 경우만 복구한다."""
@@ -142,7 +157,9 @@ class InventoryPlanner:
                     conflict = lower - upper
                     self.stats["inverted_120m"] += 1
                     self.stats["conflict_bikes"] += conflict
-                    if self.seoul_compromise:
+                    if self.tashu_conflict:
+                        self.conflicts[number] = (lower, upper)
+                    if self.seoul_compromise or self.tashu_conflict == "I02":
                         self._ranges[number] = compromise_range(capacity, lower, upper)
                         self._plans[number] = RangePlan(at, end, 120, conflict)
                         self._status[number] = RangeStatus.COMPROMISE
@@ -177,6 +194,8 @@ class InventoryPlanner:
         rostered_trucks: Mapping[str, int] | None = None,
         offer_network: OfferNetwork | None = None,
     ) -> PolicyInput:
+        if self.tashu_conflict and region != "daejeon":
+            raise ValueError("대전 재고 판본의 지역이 다릅니다.")
         if self.seoul_compromise and region != "seoul":
             raise ValueError("재고 절충은 서울에만 적용합니다.")
         operating = (
@@ -200,6 +219,7 @@ class InventoryPlanner:
         if full_plan or self._period_end != end:
             # 새 구간의 예측이 누락돼도 이전 계획을 연장하지 않는다.
             self._period_end = end
+            self.conflicts.clear()
             self._ranges.clear()
             self._status.clear()
             self._plans.clear()
