@@ -3,6 +3,7 @@
 import argparse
 import mimetypes
 import re
+import subprocess
 from base64 import b64encode
 from html import escape, unescape
 from pathlib import Path
@@ -13,7 +14,7 @@ import markdown2
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "docs/platform/feature-spec.md"
 DEFAULT_OUTPUT = ROOT / "output/docs/feature-spec.html"
-GITHUB_DOCS = "https://github.com/MoDuTa/ai-backend/blob/develop/"
+GITHUB_BLOB = "https://github.com/MoDuTa/ai-backend/blob/"
 
 STYLE = """
 :root {
@@ -75,7 +76,31 @@ pre { overflow: auto; padding: .85rem; background: #ecf5f1; border-radius: .4rem
 """
 
 
-def resolve_reference(match: re.Match[str]) -> str:
+def read_git_reference(ref: str) -> tuple[str, set[str]]:
+    """Resolve a Git reference once and collect the paths it can link to."""
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
+            cwd=ROOT,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+        ).strip()
+        paths = subprocess.check_output(
+            ["git", "ls-tree", "-r", "-z", "--name-only", commit],
+            cwd=ROOT,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+        )
+    except FileNotFoundError as error:
+        raise ValueError("--ref 사용에는 Git이 필요합니다.") from error
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f"--ref의 Git 판본을 읽을 수 없습니다: {ref}") from error
+    return commit, set(paths.rstrip("\0").split("\0"))
+
+
+def resolve_reference(
+    match: re.Match[str], link_base: str, reference_paths: set[str] | None
+) -> str:
     """Embed repository images and point related source files to GitHub."""
     attribute, value = match.groups()
     url = urlsplit(unescape(value))
@@ -92,15 +117,26 @@ def resolve_reference(match: re.Match[str]) -> str:
             raise ValueError(f"지원하지 않는 이미지 형식: {relative}")
         encoded = b64encode(target.read_bytes()).decode("ascii")
         return f'src="data:{content_type};base64,{encoded}"'
-    suffix = urlunsplit(("", "", quote(relative.as_posix()), url.query, url.fragment))
-    return f'href="{escape(GITHUB_DOCS + suffix, quote=True)}"'
+    path = relative.as_posix()
+    if reference_paths is not None and path not in reference_paths:
+        raise ValueError(f"지정한 Git 판본에 링크 대상이 없습니다: {path}")
+    suffix = urlunsplit(("", "", quote(path), url.query, url.fragment))
+    return f'href="{escape(link_base + suffix, quote=True)}"'
 
 
-def render() -> str:
+def render(ref: str | None = None) -> str:
+    commit, reference_paths = (
+        ("develop", None) if ref is None else read_git_reference(ref)
+    )
+    link_base = f"{GITHUB_BLOB}{commit}/"
     fragment = markdown2.markdown(
         SOURCE.read_text(encoding="utf-8"), extras=["tables", "fenced-code-blocks"]
     )
-    content = re.sub(r'\b(href|src)="([^"]+)"', resolve_reference, fragment)
+    content = re.sub(
+        r'\b(href|src)="([^"]+)"',
+        lambda match: resolve_reference(match, link_base, reference_paths),
+        fragment,
+    )
     return f"""<!doctype html>
 <html lang="ko">
 <head>
@@ -122,8 +158,15 @@ def render() -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
-    output = parser.parse_args().output
-    html = render()
+    parser.add_argument(
+        "--ref", help="Pin repository links to the commit resolved from this Git ref."
+    )
+    args = parser.parse_args()
+    try:
+        html = render(args.ref)
+    except ValueError as error:
+        parser.error(str(error))
+    output = args.output
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(html, encoding="utf-8")
     print(output.resolve())

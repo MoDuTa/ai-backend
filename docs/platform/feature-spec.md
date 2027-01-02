@@ -289,4 +289,10 @@
 uv run --locked python scripts/render_platform_spec.py
 ```
 
+기본 HTML의 문서·코드 링크는 `develop`을 가리킨다. 제출본을 만들 때는 최종 커밋을 체크아웃한 상태에서 아래 명령을 실행한다. `--ref`는 지정한 Git 판본을 전체 커밋 SHA로 확인하고, 상대 경로로 연결한 문서와 코드를 그 SHA에 고정한다.
+
+```powershell
+uv run --locked python scripts/render_platform_spec.py --ref (git rev-parse HEAD)
+```
+
 결과는 `output/docs/feature-spec.html`에 저장된다. HTML은 변경된 Markdown에서 필요할 때 다시 생성한다. PDF는 최종 제출 요청 시 확정한 판본에서만 생성한다.
