@@ -427,9 +427,31 @@ uv run --locked pytest -q tests/test_prediction_api.py tests/test_full_plan.py t
 
 10. 서울·대전 병렬 요청, 장애 격리, 동일 요청 재시도, 계획 승계와 응답 재현을 [계약 테스트](../../tests/test_split_api.py)와 [합성 CPU 시험](../../tests/test_split_bundle.py)에서 확인한다. [OpenAPI](openapi-split.json)와 [응답 예시](examples-split.json)는 테스트에서 생성 앱과 대조한다.
 
+### 분리 API의 모델 C 패키지
+
+기존 두 LightGBM 판본은 수치 인코딩과 파일명을 유지한다. 새 `model-c-live-120m-v3`는 `split-v2` 전용이며 지역별로 LightGBM·XGBoost·CatBoost·Random Forest 중 하나를 사용한다. 타깃별 파일을 개별 구현으로 다시 읽을 때 발생하는 인코딩 차이를 줄이기 위해 [공통 복원기](../../src/ai_backend/inference/artifacts.py)와 학습 평가용 변환기를 사용한다. `COMPLETE`와 승인한 명세 해시, 120분 구간과 타깃 6개, 파일명·체크섬·열 순서와 시험 예측을 확인한다. Random Forest는 학습 실행 ID와 scikit-learn 판본이 맞는 skops 파일만 읽는다. 요청·응답 형식은 같다.
+
+v3에서 `station_no`를 학습 피처로 쓰면 패키지 생성과 서버 로딩 시 각 행의 번호를 기준판과 같은 규칙으로 변환해 `sourceStationId`와 대조한다. 서울은 앞자리 0을 뺀 조회 키를 쓰고 대전은 `ST0003`처럼 0을 포함한 전체 번호를 쓴다. 학습 범주 변환에는 원본 `station_no`를 유지한다. 행 순서를 바꿔도 되지만 번호가 누락되거나 다른 대여소를 가리키면 후보 전체를 거절하고 기존 정상 모델을 유지한다. 해당 피처가 없는 모델은 번호 열을 요구하지 않는다.
+
+학습 PC에서 다음과 같이 분리 API용 예측 후보를 만든다. `--split-features`를 생략하면 기존 v1 패키지를 만든다. 이 명령은 로컬 후보를 만들며 S3 게시와 활성화는 별도 승인 절차로 진행한다.
+
+```powershell
+uv run python -m ai_backend.inference.package --kind forecast --region seoul --version c01 --source <학습결과> --output-dir <후보폴더> --split-features <정적피처.parquet> --neighbors <이웃.json>
+```
+
+- 원본 Parquet의 파일 메타데이터는 `region`, 학습 명세와 같은 `run_id`, `local_only=false`를 갖는다. 배포용 `version`과 학습 실행 ID는 별개다. `sourceStationId`는 문자열, `predictionAt`은 KST 10분 경계, `availableAt`은 정책 적용 2분 전보다 이른 시각이다. 대여소와 회차 조합은 고유해야 한다.
+- 식별·시각 열 외에는 학습에 사용한 정적 열의 **인코딩 전 값**만 넣는다. 예를 들어 `station_no`에는 학습 때 사용한 원본 문자열을 넣는다. 학습 사전으로 LightGBM·Random Forest의 코드를 복원하고 XGBoost는 저장된 범주형 자료형을 적용한다. CatBoost는 저장된 문자열 변환과 결측 토큰을 사용한다. 최근 실적·이웃 집계는 요청마다 다시 계산한다. T4·N-D는 추가로 `usageHistory`가 필요하며 이웃을 쓰지 않으면 `--neighbors`를 생략한다.
+- 생성기는 [패키지 검사](../../src/ai_backend/inference/package.py)에서 같은 복원기로 첫 행과 모의 동적 값의 시험 추론을 수행한다. 합성 검증 범위는 [알고리즘별 회귀 시험](../../tests/test_split_forecast.py)에 있다. 실제 기간의 정적 행 생성과 승인 대상 대여소의 전 구간 확보율 검증은 별도다.
+
+### PPO 체크포인트 호환성
+
+두 지역의 E0-A 24열과 T 57열, 서울 전용 E0-A 28열은 각자 학습한 관측 순서·정규화 통계·행동 규칙으로 복원한다. E0-A와 T의 학습 실행 ID나 학습 단계가 같을 필요는 없다. 지역과 본 학습 판본, 적용 가능한 달력과 배차 조건을 각각 확인한다. 기존 E/F나 개발용·로컬 전용 체크포인트는 그대로 배포할 수 없다. 모델 채택과 공유 승인은 이 검사로 대체하지 않는다.
+
+PyTorch가 텐서 자료형을 암묵적으로 바꾸면 로딩 자체는 성공해도 정책 점수가 달라질 수 있다. [운영 복원기](../../src/ai_backend/api/independent_artifacts.py)는 `policy.pt`를 CPU에 읽고 이름·크기·자료형을 대조한 뒤 학습과 같은 가중치·통계 검사를 적용한다. 운영에서는 평가 모드로 행동을 결정하며 재개용 옵티마이저와 난수 상태를 읽지 않는다. [합성 체크포인트 대조](../../tests/test_split_policy_compatibility.py)에서는 학습과 서버가 같은 재고에서 선택한 지급액·트럭 목표와 고갈 시 규칙 위임을 비교한다. 실제 채택 후보별 검산은 게시 전에 따로 수행한다.
+
 ### 배포 묶음 점검
 
-- `python -m ai_backend.inference.server --mode split`으로 실행한다. 기존 v1과 통합 v2는 각각 `--mode v1`, `--mode v2`다. 분리형은 inference·rl·api-models 의존성을 설치한다.
+- `python -m ai_backend.inference.server --mode split`으로 실행한다. 기존 v1과 통합 v2는 각각 `--mode v1`, `--mode v2`다. [분리형 이미지](../../Dockerfile.split)는 `uv sync --locked --only-group inference-s3 --only-group rl`로 네 가지 회귀 알고리즘과 CPU PyTorch를 설치한다. 모델 파일 복원용 임시 디렉터리에 쓰기 권한이 필요하다. 읽기 전용 컨테이너에서는 `/tmp`에 모델 파일 크기를 고려한 임시 볼륨을 제공한다.
 - `models/{region}/active.json`의 `format`은 `split-v2`다. 공통 참조 형식은 [Release](../../src/ai_backend/api/independent_artifacts.py)에 정의한다. 묶음·개별 버전은 최대 40자이고 승인된 파일은 같은 버전으로 덮어쓰지 않는다. CSV는 stationId·stationNo·centerId·capacity·latitude·longitude·changedAt이 필요하다. tenantId가 있으면 요청 지역과 대조한다.
 - `centerMap`은 예를 들어 서울에서 `{"center-001":"이수"}`, 대전에서 `{"center-002":"mock-1"}`이다. 실제 매핑과 근무표는 배포 전에 해당 지역 담당자가 확인한다. 합성 대수를 실측 대수로 해석하지 않는다.
 - T는 `models/{region}/policy/truck/{version}/manifest.json`과 `policy.pt`를 읽는다. 승인된 T의 `spec.mileage_partner`는 규칙 C 또는 실행 ID·양수 학습 단계·가중치 체크섬이 고정된 E0-A여야 한다. 학습 상대와 운영 시점의 마일리지 정책은 별도로 선택한다. T를 채택하지 않은 지역은 `truck: "RULE"`로 지정한다. 새 묶음에서 로드가 실패하면 이전 활성 판본을 유지한다. 운영 중 T의 개별 추론이 실패하면 규칙으로 전환한다.
@@ -464,6 +486,8 @@ uv run --locked pytest -q tests/test_prediction_api.py tests/test_full_plan.py t
 | 결과 해석 | 내부 보류·규칙 위임·모델 장애에 의한 대체·명시적 0을 추적한다. 대체 성공으로 학습 정책 적용률을 올리지 않는다. 기존 응답으로 구분할 수 없는 사유는 내부 기록에 보존하고 외부 계약 변경은 별도 협의한다. |
 
 ### 분리 API 로컬 검증 기록
+
+- [지역별 모델 조합 시험](../../tests/test_split_integration.py)은 두 지역이 서로 다른 알고리즘을 선택한 상태에서 세 API의 개별 판본과 서울 후보의 손상 시 정상 묶음 유지 여부를 검사한다. `uv run --locked --group rl pytest tests/test_split_integration.py tests/test_split_forecast.py tests/test_split_policy_compatibility.py`로 관련 합성 시험을 실행한다.
 
 - 서울·대전 분리 API 전용 테스트 25건이 통과했다. 합성 CPU 시험에는 모델 C, 24열 E0-A와 독립 T를 포함했다.
 - Docker의 demo와 production 이미지를 모두 빌드했다. demo에서 두 지역의 수요·마일리지·트럭 요청 총 6건은 모두 HTTP 200으로 유효한 결과를 반환했다. 이때 트럭은 규칙 배차였다. production에서 모델 경로가 비어 있으면 두 지역 모두 준비 상태가 503이었다.

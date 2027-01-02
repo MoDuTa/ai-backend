@@ -1,6 +1,6 @@
 """A13 · 기동 시 검증하는 CPU 전용 지자체별 독립 정책 묶음.
 
-서비스 수요 예측에는 인코딩을 완료한 마감 전 피처만 사용한다. 배차 규칙용
+서비스 수요 예측에는 마감 전 정적 피처와 요청 실적을 사용한다. 배차 규칙용
 평균은 서비스 모델 C와 분리하고 서울 28열은 과거 평균의 앞 두 구간만 받는다.
 """
 
@@ -19,6 +19,14 @@ import pyarrow.parquet as pq
 import torch
 from pydantic import Field
 
+from ai_backend.inference.artifacts import LIVE_FORMAT, Reference, restore_component
+from ai_backend.inference.split_forecast import (
+    TARGETS,
+    BatchPredictor,
+    EncodedLightGBM,
+    LiveModel,
+    row_index,
+)
 from ai_backend.rebalancing.adapters.base import return_options
 from ai_backend.rebalancing.contracts import Demand, StationForecast, Usage
 from ai_backend.rebalancing.contracts.independent import MileageStation, MileageView
@@ -31,7 +39,6 @@ from ai_backend.rebalancing.observations import HISTORY_WIDTH, SlotLayout
 from ai_backend.rebalancing.policy_checkpoints import _restore_policy
 from ai_backend.rebalancing.predictors import HistoricalAveragePredictor
 from ai_backend.rebalancing.version import check_checkpoint
-from ai_backend.training.prediction_horizons import PredictionHorizon
 
 from .independent import IndependentRuntime
 from .independent_input import LEAD, REGIONS, StationRef
@@ -46,7 +53,6 @@ class Reader(Protocol):
 
 Version = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$")]
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
-TARGETS = PredictionHorizon(120).targets
 MIB = 1024 * 1024
 
 
@@ -239,6 +245,28 @@ def _calendar(read: Reader, release: Release) -> frozenset[date]:
     return frozenset(days)
 
 
+def _restore_deployed_policy(read, root, manifest, model):
+    """학습 통계와 정책 가중치만 CPU에 복원한다. 잘못된 자료형의 암묵적 변환을 막는다."""
+    raw = _verified(read, root + "/policy.pt", manifest["sha256"]["policy.pt"], 8 * MIB)
+    state = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
+    expected = model.state_dict()
+    if (
+        not isinstance(state, dict)
+        or state.keys() != expected.keys()
+        or any(
+            not isinstance(value, torch.Tensor)
+            or value.dtype != expected[key].dtype
+            or value.shape != expected[key].shape
+            or value.layout != torch.strided
+            or value.device.type != "cpu"
+            for key, value in state.items()
+        )
+    ):
+        raise ValueError("PPO 가중치의 이름·자료형·크기가 정책 구조와 다릅니다.")
+    _restore_policy(model, manifest, state)
+    model.eval().requires_grad_(False)
+
+
 def _mileage(read: Reader, release: Release):
     ref = release.mileage
     root = f"models/{release.region}/policy/mileage/{ref.version}"
@@ -255,20 +283,18 @@ def _mileage(read: Reader, release: Release):
     layout = SlotLayout(tuple(policy["station_ids"]), tuple(policy["center_ids"]))
     if (
         manifest.get("local_only") is not False
+        or type(manifest["steps"]) is not int
         or manifest["steps"] <= 0
         or policy_spec(layout, ActionSpace.MILEAGE, width) != policy
     ):
         raise ValueError("E0-A 본 실험과 대여소·관측·행동 판본이 다릅니다.")
-    raw = _verified(read, root + "/policy.pt", manifest["sha256"]["policy.pt"], 8 * MIB)
-    state = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
     with torch.device("cpu"):
         model = MileageModel(
             layout,
             [date.fromisoformat(day) for day in spec["holidays"]],
             state_width=width,
         )
-    _restore_policy(model, manifest, state)
-    model.eval()
+    _restore_deployed_policy(read, root, manifest, model)
     return model
 
 
@@ -354,58 +380,72 @@ class _Average:
 
 
 class _Forecast:
-    """마감 전에 고정한 LightGBM 인코딩 행을 서비스 시각에만 사용한다."""
+    """회차별로 입력을 확인하고 선택한 모델에 대여소 배치를 전달한다."""
+
+    predictor: BatchPredictor
 
     def __init__(self, read: Reader, release: Release, sources):
-        from lightgbm import Booster
-
         ref = release.forecast
         root = f"models/{release.region}/forecast/{ref.version}"
-        manifest = json.loads(_verified(read, root + "/manifest.json", ref.sha256, MIB))
+        manifest = json.loads(
+            _verified(read, root + "/manifest.json", ref.sha256, 16 * MIB)
+        )
         columns = manifest["feature_columns"]
+        live = manifest["format"] == LIVE_FORMAT
         if (
             manifest["region"] != release.region
             or manifest["format"]
-            not in ("lightgbm-encoded-120m-v1", "lightgbm-live-120m-v2")
-            or manifest["run_id"] != ref.version
+            not in ("lightgbm-encoded-120m-v1", "lightgbm-live-120m-v2", LIVE_FORMAT)
+            or (live and release.format != "split-v2")
+            or (not live and manifest["run_id"] != ref.version)
             or not columns
             or len(columns) != len(set(columns))
             or manifest["local_only"] is not False
         ):
             raise ValueError("120분 모델 C의 지역·형식·공유 범위를 확인하세요.")
         files = manifest["sha256"]
-        self.models = []
-        for target in TARGETS:
-            filename = target + ".txt"
-            raw = _verified(read, root + "/" + filename, files[filename], 128 * MIB)
-            model = Booster(model_str=raw.decode())
-            if model.feature_name() != columns or model.num_model_per_iteration() != 1:
-                raise ValueError("모델 C의 열 순서 또는 출력 수가 다릅니다.")
-            self.models.append(model)
-        raw = _verified(
-            read, root + "/features.parquet", files["features.parquet"], 256 * MIB
-        )
+
+        def checked(filename, limit):
+            return _verified(read, root + "/" + filename, files[filename], limit)
+
+        if live:
+            if read(root + "/COMPLETE", 64) != ref.sha256.encode("ascii"):
+                raise ValueError("승인한 모델 C 명세와 완료 표시가 다릅니다.")
+            component = restore_component(
+                read,
+                root + "/",
+                release.region,
+                "forecast",
+                Reference(version=ref.version, sha256=ref.sha256),
+                manifest,
+                split=True,
+            )
+        else:
+            self.predictor = EncodedLightGBM(checked, columns)
+        raw = checked("features.parquet", 256 * MIB)
         table = pq.read_table(io.BytesIO(raw))
         metadata = table.schema.metadata or {}
-        if (
+        if not live and (
             metadata.get(b"region") != release.region.encode()
             or metadata.get(b"run_id") != ref.version.encode()
         ):
             raise ValueError("인코딩 피처의 지역과 모델 판본이 다릅니다.")
-        ids, times, arrived = [
-            table[key].to_pylist()
-            for key in ("sourceStationId", "predictionAt", "availableAt")
-        ]
+        self.rows = row_index(table, sources)
         self.dynamic = None
-        if manifest["format"] == "lightgbm-live-120m-v2":
+        if live or manifest["format"] == "lightgbm-live-120m-v2":
             from ai_backend.inference.split_features import LiveColumns
 
             self.dynamic = LiveColumns(
                 release.region, columns, manifest.get("neighbors", {}), table
             )
+        if live:
+            self.predictor = LiveModel(component, table, self.dynamic)
+            # 정적 열은 Arrow로 공유하고, 동적 열을 채울 요청별 사본만 할당한다.
+            self.data = np.broadcast_to(np.nan, (table.num_rows, len(columns)))
+            return
         self.data = np.column_stack(
             [
-                np.full(len(ids), np.nan)
+                np.full(table.num_rows, np.nan)
                 if self.dynamic and col in self.dynamic.selected
                 else table[col].to_numpy()
                 for col in columns
@@ -413,23 +453,6 @@ class _Forecast:
         ).astype(np.float64, copy=False)
         if np.isinf(self.data).any():
             raise ValueError("무한대 피처를 사용할 수 없습니다.")
-        self.rows = {}
-        for i, (key, at, observed) in enumerate(zip(ids, times, arrived, strict=True)):
-            items = self.rows.setdefault(at, {})
-            if (
-                key not in sources
-                or key in items
-                or not isinstance(at, datetime)
-                or at.utcoffset() != release.probe.at.utcoffset()
-                or at.minute % 10
-                or at.second
-                or at.microsecond
-                or observed >= at - LEAD
-            ):
-                raise ValueError("모델 C 입력의 마감 또는 대여소·시각 키 오류입니다.")
-            items[key] = i
-        if not self.rows:
-            raise ValueError("모델 C 피처가 없습니다.")
 
     def coverage_at(self, at) -> set[str]:
         return set(self.rows.get(at, ()))
@@ -450,12 +473,13 @@ class _Forecast:
         if not keys:
             return {}
         # 정적 인코딩 행은 공유하되 요청마다 별도 사본에 이번 회차 실적을 쓴다.
-        data = self.data[[items[key] for key in keys]]
+        indices = [items[key] for key in keys]
+        data = self.data[indices]
         if self.dynamic:
             self.dynamic.fill(snapshot, keys, items, data)
-        values = zip(
-            *(m.predict(data, num_threads=1) for m in self.models), strict=True
-        )
+        values = self.predictor.predict(data, indices)
+        if values.shape != (len(keys), len(TARGETS)):
+            raise ValueError("모델 C의 대여·반납 출력 크기가 다릅니다.")
         output = {}
         for key, row in zip(keys, values, strict=True):
             nums = list(map(float, row))
@@ -483,19 +507,15 @@ def _truck_policy(read, release):
     if (
         policy != truck_spec(layout)
         or manifest.get("local_only") is not False
+        or type(manifest["steps"]) is not int
         or manifest["steps"] <= 0
         or not any(sum(r["actions"]) > r["forced_actions"] for r in manifest["updates"])
     ):
         raise ValueError("트럭 정책 판본·학습 이력·게시 조건을 확인하세요.")
-    raw = _verified(read, root + "/policy.pt", manifest["sha256"]["policy.pt"], 8 * MIB)
     with torch.device("cpu"):
         model = truck_model(layout, _calendar(read, release))
-    _restore_policy(
-        model,
-        manifest,
-        torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True),
-    )
-    interventions = model.eval().requires_grad_(False).interventions
+    _restore_deployed_policy(read, root, manifest, model)
+    interventions = model.interventions
     if release.region == "seoul":
         from ai_backend.inference.split_truck import scheduled_truck
 
@@ -539,6 +559,7 @@ def load_release(read: Reader, tenant: str, release: Release, *, slot: datetime)
     if release.probe.station_id not in stations:
         raise ValueError("승인 기준판의 검산 대여소를 매핑할 수 없습니다.")
     verify_offer(mileage, release, stations)
+    # 검산은 학습 달력으로 재현하고 실제 요청에는 운영 달력을 적용한다.
     mileage.holidays = _calendar(read, release)
     average = _Average(
         _verified(

@@ -29,6 +29,7 @@ Version = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")]
 HEX = r"^[0-9a-f]{64}$"
 MIB = 1024**2
 HORIZON = PredictionHorizon(120)
+LIVE_FORMAT = "model-c-live-120m-v3"
 SUFFIXES = {
     "lightgbm": ("txt",),
     "catboost": ("cbm",),
@@ -75,13 +76,14 @@ def _verified(read: Read, key: str, limit: int, expected: str) -> bytes:
     return data
 
 
-def _forecast_files(record: dict) -> dict:
+def _forecast_files(record: dict, *, split=False) -> dict:
     columns = record["feature_columns"]
     categorical = record["categorical"]
     algorithm = record["algorithm"]
     models = record["models"]
     if (
-        record["format"] != "model-c-120m-v1"
+        record["format"] != (LIVE_FORMAT if split else "model-c-120m-v1")
+        or algorithm not in SUFFIXES
         or record["max_minutes"] != 120
         or record["prediction_intervals"] != [list(pair) for pair in HORIZON.intervals]
         or not isinstance(columns, list)
@@ -214,6 +216,20 @@ def load_component(read: Read, region: str, kind: str, ref: Reference) -> Compon
     if read(root + "COMPLETE", 64) != ref.sha256.encode("ascii"):
         raise ValueError("승인된 명세와 완료 표시가 다릅니다.")
     record = json.loads(_verified(read, root + "manifest.json", 16 * MIB, ref.sha256))
+    return restore_component(read, root, region, kind, ref, record)
+
+
+def restore_component(
+    read: Read,
+    root: str,
+    region: str,
+    kind: str,
+    ref: Reference,
+    record: dict,
+    *,
+    split=False,
+) -> Component:
+    """완료 표시와 명세 해시를 확인한 호출자에게 CPU 모델을 복원한다."""
     if (
         record["region"] != region
         or record["version"] != ref.version
@@ -222,7 +238,7 @@ def load_component(read: Read, region: str, kind: str, ref: Reference) -> Compon
     ):
         raise ValueError("패키지 지역·판본·공유 조건이 다릅니다.")
     if kind == "forecast":
-        files = _forecast_files(record)
+        files = _forecast_files(record, split=split)
         limit = 256 * MIB
     else:
         if (
@@ -233,7 +249,10 @@ def load_component(read: Read, region: str, kind: str, ref: Reference) -> Compon
         files = {"policy": "policy.pt"}
         limit = 8 * MIB
     hashes = record["sha256"]
-    if set(hashes) != set(files.values()):
+    expected = set(files.values())
+    if split:
+        expected.add("features.parquet")
+    if set(hashes) != expected:
         raise ValueError("필수 파일과 체크섬 목록이 다릅니다.")
     models = {}
     # 파일명은 계약과 대조했다. 지역·판본별로 사본을 격리하고 복원 즉시 지운다.

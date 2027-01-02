@@ -6,7 +6,7 @@ ENV PYTHONPATH=/app/src PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
 RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
     && rm -rf /var/lib/apt/lists/* && pip install --no-cache-dir uv==0.13.10
 COPY pyproject.toml uv.lock ./
-RUN uv sync --locked --only-group inference --only-group rl --only-group api-models --no-install-project
+RUN uv sync --locked --only-group inference-s3 --only-group rl --no-install-project
 COPY src/ai_backend ./src/ai_backend
 USER 10001:10001
 EXPOSE 8000

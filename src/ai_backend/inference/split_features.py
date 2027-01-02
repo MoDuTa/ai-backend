@@ -50,6 +50,8 @@ class LiveColumns:
         return self.history is None or history_matches(station, self.history[index])
 
     def fill(self, snapshot, keys, items, data):
+        if not self.selected:
+            return
         history = None
         if self.history is not None:
             # 연결 수는 유지하되 보류 지점의 요청 누적값과 T4 이력은 모두 집계에서 뺀다.

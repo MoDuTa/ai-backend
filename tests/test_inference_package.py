@@ -57,7 +57,7 @@ def forecast(tmp_path):
     return _forecast_candidate(tmp_path, "slot_10min")
 
 
-def _forecast_candidate(tmp_path, column):
+def _forecast_candidate(tmp_path, column, *, training=None):
     folder = tmp_path / "후보" / "artifacts"
     folder.mkdir(parents=True)
     record = {
@@ -74,10 +74,13 @@ def _forecast_candidate(tmp_path, column):
         "models": {},
         "model_sha256": {},
     }
+    if training is None:
+        training = np.arange(20, dtype=float).reshape(10, 2), np.zeros(10)
+    features, labels = training
     for i, target in enumerate(PredictionHorizon(120).targets):
         data = lgb.Dataset(
-            np.arange(20, dtype=float).reshape(10, 2),
-            label=np.full(10, i + 1),
+            features,
+            label=labels + i + 1,
             feature_name=record["feature_columns"],
         )
         model = lgb.train(
@@ -166,54 +169,9 @@ def test_reject_forecast(tmp_path, forecast, problem):
 
 @pytest.mark.parametrize("algorithm", ["random_forest", "xgboost", "catboost"])
 def test_other_forecast_formats(tmp_path, algorithm):
-    import catboost
-    import sklearn
     import xgboost
-    from sklearn.ensemble import RandomForestRegressor
 
-    from ai_backend.training.model_artifacts import write_model
-
-    source = tmp_path / "training"
-    source.mkdir()
-    record = {
-        "run_id": "run-02",
-        "profile": "basic",
-        "local_only": False,
-        "region": "daejeon",
-        "feature_columns": ["slot"],
-        "categorical": [],
-        "max_minutes": 120,
-        "algorithm": algorithm,
-        "models": {},
-        "model_sha256": {},
-    }
-    x = np.arange(10, dtype=float).reshape(10, 1)
-    y = x[:, 0]
-    if algorithm == "random_forest":
-        suffix = "skops"
-        model = RandomForestRegressor(n_estimators=1, random_state=42).fit(x, y)
-        record.update(random_forest_version=sklearn.__version__, category_values={})
-    elif algorithm == "xgboost":
-        suffix = "ubj"
-        matrix = xgboost.DMatrix(x, label=y, feature_names=["slot"], nthread=1)
-        model = xgboost.train({"nthread": 1}, matrix, num_boost_round=1)
-        record.update(
-            xgboost_version=xgboost.__version__,
-            category_values={},
-            training_settings={},
-        )
-    else:
-        suffix = "cbm"
-        model = catboost.CatBoostRegressor(
-            iterations=1, thread_count=1, verbose=False, allow_writing_files=False
-        )
-        model.fit(catboost.Pool(x, y, feature_names=["slot"]))
-    for target in PredictionHorizon(120).targets:
-        path = source / f"{target}.{suffix}"
-        write_model(path, model, target, record)
-        record["models"][target] = path.name
-        record["model_sha256"][target] = digest(path)
-    write_record(source, record)
+    source, model, x = other_forecast_candidate(tmp_path, algorithm)
     path = build_package(source, tmp_path, "daejeon", "forecast", "v02")
     restored = reload_package(tmp_path, path, "forecast")
     saved = restored.manifest
@@ -229,6 +187,58 @@ def test_other_forecast_formats(tmp_path, algorithm):
     for key, expected in zip(batch.station_numbers, model.predict(sample), strict=True):
         demand = Demand(float(expected), float(expected))
         assert result[key] == StationForecast(demand, demand, demand)
+
+
+def other_forecast_candidate(tmp_path, algorithm, column="slot"):
+    import catboost
+    import sklearn
+    import xgboost
+    from sklearn.ensemble import RandomForestRegressor
+
+    from ai_backend.training.model_artifacts import write_model
+
+    source = tmp_path / "training"
+    source.mkdir()
+    record = {
+        "run_id": "run-02",
+        "profile": "basic",
+        "local_only": False,
+        "region": "daejeon",
+        "feature_columns": [column],
+        "categorical": [],
+        "max_minutes": 120,
+        "algorithm": algorithm,
+        "models": {},
+        "model_sha256": {},
+    }
+    x = np.arange(10, dtype=float).reshape(10, 1)
+    y = x[:, 0]
+    if algorithm == "random_forest":
+        suffix = "skops"
+        model = RandomForestRegressor(n_estimators=1, random_state=42).fit(x, y)
+        record.update(random_forest_version=sklearn.__version__, category_values={})
+    elif algorithm == "xgboost":
+        suffix = "ubj"
+        matrix = xgboost.DMatrix(x, label=y, feature_names=[column], nthread=1)
+        model = xgboost.train({"nthread": 1}, matrix, num_boost_round=1)
+        record.update(
+            xgboost_version=xgboost.__version__,
+            category_values={},
+            training_settings={},
+        )
+    else:
+        suffix = "cbm"
+        model = catboost.CatBoostRegressor(
+            iterations=1, thread_count=1, verbose=False, allow_writing_files=False
+        )
+        model.fit(catboost.Pool(x, y, feature_names=[column]))
+    for target in PredictionHorizon(120).targets:
+        path = source / f"{target}.{suffix}"
+        write_model(path, model, target, record)
+        record["models"][target] = path.name
+        record["model_sha256"][target] = digest(path)
+    write_record(source, record)
+    return source, model, x
 
 
 @pytest.fixture
