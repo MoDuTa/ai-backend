@@ -524,7 +524,9 @@ def test_live_slot_is_independent_and_discards_late_callbacks():
         "manual", Progress("data", "입력", 0, 0.0, 60), "data", False
     )
     original = job.status
-    policy = job.policy
+    policies = job.policies.copy()
+    assert set(policies) == {"seoul", "daejeon"}
+    assert policies["seoul"] is not policies["daejeon"]
     first = job.tuning_sink()
     event = snapshot(Execution("seoul", "demo"))
     first(event)
@@ -536,7 +538,9 @@ def test_live_slot_is_independent_and_discards_late_callbacks():
     next_sink(resumed)
     first(replace(event, attempt=3))
     assert job.tuning == resumed
-    assert job.status is original and job.policy is policy
+    assert job.status is original
+    assert set(job.policies) == set(policies)
+    assert all(job.policies[region] is policy for region, policy in policies.items())
 
 
 def test_reopen_progress_before_ready_and_during_fit(tmp_path):
