@@ -7,7 +7,10 @@ from pathlib import Path
 from ai_backend.checkpoint_files import direct_path
 from ai_backend.features.data_versions import checksum
 from ai_backend.inference.artifacts import HEX, LIVE_FORMAT, MIB, forecast_files
-from ai_backend.inference.package import forecast_manifest
+from ai_backend.inference.package import (
+    check_policy_deployment_compatibility,
+    forecast_manifest,
+)
 from ai_backend.rebalancing.regions import SEOUL, get_region
 from ai_backend.training.model_c_metrics import SELECTION_METRICS, target_average
 from ai_backend.training.model_catalog import (
@@ -146,6 +149,7 @@ def _forecast_candidate(run: ModelRun) -> DeploymentCandidate:
 def _check_policy(saved: SavedRun) -> None:
     if saved.policy not in ("E0-A", "T") or saved.spec["purpose"] != "main":
         raise ValueError("본학습 E0-A 또는 T만 지원합니다.")
+    check_policy_deployment_compatibility(saved.spec)
     if saved.policy == "T" and saved.spec["predictor_version"].startswith("model-c:"):
         raise ValueError("운영 트럭은 과거 평균으로 학습한 T만 지원합니다.")
     from ai_backend.rebalancing.gym_env import policy_spec

@@ -20,6 +20,7 @@ from .deployment_models import (
     list_deployment_models,
     policy_candidate,
 )
+from .deployment_publication import publication_panel
 from .workspace_elements import empty_state, workspace_heading
 
 
@@ -512,5 +513,6 @@ def deployment_workspace(models: Path, drive, region: str, output: Path):
                         "재검증", icon="fact_check", on_click=verify
                     ).props("outline")
                 package_warning = ui.label("").classes("subtle").props('role="status"')
+            publication_panel(region, lambda: packages.get(package_picker.value))
     update_controls()
     return refresh

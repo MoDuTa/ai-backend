@@ -469,6 +469,8 @@ PyTorch가 텐서 자료형을 암묵적으로 바꾸면 로딩 자체는 성공
 
 서울 C0를 마일리지 상대로 학습한 T는 날짜별 `seoul_campaign` 근거를 패키지에 보존한다. 배포 후보 조회와 패키지 생성, 운영 로더는 지원하는 캠페인 판본, 학습일과 적용일의 일치, 출처, 0 이상의 정수 대상 수, SHA-256 형식의 명단 해시를 확인한다.
 
+[S3 게시 도구](../../src/ai_backend/inference/s3_deployment.py)는 운영 경로의 파일에 SHA-256과 조건부 쓰기를 적용한다. 같은 내용은 재사용하고 파일 대조가 끝나면 `models/<지역>/deployments/<묶음 판본>/deployment.json`을 게시한다. 운영 전환에서 원격 파일과 최신 기준판으로 복원한 뒤 `models/<지역>/active.json`을 갱신한다. 직전 포인터는 `models/<지역>/releases/<묶음 판본>/active.json`에 보존한다. 첫 전환은 객체 없음 조건, 기존 포인터 교체는 조회한 ETag의 일치 조건을 사용한다. [S3 조건부 쓰기](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
+
 ### 배포 묶음 점검
 
 - `python -m ai_backend.inference.server --mode split`으로 실행한다. 기존 v1과 통합 v2는 각각 `--mode v1`, `--mode v2`다. [분리형 이미지](../../Dockerfile.split)는 `uv sync --locked --only-group inference-s3 --only-group rl`로 네 가지 회귀 알고리즘과 CPU PyTorch를 설치한다. 모델 파일 복원용 임시 디렉터리에 쓰기 권한이 필요하다. 읽기 전용 컨테이너에서는 `/tmp`에 모델 파일 크기를 고려한 임시 볼륨을 제공한다.
