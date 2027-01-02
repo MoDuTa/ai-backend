@@ -75,7 +75,12 @@ def record(day=1, algorithm="lightgbm", region="seoul", basis=RECORDED_TARGET_BA
         "comparison_context": context,
         "monthly": {"2025-03": deepcopy(row)},
         "overall": row,
-        "demand_comparison": {"monthly": {"2025-03": deepcopy(pair)}, "overall": pair},
+        "demand_comparison": {
+            "version": "recorded_56d_v4",
+            "inputs": {"2025-03": {"2025-02": "b" * 64}},
+            "monthly": {"2025-03": deepcopy(pair)},
+            "overall": pair,
+        },
         "inventory_comparison": {
             "monthly": {"2025-03": deepcopy(stock)},
             "overall": stock,

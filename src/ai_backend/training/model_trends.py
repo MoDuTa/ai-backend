@@ -82,6 +82,13 @@ def _cohort(model, report, policy, key, comparison, metric, samples, paired):
     # Inventory is external to the feature files. Require complete monthly
     # stock coverage metadata and the same persistence benchmark as well.
     stock = key.startswith("inventory_")
+    demand_inputs = None
+    if paired and not stock:
+        version, inputs = comparison.get("version"), comparison.get("inputs")
+        # read_report retains these fields only when every month's provenance is valid.
+        if not version or not inputs:
+            return None
+        demand_inputs = [version, inputs]
     counts = []
     if paired or stock:
         if (
@@ -137,6 +144,8 @@ def _cohort(model, report, policy, key, comparison, metric, samples, paired):
     if total != samples:
         return None
     conditions = [context, policy, model.horizon.max_minutes, paired, counts]
+    if demand_inputs is not None:
+        conditions.append(demand_inputs)
     return sha256(json.dumps(conditions, sort_keys=True).encode()).hexdigest()
 
 

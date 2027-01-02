@@ -20,6 +20,7 @@ from ai_backend.features.regions import (
     regional_output,
     shared_artifact_dir,
 )
+from ai_backend.training.demand_baselines import saved_provenance
 from ai_backend.training.evaluation_context import (
     FLOW_SCORING_VERSION,
     comparison_context_from_references,
@@ -666,6 +667,7 @@ def read_report(
                 result["demand_comparison"] = {
                     "overall": overall,
                     "monthly": monthly,
+                    **saved_provenance(comparison, monthly, region),
                     "notes": {
                         month: note for month, note in comparison.get("notes", {}).items()
                         if month in result["monthly"] and isinstance(note, str) and note
