@@ -61,6 +61,7 @@ def test_policy_candidates_and_earlier_step(tmp_path, monkeypatch, region, tenan
     pytest.importorskip("gymnasium")
     pytest.importorskip("torch")
     from ai_backend.inference.split_demo import demo_files
+    from ai_backend.rebalancing.version import execution_version
 
     monkeypatch.chdir(tmp_path)
     at = datetime(2026, 1, 2, 8, tzinfo=timezone(timedelta(hours=9)))
@@ -96,7 +97,31 @@ def test_policy_candidates_and_earlier_step(tmp_path, monkeypatch, region, tenan
     assert earlier.steps == 144 and earlier.folder.name == "step-000000144"
     assert earlier.blocked_reason and "직접 선택" in earlier.blocked_reason
     policy_candidate(region, "mileage", 144).verify_weights()
-    (earlier.folder.parent / "step-000000288" / "COMPLETE").write_text("broken")
+
+    latest = earlier.folder.parent / "step-000000288"
+    record = json.loads((latest / "manifest.json").read_bytes())
+    spec = record["spec"]
+    model = "model-" + "a" * 64
+    spec["predictor_version"] = "model-c:" + model
+    spec["model_period_sha256"] = "2" * 64
+    spec["execution"] = execution_version(
+        region, "main", spec["predictor_version"], "T"
+    )
+    for day in spec["inputs"]["days"].values():
+        day.update(
+            forecast_model=model,
+            forecast_inference="dynamic-v1",
+            profiles_sha256="1" * 64,
+        )
+    write_record(latest, record)
+    digest = sha256((latest / "manifest.json").read_bytes()).hexdigest()
+    (latest / "COMPLETE").write_text(digest, encoding="ascii")
+    rows, errors = list_deployment_models(tmp_path / "models", region=region)
+    assert not errors
+    truck = next(row for row in rows if row.kind == "truck")
+    assert truck.blocked_reason and "과거 평균" in truck.blocked_reason
+
+    (latest / "COMPLETE").write_text("broken")
     rows, errors = list_deployment_models(tmp_path / "models", region=region)
     assert [row.kind for row in rows] == ["mileage"]
     assert len(errors) == 1 and "체크섬" in errors[0]

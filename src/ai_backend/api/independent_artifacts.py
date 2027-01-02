@@ -511,6 +511,8 @@ def _truck_policy(read, release):
     layout = SlotLayout(tuple(policy["station_ids"]), tuple(policy["center_ids"]))
     if (
         policy != truck_spec(layout)
+        # 운영 배차는 과거 평균 전용이다. 모델 C 회고 실험을 묵시적으로 전환하지 않는다.
+        or manifest["spec"]["predictor_version"].startswith("model-c:")
         or manifest.get("local_only") is not False
         or type(manifest["steps"]) is not int
         or manifest["steps"] <= 0

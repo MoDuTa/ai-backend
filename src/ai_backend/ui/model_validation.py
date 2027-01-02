@@ -50,6 +50,7 @@ from ai_backend.ui.model_c_results import (
     evaluation_summary,
 )
 from ai_backend.ui.model_diagnostics import settings_panel, training_panel
+from ai_backend.ui.model_trends import ModelTrends
 from ai_backend.ui.q04 import q04_panel
 from ai_backend.ui.realtime_validation import realtime_validation_panel
 from ai_backend.ui.rl_compatibility import model_period, saved_model
@@ -124,32 +125,36 @@ def validation_workspace(
     busy = False
     update_submit: Callable[[], None] | None = None
 
-    with ui.element("main").classes("catalog-layout validation-layout"):
-        with ui.element("section").classes("dashboard-card"):
-            with ui.row().classes("w-full items-center justify-between gap-2"):
-                workspace_heading("모델 목록", "view_list")
-                refresh = ui.button("모델 새로고침", icon="refresh").props(
-                    "outline no-caps"
-                )
-            shared_status = ui.label().classes("subtle break-words")
-            summary = (
-                ui.label().classes("subtle break-words").props('aria-live="polite"')
-            )
+    def open_from_trend(item: ModelRun) -> None:
+        if busy or scanning or item.identity not in model_buttons:
+            return
+        select_model(item)
+        ui.run_javascript(f"getHtmlElement({detail.id})?.scrollIntoView()")
+
+    with ui.column().classes("validation-overview"):
+        with ui.row().classes("w-full items-center gap-3"):
             operator_filter = (
                 ui.select({"all": "전체 실행자"}, value="all", label="실행자")
                 .props("outlined dense")
-                .classes("w-full")
+                .style("flex: 1 1 160px; min-width: 0")
             )
             group_filter = (
                 ui.select({"*": "전체 실험 그룹"}, value="*", label="실험 그룹")
                 .mark("validation-experiment-group")
                 .props("outlined dense use-input")
-                .classes("w-full")
+                .style("flex: 2 1 220px; min-width: 0")
             )
             compatible_only = (
                 ui.checkbox("강화학습 후보만", value=False)
                 .mark("validation-rl-only")
             )
+            refresh = ui.button("모델 새로고침", icon="refresh").props("outline no-caps")
+        shared_status = ui.label().classes("subtle break-words")
+        summary = ui.label().classes("subtle break-words").props('aria-live="polite"')
+        trends = ModelTrends(region, open_from_trend)
+    with ui.element("main").classes("catalog-layout validation-layout"):
+        with ui.element("section").classes("dashboard-card"):
+            workspace_heading("모델 목록", "view_list")
             model_list = ui.column().classes("w-full gap-0 catalog-list")
         with ui.column().classes("w-full min-w-0 gap-4"):
             with ui.element("section").classes("w-full dashboard-card"):
@@ -216,6 +221,9 @@ def validation_workspace(
             for item in models
             if matches_filters(item)
         ]
+        trends.update([
+            (item, stored[saved_key(item)][1]) for item in visible if saved_key(item) in stored
+        ])
         model_list.clear()
         model_buttons.clear()
         with model_list:

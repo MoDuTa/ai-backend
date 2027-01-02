@@ -52,6 +52,9 @@ mlflow.db*
 .pytest_cache/
 .ruff_cache/
 
+# Generated platform documentation
+/output/docs/feature-spec.html
+
 # OS
 .DS_Store
 Thumbs.db

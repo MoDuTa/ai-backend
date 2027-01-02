@@ -143,6 +143,8 @@ def _forecast_candidate(run: ModelRun) -> DeploymentCandidate:
 def _check_policy(saved: SavedRun) -> None:
     if saved.policy not in ("E0-A", "T") or saved.spec["purpose"] != "main":
         raise ValueError("본학습 E0-A 또는 T만 지원합니다.")
+    if saved.policy == "T" and saved.spec["predictor_version"].startswith("model-c:"):
+        raise ValueError("운영 트럭은 과거 평균으로 학습한 T만 지원합니다.")
     from ai_backend.rebalancing.gym_env import policy_spec
     from ai_backend.rebalancing.joint_policy import ActionSpace
     from ai_backend.rebalancing.observations import SlotLayout

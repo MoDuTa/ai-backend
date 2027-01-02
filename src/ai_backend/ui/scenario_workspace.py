@@ -348,7 +348,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
             description = ui.label().classes("subtle")
         status = ui.label().props('role="status"')
         reset_independent = independent_workspace(
-            region, get_drive, open_saved, SLOTS, refresh_saved
+            region, get_drive, open_saved, SLOTS, refresh_saved, models_dir=models_dir
         )
         reset_routing = routing_workspace(region, get_drive, read_inputs, SLOTS)
         ui.separator()

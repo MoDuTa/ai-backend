@@ -11,7 +11,7 @@ from ai_backend.ui.rl_runs import RunRequest, read_latest
 from ai_backend.ui.rl_training import train_region
 
 
-def fixture_inputs(monkeypatch, drive, region):
+def fixture_inputs(monkeypatch, drive, region, *, station_key=str):
     from ai_backend.rebalancing import independent_run, regions
     from ai_backend.rebalancing.adapters.base import CityDay
     from ai_backend.rebalancing.contracts import Demand, NetworkSnapshot, StationState
@@ -25,7 +25,8 @@ def fixture_inputs(monkeypatch, drive, region):
     day = date(year, 1, 2)
     publish_date_split(drive, load_registered_split(region))
     locations = {
-        str(i): (37.5, 127.0 + i * 0.001) for i in range(11 if region == "seoul" else 2)
+        station_key(i): (37.5, 127.0 + i * 0.001)
+        for i in range(11 if region == "seoul" else 2)
     }
 
     def city(root, d, cache):
@@ -42,8 +43,8 @@ def fixture_inputs(monkeypatch, drive, region):
                     f"{d}-success",
                     at + timedelta(minutes=15),
                     at + timedelta(minutes=23),
-                    "0",
-                    "1",
+                    station_key(0),
+                    station_key(1),
                 ),
             ),
             (),
@@ -326,6 +327,112 @@ def test_truck_training_from_calendar(tmp_path, monkeypatch, region):
     check_truck_pair(tmp_path, region, req, ref, final, e.spec["dispatch"])
     check_matrix(tmp_path, monkeypatch, region, ref, final)
     check_legacy_truck(record, region)
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("policy", ["E0-A", "T"])
+def test_validation_excludes_damaged_policy_weights(
+    tmp_path, monkeypatch, region, policy
+):
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    from ai_backend.rebalancing.evaluation import independent_comparison as comparison
+    from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
+    from ai_backend.rebalancing.regions import get_region
+    from ai_backend.rebalancing.resource_scenario import ResourceScenario
+    from ai_backend.ui import rl_runs, rl_trends
+
+    monkeypatch.chdir(tmp_path)
+    request = fixture_inputs(monkeypatch, tmp_path, region)
+    request = replace(
+        request,
+        policy=policy,
+        experiment=TRUCK_EXPERIMENT if policy == "T" else request.experiment,
+        dispatch=DispatchSettings("R10", "R1"),
+    )
+    folder = get_region(region).run_path(request.run_id)
+    train_region(tmp_path, request, lambda **_: None, Event())
+    checkpoint = read_latest(folder, region=region)
+    if policy == "E0-A":
+        train_region(
+            tmp_path, checkpoint.request(12, device="cpu"), lambda **_: None, Event()
+        )
+    latest = read_latest(folder, region=region)
+
+    def batch(saved):
+        return {
+            "region": region,
+            "purpose": saved.spec["purpose"],
+            "phase": "validation",
+            "schema": comparison.MATRIX_SCHEMA,
+            "split": saved.spec["date_split"],
+            "model_id": saved.run_id,
+            "model_steps": saved.steps,
+            "policy_sha256": saved.checksum,
+            "truck_model": {
+                "run_id": saved.run_id,
+                "steps": saved.steps,
+                "checksum": saved.checksum,
+            },
+            "seed": 42,
+            "created": "2026-12-01",
+            "matrix": {},
+            "reports": {
+                ResourceScenario(region).label: {
+                    "metrics": {
+                        policy: {
+                            "rental_rate": 0.1,
+                            "return_rate": None,
+                            "approved_points": 0,
+                            "distance_m": 1000,
+                        }
+                    }
+                }
+            },
+        }
+
+    batches = {"first": batch(checkpoint), "second": batch(checkpoint)}
+    remaining = []
+    if policy == "E0-A":
+        assert latest.steps > checkpoint.steps
+        batches["latest"] = batch(latest)
+        remaining = ["latest"]
+    monkeypatch.setattr(comparison, "list_batches", lambda _: list(batches))
+    monkeypatch.setattr(
+        comparison, "read_batch", lambda region, key, verify=True: batches[key]
+    )
+
+    saved_step = folder / f"step-{checkpoint.steps:09d}"
+    weights = saved_step / "policy.pt"
+    latest_weights = folder / f"step-{latest.steps:09d}" / "policy.pt"
+    original = weights.read_bytes()
+    metadata = [saved_step / "manifest.json", saved_step / "COMPLETE"]
+    before = [path.read_bytes() for path in metadata]
+    hashed = []
+    checksum = rl_runs.checksum
+
+    def track_checksum(path):
+        hashed.append(path)
+        return checksum(path)
+
+    monkeypatch.setattr(rl_runs, "checksum", track_checksum)
+    assert read_latest(folder, region=region).steps == latest.steps
+    assert not hashed
+    expected_reads = list(dict.fromkeys((weights, latest_weights)))
+
+    def check_records(expected, failures):
+        hashed.clear()
+        records, skipped = rl_trends.validation_points(latest)
+        assert ([row["id"] for row in records], skipped) == (expected, failures)
+        assert hashed == expected_reads
+
+    check_records(["first", "second", *remaining], 0)
+    weights.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+    assert [path.read_bytes() for path in metadata] == before
+    check_records(remaining, 2)
+    weights.write_bytes(original)
+    check_records(["first", "second", *remaining], 0)
 
 
 def check_matrix(tmp_path, monkeypatch, region, ref, truck):
@@ -1166,7 +1273,6 @@ def test_matrix_cancel_during_preparation(monkeypatch, budget_setting):
 
 def test_truck_sweeps_and_selector(tmp_path, monkeypatch):
     import asyncio
-    from threading import Lock
     from types import SimpleNamespace
 
     from nicegui import ui
@@ -1179,6 +1285,7 @@ def test_truck_sweeps_and_selector(tmp_path, monkeypatch):
         comparison_scenarios,
     )
     from ai_backend.ui import independent_workspace as workspace
+    from ai_backend.ui.scenario_workspace import scenario_workspace
 
     target = ResourceScenario("seoul", 80, 0.5)
     assert [r.staffing_percent for r in comparison_scenarios(target, "staffing")] == [
@@ -1206,8 +1313,10 @@ def test_truck_sweeps_and_selector(tmp_path, monkeypatch):
         for p in ("E0-A", "T")
     ]
     monkeypatch.setattr(workspace, "list_runs", lambda region: (runs, []))
+    models_dir = tmp_path / "custom-models"
 
     def capture(*args, **kwargs):
+        assert kwargs["models_dir"] == models_dir
         assert kwargs["truck"] == {"run_id": "T", "steps": 144, "checksum": "a" * 64}
         assert kwargs["campaign_source"] == "estimate"
         assert kwargs["sweep"] == "staffing" and not kwargs["stress"]
@@ -1216,7 +1325,7 @@ def test_truck_sweeps_and_selector(tmp_path, monkeypatch):
     monkeypatch.setattr(compare, "compare_independent", capture)
 
     def page():
-        workspace.independent_workspace("seoul", lambda: tmp_path, None, Lock(), None)
+        scenario_workspace(lambda: tmp_path, models_dir, None, region="seoul")
 
     async def check():
         async with user_simulation(page) as user:
@@ -1424,3 +1533,216 @@ def test_seoul_overflow_display_keeps_unknown_separate_from_zero():
         "above_400_minutes": 0,
     }
     assert not _exposure(dict(batch, region="daejeon"), "baseline", "C")
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_truck_dynamic_training_and_matrix(
+    tmp_path, monkeypatch, monthly_model, region
+):
+    """실제 Parquet 조회, 동적 예측과 CPU PPO를 연결한다. 6개 회귀 출력만 고정한다."""
+    import json
+    import os
+
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    pytest.importorskip("gymnasium")
+    pytest.importorskip("torch")
+    from ai_backend.rebalancing import regions
+    from ai_backend.rebalancing.evaluation import independent_comparison as compare
+    from ai_backend.rebalancing.evaluation import supervised
+    from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT
+    from ai_backend.training import model_catalog
+    from ai_backend.training.model_c_metrics import ScoringFeatures
+    from ai_backend.ui import rl_training
+
+    monkeypatch.chdir(tmp_path)
+
+    def key(index):
+        return str(index + 1) if region == "seoul" else f"ST{index + 100:04d}"
+
+    req = fixture_inputs(monkeypatch, tmp_path, region, station_key=key)
+    area = regions.get_region(region)
+    inputs = replace(area.inputs(), training_sets=lambda _: tmp_path)
+    monkeypatch.setitem(regions._REGIONS, region, replace(area, inputs=lambda: inputs))
+    period_evidence = {
+        "schema_version": 1,
+        "artifact_available_at": "2026-12-10T00:00:00+09:00",
+        "targets": [
+            {
+                "partition": partition,
+                "kind": "transactions",
+                "minutes": 120,
+                "prediction_at": f"{month}-15T12:00:00+09:00",
+                "target_end": f"{month}-15T14:00:00+09:00",
+                "split_end": f"{following}-01T00:00:00+09:00",
+            }
+            for partition, month, following in [
+                ("training", "2024-10", "2024-11"),
+                ("validation", "2024-11", "2024-12"),
+            ]
+        ],
+    }
+    selected = replace(
+        monthly_model,
+        training_months=("2024-10",),
+        validation_months=("2024-11",),
+        manifest={
+            "region": region,
+            "max_minutes": 120,
+            "category_values": {},
+            "period_evidence": period_evidence,
+        },
+    )
+    mid = "model-" + "a" * 64
+    monkeypatch.setattr(type(selected), "identity", mid)
+    monkeypatch.setattr(supervised, "read_model_run", lambda *args: selected)
+    monkeypatch.setattr(supervised, "snapshot_model", lambda *args: selected)
+    models_dir = tmp_path / "custom-models"
+
+    def training_models(folder, drive, region):
+        return {}, {mid: selected.folder} if folder == models_dir else {}
+
+    monkeypatch.setattr(rl_training, "prediction_models", training_models)
+    days = compare.validation_days(region)
+    if os.environ.get("MODUTA_MATRIX_14_DAYS") != "1":
+        days = days[0], days[-1]
+        monkeypatch.setattr(compare, "validation_days", lambda region: days)
+    for month in sorted({d.strftime("%Y-%m") for d in (req.first, *days)}):
+        folder = selected.horizon.dataset_root(tmp_path) / selected.profile / month
+        folder.mkdir(parents=True)
+        (folder / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "region": region,
+                    "month": folder.name,
+                    "max_minutes": 120,
+                    "dataset_id": "sample",
+                }
+            )
+        )
+        numbers = [key(i) for i in range(11 if region == "seoul" else 2)]
+        stamps = [
+            datetime.combine(day, time()) + timedelta(minutes=10 * i)
+            for day in (req.first, *days)
+            if day.strftime("%Y-%m") == month
+            for i in range(144)
+        ]
+        pq.write_table(
+            pa.table(
+                {
+                    "station_no": numbers * len(stamps),
+                    "prediction_at_kst": [at for at in stamps for _ in numbers],
+                }
+            ),
+            folder / "features.parquet",
+        )
+    scorer = ScoringFeatures(
+        "x.station_no",
+        "",
+        1,
+        lambda batch: {k: np.zeros(batch.num_rows) for k in selected.horizon.targets},
+    )
+    monkeypatch.setattr(supervised, "restore_lightgbm", lambda *args: scorer)
+
+    def train(request):
+        train_region(tmp_path, request, lambda **row: None, Event())
+        return read_latest(area.run_path(request.run_id), region=region)
+
+    mileage = train(replace(req, mileage_history=region == "seoul"))
+    truck = replace(
+        req,
+        policy="T",
+        run_id="truck",
+        experiment=TRUCK_EXPERIMENT,
+        model_id=mid,
+        models_dir=models_dir,
+        mileage_rule="C2" if region == "seoul" else "C1",
+    )
+    assert not truck.shared_statistics_allowed
+    saved = train(truck)
+    resume = saved.request(146, device="cpu", models_dir=truck.models_dir)
+    assert resume.model_id == mid and resume.mileage_rule == truck.mileage_rule
+    with pytest.raises(ValueError, match="학습 조건"):
+        train(replace(resume, model_id=None))
+    final = train(resume)
+    assert final.steps == 146
+    assert final.spec["inputs"]["days"][str(req.first)]["forecast_model"] == mid
+    assert final.spec["execution"]["model_period_mode"] == "retrospective-targets-v1"
+
+    def compare_pair(**options):
+        return compare.compare_independent(
+            tmp_path,
+            region,
+            mileage.run_id,
+            mileage.steps,
+            mileage.checksum,
+            purpose="development",
+            truck={
+                "run_id": final.run_id,
+                "steps": final.steps,
+                "checksum": final.checksum,
+            },
+            **options,
+        )
+
+    def local_models(folder, drive, *, region):
+        return ([selected] if folder == truck.models_dir else []), []
+
+    monkeypatch.setattr(model_catalog, "list_model_runs", local_models)
+    with pytest.raises(ValueError, match="모델 C를 찾지"):
+        compare_pair()
+    from ai_backend.rebalancing.evaluation import input_versions
+    from ai_backend.rebalancing.evaluation.periods import KST
+
+    period_hash = saved.spec["model_period_sha256"]
+    assert period_hash == final.spec["model_period_sha256"]
+    # 같은 가중치와 ID를 가진 사본이 검증일 기준으로는 미래가 아니어도,
+    # 학습 시각보다 1초 늦은 근거로 변경되면 피처를 읽기 전에 막는다.
+    period_evidence["available_at"] = (
+        datetime.combine(req.first, time(), KST) - timedelta(seconds=119)
+    ).isoformat()
+    assert selected.identity == mid
+    with monkeypatch.context() as guard:
+        guard.setattr(
+            input_versions,
+            "check_feature_periods",
+            lambda *args, **kwargs: pytest.fail("바뀐 기간 근거에서 검증 피처를 읽음"),
+        )
+        with pytest.raises(ValueError, match="T 학습 당시의 모델 C 기간 근거"):
+            compare_pair(models_dir=truck.models_dir)
+    del period_evidence["available_at"]
+    period_evidence["artifact_available_at"] = "2026-12-11T00:00:00+09:00"
+    period_evidence["targets"].reverse()
+    batch = compare.read_batch(region, compare_pair(models_dir=truck.models_dir))
+    assert batch["forecast"]["model"] == mid
+    assert batch["forecast"]["model_period_sha256"] == period_hash
+    assert len(batch["rows"]) == 6 * len(days)
+
+
+@pytest.mark.parametrize("rule", ["C0", "C2", "C3"])
+def test_truck_seoul_rules(tmp_path, monkeypatch, rule):
+    pytest.importorskip("gymnasium")
+    pytest.importorskip("torch")
+    from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT
+    from ai_backend.rebalancing.regions import get_region
+
+    monkeypatch.chdir(tmp_path)
+    req = fixture_inputs(monkeypatch, tmp_path, "seoul")
+    truck = replace(req, policy="T", mileage_rule=rule, experiment=TRUCK_EXPERIMENT)
+    with pytest.raises(ValueError, match="마일리지 규칙"):
+        replace(truck, region="daejeon")
+    assert (
+        truck.statistics_cache(tmp_path, None).selection
+        != replace(truck, mileage_rule="C1").statistics_cache(tmp_path, None).selection
+    )
+    train_region(tmp_path, truck, lambda **row: None, Event())
+    record = read_latest(get_region("seoul").run_path(truck.run_id), region="seoul")
+    assert record.request(20).mileage_rule == rule
+    if rule == "C0":
+        assert "서울 C0" in record.budget_label
+        assert (
+            record.spec["inputs"]["days"][str(req.first)]["seoul_campaign"]["source"]
+            == "inactive"
+        )

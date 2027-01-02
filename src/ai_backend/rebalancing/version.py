@@ -48,7 +48,13 @@ def predictor_hash(predictor: str) -> str:
 
 
 def execution_version(
-    region: str, purpose: str, predictor: str, kind: str, *, history=False
+    region: str,
+    purpose: str,
+    predictor: str,
+    kind: str,
+    *,
+    history=False,
+    truck_comparison=False,
 ) -> dict:
     """학습·재개·추론·하루 검증이 공유하는 의미 단위의 판본. Torch/Gym 없이 조회한다."""
     check_purpose(purpose)
@@ -75,7 +81,7 @@ def execution_version(
         else "independent-city-v1"
     )
     if kind == "E0-A":
-        if predictor.startswith("model-c:"):
+        if predictor.startswith("model-c:") and not truck_comparison:
             raise ValueError("E0-A는 배차용 과거 평균을 사용합니다.")
         original = execution_version(region, purpose, predictor, "E")
         return {
@@ -94,12 +100,15 @@ def execution_version(
         }
     space = ActionSpace(kind)
     if space is ActionSpace.TRUCK:
-        if predictor.startswith("model-c:"):
-            raise ValueError("T는 배차용 과거 평균을 사용합니다.")
         options = [action.intervention.value for action in space.table]
         return {
             **result,
             "policy_version": "independent-truck-v1",
+            **(
+                {"model_period_mode": "retrospective-targets-v1"}
+                if predictor.startswith("model-c:")
+                else {}
+            ),
             "environment_version": independent_city,
             "observation_schema_version": "seoul-truck-57-v2"
             if region == "seoul"
@@ -159,11 +168,14 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
     if kind not in ("E", "F", "E0-A", "T"):
         raise ValueError("지원하지 않는 정책입니다.")
     if kind == "T":
-        from .truck_partner import MileageReference
+        from .truck_partner import MileageReference, rule_name, truck_rules
 
-        # 학습 상대는 규칙 C 또는 실행 ID·단계·체크섬을 고정한 E0-A다.
+        # 서울 C0·C2·C3는 다른 지역의 지급 정책으로 해석하지 않는다.
         # 현재 배포된 지급 모델과는 독립적으로 체크포인트에 기록된 조건을 검증한다.
         MileageReference.parse(spec.get("mileage_partner"))
+        rule = rule_name(spec["mileage_partner"])
+        if rule not in truck_rules(region):
+            raise ValueError("지역과 T 학습 상대 정책이 다릅니다.")
     history = kind == "E0-A" and spec["policy"].get("version") == 8
     if kind in ("E0-A", "T"):
         from .engine.mileage import TRAINING_BUDGET_MODE
@@ -203,6 +215,17 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
                 f"{kind} 체크포인트의 지역·관측 판본·기준선 기록을 확인하세요."
             )
     predictor = spec["predictor_version"]
+    if "model_period_sha256" in spec:
+        period = spec["model_period_sha256"]
+        if (
+            kind != "T"
+            or not predictor.startswith("model-c:")
+            or not isinstance(period, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", period)
+        ):
+            raise ValueError(
+                "T 체크포인트의 모델 C 기간 근거 해시가 올바르지 않습니다."
+            )
     expected = execution_version(
         region, spec.get("purpose"), predictor, kind, history=history
     )
@@ -242,6 +265,14 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
     elif "dispatch" in spec:
         raise ValueError("체크포인트 판본과 배차 설정이 일치하지 않습니다.")
     for day in days.values():
+        if kind == "T":
+            if (rule == "C0") != ("seoul_campaign" in day):
+                raise ValueError("T의 C0 지정 명단과 학습 상대가 다릅니다.")
+            if predictor.startswith("model-c:") and (
+                day.get("forecast_inference") != "dynamic-v1"
+                or not day.get("profiles_sha256")
+            ):
+                raise ValueError("T 동적 모델 C의 일별 피처 판본이 없습니다.")
         model = day.get("forecast_model")
         if (model is not None or predictor.startswith("model-c:")) and (
             not model or predictor != f"model-c:{model}"
@@ -253,13 +284,11 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
 _EVALUATION_ONLY = frozenset(
     {
         "resume_compatibility.py",
-        "mileage_rules.py",
         "evaluation/mileage_comparison.py",
         "evaluation/independent_comparison.py",
         "evaluation/independent_metrics.py",
         "evaluation/policy_analysis.py",
         "evaluation/seoul_episodes.py",
-        "evaluation/campaign_comparison.py",
         "evaluation/economics.py",
         "evaluation/replay_comparison.py",
     }

@@ -222,6 +222,9 @@ def read_manifest(key, region=SEOUL):
         meta.get("purpose"),
         f"model-c:{forecast['model']}" if "model" in forecast else forecast["version"],
         kind,
+        truck_comparison=bool(
+            meta.get("truck_model") and meta.get("independent_batch")
+        ),
         history=kind == "E0-A"
         and (meta.get("execution") or {}).get("observation_schema_version")
         == "seoul-mileage-28-v1",

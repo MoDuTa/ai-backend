@@ -5,6 +5,8 @@ from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import date
+from hashlib import sha256
+from math import isfinite
 from pathlib import Path
 from statistics import mean
 from tempfile import TemporaryDirectory
@@ -26,6 +28,7 @@ from ai_backend.training import demand_baselines
 from ai_backend.training.flow_errors import FlowErrors
 from ai_backend.training.inventory_benchmarks import (
     HISTORY_DAYS,
+    SAMPLE_BASIS_VERSION,
     InventoryScores,
     compare_methods,
     load_history,
@@ -272,6 +275,8 @@ def score_inventory(
     # 대여소별로 나눠 정각 키 중복 검사와 재고 결합 시의 최대 메모리를 제한한다.
     # 모든 배치의 후보 집계가 끝나야 분모가 확정된다. 이후 실측 조회 실패와 구분한다.
     scores.candidates = None
+    scores.sample_basis = None
+    starts_empty = scores.model.samples == 0
     stations = db.execute(
         f"""
         SELECT DISTINCT station_no FROM read_parquet(?) x
@@ -335,6 +340,7 @@ def score_inventory(
     history_projection = "h.net_returns" if use_history else "NULL::DOUBLE"
     # 재고를 두 번 조인하면 같은 대여소의 시각 조합이 중간 결과로 불어날 수 있다.
     # 시간 범위 창으로 종료 시각이 정확히 일치하는 관측만 짝으로 쓴다.
+    observed_hash, common_hash = sha256(), sha256()
     for lo, hi in ranges:
         batches = db.sql(
             f"""
@@ -356,7 +362,9 @@ def score_inventory(
                 )
             )
             SELECT {features.fields}, s0.stock_count, s0.end_stock,
-                   {history_projection}, hour(x.prediction_at_kst), {capacity}
+                   {history_projection}, hour(x.prediction_at_kst), {capacity},
+                   to_json([x.station_no::VARCHAR, x.prediction_at_kst::VARCHAR,
+                            s0.stock_count::VARCHAR, s0.end_stock::VARCHAR])::VARCHAR
             FROM read_parquet(?) x
             JOIN paired s0 ON s0.station_no=x.station_no
                 AND s0.observed_at_kst=x.prediction_at_kst
@@ -364,6 +372,7 @@ def score_inventory(
             {features.joins}
             {history_join}
             WHERE {times_filter} AND x.station_no BETWEEN ? AND ?
+            ORDER BY x.station_no, x.prediction_at_kst
             """,
             params=[
                 files,
@@ -392,7 +401,21 @@ def score_inventory(
             capacity_values = batch.column(features.count + 4).to_numpy(
                 zero_copy_only=False
             )
+            # 고정된 키 순서로 관측값과 기준선 입력만 기록한다. 모델 예측은 제외한다.
+            rows = batch.column(features.count + 5).to_pylist()
+            for row, net in zip(rows, changes, strict=True):
+                observed_input = row.encode("utf-8") + b"\n"
+                observed_hash.update(observed_input)
+                if isfinite(net):
+                    common_hash.update(observed_input)
+                    common_hash.update(float(net).hex().encode("ascii") + b"\n")
             scores.add(current, actual, expected, changes, hours, capacity_values)
+    if starts_empty and scores.model.samples:
+        scores.sample_basis = {
+            "version": SAMPLE_BASIS_VERSION,
+            "observed_sha256": observed_hash.hexdigest(),
+            "common_sha256": common_hash.hexdigest(),
+        }
 
 
 def cache_predictions(

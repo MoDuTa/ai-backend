@@ -1,5 +1,6 @@
 """Evaluate 60-minute inventory on the same rows for all three methods."""
 
+import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
@@ -10,8 +11,23 @@ import numpy as np
 from ai_backend.features.rental_windows import MERGED_EVIDENCE_SQL, load_evidence
 
 HISTORY_DAYS = 56
+# Change when the inventory benchmark or the scored-row encoding changes.
+SAMPLE_BASIS_VERSION = "inventory-sample-inputs-v1"
 METHODS = ("model_c", "persistence", "historical")
 PERIODS = {"overnight": (0, 6), "morning": (7, 10), "evening": (17, 20)}
+
+
+def inventory_sample_basis(value: object) -> dict[str, str] | None:
+    """Accept only a supported format with both scored-input fingerprints."""
+    if not isinstance(value, dict) or value.get("version") != SAMPLE_BASIS_VERSION:
+        return None
+    digests = {key: value.get(key) for key in ("observed_sha256", "common_sha256")}
+    if any(
+        not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+        for digest in digests.values()
+    ):
+        return None
+    return {"version": SAMPLE_BASIS_VERSION, **digests}
 
 
 def load_history(
@@ -162,6 +178,7 @@ class InventoryScores:
 
     by_hour: dict[int, StockErrors] = field(default_factory=dict)
     by_capacity: dict[str, StockErrors] = field(default_factory=dict)
+    sample_basis: dict[str, str] | None = None
 
     def add(
         self,
@@ -212,6 +229,8 @@ class InventoryScores:
                 self.periods[name][method].add(errors[mask])
 
     def merge(self, other: "InventoryScores") -> None:
+        # Monthly fingerprints cannot be reused for an aggregate.
+        self.sample_basis = None
         if self.candidates is None or other.candidates is None:
             self.candidates = None
         else:
@@ -230,6 +249,7 @@ class InventoryScores:
         return {
             "candidate_samples": self.candidates,
             "observed_samples": self.model.samples,
+            **({"sample_basis": self.sample_basis} if self.sample_basis else {}),
             "observation_coverage_pct": (
                 100 * self.model.samples / self.candidates if self.candidates else None
             ),
