@@ -305,7 +305,20 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         self._steps = self._blocked = 0
         return city.joined(), self._info(city, 0)
 
+    @property
+    def episode_steps(self) -> int:
+        return self._max_steps
+
     def step(self, action: np.ndarray):
+        city = self.current
+        result = self.simulate_step(action)
+        self.after_step(city, result)
+        return result
+
+    def after_step(self, city, result) -> None:
+        """UI의 진행 집계는 두 병렬 환경에서도 수집 스레드에서 호출한다."""
+
+    def simulate_step(self, action: np.ndarray):
         current = self.current
         actions, blocked = self.space.decode_masked(current, action)
         assert self._engine is not None

@@ -1,7 +1,9 @@
 """모델 E/F의 단일 환경 PPO. 시뮬레이션은 CPU, 신경망은 CPU 또는 CUDA에서 실행한다."""
 
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import nullcontext
+from copy import copy
 from dataclasses import dataclass
 from math import isfinite, sqrt
 
@@ -48,8 +50,11 @@ class PPOSettings:
     entropy_coef: float = 0.0
     target_kl: float | None = None
     seoul_balanced_t: bool = False
+    parallel_envs: int = 1
 
     def __post_init__(self):
+        if type(self.parallel_envs) is not int or self.parallel_envs not in (1, 2):
+            raise ValueError("병렬 학습 환경은 1개 또는 2개입니다.")
         if type(self.seoul_balanced_t) is not bool:
             raise ValueError("서울 T 균등 분배 설정을 확인하세요.")
         for size in (self.rollout_steps, self.batch_size, self.epochs):
@@ -202,13 +207,7 @@ def _calibrate(env: RebalancingEnv, model: StationPolicy, seed: int) -> None:
 
 
 @torch.no_grad()
-def _collect(
-    env: RebalancingEnv,
-    model: StationPolicy,
-    rng: torch.Generator,
-    prefix: list[np.ndarray] | None = None,
-) -> _Step:
-    city = env.current
+def _sample(model: StationPolicy, city, rng):
     if city.layout != model.layout:
         raise ValueError("수집 환경과 정책의 대여소·센터 배치가 다릅니다.")
     rows = model.active_rows(city)
@@ -232,8 +231,13 @@ def _collect(
         actions = rows.centers.new_empty(0)
         chosen = rows.features.new_empty(0)
         logs = rows.features.new_empty((0, model.space.width))
-    value = value.item()
-    _, reward, done, truncated, info = env.step(vector)
+    return vector, rows, slots, actions, chosen, logs, value.item()
+
+
+@torch.no_grad()
+def _finish_step(env, model, city, sample, transition, prefix=None):
+    vector, rows, slots, actions, chosen, logs, value = sample
+    _, reward, done, truncated, info = transition
     if info["blocked_actions"]:
         raise RuntimeError("모델이 허용되지 않은 행동을 선택했습니다.")
     if prefix is not None:
@@ -266,6 +270,53 @@ def _collect(
         terms=RewardTerms(**info["seoul"]),
         truck_work=TruckWork(**info["truck_work"]),
     )
+
+
+def _collect(env, model, rng, prefix=None):
+    city = env.current
+    sample = _sample(model, city, rng)
+    return _finish_step(env, model, city, sample, env.step(sample[0]), prefix)
+
+
+def _parallel_rollout(env, model, rng, count, executor, measure):
+    # 날짜·시드는 기존 순열에서 한 번씩만 꺼낸다. 각 엔진은 독립 상태를 소유한다.
+    samples = []
+    for _ in range(count // (2 * env.episode_steps)):
+        first = copy(env)
+        env.reset()
+        second = copy(env)
+        lanes = (first, second)
+        histories = ([], [])
+        futures = []
+        try:
+            for _ in range(env.episode_steps):
+                cities = [lane.current for lane in lanes]
+                actions = [_sample(model, city, rng) for city in cities]
+                futures = [
+                    executor.submit(lane.simulate_step, action[0])
+                    for lane, action in zip(lanes, actions, strict=True)
+                ]
+                for lane, city, action, future, history in zip(
+                    lanes, cities, actions, futures, histories, strict=True
+                ):
+                    with measure("collect"):
+                        transition = future.result()
+                        lane.after_step(city, transition)
+                        history.append(
+                            _finish_step(lane, model, city, action, transition)
+                        )
+            # GAE는 에피소드가 섞이지 않도록 날짜별 순서로 읽는다.
+            for history in histories:
+                samples.extend(history)
+        finally:
+            # 한 엔진이 실패해도 형제 작업이 정리되기 전에 저장·재개하지 않는다.
+            wait(futures)
+            for lane in lanes:
+                lane.close()
+        env.close()
+        if len(samples) < count:
+            env.reset()
+    return samples
 
 
 def _advantages(
@@ -677,6 +728,16 @@ def _train[T: StationPolicy](
         model_type is not TruckModel or (checkpoint and checkpoint.region != "seoul")
     ):
         raise ValueError("균등 분배는 서울 T 전용입니다.")
+    parallel = settings.parallel_envs == 2
+    if parallel and (
+        len(env.days) < 2
+        or env.fixed_mileage
+        or settings.rollout_steps % (2 * env.episode_steps)
+        or steps % settings.rollout_steps
+    ):
+        raise ValueError(
+            "병렬 환경은 2일 이상, 규칙 지급, 완전한 PPO 수집 구간이 필요합니다."
+        )
     device = resolve_device(device)
     rng = torch.Generator().manual_seed(seed)
     with torch.random.fork_rng(devices=[]):
@@ -727,35 +788,43 @@ def _train[T: StationPolicy](
             )
     remaining = steps - sum(report.steps for report in reports)
     has_actions = any(sum(row.actions) for row in reports)
-    while remaining:
-        samples = []
-        count = min(settings.rollout_steps, remaining)
-        for i in range(count):
-            with measure("collect"):
-                sample = _collect(env, model, rng, prefix)
-            samples.append(sample)
-            remaining -= 1
-            if sample.boundary_value is not None and i + 1 < count:
+    with ThreadPoolExecutor(max_workers=2) if parallel else nullcontext() as executor:
+        while remaining:
+            count = min(settings.rollout_steps, remaining)
+            if executor is not None:
+                with measure("parallel_rollout"):
+                    samples = _parallel_rollout(
+                        env, model, rng, count, executor, measure
+                    )
+                remaining -= count
+            else:
+                samples = []
+                for i in range(count):
+                    with measure("collect"):
+                        sample = _collect(env, model, rng, prefix)
+                    samples.append(sample)
+                    remaining -= 1
+                    if sample.boundary_value is not None and i + 1 < count:
+                        env.reset()
+            next_value = samples[-1].boundary_value
+            if next_value is None:
+                with torch.no_grad():
+                    current = model.active_rows(env.current)
+                    next_value = model.value(current).item()
+            with measure("ppo_update"):
+                report = _update(model, optimizer, samples, next_value, settings, rng)
+            reports.append(report)
+            # 타슈의 자정 직후처럼 직전 실적이 부족하면 첫 행동이 나올 때까지 저장을 미룬다.
+            has_actions = has_actions or any(report.actions)
+            if not remaining and not has_actions:
+                raise ValueError(
+                    "수집한 단계에 활성 지점이 없습니다. 학습 구간을 늘리세요."
+                )
+            if has_actions and checkpoint is not None:
+                with measure("checkpoint_save"):
+                    checkpoint.save(spec, env, model, optimizer, rng, prefix, reports)
+            if has_actions and on_update is not None:
+                on_update(report)
+            if remaining and samples[-1].boundary_value is not None:
                 env.reset()
-        next_value = samples[-1].boundary_value
-        if next_value is None:
-            with torch.no_grad():
-                current = model.active_rows(env.current)
-                next_value = model.value(current).item()
-        with measure("ppo_update"):
-            report = _update(model, optimizer, samples, next_value, settings, rng)
-        reports.append(report)
-        # 타슈의 자정 직후처럼 직전 실적이 부족하면 첫 행동이 나올 때까지 저장을 미룬다.
-        has_actions = has_actions or any(report.actions)
-        if not remaining and not has_actions:
-            raise ValueError(
-                "수집한 단계에 활성 지점이 없습니다. 학습 구간을 늘리세요."
-            )
-        if has_actions and checkpoint is not None:
-            with measure("checkpoint_save"):
-                checkpoint.save(spec, env, model, optimizer, rng, prefix, reports)
-        if has_actions and on_update is not None:
-            on_update(report)
-        if remaining and samples[-1].boundary_value is not None:
-            env.reset()
     return model.eval(), reports

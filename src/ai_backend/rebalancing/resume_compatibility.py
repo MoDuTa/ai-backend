@@ -21,6 +21,7 @@ _PPO_OPTIMIZATION_HASHES = (
     "dbedcc56c7ff61edb9dfa5f3b879a0de8c50ec37756a8dfbe65c919a8a6d086b",
     "f9baee93fd4adfbd20054cc354108eab71848dd7fc63a8eb722ce80ed6fbfc33",
     "86ca7c432671b10cb78c4aefad591421c3fc7b2d804fcbc9fe821d37279dacc3",
+    "3e13f89a5f7e9c96d2dfb50684fbdeb09169550ce58f1275d6104ba24a453e7b",
 )
 
 

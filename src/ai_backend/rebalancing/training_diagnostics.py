@@ -9,7 +9,7 @@ from pathlib import Path
 from shutil import disk_usage
 from statistics import median
 from tempfile import NamedTemporaryFile, gettempdir
-from threading import Event, Thread
+from threading import Event, Lock, Thread, local
 from time import perf_counter, process_time, thread_time
 from uuid import uuid4
 
@@ -64,7 +64,8 @@ class TrainingDiagnostics:
         self._thread = Thread(target=self._watch, daemon=True, name="rl-run-sampler")
         self._torch = None
         self._phases = {}
-        self._stack = []
+        self._measurement = local()
+        self._measurement_lock = Lock()
         self._samples = defaultdict(list)
         self._partial = request.completed % 144
         self._collected = []
@@ -155,7 +156,8 @@ class TrainingDiagnostics:
     @contextmanager
     def measure(self, stage):
         """wall에는 하위 구간이 포함된다. 서로 합산 가능한 값은 exclusive_seconds이다."""
-        self._stack.append(0.0)
+        stack = self._measurement.__dict__.setdefault("stack", [])
+        stack.append(0.0)
         start = perf_counter()
         cpu = thread_time()
         completed = False
@@ -163,39 +165,46 @@ class TrainingDiagnostics:
             yield
             completed = True
         except BaseException:
-            self.info.setdefault("interrupted_stage", stage)
+            with self._measurement_lock:
+                self.info.setdefault("interrupted_stage", stage)
             raise
         finally:
             elapsed = perf_counter() - start
-            child = self._stack.pop()
-            if self._stack:
-                self._stack[-1] += elapsed
-            stats = self._phases.setdefault(
-                stage,
-                {
-                    "calls": 0,
-                    "wall_seconds": 0.0,
-                    "exclusive_seconds": 0.0,
-                    "thread_cpu_seconds": 0.0,
-                },
-            )
-            stats["calls"] += 1
-            stats["wall_seconds"] += elapsed
-            stats["exclusive_seconds"] += max(0.0, elapsed - child)
-            stats["thread_cpu_seconds"] += thread_time() - cpu
-            if stage == "collect" and completed:
-                self.info["collected_step"] += 1
-                if self._partial:
-                    self._partial = (self._partial + 1) % 144
-                else:
-                    self._collected.append(elapsed)
-                    if len(self._collected) == 144:
-                        self._samples["collection_day"].append(sum(self._collected))
-                        self._collected.clear()
-            elif stage == "prepare_day" and completed:
-                self._samples["prepare_day"].append(elapsed)
-            elif stage in ("ppo_update", "checkpoint_save", "checkpoint_restore"):
-                self._sample()
+            child = stack.pop()
+            if stack:
+                stack[-1] += elapsed
+            with self._measurement_lock:
+                self._record_measure(
+                    stage, elapsed, child, thread_time() - cpu, completed
+                )
+
+    def _record_measure(self, stage, elapsed, child, cpu, completed):
+        stats = self._phases.setdefault(
+            stage,
+            {
+                "calls": 0,
+                "wall_seconds": 0.0,
+                "exclusive_seconds": 0.0,
+                "thread_cpu_seconds": 0.0,
+            },
+        )
+        stats["calls"] += 1
+        stats["wall_seconds"] += elapsed
+        stats["exclusive_seconds"] += max(0.0, elapsed - child)
+        stats["thread_cpu_seconds"] += cpu
+        if stage == "collect" and completed:
+            self.info["collected_step"] += 1
+            if self._partial:
+                self._partial = (self._partial + 1) % 144
+            else:
+                self._collected.append(elapsed)
+                if len(self._collected) == 144:
+                    self._samples["collection_day"].append(sum(self._collected))
+                    self._collected.clear()
+        elif stage == "prepare_day" and completed:
+            self._samples["prepare_day"].append(elapsed)
+        elif stage in ("ppo_update", "checkpoint_save", "checkpoint_restore"):
+            self._sample()
 
     def baseline_day(self, done, seconds):
         self._samples["baseline_B" if done % 2 else "baseline_C"].append(seconds)

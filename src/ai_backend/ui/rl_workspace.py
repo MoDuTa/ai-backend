@@ -290,6 +290,9 @@ def rl_workspace(
             seoul_balanced_t=region == "seoul"
             and policy.value == "T"
             and bool(balanced_t.value),
+            parallel_envs=2
+            if parallel_envs.value and independent and not precompute
+            else 1,
             mileage_history=region == "seoul"
             and policy.value == "E0-A"
             and bool(mileage_history.value),
@@ -474,6 +477,8 @@ def rl_workspace(
         mileage_history.set_enabled(not running)
         balanced_t.set_visibility(policy.value == "T" and get_region_id() == "seoul")
         balanced_t.set_enabled(not running)
+        parallel_envs.set_visibility(policy.value in ("E0-A", "T"))
+        parallel_envs.set_enabled(not running)
         for elem in (predictor, load_models):
             elem.set_enabled(not running and not independent)
         dates.set_enabled(not running)
@@ -573,6 +578,7 @@ def rl_workspace(
             )
             mileage_history.set_value(False)
             balanced_t.set_value(False)
+            parallel_envs.set_value(False)
             policy.set_options(
                 {k: POLICIES[k] for k in ("E", "E0-A", "T")}
                 if area.mileage_only
@@ -835,6 +841,11 @@ def rl_workspace(
                     .mark("rl-seoul-balanced")
                 )
                 balanced_t.set_visibility(False)
+                parallel_envs = (
+                    ui.checkbox("시뮬레이션 환경 2개 병렬 (새 학습 · 288단계 배수)")
+                    .props("dense")
+                    .set_visibility(False)
+                )
                 mileage_history = ui.checkbox(
                     "서울 28열 실험 · 0~30분과 30~60분 과거 평균 대여·반납 4열 추가 (새 학습)"
                 ).props("dense")

@@ -937,3 +937,39 @@ def test_batched_network_preserves_value_and_center_context(width, space):
         model.batch_log_probs(active),
         torch.cat([model.log_probs(row) for row in active]),
     )
+
+
+def test_parallel_episodes_resume_with_same_date_and_rng_state(run, monkeypatch):
+    from threading import Barrier
+
+    original = RebalancingEnv.simulate_step
+    barrier = Barrier(2, timeout=10)
+
+    def simulate(env, action):
+        # 수집이 실제로 두 CPU 작업을 동시에 제출하는지 확인한다.
+        if env._max_steps == 2 and env._steps < 2:
+            from threading import current_thread
+
+            if current_thread().name.startswith("ThreadPoolExecutor"):
+                barrier.wait()
+        return original(env, action)
+
+    monkeypatch.setattr(RebalancingEnv, "simulate_step", simulate)
+    parallel = replace(SETTINGS, rollout_steps=4, parallel_envs=2)
+    expected, reports = train_mileage(environment(limit=2), steps=8, settings=parallel)
+    train_mileage(environment(limit=2), steps=4, settings=parallel, checkpoint=run)
+    with pytest.raises(ValueError, match="ppo"):
+        train_mileage(
+            environment(limit=2),
+            steps=8,
+            settings=replace(parallel, parallel_envs=1),
+            checkpoint=run,
+            resume=True,
+        )
+    restored, actual = train_mileage(
+        environment(limit=2), steps=8, settings=parallel, checkpoint=run, resume=True
+    )
+    assert [row.actions for row in actual] == [row.actions for row in reports]
+    assert [row.truncated for row in actual] == [2, 2]
+    for name, tensor in expected.state_dict().items():
+        torch.testing.assert_close(tensor, restored.state_dict()[name], rtol=0, atol=0)

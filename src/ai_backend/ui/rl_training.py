@@ -289,7 +289,9 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
     measure = timing.measure if timing else nullcontext
     days = request.days
     saved = None
-    settings = PPOSettings(seoul_balanced_t=request.seoul_balanced_t)
+    settings = PPOSettings(
+        seoul_balanced_t=request.seoul_balanced_t, parallel_envs=request.parallel_envs
+    )
     if request.completed:
         with measure("resume_manifest"):
             saved = read_latest(region.run_path(request.run_id), region=region.id)
@@ -522,12 +524,10 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
             self.calibrating = bool(options and "day" in options)
             return super().reset(seed=seed, options=options)
 
-        def step(self, action):
+        def after_step(self, city, result):
             nonlocal collected, replay, started
             if not self.calibrating and not replay and started is None:
                 started = perf_counter()
-            city = self.current
-            result = super().step(action)
             if self.calibrating:
                 if request.precompute_only and stop.is_set():
                     raise _Paused
@@ -561,7 +561,6 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
                 if started is not None
                 else 0,
             )
-            return result
 
     def update(row):
         nonlocal saved_steps
