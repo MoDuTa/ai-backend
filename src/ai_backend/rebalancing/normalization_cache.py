@@ -56,15 +56,28 @@ def _read(path: Path, selection: str) -> dict:
         or not isinstance(record.get("stats"), dict)
     ):
         raise ValueError("통계 판본 또는 체크섬 불일치")
-    return record["stats"]
+    return record
 
 
-def _restore(model, stats: dict, *, tashu=False) -> None:
+def numeric_statistics(stats) -> bool:
+    # NumPy 혼합 배열의 True → 1 변환과 JSON 비교의 False == 0을 모두 막는다.
+    if not isinstance(stats, dict):
+        return False
+    for name, raw in stats.items():
+        allowed = (int,) if name.endswith("count") else (int, float)
+        if any(
+            type(x) not in allowed for x in (raw if isinstance(raw, list) else [raw])
+        ):
+            return False
+    return True
+
+
+def _restore(model, stats: dict, *, tashu=False, optional_missing=None) -> None:
     """전부 검증한 다음 한 번에 복사한다. 외부 파일을 torch.load로 열지 않는다."""
     import torch
 
     buffers = model.normalization_buffers()
-    if stats.keys() != buffers.keys():
+    if not numeric_statistics(stats) or stats.keys() != buffers.keys():
         raise ValueError("통계 항목 오류")
     values = {}
     for name, target in buffers.items():
@@ -83,15 +96,20 @@ def _restore(model, stats: dict, *, tashu=False) -> None:
         values[name] = value
     if not values["valid_count"][0] or values["reward_scale"] < 1:
         raise ValueError("유효 표본 또는 보상 통계 오류")
+    model.check_training_coverage(tashu=tashu, stats=values)
+    if tashu and optional_missing != coverage_notes(
+        model, counts=values["valid_count"].tolist()
+    ):
+        raise ValueError("대전 정규화 선택 열 근거가 다릅니다.")
     for key, value in values.items():
         buffers[key].copy_(value)
-    model.check_training_coverage(tashu=tashu)
 
 
-def coverage_notes(model):
+def coverage_notes(model, *, counts=None):
     if model.width != 24:
         return {}
-    counts = model.valid_count.tolist()
+    if counts is None:
+        counts = model.valid_count.tolist()
     return {
         name: {
             "count": 0,
@@ -188,11 +206,16 @@ class NormalizationCache:
                 path = _folder(root, self.selection) / f"{key}.json"
                 if not path.exists():
                     continue
-                stats = _read(path, self.selection)
+                record = _read(path, self.selection)
                 if tashu:
-                    _restore(model, stats, tashu=True)
+                    _restore(
+                        model,
+                        record["stats"],
+                        tashu=True,
+                        optional_missing=record.get("optional_missing"),
+                    )
                 else:
-                    _restore(model, stats)
+                    _restore(model, record["stats"])
             except _INVALID:
                 logger.warning(
                     "%s 표준화 캐시를 사용할 수 없습니다.", name, exc_info=True

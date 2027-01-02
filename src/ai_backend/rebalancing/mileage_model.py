@@ -151,24 +151,23 @@ class StationPolicy(nn.Module):
             )
         }
 
-    def check_training_coverage(self, *, tashu=False) -> None:
-        """학습 표본이 없는 열을 임의 통계로 본 실험에 배포하지 않는다."""
+    def check_training_coverage(self, *, tashu=False, stats=None) -> None:
+        """캐시 후보는 복사 전에, 저장·추론 모델은 현재 버퍼에서 표본을 검사한다."""
+        if stats is None:
+            stats = self.normalization_buffers()
+        counts = stats["valid_count"].tolist()
         if tashu:
             if self.width not in (24, TRUCK_WIDTH):
                 raise ValueError("대전 운영일 통계는 E0-A 24열 또는 T 57열입니다.")
             if (
-                not all(
-                    torch.isfinite(v).all()
-                    for v in self.normalization_buffers().values()
-                )
-                or (self.valid_count < 0).any()
-                or (self.scale <= 0).any()
-                or self.reward_scale < 1
-                or (self.mean[self._raw] != 0).any()
-                or (self.scale[self._raw] != 1).any()
+                not all(torch.isfinite(v).all() for v in stats.values())
+                or (stats["valid_count"] < 0).any()
+                or (stats["scale"] <= 0).any()
+                or stats["reward_scale"] < 1
+                or (stats["mean"][self._raw] != 0).any()
+                or (stats["scale"][self._raw] != 1).any()
             ):
                 raise ValueError("대전 정규화 통계·척도·원값 전달 열을 확인하세요.")
-            counts = self.valid_count.tolist()
             # 최근 실적이 없는 이웃의 -1은 원값으로 전달하되 통계 표본에서는 제외한다.
             required = 19 if self.width == 24 else self.width
             missing = [
@@ -195,9 +194,7 @@ class StationPolicy(nn.Module):
         if self.width == 77:
             missing = [
                 name
-                for name, count in zip(
-                    self.columns, self.valid_count.tolist(), strict=True
-                )
+                for name, count in zip(self.columns, counts, strict=True)
                 if not count
             ]
             if missing:

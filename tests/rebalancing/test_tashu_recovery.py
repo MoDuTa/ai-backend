@@ -661,3 +661,20 @@ def test_operating_checkpoint_rejected_before_service_weights(tmp_path, truck):
 
     with pytest.raises(ValueError, match="운영 묶음"):
         (_truck_policy if truck else _mileage)(read, release)
+
+
+def test_cache_requires_matching_optional_evidence(tmp_path):
+    from ai_backend.rebalancing.normalization_cache import _digest
+
+    _, _, spec, model = setup_run(tmp_path)
+    cache = NormalizationCache(tmp_path / "local", None, "a" * 64, False, True, None)
+    model.valid_count[:19].fill_(2)
+    cache.prepare(model, spec, lambda: None)
+    path = next(cache.local.rglob("*.json"))
+    record = json.loads(path.read_bytes())
+    record["optional_missing"] = {}
+    del record["sha256"]
+    record["sha256"] = _digest(record)
+    path.write_text(json.dumps(record), encoding="utf8")
+    cache.prepare(model, spec, lambda: model.reward_scale.fill_(3))
+    assert model.reward_scale.item() == 3
