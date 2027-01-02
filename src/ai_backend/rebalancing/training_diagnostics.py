@@ -9,7 +9,7 @@ from pathlib import Path
 from shutil import disk_usage
 from statistics import median
 from tempfile import NamedTemporaryFile, gettempdir
-from threading import Event, Thread
+from threading import Event, Lock, Thread, local
 from time import perf_counter, process_time, thread_time
 from uuid import uuid4
 
@@ -64,10 +64,12 @@ class TrainingDiagnostics:
         self._thread = Thread(target=self._watch, daemon=True, name="rl-run-sampler")
         self._torch = None
         self._phases = {}
-        self._stack = []
+        self._measurement = local()
+        self._measurement_lock = Lock()
         self._samples = defaultdict(list)
         self._partial = request.completed % 144
         self._collected = []
+        self._parallel_steps = 0
         self._rss = 0
         self.info = {
             "version": "truck-timings-v1"
@@ -154,8 +156,13 @@ class TrainingDiagnostics:
 
     @contextmanager
     def measure(self, stage):
-        """wall에는 하위 구간이 포함된다. 서로 합산 가능한 값은 exclusive_seconds이다."""
-        self._stack.append(0.0)
+        """같은 스레드의 하위 구간만 exclusive_seconds에서 뺀다.
+
+        수집 스레드의 대기와 다른 스레드의 작업은 겹칠 수 있다.
+        병렬 수집의 경과 시간은 parallel_rollout.wall_seconds로 확인한다.
+        """
+        stack = self._measurement.__dict__.setdefault("stack", [])
+        stack.append(0.0)
         start = perf_counter()
         cpu = thread_time()
         completed = False
@@ -163,39 +170,49 @@ class TrainingDiagnostics:
             yield
             completed = True
         except BaseException:
-            self.info.setdefault("interrupted_stage", stage)
+            with self._measurement_lock:
+                self.info.setdefault("interrupted_stage", stage)
             raise
         finally:
             elapsed = perf_counter() - start
-            child = self._stack.pop()
-            if self._stack:
-                self._stack[-1] += elapsed
-            stats = self._phases.setdefault(
-                stage,
-                {
-                    "calls": 0,
-                    "wall_seconds": 0.0,
-                    "exclusive_seconds": 0.0,
-                    "thread_cpu_seconds": 0.0,
-                },
-            )
-            stats["calls"] += 1
-            stats["wall_seconds"] += elapsed
-            stats["exclusive_seconds"] += max(0.0, elapsed - child)
-            stats["thread_cpu_seconds"] += thread_time() - cpu
-            if stage == "collect" and completed:
-                self.info["collected_step"] += 1
-                if self._partial:
-                    self._partial = (self._partial + 1) % 144
-                else:
-                    self._collected.append(elapsed)
-                    if len(self._collected) == 144:
-                        self._samples["collection_day"].append(sum(self._collected))
-                        self._collected.clear()
-            elif stage == "prepare_day" and completed:
-                self._samples["prepare_day"].append(elapsed)
-            elif stage in ("ppo_update", "checkpoint_save", "checkpoint_restore"):
-                self._sample()
+            child = stack.pop()
+            if stack:
+                stack[-1] += elapsed
+            with self._measurement_lock:
+                self._record_measure(
+                    stage, elapsed, child, thread_time() - cpu, completed
+                )
+
+    def _record_measure(self, stage, elapsed, child, cpu, completed):
+        stats = self._phases.setdefault(
+            stage,
+            {
+                "calls": 0,
+                "wall_seconds": 0.0,
+                "exclusive_seconds": 0.0,
+                "thread_cpu_seconds": 0.0,
+            },
+        )
+        stats["calls"] += 1
+        stats["wall_seconds"] += elapsed
+        stats["exclusive_seconds"] += max(0.0, elapsed - child)
+        stats["thread_cpu_seconds"] += cpu
+        if stage in ("collect", "parallel_collect") and completed:
+            self.info["collected_step"] += 1
+            if stage == "parallel_collect":
+                # 결과 대기 시간은 다른 환경의 실행과 겹친다. 단일 날짜 표본에 넣지 않는다.
+                self._parallel_steps += 1
+            elif self._partial:
+                self._partial = (self._partial + 1) % 144
+            else:
+                self._collected.append(elapsed)
+                if len(self._collected) == 144:
+                    self._samples["collection_day"].append(sum(self._collected))
+                    self._collected.clear()
+        elif stage == "prepare_day" and completed:
+            self._samples["prepare_day"].append(elapsed)
+        elif stage in ("ppo_update", "checkpoint_save", "checkpoint_restore"):
+            self._sample()
 
     def baseline_day(self, done, seconds):
         self._samples["baseline_B" if done % 2 else "baseline_C"].append(seconds)
@@ -209,6 +226,9 @@ class TrainingDiagnostics:
                 peak = self._torch.cuda.max_memory_allocated("cuda")
             except (RuntimeError, OSError):
                 self.info["vram_unavailable"] = True
+        parallel_seconds = self._phases.get("parallel_rollout", {}).get(
+            "wall_seconds", 0.0
+        )
         try:
             record = {
                 **self.info,
@@ -223,6 +243,11 @@ class TrainingDiagnostics:
                 "temp_free_start_bytes": self._initial_free,
                 "temp_free_min_bytes": self._free,
                 "phases": self._phases,
+                "parallel_rollout_steps_per_second": (
+                    self._parallel_steps / parallel_seconds
+                    if self._parallel_steps and parallel_seconds > 0
+                    else None
+                ),
                 "day_seconds": {
                     key: {"first": values[0], "repeated": _summary(values[1:])}
                     for key, values in self._samples.items()

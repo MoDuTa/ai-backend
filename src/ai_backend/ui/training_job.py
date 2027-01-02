@@ -1,4 +1,4 @@
-"""Admit one dashboard job at a time and retain the latest manual training status."""
+"""Keep dashboard jobs exclusive, with a separate PPO slot for each region."""
 
 import logging
 from asyncio import Task, create_task
@@ -13,6 +13,7 @@ from nicegui import background_tasks, run
 from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.training.train_model_c import Progress
 from ai_backend.training.tuning_progress import TuningProgress
+from ai_backend.ui.rl_runs import RunRequest
 from ai_backend.ui.rl_training import PolicyJob
 
 logger = logging.getLogger(__name__)
@@ -75,7 +76,8 @@ class TrainingJob:
     def __init__(self) -> None:
         self.evaluations = {area: EvaluationJob() for area in (SEOUL, DAEJEON)}
         self.evaluation = self.evaluations[SEOUL]
-        self.policy = PolicyJob()
+        self.policies = {area: PolicyJob() for area in (SEOUL, DAEJEON)}
+        self._policy_tasks: dict[str, Task[None]] = {}
         self.workflow_id: str | None = None
         self._status: TrainingStatus | None = None
         self._tuning: TuningProgress | None = None
@@ -111,7 +113,47 @@ class TrainingJob:
 
     @property
     def occupied(self) -> bool:
+        return self._exclusive_job_running() or any(
+            not task.done() for task in self._policy_tasks.values()
+        )
+
+    def _exclusive_job_running(self) -> bool:
         return self._task is not None and not self._task.done()
+
+    def _clear_tuning_progress(self) -> None:
+        # 새 작업을 허용한 뒤에만 이전 튜닝의 표시와 늦은 콜백을 함께 무효화한다.
+        with self._lock:
+            self._tuning_token = self._tuning = None
+
+    def can_start_policy(self, region: str) -> bool:
+        task = self._policy_tasks.get(region)
+        return (
+            region in self.policies
+            and not self._exclusive_job_running()
+            and (task is None or task.done())
+        )
+
+    def start_policy(
+        self, drive: Path, request: RunRequest, **options
+    ) -> Task[None] | None:
+        return self.policies[request.region].start(self, drive, request, **options)
+
+    def start_policy_task(
+        self, region: str, work: Callable[[], Awaitable[None]]
+    ) -> Task[None] | None:
+        # 대시보드 이벤트 루프에서 검사와 예약 사이에는 await가 없다.
+        if not self.can_start_policy(region):
+            return None
+        self._clear_tuning_progress()
+        task = background_tasks.create(work(), name=f"{region}-rl")
+        self._policy_tasks[region] = task
+
+        def clear(finished):
+            if self._policy_tasks.get(region) is finished:
+                del self._policy_tasks[region]
+
+        task.add_done_callback(clear)
+        return task
 
     def start_task(
         self,
@@ -124,9 +166,7 @@ class TrainingJob:
         # between checking the current task and reserving its replacement.
         if self.occupied:
             return None
-        # A different dashboard task must not revive a previous failed tuning run.
-        with self._lock:
-            self._tuning_token = self._tuning = None
+        self._clear_tuning_progress()
         task = background_tasks.create(work(), name=name, context=context)
         self._task = task
         task.add_done_callback(self._clear_task)
@@ -153,7 +193,6 @@ class TrainingJob:
         train: Callable[[Callable[[Progress], None]], Path],
         *,
         region: str = SEOUL,
-
         max_minutes: int = 60,
     ) -> Task[None] | None:
         task = self.start_task(

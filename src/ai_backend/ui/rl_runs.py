@@ -63,8 +63,27 @@ class RunRequest:
     share_statistics: bool = False
     mileage_history: bool = False
     seoul_balanced_t: bool = False
+    parallel_envs: int = 1
+    amp_bf16: bool = False
 
     def __post_init__(self):
+        if type(self.amp_bf16) is not bool or (
+            self.amp_bf16 and (self.device == "cpu" or self.precompute_only)
+        ):
+            raise ValueError("BF16 혼합 정밀도는 학습 장치 GPU에서 선택하세요.")
+        if type(self.parallel_envs) is not int or self.parallel_envs not in (1, 2):
+            raise ValueError("병렬 학습 환경은 1개 또는 2개입니다.")
+        if self.parallel_envs == 2 and (
+            self.policy not in ("E0-A", "T")
+            or self.mileage_partner
+            or self.precompute_only
+            or self.model_id
+            or self.steps % 288
+            or len(self.days) < 2
+        ):
+            raise ValueError(
+                "병렬 환경은 과거 평균 E0-A 또는 규칙 지급 T, 2일 이상, 288단계 배수가 필요합니다."
+            )
         if self.completed and (self.precompute_only or self.share_statistics):
             raise ValueError("재개 시에는 체크포인트의 통계를 사용합니다.")
         if type(self.seoul_balanced_t) is not bool or (
@@ -360,6 +379,8 @@ class SavedRun:
             split_id=split.get("split_id"),
             dispatch=self.dispatch,
             seoul_balanced_t=self.spec.get("ppo", {}).get("seoul_balanced_t", False),
+            parallel_envs=self.spec.get("ppo", {}).get("parallel_envs", 1),
+            amp_bf16=self.spec.get("ppo", {}).get("amp_bf16", False),
             mileage_history=self.policy == "E0-A"
             and self.spec["policy"].get("version") == 8,
             mileage_rule=rule_name(self.spec["mileage_partner"])

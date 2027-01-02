@@ -1,6 +1,7 @@
 """지역별 정책 학습과 로컬 체크포인트 조회. 지도 재생과 독립적으로 동작한다."""
 
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -201,7 +202,6 @@ def rl_workspace(
     get_region_id=lambda: SEOUL,
     models_dir=Path("data/models"),
 ):
-    job = slot.policy
     ready = available()
     runs = {}
     partners = {}
@@ -212,8 +212,8 @@ def rl_workspace(
     revision = 0
 
     def local_status():
-        status = job.status
-        return status if status and status.request.region == get_region_id() else None
+        job = slot.policies.get(get_region_id())
+        return job.status if job else None
 
     async def model_scope():
         # 첫 타이머보다 먼저 누른 조회도 지역 초기화로 결과가 사라지지 않게 한다.
@@ -316,6 +316,10 @@ def rl_workspace(
             seoul_balanced_t=region == "seoul"
             and policy.value == "T"
             and bool(balanced_t.value),
+            amp_bf16=bool(amp_bf16.value) and not precompute,
+            parallel_envs=2
+            if parallel_envs.value and independent and not precompute
+            else 1,
             mileage_history=region == "seoul"
             and policy.value == "E0-A"
             and bool(mileage_history.value),
@@ -422,63 +426,89 @@ def rl_workspace(
         except (ValueError, TypeError) as exc:
             ui.notify(str(exc), type="warning")
             return
-        if job.start(slot, drive, request, **options) is None:
-            ui.notify(JOB_BUSY_MESSAGE, type="warning")
+        if slot.start_policy(drive, request, **options) is None:
+            ui.notify(blocked_message(request.region), type="warning")
         controls()
 
-    def pause(attempt_id):
+    def pause(region, attempt_id):
         if visible():
-            if not job.request_stop(attempt_id):
+            if not slot.policies[region].request_stop(attempt_id):
                 ui.notify(
                     "실행 상태가 바뀌었습니다. 현재 작업을 확인하세요.", type="warning"
                 )
             controls()
 
-    def show_job(status):
-        # 실행 슬롯은 PC 공통이다. 지역별 폼·저장 목록과 분리해 연결 해제 후에도 중단할 수 있다.
-        nonlocal shown_attempt
-        key = (
-            (status.attempt_id, status.stopping) if status and status.running else None
-        )
-        if key == shown_attempt:
-            return
-        shown_attempt = key
-        job_panel.clear()
-        job_panel.set_visibility(key is not None)
-        if key is None:
-            return
-        request = status.request
-        with job_panel:
-            ui.label(
-                f"이 PC에서 {'사전 계산 중' if request.precompute_only else '학습 중'} · {get_region(request.region).label} · {request.policy} · {request.run_id}"
-            ).classes("text-sm font-semibold break-all")
-            ui.label(dispatch_label(request.dispatch)).classes("subtle")
-            ui.label(
-                f"실행 중인 설정 · {PURPOSE_LABELS[request.purpose]} · "
-                f"{request.first} ~ {request.last} · 시드 {request.seed} · 목표 {request.steps:,}단계"
-            ).classes("subtle")
-            if status.stopping:
-                ui.label(
-                    "사전 계산 중단 요청을 받았습니다."
-                    if request.precompute_only
-                    else "중단 요청을 받았습니다. 준비 중이면 검사를 멈추고, 학습 중이면 갱신을 저장한 뒤 멈춥니다."
-                )
-            else:
-                ui.button(
-                    "사전 계산 중단" if request.precompute_only else "저장 후 중단",
-                    icon="pause",
-                    on_click=lambda: pause(status.attempt_id),
-                ).props("outline")
+    def blocked_message(region):
+        job = slot.policies.get(region)
+        status = job.status if job else None
+        if status and status.running:
+            return f"{get_region(region).label}에서 정책 학습 또는 사전 계산이 진행 중입니다."
+        return JOB_BUSY_MESSAGE
+
+    def show_jobs():
+        nonlocal shown_attempts
+        statuses = [
+            status
+            for job in slot.policies.values()
+            if (status := job.status) and status.running
+        ]
+        keys = tuple((status.attempt_id, status.stopping) for status in statuses)
+        if keys != shown_attempts:
+            shown_attempts = keys
+            job_panel.clear()
+            job_labels.clear()
+            job_panel.set_visibility(bool(statuses))
+            for status in statuses:
+                request = status.request
+                region = request.region
+                with (
+                    job_panel,
+                    ui.column().classes("w-full gap-1").mark(f"rl-job-{region}"),
+                ):
+                    ui.label(
+                        f"이 PC에서 {'사전 계산 중' if request.precompute_only else '학습 중'} · {get_region(region).label} · {request.policy} · {request.run_id}"
+                    ).classes("text-sm font-semibold break-all")
+                    ui.label(dispatch_label(request.dispatch)).classes("subtle")
+                    ui.label(
+                        f"실행 중인 설정 · {PURPOSE_LABELS[request.purpose]} · "
+                        f"{request.first} ~ {request.last} · 시드 {request.seed} · 목표 {request.steps:,}단계"
+                    ).classes("subtle")
+                    job_labels[region] = (
+                        ui.label().classes("subtle").mark(f"rl-job-progress-{region}")
+                    )
+                    if status.stopping:
+                        ui.label(
+                            "사전 계산 중단 요청을 받았습니다."
+                            if request.precompute_only
+                            else "중단 요청을 받았습니다. 준비 중이면 검사를 멈추고, 학습 중이면 갱신을 저장한 뒤 멈춥니다."
+                        ).classes("subtle")
+                    else:
+                        ui.button(
+                            "사전 계산 중단"
+                            if request.precompute_only
+                            else "저장 후 중단",
+                            icon="pause",
+                            on_click=partial(pause, region, status.attempt_id),
+                        ).props("outline").mark(f"rl-stop-{region}")
+
+        for status in statuses:
+            request = status.request
+            progress = (
+                f"표준화 {status.calibration_steps:,}단계"
+                if request.precompute_only
+                else f"{status.collected:,} / {request.steps:,}단계 · 저장 {status.saved:,}단계"
+            )
+            job_labels[request.region].set_text(f"{status.stage} · {progress}")
 
     def controls():
-        show_job(job.status)
+        show_jobs()
         status = local_status()
         running = bool(status and status.running)
         enabled = (
             ready
             and supported(get_region_id())
             and bool(get_drive())
-            and not slot.occupied
+            and slot.can_start_policy(get_region_id())
         )
         for field in fields:
             field.set_enabled(not running)
@@ -506,6 +536,11 @@ def rl_workspace(
         mileage_history.set_enabled(not running)
         balanced_t.set_visibility(policy.value == "T" and get_region_id() == "seoul")
         balanced_t.set_enabled(not running)
+        parallel_envs.set_visibility(policy.value in ("E0-A", "T"))
+        parallel_envs.set_enabled(not running)
+        amp_bf16.set_enabled(not running and device.value != "cpu")
+        if device.value == "cpu":
+            amp_bf16.set_value(False)
         selectable = policy.value != "E0-A" and not operating
         for elem in (
             predictor,
@@ -553,8 +588,8 @@ def rl_workspace(
             message = "탭을 닫아도 서버가 실행 중이면 학습이 계속됩니다."
         else:
             message = (
-                JOB_BUSY_MESSAGE
-                if slot.occupied
+                blocked_message(get_region_id())
+                if not slot.can_start_policy(get_region_id())
                 else (
                     "선택한 월에서 학습일만 사용합니다."
                     if dates.can_train
@@ -626,6 +661,8 @@ def rl_workspace(
             )
             mileage_history.set_value(False)
             balanced_t.set_value(False)
+            parallel_envs.set_value(False)
+            amp_bf16.set_value(False)
             policy.set_options(
                 {k: POLICIES[k] for k in ("E", "E0-A", "T")}
                 if area.mileage_only
@@ -925,6 +962,15 @@ def rl_workspace(
                     .mark("rl-seoul-balanced")
                 )
                 balanced_t.set_visibility(False)
+                amp_bf16 = ui.checkbox(
+                    "GPU BF16 혼합 정밀도 · PPO 신경망 갱신 (새 학습)"
+                ).props("dense")
+                device.on_value_change(lambda: controls())
+                parallel_envs = (
+                    ui.checkbox("시뮬레이션 환경 2개 병렬 (새 학습 · 288단계 배수)")
+                    .props("dense")
+                    .set_visibility(False)
+                )
                 mileage_history = ui.checkbox(
                     "서울 28열 실험 · 0~30분과 30~60분 과거 평균 대여·반납 4열 추가 (새 학습)"
                 ).props("dense")
@@ -1070,7 +1116,8 @@ def rl_workspace(
             ui.label(
                 "결측률은 당일 대여소 중 재고·수요 예측 등 필수 입력이 없는 비율입니다. 미운영은 제외 사유로 따로 처리합니다."
             ).classes("subtle")
-            shown_attempt = None
+            shown_attempts = ()
+            job_labels = {}
             job_panel = ui.column().classes("w-full gap-2")
             job_panel.set_visibility(False)
     dates.on_change = controls

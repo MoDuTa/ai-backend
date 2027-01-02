@@ -1,7 +1,7 @@
 """지역별 정책 학습을 별도 프로세스로 실행하고 대시보드에 최근 상태를 보관한다."""
 
 import logging
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from importlib.util import find_spec
 from pathlib import Path
@@ -13,6 +13,7 @@ from uuid import uuid4
 import psutil
 from nicegui import run
 
+from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.rebalancing.regions import (
     TASHU_INPUT_VERSION,
     get_region,
@@ -64,7 +65,7 @@ def run_worker(drive, request, report, stop, **options):
 
 
 class PolicyJob:
-    """대시보드의 학습 실행 슬롯을 공유한다. 화면 새로고침과 무관하게 실행한다."""
+    """한 지역의 학습 상태와 중단 요청을 보관한다."""
 
     def __init__(self):
         self._lock = Lock()
@@ -96,8 +97,8 @@ class PolicyJob:
 
     def start(self, slot, drive: Path, request: RunRequest, **options):
         queued_at = perf_counter()
-        task = slot.start_task(
-            f"{request.region}-rl",
+        task = slot.start_policy_task(
+            request.region,
             lambda: run.io_bound(self._execute, drive, request, queued_at, **options),
         )
         if task is None:
@@ -265,7 +266,21 @@ def train_region(
         from ai_backend.rebalancing.training_diagnostics import TrainingDiagnostics
 
         diagnostics = TrainingDiagnostics(request, queued_at=queued_at)
-    with diagnostics as timing, DayCache(request.days) as store:
+    with ExitStack() as run_resources:
+        if not request.precompute_only:
+            folder = get_region(request.region).run_path(request.run_id)
+            folder.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                lock = folder.with_name(f".{folder.name}.lock")
+                if lock.resolve() != lock:
+                    raise ValueError("정책 학습 잠금에 외부 연결을 사용할 수 없습니다.")
+                run_resources.enter_context(output_lock(lock))
+            except FileExistsError as exc:
+                raise ValueError(
+                    "같은 지역·실행 ID로 정책 학습이 이미 진행 중입니다."
+                ) from exc
+        timing = run_resources.enter_context(diagnostics)
+        store = run_resources.enter_context(DayCache(request.days))
         try:
             _train(
                 drive,
@@ -317,14 +332,22 @@ def _train(
     )
     from ai_backend.rebalancing.policy_checkpoints import CheckpointRun, _code_hash
     from ai_backend.rebalancing.resume_compatibility import normalize_resume_code
-    from ai_backend.rebalancing.training_device import device_label, resolve_device
+    from ai_backend.rebalancing.training_device import (
+        check_bf16,
+        device_label,
+        resolve_device,
+    )
     from ai_backend.rebalancing.version import state_width_for
 
     region = get_region(request.region)
     measure = timing.measure if timing else nullcontext
     days = request.days
     saved = None
-    settings = PPOSettings(seoul_balanced_t=request.seoul_balanced_t)
+    settings = PPOSettings(
+        seoul_balanced_t=request.seoul_balanced_t,
+        parallel_envs=request.parallel_envs,
+        amp_bf16=request.amp_bf16,
+    )
     if request.completed:
         with measure("resume_manifest"):
             saved = read_latest(region.run_path(request.run_id), region=region.id)
@@ -332,6 +355,8 @@ def _train(
             raise ValueError("저장 단계가 바뀌었습니다. 목록을 새로고침하세요.")
     report(stage="학습 장치 확인")
     device = resolve_device(request.device)
+    if request.amp_bf16:
+        check_bf16(device)
     report(device_label=device_label(device))
     if timing:
         timing.info.update(
@@ -373,10 +398,11 @@ def _train(
             raise ValueError(
                 "저장 단계의 학습 조건이 바뀌었습니다. 목록을 새로고침하세요."
             )
-        # 복원 단계와 같은 기준으로 검사하고 저장한 전체 해시는 보존한다.
+        # 요청이 저장 조건과 같음을 확인했다. 실제 입력은 환경 복원에서 다시 대조한다.
         normalize_resume_code(
             saved.spec.copy(),
             {
+                **saved.spec,
                 "code_sha256": timing.info["code_sha256"] if timing else _code_hash(),
                 "training_sha256": _code_hash(training_only=True),
             },
@@ -647,12 +673,10 @@ def _train(
             self.calibrating = bool(options and "day" in options)
             return super().reset(seed=seed, options=options)
 
-        def step(self, action):
+        def after_step(self, city, result):
             nonlocal collected, replay, started
             if not self.calibrating and not replay and started is None:
                 started = perf_counter()
-            city = self.current
-            result = super().step(action)
             if self.calibrating:
                 if request.precompute_only and stop.is_set():
                     raise _Paused
@@ -686,7 +710,6 @@ def _train(
                 if started is not None
                 else 0,
             )
-            return result
 
     def update(row):
         nonlocal saved_steps

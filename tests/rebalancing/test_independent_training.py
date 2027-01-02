@@ -1,7 +1,9 @@
 """공유 날짜표부터 실제 CPU PPO 저장·재개까지, 합성 대여소만 사용한다."""
 
+import json
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
+from hashlib import sha256
 from threading import Event
 
 import pytest
@@ -327,6 +329,93 @@ def test_truck_training_from_calendar(tmp_path, monkeypatch, region):
     check_truck_pair(tmp_path, region, req, ref, final, e.spec["dispatch"])
     check_matrix(tmp_path, monkeypatch, region, ref, final)
     check_legacy_truck(record, region)
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("policy", ["E0-A", "T"])
+@pytest.mark.parametrize(
+    "source",
+    ["before-selection", "develop-1f921747", "ppo-2bbbdaaf", "develop-e5c6abd3"],
+)
+def test_resume_after_ppo_and_truck_selection_integration(
+    tmp_path, monkeypatch, region, policy, source
+):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    from ai_backend.rebalancing import policy_checkpoints, regions, version
+    from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
+    from ai_backend.rebalancing.resume_compatibility import _PPO_OPTIMIZATION_HASHES
+
+    monkeypatch.chdir(tmp_path)
+    request = replace(
+        fixture_inputs(monkeypatch, tmp_path, region),
+        policy=policy,
+        run_id="before-ppo",
+        dispatch=DispatchSettings("R10", "R1"),
+        experiment=TRUCK_EXPERIMENT if policy == "T" else Experiment(lead_minutes=2),
+    )
+
+    def train(run):
+        train_region(tmp_path, run, lambda **_: None, Event())
+        return read_latest(
+            regions.get_region(region).run_path(run.run_id), region=region
+        )
+
+    train(request)
+    folder = regions.get_region(region).run_path(request.run_id) / "step-000000008"
+    manifest = folder / "manifest.json"
+    previous = json.loads(manifest.read_bytes())
+    # 이전 저장본의 지문만 재현한다. 재개 시에는 실제 소스에서 두 해시를 계산한다.
+    if source == "develop-1f921747":
+        previous["spec"].update(
+            code_sha256="76d969d549980a96c855191100017756e4bc3e413269256669441ecc38f43f9e",
+            training_sha256="14493402884d272b011d3e96bb9df1f6795c9652c77125b17a8cc0827b68908e",
+        )
+    elif source == "ppo-2bbbdaaf":
+        previous["spec"].update(
+            code_sha256="fad16b4aee428cfde218770255f19ddfdcb280c4e5fddd6547acfcadccbb6701",
+            training_sha256="dddda91b967e4fd38ba6105b35a29c6e7cf8deddcc4fd00f92c268a6bc6e46b9",
+        )
+    elif source == "develop-e5c6abd3":
+        previous["spec"].update(
+            code_sha256="37b9cbfec90c8cdaf972453c62f05c926378ad73ec29e3fe2dbad9810f2e7b83",
+            training_sha256="ead81cf23e4d2a6a67132010e70a2340eee64e7b10495b362455f52b3c97fd79",
+        )
+    else:
+        previous["spec"]["training_sha256"] = _PPO_OPTIMIZATION_HASHES[0]
+    original = json.dumps(previous).encode()
+    manifest.write_bytes(original)
+    (folder / "COMPLETE").write_text(sha256(original).hexdigest(), encoding="ascii")
+    resume = read_latest(folder.parent, region=region).request(12, device="cpu")
+
+    with pytest.raises(ValueError, match="학습 조건"):
+        train(replace(resume, dispatch=DispatchSettings("R10", "R2")))
+    area = regions.get_region(region)
+    altered_inputs = replace(area.inputs(), average_version="changed-average")
+    with monkeypatch.context() as changed:
+        changed.setitem(
+            regions._REGIONS, region, replace(area, inputs=lambda: altered_inputs)
+        )
+        with pytest.raises(ValueError, match="training_sha256"):
+            train(resume)
+    assert read_latest(folder.parent, region=region).steps == 8
+    restore = policy_checkpoints.CheckpointRun.restore
+    saved = torch.load(folder / "resume.pt", weights_only=True)
+
+    def check_restore(self, spec, env, model, optimizer, rng, steps):
+        result = restore(self, spec, env, model, optimizer, rng, steps)
+        assert env.episode_schedule == previous["date_schedule"]
+        assert torch.equal(rng.get_state(), saved["rng"])
+        return result
+
+    monkeypatch.setattr(policy_checkpoints.CheckpointRun, "restore", check_restore)
+    resumed = train(resume)
+    assert resumed.steps == 12
+    assert resumed.updates[:-1] == previous["updates"]
+    assert resumed.spec["training_sha256"] == version.code_hash(training_only=True)
+    assert resumed.spec["code_sha256"] == version.code_hash()
+    assert manifest.read_bytes() == original
 
 
 @pytest.mark.parametrize("region", ["seoul", "daejeon"])

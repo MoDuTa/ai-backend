@@ -82,23 +82,26 @@ def test_job_guard_failure_and_retry(monkeypatch, tmp_path):
     async def check():
         async with user_simulation(lambda: ui.label("test")) as user:
             await user.open("/")
-            task = slot.policy.start(slot, tmp_path, request)
-            assert slot.occupied and slot.policy.status.running
-            assert slot.policy.start(slot, tmp_path, request) is None
+            task = slot.start_policy(tmp_path, request)
+            assert slot.occupied and slot.policies["seoul"].status.running
+            assert slot.start_policy(tmp_path, request) is None
             assert slot.start_task("other", lambda: asyncio.sleep(0)) is None
-            first = slot.policy.status.attempt_id
+            first = slot.policies["seoul"].status.attempt_id
             gate.set()
             await task
-            assert "서울 자료 누락" in slot.policy.status.stage
-            retry = slot.policy.start(slot, tmp_path, request)
-            current = slot.policy.status.attempt_id
+            assert "서울 자료 누락" in slot.policies["seoul"].status.stage
+            retry = slot.start_policy(tmp_path, request)
+            current = slot.policies["seoul"].status.attempt_id
             assert first != current
-            assert not slot.policy.request_stop(first)
-            assert not slot.policy.status.stopping
-            assert slot.policy.request_stop(current)
-            assert not slot.policy.request_stop(current)
+            assert not slot.policies["seoul"].request_stop(first)
+            assert not slot.policies["seoul"].status.stopping
+            assert slot.policies["seoul"].request_stop(current)
+            assert not slot.policies["seoul"].request_stop(current)
             await retry
-            assert slot.policy.status.saved == 100 and not slot.policy.status.running
+            assert (
+                slot.policies["seoul"].status.saved == 100
+                and not slot.policies["seoul"].status.running
+            )
 
     asyncio.run(check())
 
@@ -235,26 +238,32 @@ def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
             await user.should_see("70 / 100곳", retries=50)
             await user.should_see("28.0%")
             await user.should_see("-1.25")
-            assert slot.policy.status.request.policy == "F"
-            assert slot.policy.status.request.dispatch == DispatchSettings(
+            assert slot.policies["seoul"].status.request.policy == "F"
+            assert slot.policies["seoul"].status.request.dispatch == DispatchSettings(
                 "R06", "R5", split_mode="fixed"
             )
             assert not split_mode.enabled
             assert not algorithm.enabled and not cadence.enabled
             await user.should_see("배차 알고리즘 R06 · 배차 주기 R5")
-            assert slot.policy.status.request.experiment.lead_minutes == 2
-            assert slot.policy.status.request.intercept is None
-            assert slot.policy.status.request.purpose == "main" and not purpose.enabled
-            assert slot.policy.status.request.device == "cuda" and not device.enabled
+            assert slot.policies["seoul"].status.request.experiment.lead_minutes == 2
+            assert slot.policies["seoul"].status.request.intercept is None
+            assert (
+                slot.policies["seoul"].status.request.purpose == "main"
+                and not purpose.enabled
+            )
+            assert (
+                slot.policies["seoul"].status.request.device == "cuda"
+                and not device.enabled
+            )
             await user.should_see("학습 장치 · GPU · 테스트 장치")
-            assert slot.policy.status.request.budget == 900_000
+            assert slot.policies["seoul"].status.request.budget == 900_000
             assert not next(iter(start.elements)).enabled
             user.find(kind=ui.button, content="저장 후 중단").click()
             for _ in range(50):
                 if not slot.occupied:
                     break
                 await asyncio.sleep(0.05)
-            assert slot.policy.status.stage == "저장 후 중단"
+            assert slot.policies["seoul"].status.stage == "저장 후 중단"
 
     asyncio.run(check())
 
@@ -325,7 +334,7 @@ def test_start_truck_with_rule_mileage(tmp_path, monkeypatch, region):
                     balance.set_value(True)
             user.find(kind=ui.button, content="새 정책 학습").click()
             await user.should_see("학습 완료", retries=50)
-            request = slot.policy.status.request
+            request = slot.policies[region].status.request
             assert request.region == region and request.policy == "T"
             assert request.experiment == TRUCK_EXPERIMENT
             assert request.dispatch == DispatchSettings("T08", "R2", split_mode="fixed")
@@ -385,7 +394,7 @@ def test_daejeon_job_remains_stoppable_after_drive_disconnect(tmp_path, monkeypa
                     break
                 await asyncio.sleep(0.05)
             assert not slot.occupied
-            assert slot.policy.status.stage == "저장 후 중단"
+            assert slot.policies["daejeon"].status.stage == "저장 후 중단"
 
     asyncio.run(check())
 
@@ -435,8 +444,8 @@ def test_new_tab_rejoins_baseline_without_restarting(
     async def check():
         async with user_simulation(page) as user:
             first = await user.open("/")
-            task = slot.policy.start(slot, tmp_path, request)
-            attempt = slot.policy.status.attempt_id
+            task = slot.start_policy(tmp_path, request)
+            attempt = slot.policies[region].status.attempt_id
             try:
                 await user.should_see("정책 B 검산 · 73/144회차", retries=60)
                 first.delete()
@@ -445,19 +454,19 @@ def test_new_tab_rejoins_baseline_without_restarting(
                 await user.should_see(f"{DAY} 12:00 KST")
                 await user.should_see("배차 알고리즘 R01 · 배차 주기 R1")
                 await user.should_see("시드 37 · 목표 288단계")
-                assert slot.policy.status.attempt_id == attempt
-                assert slot.policy.start(slot, tmp_path, request) is None
+                assert slot.policies[region].status.attempt_id == attempt
+                assert slot.start_policy(tmp_path, request) is None
                 button = "사전 계산 중단" if precompute else "저장 후 중단"
                 user.find(kind=ui.button, content=button).click()
                 await asyncio.wait_for(asyncio.shield(task), 10)
                 expected = "사전 계산 중단" if precompute else "학습 준비 중 중단"
                 await user.should_see(expected, retries=60)
-                assert slot.policy.status.stage == expected
-                assert slot.policy.status.diagnostic_fraction is None
+                assert slot.policies[region].status.stage == expected
+                assert slot.policies[region].status.diagnostic_fraction is None
                 assert not slot.occupied and started == ["reconnect"]
-                assert slot.policy.status.saved == 0
+                assert slot.policies[region].status.saved == 0
             finally:
-                slot.policy.request_stop(attempt)
+                slot.policies[region].request_stop(attempt)
                 await task
 
     asyncio.run(check())
@@ -473,7 +482,7 @@ def test_region_change_clears_last_policy_metrics(tmp_path, monkeypatch):
         regions.Region("daejeon", "대전", "test", 1, lambda: None),
     )
     slot = TrainingJob()
-    slot.policy._status = rl_training.Status(
+    slot.policies["seoul"]._status = rl_training.Status(
         RunRequest("trial", "E", DAY, DAY, 42, 288),
         running=False,
         stations=20,
@@ -954,9 +963,9 @@ def test_statistics_button_and_progress(tmp_path, monkeypatch):
             user.find(marker="rl-precompute").click()
             await user.should_see("표준화 통계 준비 완료", retries=60)
             await user.should_see("캐시 사용 가능")
-            assert slot.policy.status.request.precompute_only
-            assert slot.policy.status.request.share_statistics
-            assert not slot.policy.status.saved
+            assert slot.policies["seoul"].status.request.precompute_only
+            assert slot.policies["seoul"].status.request.share_statistics
+            assert not slot.policies["seoul"].status.saved
 
     asyncio.run(check())
 
@@ -982,7 +991,7 @@ def test_cache_preview_refreshes_after_stop_between_local_and_drive(
 
     def preview(cache):
         message = candidates(cache)
-        status = slot.policy.status
+        status = slot.policies["seoul"].status
         if status and status.running:
             return f"계산 중 · {message}"
         return message
@@ -1028,7 +1037,7 @@ def test_cache_preview_refreshes_after_stop_between_local_and_drive(
                 await user.should_see(
                     marker="rl-cache-status", content="로컬 캐시 후보 있음", retries=60
                 )
-                status = slot.policy.status
+                status = slot.policies["seoul"].status
                 assert status.stage == "사전 계산 중단" and not status.normalization
                 assert status.request.share_statistics
                 cache = status.request.statistics_cache(tmp_path, None)
@@ -1036,8 +1045,10 @@ def test_cache_preview_refreshes_after_stop_between_local_and_drive(
                 assert not cache.drive.exists()
             finally:
                 allow_save.set()
-                if slot.policy.status:
-                    slot.policy.request_stop(slot.policy.status.attempt_id)
+                if slot.policies["seoul"].status:
+                    slot.policies["seoul"].request_stop(
+                        slot.policies["seoul"].status.attempt_id
+                    )
 
     asyncio.run(check())
 
@@ -1055,3 +1066,148 @@ def test_stop_accepted_while_precompute_worker_exits(monkeypatch, tmp_path):
     assert job.status.stage == "사전 계산 중단"
     assert not job.status.running
     assert not job.request_stop(job.status.attempt_id)
+
+
+def test_regional_rl_jobs_share_one_dashboard_and_stop_independently(
+    tmp_path, monkeypatch
+):
+    from ai_backend.rebalancing.date_split import load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(rl_workspace, "available", lambda: True)
+    slot = TrainingJob()
+    region = "seoul"
+    for area in slot.policies:
+        publish_date_split(tmp_path, load_registered_split(area))
+
+    def train(root, request, report, stop, **options):
+        steps = 17 if request.region == "seoul" else 23
+        report(stage="경험 수집", collected=steps, stations=20, active=steps - 5)
+        if not stop.wait(30):
+            raise RuntimeError("중단 요청 누락")
+        report(saved=steps)
+        raise rl_training._Paused
+
+    monkeypatch.setattr(rl_training, "run_worker", train)
+
+    def page():
+        rl_workspace.rl_workspace(
+            slot, lambda: tmp_path, lambda: True, get_region_id=lambda: region
+        )
+
+    async def check():
+        nonlocal region
+        async with user_simulation(page) as user:
+            await user.open("/")
+            try:
+                start = user.find(kind=ui.button, content="새 정책 학습")
+                await user.should_see("서울 전역", retries=60)
+                start.click()
+                await user.should_see(
+                    marker="rl-job-progress-seoul", content="경험 수집", retries=60
+                )
+                seoul = slot.policies["seoul"]
+                assert slot.start_policy(tmp_path, seoul.status.request) is None
+                assert slot.start_task("other", lambda: asyncio.sleep(0)) is None
+
+                region = "daejeon"
+                await user.should_see("대전 전역", retries=60)
+                await user.should_see("학습 24일 · 건너뜀 7일", retries=60)
+                assert next(iter(start.elements)).enabled
+                start.click()
+                await user.should_see(
+                    marker="rl-job-progress-daejeon", content="경험 수집", retries=60
+                )
+                daejeon = slot.policies["daejeon"]
+                assert seoul.status.running and daejeon.status.running
+                assert (seoul.status.collected, daejeon.status.collected) == (17, 23)
+                assert not daejeon.request_stop(seoul.status.attempt_id)
+                assert slot.start_policy(tmp_path, daejeon.status.request) is None
+
+                user.find(marker="rl-stop-seoul").click()
+                await user.should_not_see(marker="rl-job-seoul", retries=60)
+                assert seoul.status.saved == 17 and not seoul.status.running
+                assert daejeon.status.running and not daejeon.status.stopping
+
+                region = "seoul"
+                await user.should_see("서울 전역", retries=60)
+                await user.should_see(marker="rl-job-daejeon", retries=60)
+                user.find(marker="rl-stop-daejeon").click()
+                await user.should_not_see(marker="rl-job-daejeon", retries=60)
+                assert daejeon.status.saved == 23 and not daejeon.status.running
+                assert not slot.occupied
+
+                exclusive = slot.start_task("workflow", lambda: asyncio.sleep(0))
+                assert exclusive is not None
+                assert not slot.can_start_policy("seoul")
+                assert not slot.can_start_policy("daejeon")
+                await exclusive
+            finally:
+                for job in slot.policies.values():
+                    if job.status:
+                        job.request_stop(job.status.attempt_id)
+
+    asyncio.run(check())
+
+
+def test_tashu_policy_slot_forwards_operating_options(tmp_path, monkeypatch):
+    from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT
+
+    slot = TrainingJob()
+    day = date(2026, 5, 2)
+    request = RunRequest(
+        "operating",
+        "T",
+        day,
+        day + timedelta(days=1),
+        42,
+        288,
+        region="daejeon",
+        split_version="v002",
+        parallel_envs=2,
+        experiment=TRUCK_EXPERIMENT,
+    )
+    options = rl_workspace._training_options(request, '{"ST0002":12}', "TRK-01", "I02")
+    received = []
+
+    def worker(root, config, report, stop, *, queued_at, **kwargs):
+        received.append((config, kwargs))
+
+    monkeypatch.setattr(rl_training, "run_worker", worker)
+
+    async def check():
+        async with user_simulation(lambda: ui.label("test")) as user:
+            await user.open("/")
+            await slot.start_policy(tmp_path, request, **options)
+            assert received == [(request, options)]
+            assert slot.policies["seoul"].status is None
+
+    asyncio.run(check())
+
+
+def test_same_policy_checkpoint_cannot_be_reopened_from_another_dashboard(
+    tmp_path, monkeypatch
+):
+    from ai_backend.preprocessing.output_lock import output_lock
+    from ai_backend.rebalancing.regions import get_region
+
+    monkeypatch.chdir(tmp_path)
+    requests = [
+        RunRequest("same-id", "E", DAY, DAY, 42, 288, region=area)
+        for area in ("seoul", "daejeon")
+    ]
+    processed = []
+    monkeypatch.setattr(
+        rl_training,
+        "_train",
+        lambda _, request, *args, **options: processed.append(request.region),
+    )
+    folder = get_region("seoul").run_path("same-id")
+    folder.parent.mkdir(parents=True)
+    with output_lock(folder.with_name(".same-id.lock")):
+        with pytest.raises(ValueError, match="같은 지역·실행 ID"):
+            rl_training.train_region(tmp_path, requests[0], lambda **row: None, Event())
+        rl_training.train_region(tmp_path, requests[1], lambda **row: None, Event())
+    rl_training.train_region(tmp_path, requests[0], lambda **row: None, Event())
+    assert processed == ["daejeon", "seoul"]

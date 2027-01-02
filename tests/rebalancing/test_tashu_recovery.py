@@ -285,6 +285,49 @@ def save_sample(tmp_path, truck, n, *, walk=False):
     return run, env, spec, model, opt, rng
 
 
+@pytest.mark.parametrize("truck,n", [(False, 13), (True, 37)])
+def test_resume_operating_day_from_develop(tmp_path, monkeypatch, truck, n):
+    from ai_backend.rebalancing import policy_checkpoints
+    from ai_backend.rebalancing.resume_compatibility import normalize_resume_code
+
+    # 저장 단계만 #177(e5c6abd3)의 지문을 사용한다. 복원은 실제 통합 코드를 읽는다.
+    def develop_hash(*, training_only=False):
+        if training_only:
+            return "ead81cf23e4d2a6a67132010e70a2340eee64e7b10495b362455f52b3c97fd79"
+        return "37b9cbfec90c8cdaf972453c62f05c926378ad73ec29e3fe2dbad9810f2e7b83"
+
+    with monkeypatch.context() as saving:
+        saving.setattr(policy_checkpoints, "_code_hash", develop_hash)
+        _, reference, previous, model, _, rng = save_sample(tmp_path, truck, n)
+    run, restored, current, copy = setup_run(tmp_path, truck, resume=True)
+    opt = torch.optim.Adam(copy.parameters(), lr=SETTINGS.learning_rate)
+    stream = torch.Generator().manual_seed(99)
+    actions, updates = run.restore(current, restored, copy, opt, stream, n + 4)
+    assert len(actions) == updates[0]["steps"] == n
+    assert restored.date_schedule() == reference.date_schedule()
+    assert torch.equal(stream.get_state(), rng.get_state())
+    for _ in range(4):
+        a = _collect(reference, model, rng)
+        b = _collect(restored, copy, stream)
+        assert torch.equal(a.actions, b.actions)
+        assert (a.reward, a.value) == (b.reward, b.value)
+        assert restored.replay_proof() == reference.replay_proof()
+
+    # 자정판은 같은 열 수와 설정을 제시해도 01시 운영일로 승격할 수 없다.
+    midnight = "dddda91b967e4fd38ba6105b35a29c6e7cf8deddcc4fd00f92c268a6bc6e46b9"
+    with pytest.raises(ValueError, match="training_sha256"):
+        normalize_resume_code(dict(previous, training_sha256=midnight), current)
+    with pytest.raises(ValueError, match="training_sha256"):
+        normalize_resume_code(previous.copy(), dict(current, training_sha256=midnight))
+    with pytest.raises(ValueError, match="training_sha256"):
+        normalize_resume_code(
+            previous.copy(),
+            dict(
+                current, date_split=load_registered_split("daejeon", "v001").identity()
+            ),
+        )
+
+
 @pytest.mark.parametrize("truck,n", [(False, 13), (True, 13), (True, 37), (False, 144)])
 def test_same_next_observation_action_update_and_spending(tmp_path, truck, n):
     run, env, _, model, opt, rng = save_sample(tmp_path, truck, n)
