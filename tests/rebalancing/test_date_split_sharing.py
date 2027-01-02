@@ -82,3 +82,22 @@ def test_moved_version_or_bad_manifest_is_rejected(tmp_path):
     path.write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(ValueError, match="날짜 수"):
         load_shared_split(tmp_path, DAEJEON)
+
+
+def test_operating_split_never_substitutes_v001(tmp_path):
+    old = load_registered_split(DAEJEON)
+    new = load_registered_split(DAEJEON, "v002")
+    publish_date_split(tmp_path, old)
+    with pytest.raises(FileNotFoundError):
+        verify_registered_split(tmp_path, DAEJEON, new.version)
+    publish_date_split(tmp_path, new)
+    assert verify_registered_split(tmp_path, DAEJEON, new.version) == new
+    assert verify_registered_split(tmp_path, DAEJEON) == old
+    rows = tuple(
+        replace(r, exclusion_reason="다른 근거") if r.exclusion_reason else r
+        for r in new.days
+    )
+    other = replace(new, days=rows)
+    assert new.coverage() == other.coverage() and new.identity() != other.identity()
+    with pytest.raises(ValueError, match="내용"):
+        publish_date_split(tmp_path, other)

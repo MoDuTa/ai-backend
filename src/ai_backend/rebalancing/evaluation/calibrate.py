@@ -26,7 +26,13 @@ SEED = 42
 
 
 def selected(split):
-    days = diagnostic_days(split.dates(DateRole.TRAIN))
+    candidates = split.dates(DateRole.TRAIN)
+    if split.calendar:
+        from .periods import operating_conflicts
+
+        excluded = operating_conflicts(split, candidates, DateRole.TRAIN)
+        candidates = tuple(day for day in candidates if day not in excluded)
+    days = diagnostic_days(candidates)
     split.require_training_days(days)
     if len(days) != 14 or len({day.weekday() < 5 for day in days}) != 2:
         raise ValueError("평일·주말을 포함한 학습일 14일이 필요합니다.")

@@ -18,6 +18,7 @@ from ai_backend.storage.filesystem import FileStore
 from .date_split import (
     DateSplit,
     SplitDay,
+    WeekReplacement,
     check_split_version,
     load_registered_split,
 )
@@ -75,6 +76,15 @@ def _read(store: FileStore, folder: Path, region: str, version: str) -> DateSpli
         tuple(
             SplitDay(row["date"], row["split"], row["exclusion_reason"]) for row in rows
         ),
+        manifest.get("calendar"),
+        tuple(
+            WeekReplacement(
+                date.fromisoformat(r["original"]),
+                date.fromisoformat(r["start"]),
+                r["reason"],
+            )
+            for r in manifest.get("replacements", [])
+        ),
     )
     if any(manifest.get(key) != value for key, value in _summary(split).items()):
         raise ValueError("공유 날짜표의 날짜 수 또는 내용 식별자가 다릅니다.")
@@ -96,11 +106,29 @@ def _verify(split: DateSplit, expected: DateSplit) -> None:
 
 def publish_date_split(drive: Path, split: DateSplit) -> Path:
     """완성한 판본을 게시하고 이미 같은 내용이 있으면 재사용한다."""
+    if split.calendar:
+        _verify(split, load_registered_split(split.region, split.version))
     store, destination = _directory(drive, split.region, split.version)
     if destination.exists():
         _verify(_read(store, destination, split.region, split.version), split)
         return destination
 
+    if split.replacements:
+        from datetime import timedelta
+
+        from .evaluation.holdout import check_unused, exclusion_reasons
+
+        # 신규 게시 전만 검사한다. 같은 판본의 재조회는 검증 후에도 가능하다.
+        affected = {
+            week.start + timedelta(days=i)
+            for week in split.replacements
+            for i in range(-1, 8)
+        }
+        check_unused(affected, split.region)
+        used = exclusion_reasons(split.region, (), include_independent=True)
+        overlap = sorted(day for day in affected if str(day) in used)
+        if overlap:
+            raise ValueError(f"대체 주간과 인접일에 사용 이력이 있습니다. {overlap[0]}")
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent, prefix=".split-") as temporary:
         staged = store.checked(Path(temporary))

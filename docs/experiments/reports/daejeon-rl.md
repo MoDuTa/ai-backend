@@ -62,6 +62,11 @@
 
 ## 독립형 최종 비교 기록
 
+**[실험결과] #168 1단계 합성 검사**　기준 `9df5674a`에서 [날짜표](../training-strategy.md#10과-10-1-날짜-보호)를 분리했다. 서울·대전 `v001`의 내용 ID는 원본과 같았다. 대전 `v002`는 학습 후보 170일, 예약 56일, 경계 제외 17일, 시험 후보 61일이었다. 임시 등록표에서 1월 주를 2월 2~8일로 바꾸고 기존 예약·교체 사유·전후일 보호, 공유본과 비교표의 날짜 대조, 혼용 거절을 검사했다. 실제 교체와 Drive 게시 내역은 없다.
+
+날짜 관련 합성 검사는 저장소에서 `python -m pytest tests/rebalancing/test_date_split*.py tests/rebalancing/test_training_date_guard.py tests/rebalancing/test_calibrate.py tests/rebalancing/test_independent_preflight.py tests/rebalancing/test_independent_metrics.py -k "not shared_calendar_training_validation_and_condition_comparison"`으로 재현한다. 실제 학습 갱신이 들어가는 기존 통합 사례는 제외했다. 비교표 날짜 재조회와 집계를 검사했으며 신규 01시 운행·실제 학습 재개·재생 화면·성능 판정은 미검증이다.
+
+
 [대전 신규 환경](../plan.md#대전-독립형-사전-실험과-채택)용 빈 기록표다. 먼저 R 확보율·예외 승인 근거 또는 CAP 비교, 원래 충돌·I00/I02 검산, 선정 편성·배차 서명, 새 C 상한과 U0·U2 검산의 실행 ID를 연결한다. [적격 학습일](../training-strategy.md#10과-10-1-날짜-보호)과 제외 근거, 정책별 실제 순회 단계, 원장 판본과 자정·01시 잔액 검산 근거를 보존한다. 3조합·6조합·민감도·전체 이월·독립 시험은 조건별로 분리하고 해당 조합만 기록한다. 아래 ‘—’는 구조적 비대상이며 미측정과 구별한다.
 
 | 정책 | 최초 대여 실패율 | 최초 반납 실패율 | 최종 포기율 | 승인 P | 실주행 km | E0-A 적용률 | T 적용률 | 판정 |

@@ -647,6 +647,9 @@ M0~M6는 모두 LightGBM입니다. 입력을 고정한 뒤 필요하면 [다른 
 | 8 평가·재생 | `evaluation/request_samples.py`, `evaluation/independent_metrics.py`, `evaluation/independent_comparison.py`, `evaluation/policy_analysis.py` | 구판과 U2의 98P 차이·복원 검산, B·C·6조합 배차 일치, T0·결합 전 양쪽 적용률·피크 기회 없음과 누락·분모 0·단독 대비 반전·부분 집합·미결·행정구·지급·원 요청과 지도 회차. `test_calibrate.py`, `test_independent_preflight.py`, `test_independent_metrics.py`, `test_recording.py`, `test_replay_comparison.py` |
 | 9 지역 간 회귀와 연동 | [실행 가이드](../platform/guide.md#대전-신규-환경-실행-전-확인), [운영 전 대조](../inference/architecture.md#대전-독립형-배포-전-대조) | 정상 C와 장애 대체 구분, v1 공개 판본과 내부 원본 구분, 같은 입력의 서울 구판·서울 전용 판본·대전 구판 관측, 마스크, 통계, 결정, 보상, 비교와 재생을 변경 전 기록과 대조한다. `test_seoul_observations.py`, `test_seoul_trucks.py`, `test_regional_rl.py`, `tests/test_split_api.py`, `tests/test_full_plan.py`, `tests/test_inference_server.py` |
 
+**[#168](https://github.com/MoDuTa/ai-backend/issues/168) 후속 검증**　[1단계 달력](training-strategy.md#10과-10-1-날짜-보호)과 실제 운영일 전이를 구분한다.
+
+
 **동등성 인수 사례**　같은 합성 지점·센터 순서, 관측·편성·허용 조건, 통계와 모델 파라미터를 주고 서울 기본형과 신규 대전의 변환값, 마스크, 결정적 행동, 가치 및 같은 사건의 보상 원항을 대조한다. 지역 ID만으로 갈라지는 차이는 원인을 추적한다. 이후 운영 조건을 한 번에 하나씩 바꿔 겨울 대여 제한, 07시 규칙 위임, 01시 이월 등 의도한 차이만 생기는지 확인한다. 운영 모델을 지역 간 교차 로드하지 않는다. 새 조건의 회귀 사례는 기존 서울·대전 재현 검사와 분리한다.
 
 **단계별로 필요한 결정** · 구현은 1단계부터 시작할 수 있다. 사전 실험을 열기 전에는 적격 날짜·시드·CAP 허용선과 동률 처리·예외 승인 필요 여부·충돌 판정 기준·원장과 반응 판본, 학습 전에는 선정 K·I00 또는 I02·편성·T08 배차 서명과 판정표·검산 근거, 검증 성적을 열기 전에는 후보 저장 시점·비교 예산·안전선·P95 검토 기준을 등록한다. 미등록 값을 서울 수치나 임시 기본값으로 확정하지 않는다. 코드 해시 분리와 운영 승인 절차를 이 단계의 선행 작업으로 두지 않는다.
