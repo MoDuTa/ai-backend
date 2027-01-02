@@ -214,11 +214,17 @@ def _collect(
     rows = model.active_rows(city)
     slots = np.flatnonzero(city.active)
     vector = np.zeros(len(city.active), dtype=np.int64)
+    value = model.value(rows)
     if len(rows.features):
         logs = model.log_probs(rows)
         check_support(logs, rows.allowed)
         # 환경과 추첨·셔플 난수는 CPU에서 유지해 장치 전환 후에도 같은 난수 상태를 복원한다.
-        sampled = torch.multinomial(logs.exp().cpu(), 1, generator=rng).squeeze(1)
+        # 확률과 가치를 한 번에 가져와 장치 동기화를 줄인다.
+        snapshot = torch.cat((logs.exp().flatten(), value.reshape(1))).cpu()
+        sampled = torch.multinomial(
+            snapshot[:-1].view_as(logs), 1, generator=rng
+        ).squeeze(1)
+        value = snapshot[-1]
         vector[city.active] = sampled.numpy()
         actions = sampled.to(logs.device)
         chosen = logs.gather(1, actions[:, None]).squeeze(1)
@@ -226,7 +232,7 @@ def _collect(
         actions = rows.centers.new_empty(0)
         chosen = rows.features.new_empty(0)
         logs = rows.features.new_empty((0, model.space.width))
-    value = model.value(rows).item()
+    value = value.item()
     _, reward, done, truncated, info = env.step(vector)
     if info["blocked_actions"]:
         raise RuntimeError("모델이 허용되지 않은 행동을 선택했습니다.")
@@ -293,7 +299,6 @@ def _advantages(
 def _selection_masks(model: StationPolicy, steps: list[_Step]) -> list[Tensor]:
     """수집한 순서와 허용 분포를 확인한 뒤 Actor 계산 대상만 고른다."""
     stats = _normalization(model)
-    masks = []
     for step in steps:
         rows, slots = step.rows, step.active_slots
         if (
@@ -309,16 +314,18 @@ def _selection_masks(model: StationPolicy, steps: list[_Step]) -> list[Tensor]:
             or rows.allowed.shape != (len(slots), model.space.width)
         ):
             raise ValueError("수집 시점의 활성 대여소 행과 행동이 일치하지 않습니다.")
-        if not torch.equal(stats, step.normalization):
-            raise ValueError("수집 후 정규화 통계가 변경되었습니다.")
-        check_support(step.old_distribution, rows.allowed)
-        chosen = step.old_distribution.gather(1, step.actions[:, None]).squeeze(1)
-        if not torch.isfinite(chosen).all() or not torch.equal(
-            chosen, step.old_log_probs
-        ):
-            raise ValueError("수집 행동과 이전 로그 확률이 일치하지 않습니다.")
-        masks.append(rows.allowed.sum(dim=1) > 1)
-    return masks
+    if not (torch.stack([step.normalization for step in steps]) == stats).all():
+        raise ValueError("수집 후 정규화 통계가 변경되었습니다.")
+    allowed = torch.cat([step.rows.allowed for step in steps])
+    logs = torch.cat([step.old_distribution for step in steps])
+    check_support(logs, allowed)
+    actions = torch.cat([step.actions for step in steps])
+    chosen = logs.gather(1, actions[:, None]).squeeze(1)
+    if not torch.isfinite(chosen).all() or not torch.equal(
+        chosen, torch.cat([step.old_log_probs for step in steps])
+    ):
+        raise ValueError("수집 행동과 이전 로그 확률이 일치하지 않습니다.")
+    return list((allowed.sum(dim=1) > 1).split([len(s.active_slots) for s in steps]))
 
 
 @torch.no_grad()
@@ -426,6 +433,10 @@ def _epoch_order(sizes: list[int], rng: torch.Generator, balanced: bool) -> list
     return [positions[j] if j in positions else next(other) for j in range(n)]
 
 
+def _diagnostic_mean(values: list[Tensor]) -> float:
+    return torch.cat(values).double().mean().item()
+
+
 def _update(
     model: StationPolicy,
     optimizer: torch.optim.Optimizer,
@@ -438,7 +449,7 @@ def _update(
     if settings.seoul_balanced_t and (not seoul or model.width != TRUCK_WIDTH):
         raise ValueError("균등 분배는 서울 T 전용입니다.")
     masks = _selection_masks(model, steps)
-    sizes = [int(mask.sum()) for mask in masks]
+    sizes = torch.stack([mask.sum() for mask in masks]).tolist()
     indices = [i for i, size in enumerate(sizes) if size]
     advantages, targets, stats = _advantages(
         steps, next_value, settings, torch.tensor(sizes) > 0
@@ -449,7 +460,7 @@ def _update(
     policy_losses, value_losses, joint, entropies = [], [], [], []
     epochs = []
     update_actor = bool(indices)
-    clipped = limited = 0
+    clip_counts = []
     actor_batches = empty_batches = skipped_batches = 0
     counts = torch.bincount(
         torch.cat([s.actions for s in steps]), minlength=model.space.width
@@ -493,18 +504,17 @@ def _update(
                 entropy_values = (
                     entropy.new_zeros(len(rows)).index_add(0, times, entropy) / lengths
                 )
-                clipped += int(outside.sum())
-                limited += int(effective.sum())
+                clip_counts.append(torch.stack((outside.sum(), effective.sum())))
                 log_sums = delta.new_zeros(len(rows), dtype=torch.float64).index_add(
                     0, times, delta.detach().double()
                 )
-                joint.extend(log_sums.tolist())
+                joint.append(log_sums)
                 policy_loss = actor_values.mean()
                 exploration = entropy_values.mean()
                 loss = loss + policy_loss - settings.entropy_coef * exploration
-                policy_losses.extend(actor_values.detach().tolist())
-                entropies.extend(entropy_values.detach().tolist())
-            value_losses.extend(critic_values.detach().tolist())
+                policy_losses.append(actor_values.detach())
+                entropies.append(entropy_values.detach())
+            value_losses.append(critic_values.detach())
             if not torch.isfinite(loss):
                 raise FloatingPointError("모델 손실이 유한하지 않습니다.")
             # Actor를 건너뛴 묶음에서 Adam의 이전 모멘텀도 적용되지 않게 한다.
@@ -522,12 +532,16 @@ def _update(
                 update_actor = False
 
     comparisons = max(1, sum(sizes) * len(epochs))
+    clipped, limited = (
+        torch.stack(clip_counts).sum(0).tolist() if clip_counts else (0, 0)
+    )
+    joint = torch.cat(joint).tolist() if joint else []
     return Update(
         steps=len(steps),
         actions=tuple(counts.tolist()),
         seoul=RewardTerms.total(s.terms for s in steps),
-        policy_loss=float(np.mean(policy_losses)) if policy_losses else 0.0,
-        value_loss=float(np.mean(value_losses)),
+        policy_loss=_diagnostic_mean(policy_losses) if policy_losses else 0.0,
+        value_loss=_diagnostic_mean(value_losses),
         clip_fraction=clipped / comparisons,
         joint_log_ratio_min=min(joint, default=0.0),
         joint_log_ratio_max=max(joint, default=0.0),
@@ -545,7 +559,7 @@ def _update(
         if seoul
         else None,
         effective_clip_fraction=limited / comparisons,
-        entropy=float(np.mean(entropies)) if entropies else None,
+        entropy=_diagnostic_mean(entropies) if entropies else None,
         advantages=stats,
         policy_epochs=tuple(epochs),
         terminated=sum(s.terminated for s in steps),
