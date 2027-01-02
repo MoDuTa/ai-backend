@@ -11,6 +11,7 @@ import numpy as np
 from .contracts import NetworkSnapshot, PolicyInput, StationState
 from .contracts.independent import HistoricalMileageView, MileageStation, MileageView
 from .contracts.state import _identifier
+from .engine.operating import rental_allowed
 from .fieldops.shifts import EMERGENCY_PERCENT, REGIONAL_SHIFTS
 from .neighborhood import aggregate, valid_range
 
@@ -784,6 +785,20 @@ def _neighbors(row: MileageStation, by_id: dict[str, MileageStation]):
     )
 
 
+def mileage_reason(s, centers):
+    if s is None:
+        return "absent"
+    if not s.operating:
+        return "closed"
+    if s.inventory is None:
+        return "missing_inventory"
+    if not s.capacity:
+        return "missing_capacity"
+    if s.center_id not in centers:
+        return "missing_mapping"
+    return None
+
+
 def encode_mileage(
     view: MileageView,
     layout: SlotLayout,
@@ -825,17 +840,7 @@ def encode_mileage(
     )
     for i, key in enumerate(layout.station_ids):
         s = by_id.get(key)
-        reason = None
-        if s is None:
-            reason = "absent"
-        elif not s.operating:
-            reason = "closed"
-        elif s.inventory is None:
-            reason = "missing_inventory"
-        elif not s.capacity:
-            reason = "missing_capacity"
-        elif s.center_id not in centers:
-            reason = "missing_mapping"
+        reason = mileage_reason(s, centers)
         reasons.append(reason)
         if reason:
             continue
@@ -895,4 +900,6 @@ def encode_mileage(
         stats,
         rows,
         missing_location,
+        allow_rental=not view.tashu_operating or rental_allowed(view.at),
+        tashu_operating=view.tashu_operating,
     )

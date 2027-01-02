@@ -245,6 +245,13 @@ def _calendar(read: Reader, release: Release) -> frozenset[date]:
     return frozenset(days)
 
 
+def _check_service_checkpoint(manifest, region):
+    check_checkpoint(manifest, region, "main")
+    # 기존 배포 명세는 대전 운영일 K·편성·시민 후보망을 지정할 수 없다.
+    if manifest["spec"]["execution"].get("calendar"):
+        raise ValueError("대전 운영일 정책을 기존 운영 묶음으로 전환할 수 없습니다.")
+
+
 def _restore_deployed_policy(read, root, manifest, model):
     """학습 통계와 정책 가중치만 CPU에 복원한다. 잘못된 자료형의 암묵적 변환을 막는다."""
     raw = _verified(read, root + "/policy.pt", manifest["sha256"]["policy.pt"], 8 * MIB)
@@ -274,7 +281,7 @@ def _mileage(read: Reader, release: Release):
         _verified(read, root + "/manifest.json", ref.sha256, 16 * MIB)
     )
     split = release.format == "split-v2"
-    check_checkpoint(manifest, release.region, "main")
+    _check_service_checkpoint(manifest, release.region)
     spec = manifest["spec"]
     policy = spec["policy"]
     width = len(policy["columns"])
@@ -501,7 +508,7 @@ def _truck_policy(read, release):
     manifest = json.loads(
         _verified(read, root + "/manifest.json", ref.sha256, 16 * MIB)
     )
-    check_checkpoint(manifest, release.region, "main")
+    _check_service_checkpoint(manifest, release.region)
     policy = manifest["spec"]["policy"]
     layout = SlotLayout(tuple(policy["station_ids"]), tuple(policy["center_ids"]))
     if (

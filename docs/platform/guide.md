@@ -546,6 +546,19 @@ uv run --locked --env-file .env python -m ai_backend.rebalancing.date_split_shar
 
 **5단계 적용 범위**　대전 v002를 선택하면 학습 화면은 T08 고정 분할과 [신규 근무표](../simulation/rebalancing.md#대전-트럭-근무와-개입)의 정기 회차 수를 표시한다. 기본 주기는 R1이다. [공통 일별 실행기](../../src/ai_backend/rebalancing/independent_run.py)에 운영일 날짜표를 넘기면 기본 편성은 TRK-02다. 규칙 C의 편성 대조에는 `resources=TashuResources("daejeon", tashu_roster="TRK-01")`처럼 [자원 조건](../../src/ai_backend/rebalancing/resource_scenario.py)을 지정한다. R02·R1 대조는 개발용 규칙 C에 한정한다. 이월 중 편성·거점·배차 조건을 변경할 수 없다. 실자료 실행과 학습 재개·비교 화면 전체의 검증은 남아 있다.
 
+**6단계 판단 기록**　대전 v002 [독립 비교](../../src/ai_backend/rebalancing/evaluation/independent_comparison.py)에서 B를 제외한 구성은 `timeline.jsonl.gz`의 `policy_decisions`에 적용 시각·관측 마감과 지점별 정책 판단을 기록한다. 보고서와 일별 행에는 `tashu-decisions-v1`의 구성별 상태·사유 건수를 둔다. T의 `working`은 마감 당시 업무 중 차량 수, `rostered`는 적용 시각 편성이다.
+
+| T 상태 | 저장 행동 | 해석 |
+|---|---|---|
+| `delegated` | `null` | 근무·회차·긴급·작업 보호 등으로 규칙에 위임 |
+| `deferred` | `null` | 필수 정보나 출력 누락, 정책 오류로 보류 |
+| `forced_zero` | 0 | 목표에 도달해 0%만 허용 |
+| `voluntary_zero` | 0 | 양수 개입도 가능한 지점에서 0% 선택 |
+| `intervention` | 50 또는 100 | 정책이 요청한 개입률 |
+| `excluded` | `null` | 운영 대상에서 제외 |
+
+C와 E0-A도 명시적인 미지급(`no_offer`)과 보류를 구분한다. 실제 승인과 차량 이동은 원장과 배차 사건으로 확인한다.
+
 
 - `8d76c6bc` 기준 일반 비교 **11**, 자원 진단 `resource-v3`, [여섯 정책 비교](#여섯-정책-비교) `policy-matrix-v4`다. 인계 시점 10·`resource-v2`·`policy-matrix-v3`와 이전 안내의 `policy-matrix-v1`은 과거 기록이다. 옛 결과에 새 지표를 소급하지 않는다. 체크포인트 형식 3, [정책별 실행 판본](../models/reinforcement.md#대전-독립형-정책-계약), 대전 V4 결측 판정은 각각 독립적으로 검사한다.
 - 날짜표·기준선·판정표·모델·정규화·운영환경과 배차 서명을 먼저 대조한다. [신규 대전 기본값](../simulation/rebalancing.md#대전-트럭-근무와-개입)은 `DispatchSettings("T08", "R1", split_mode="fixed")`다. 지역 공통 기본값을 바꾸지 않고 신규 실행에 명시한다. 두 정책 중 하나라도 실제 배차 조건이 다르면 결합하지 않는다. R02·차량 여력 기반은 [전환 대조](../experiments/plan.md#대전-t08-전환-검산)와 기존 결과 재현용이다. 화면·CLI·학습·검증이 같은 설정을 전달하고 지도는 저장한 사건·경로로 재생한다. 정기·긴급·기존 작업 유지 회차와 정책 판단 수를 따로 대조한다. 신규 대전에서 `mock-1` 1대·24시간 또는 K=10 고정 검사를 발견하면 구판 선택 여부부터 확인한다. K=10 자체는 CAP-01에서 유효하다. [구판 검사와 새 환경의 차이](../experiments/plan.md#대전-독립형-구현과-회귀-검증)를 확인하고 판본 검사를 생략하지 않는다.

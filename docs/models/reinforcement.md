@@ -153,6 +153,10 @@ T의 기본 학습 손실은 실패·포기 각 1, 고갈 분 0.002, 과잉 분 
 
 **[구현] 대전 운영일 배차**　[근무표](../simulation/rebalancing.md#대전-트럭-근무와-개입)와 2분 전 마감의 업무 중 차량 수를 분리한다. 06:58 업무 중 0대, 07시 편성 4대이면 57열에는 편성 4대를 넣고 T는 위임한다. 공통 배차기는 실제 07시 여력을 확인한다. [규칙 지급과 T0](../../src/ai_backend/rebalancing/truck_inference.py), [학습 지급과 T](../../src/ai_backend/rebalancing/joint_policy.py)는 같은 호출 조건을 쓴다. R5 사이 회차에는 지급 판단을 이어 가고 긴급 출동은 FieldOps가 판단한다. [합성 검사](../../tests/rebalancing/test_tashu_independent.py)에서 관측·마스크·결정과 가치의 독립성을 확인했다.
 
+**[구현] 대전 v002 독립 정책**　[실행 판본](../../src/ai_backend/rebalancing/version.py)은 E0-A의 `mileage-24-v2` 열 순서를 유지하고 마스크를 `tashu-mileage-calendar-v1`으로 구분한다. 적용 시각 기준 12~2월 00시 이상 05시 미만에는 대여 100·200P만 차단한다. 미지급과 반납 100·200P는 유효 지점에서 유지한다. 전망이나 트럭 업무가 미확인이어도 지급 입력이 유효하면 판단한다. 규칙 C(P11 A)도 같은 시간대에 대여를 제안하지 않는다.
+
+T는 `tashu-truck-57-v1`과 `tashu-truck-dispatch-v2`를 쓴다. T0·T·T+E0-A의 T는 지급 후보를 받지 않는다. 같은 마감의 두 출력을 지점별로 한 번 합치고 그 결과는 다음 상태에 반영한다. [Gym](../../src/ai_backend/rebalancing/gym_env.py)과 추론이 같은 허용 행동을 사용한다. 금지 행동을 0으로 바꾸면 기록된 확률과 적용 행동이 달라지므로 신규 Gym은 전이 전에 거절한다. 서울과 대전 구판의 해독 방식은 유지한다.
+
 `[설계결정]` [관측 생성](../../src/ai_backend/rebalancing/observations.py), [마스크와 해독](../../src/ai_backend/rebalancing/joint_policy.py), [현장 목표 계산](../../src/ai_backend/rebalancing/fieldops/goals.py)에 같은 기준을 적용한다. 순서대로 검사하고 첫 제외 사유와 관측 근거를 남긴다.
 
 1. [08의 차량 기준](../simulation/rebalancing.md#대전-독립형-운영일)에 따라 근무·휴게·정기 회차 및 편성을 먼저 확인한다. 실제 판단 기회에서 필요한 재고·전망·유효 범위·센터 현황·기배정 정보가 미확인이면 보류한다. 확인된 업무 중 차량 0대, 고갈·긴급 수거, 기존 배정·진행·도착 보호 등은 규칙에 위임한다. 위임된 지점의 내부 자리표시를 0% 개입으로 보내지 않는다.

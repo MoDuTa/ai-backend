@@ -170,7 +170,7 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         return {
             "max_steps": self._max_steps,
             "days": {
-                day.isoformat(): self._make_engine(day, 0).input_signature()
+                day.isoformat(): self._make_engine(day, 0).training_signature()
                 for day in self.days
             },
         }
@@ -241,6 +241,17 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
             "total_blocked_actions": self._blocked,
         }
 
+    def replay_proof(self):
+        if self._engine is None or self._steps == 0:
+            raise ValueError("재개할 운영일 진행 상태가 없습니다.")
+        return {
+            "day": self._day.isoformat(),
+            "seed": self._episode_seed,
+            "position": self._steps,
+            "schedule": self.date_schedule(),
+            **self._engine.replay_proof(),
+        }
+
     def date_schedule(self) -> dict:
         """다음 날짜와 시민 시드를 재현하는 JSON 호환 상태."""
         return {
@@ -296,8 +307,9 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         episode_seed = int(self.np_random.integers(2**32))
         engine = self._make_engine(day, episode_seed)
         at = engine.snapshot.at
-        if at.date() != day or at.hour or at.minute:
-            raise ValueError("선택한 날짜의 한국 시간 자정부터 시작해야 합니다.")
+        hour = 1 if getattr(engine, "operating_day", None) else 0
+        if at.date() != day or at.hour != hour or at.minute:
+            raise ValueError("선택한 날짜의 한국 시간 운영일 시작 시각을 확인하세요.")
         self.dispatch_history = engine.track_dispatch()
         city = self._observe(engine)
         self._engine, self._city = engine, city
@@ -307,7 +319,11 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
 
     def step(self, action: np.ndarray):
         current = self.current
-        actions, blocked = self.space.decode_masked(current, action)
+        if current.tashu_operating:
+            # PPO가 기록한 확률과 실제 적용 행동을 일치시킨다.
+            actions, blocked = self.space.decode(current, action), 0
+        else:
+            actions, blocked = self.space.decode_masked(current, action)
         assert self._engine is not None
         # 무결성 오류가 발생한 구간은 다시 진행하지 않는다. 예외는 호출자에게 전달한다.
         self._city = None
@@ -361,6 +377,16 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
             info["truck_delegated"] = int(
                 (current.active & current.truck_delegate).sum()
             )
+            if current.truck_status:
+                counts = Counter(mode for mode, _ in current.truck_status)
+                info["truck_delegated"] = counts["delegated"]
+                info["truck_forced"] = counts["forced_zero"]
+                info["truck_deferred"] = counts["deferred"]
+                info["truck_excluded"] = counts["excluded"]
+                info["truck_voluntary_zero"] = sum(
+                    mode == "choice" and int(action[i]) == 0
+                    for i, (mode, _) in enumerate(current.truck_status)
+                )
         reward = result.reward
         work = TruckWork.from_result(result)
         if terminated:
