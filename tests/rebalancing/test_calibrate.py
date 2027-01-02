@@ -21,6 +21,18 @@ def samples(split):
                 "version": "criteria-c-v1",
                 "split": split.identity(),
                 "input_sha256": str(i),
+                **(
+                    {
+                        "basis": {
+                            "roster": "TRK-02",
+                            "conflict": "I00",
+                            "capacity_sha256": "a" * 64,
+                            "dispatch": "T08/R1/fixed",
+                        }
+                    }
+                    if split.calendar
+                    else {}
+                ),
             },
             {
                 "terms": {
@@ -108,3 +120,37 @@ def test_calibration_rejects_partial_mixed_or_absent_signal():
         row["terms"]["distance_km"] = 0
     with pytest.raises(ValueError, match="주행"):
         calibrate.summarize(split, rows)
+
+
+def test_daejeon_criteria_are_bound_to_registered_days(tmp_path):
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+
+    split = load_registered_split("daejeon", "v002")
+    for calendar in (load_registered_split("daejeon"), split):
+        publish_date_split(tmp_path, calendar)
+    days = calibrate.selected(split)
+    assert len(days) == 14 and date(2026, 8, 31) not in days
+    report = calibrate.summarize(split, samples(split))
+    with pytest.raises(ValueError, match="날짜표"):
+        calibrate.publish(tmp_path, split.region, report)
+    calibrate.publish(tmp_path, split.region, report, split_version=split.version)
+    folder = tmp_path / "config/rebalancing/daejeon"
+    assert (folder / "v002/criteria.json").is_file() and not (
+        folder / "criteria.json"
+    ).exists()
+    with pytest.raises(ValueError, match="상한"):
+        calibrate.check_report(
+            split,
+            {**report, "criteria": {**report["criteria"], "max_points_per_day": 0}},
+        )
+    with pytest.raises(ValueError, match="편성"):
+        calibrate.check_report(
+            split,
+            {
+                **report,
+                "days": [*report["days"][:-1], {**report["days"][-1], "basis": {}}],
+            },
+        )
+    report["days"][-1]["day"] = "2026-08-31"
+    with pytest.raises(ValueError, match="보정일"):
+        calibrate.publish(tmp_path, split.region, report, split_version=split.version)

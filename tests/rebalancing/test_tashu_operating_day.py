@@ -462,6 +462,108 @@ def test_year_rollover_and_invalid_saved_total():
         restore(replace(ledger.snapshot(), city_spent=100))
 
 
+@pytest.mark.parametrize("mode", ["basic", "full"])
+def test_regional_days_preserve_fleet_and_clock(tmp_path, monkeypatch, mode):
+    from test_independent_training import fixture_inputs
+
+    from ai_backend.rebalancing.date_split import load_registered_split
+    from ai_backend.rebalancing.day_cache import DayCache
+    from ai_backend.rebalancing.experiment_settings import Experiment
+    from ai_backend.rebalancing.independent_run import IndependentDays
+    from ai_backend.rebalancing.regions import get_region
+
+    fixture_inputs(monkeypatch, tmp_path, REGION)
+    area = get_region(REGION)
+    inputs = area.inputs()
+    split = load_registered_split(REGION, "v002")
+    days = split.comparison_days()
+    with DayCache(days) as store:
+        prepared = IndependentDays(
+            tmp_path,
+            area,
+            days,
+            "development",
+            store,
+            Experiment(lead_minutes=2),
+            date_split=split,
+            daily_budget=True,
+        )
+        for day in days:
+            raw = inputs.load_day(tmp_path, day, tmp_path)
+            start = raw.initial.at + 60 * M
+            trip = replace(raw.trips[0], start=start + 300 * M, end=start + 308 * M)
+            data = replace(
+                raw,
+                initial=replace(raw.initial, at=start),
+                trips=(trip,),
+                return_limit=ReturnLimit.UNLIMITED,
+                opening=Opening(observed_slots=frozenset()),
+            )
+            prepared.add(day, data, FIXED)
+        spec = TashuDay("jan", "B", mode=mode, terminal=False)
+        prev, _, _ = prepared.build(days[0], 42, "B", operating=spec)
+        report = run_day(prev, mock=False, terminal=False)
+        assert report["balance_error"] == 0
+        link = TashuContinuation(prev)
+        nxt, _, _ = prepared.build(
+            days[1], 42, "B", continuation=link, operating=replace(spec, terminal=True)
+        )
+        assert link.audit["gross"] == (2 if mode == "basic" else 0)
+        assert nxt.mileage_assumptions["history"] == "U4"
+        assert nxt.daily_budget == prev.daily_budget
+        assert run_day(nxt, mock=False)["balance_error"] == 0
+        from ai_backend.rebalancing.evaluation import (
+            independent_comparison as compare,
+        )
+        from ai_backend.rebalancing.evaluation import (
+            recording,
+        )
+
+        monkeypatch.setattr(compare, "root", lambda region: tmp_path / "replays")
+        monkeypatch.setattr(recording, "root", lambda region: tmp_path / "replays")
+        initial = prepared.build(days[0], 42, "B", operating=spec)[0]
+        meta = {
+            "region": REGION,
+            "calendar": split.calendar,
+            "split": split.identity(),
+            "dispatch": compare.dispatch_record(
+                {str(days[0]): initial.input_signature()}, prepared.dispatch
+            ),
+            "forecast": {"version": inputs.average_version},
+            "carry_mode": mode,
+        }
+        results = list(
+            compare._sample_days(
+                prepared,
+                days,
+                42,
+                "baseline",
+                None,
+                meta,
+                lambda msg: None,
+                ("B", "C"),
+                {},
+            )
+        )
+        assert len(results) == 14
+        for i, (_, items, _) in enumerate(results):
+            for policy in ("B", "C"):
+                row = items[policy]
+                op = row["operating_day"]
+                assert op["mode"] == mode and op["terminal"] == (i % 7 == 6)
+                assert op["history"] == ("U2" if i % 7 == 0 else "U4")
+                assert op["block"] == str(days[i - i % 7])
+                assert len(row["calendar_days"]) == 2
+                if i % 7:
+                    assert op["handover"]["error"] == 0
+                    assert (
+                        row["opening_remaining"]
+                        == results[i - 1][1][policy]["remaining_after_settlement"]
+                    )
+                else:
+                    assert op["handover"] is None
+
+
 def test_latest_midnight_plan_or_verified_reconstruction():
     from ai_backend.rebalancing.engine.operating import MidnightPlan
 
@@ -567,4 +669,25 @@ def test_u2_zero_preparation_and_corrupt_daily_amount():
                 monthly={f"sim-{i}": 100 for i in range(101)},
                 daily={f"sim-{i}": 100 for i in range(101)},
             )
+        )
+
+
+def test_common_basis_keeps_station_and_fleet_conditions():
+    from ai_backend.rebalancing.evaluation.independent_comparison import _common
+
+    first = engine(make()).input_signature()
+    first.update(
+        routes={"network_sha256": "truck-position-1", "schedule": "shift"},
+        fleet_basis_sha256="fixed",
+    )
+    other = {
+        **first,
+        "routes": {**first["routes"], "network_sha256": "truck-position-2"},
+        "ledger_sha256": "spent",
+    }
+    assert _common(first, None) != _common(other, None)
+    assert _common(first, "previous") == _common(other, "previous")
+    for k in ("fleet_basis_sha256", "operating_basis_sha256", "trips_sha256"):
+        assert _common(first, "previous") != _common(
+            {**other, k: "changed"}, "previous"
         )

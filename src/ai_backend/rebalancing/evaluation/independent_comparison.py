@@ -17,7 +17,7 @@ import ortools
 from ai_backend.features.publish_directory import publish_directory
 from ai_backend.simulation.archive_batch import archive_batch
 
-from ..date_split import DateRole
+from ..date_split import FORMAL_STARTS, DateRole, comparison_dates, registered_identity
 from ..date_split_sharing import verify_registered_split
 from ..day_cache import DayCache
 from ..engine.budget import KST
@@ -28,15 +28,24 @@ from ..fieldops.dispatch_checkpoint import (
     recorded_dispatch,
 )
 from ..independent_run import IndependentDays, preregistration
-from ..regions import SEOUL, get_region
+from ..regions import (
+    SEOUL,
+    TASHU_ASSUMPTIONS,
+    TASHU_FLEET_VERSION,
+    TASHU_INPUT_VERSION,
+    average_for_split,
+    get_region,
+)
 from ..resource_scenario import RESOURCE_SCHEMA, ResourceScenario, comparison_scenarios
 from ..truck_inference import TruckInference
 from ..truck_partner import MileageReference
 from ..version import code_hash, execution_version
+from . import tashu_comparison as tashu
 from .citizen_analysis import citizen_evidence, summarize
 from .day import run_day
 from .economics import CostDay, compare_costs, costs_csv
 from .holdout import check_unused, record_usage
+from .independent_decisions import DecisionAudit
 from .independent_metrics import (
     BATCH_SCHEMA,
     MATRIX_POLICIES,
@@ -45,6 +54,7 @@ from .independent_metrics import (
     aggregate_days,
     common_day,
     common_matrix,
+    report_totals,
     settlement_status,
     weekly_boundaries_match,
 )
@@ -68,16 +78,33 @@ _WITH_DISPATCH = (
     "policy-matrix-v3",
 )
 _WITH_PRESET = (9, "resource-v1", _LEGACY_MATRIX)
-STARTS = {
-    SEOUL: (date(2025, 1, 13), date(2025, 9, 4)),
-    "daejeon": (date(2026, 1, 12), date(2026, 8, 8)),
-}
+STARTS = FORMAL_STARTS
 
 
-def validation_days(region):
-    return tuple(
-        start + timedelta(days=i) for start in STARTS[region] for i in range(7)
-    )
+def validation_days(region, identity=None):
+    return comparison_dates(region, identity)
+
+
+def batch_days(batch):
+    region = batch["region"]
+    identity = batch.get("split")
+    if batch.get("calendar") or (identity and identity.get("calendar")):
+        if batch.get("schema") not in (BATCH_SCHEMA, RESOURCE_SCHEMA, MATRIX_SCHEMA):
+            raise ValueError("신규 날짜표에 구판 비교 형식을 사용할 수 없습니다.")
+        split = registered_identity(region, identity)
+        if not split.calendar or split.calendar != batch.get("calendar"):
+            raise ValueError("비교표의 운영일 판본이 다릅니다.")
+        days = split.comparison_days()
+        if {row["day"] for row in batch["rows"]} != {str(d) for d in days} or any(
+            row.get("split") != identity for row in batch["rows"]
+        ):
+            raise ValueError("비교표의 검증일·날짜표가 등록된 두 주와 다릅니다.")
+        return days
+    if (identity and identity.get("version") != "v001") or any(
+        row.get("split") for row in batch["rows"]
+    ):
+        raise ValueError("신규 비교표의 달력 근거가 없습니다.")
+    return validation_days(region)
 
 
 def _digest(data):
@@ -89,6 +116,28 @@ def _digest(data):
 def _common(signature, previous_hash):
     # 첫날 원장은 동일해야 한다. 이후는 각각의 실제 거래에 따른 차이를 허용한다.
     if previous_hash:
+        if signature.get("operating_day"):
+            routes = signature["routes"]
+            if isinstance(routes, dict) and signature.get("fleet_basis_sha256"):
+                # 차량 위치·적재·잔여 경로가 포함된 해시는 각 정책의 상태다.
+                signature = {
+                    **signature,
+                    "routes": {
+                        k: v for k, v in routes.items() if k != "network_sha256"
+                    },
+                }
+            # 정책별 결과 상태는 자신의 직전 01시와 대조한다. 고정 기준판·K와 원 요청은 계속 대조한다.
+            signature = {
+                k: v
+                for k, v in signature.items()
+                if k
+                not in (
+                    "network_sha256",
+                    "initial_forecast_sha256",
+                    "initial_ranges_sha256",
+                    "opening_sha256",
+                )
+            }
         signature = {
             k: v
             for k, v in signature.items()
@@ -160,17 +209,51 @@ def _costs(rows, expected, region, condition, verdict, pairs=None):
 def _play(
     prepared, day, seed, name, model, carry, meta, terminal, progress, meter=None
 ):
-    engine, fleet, data = prepared.build(
-        day, seed, name, model=model, carry=carry[:3] if carry else None
-    )
+    operating = meta.get("calendar")
+    if operating:
+        from ..engine.operating import TashuDay
+        from .seoul_continuity import TashuContinuation
+
+        block = carry[4].source.block if carry else str(day)
+        config = TashuDay(
+            block,
+            name,
+            mode=meta.get("carry_mode", "basic"),
+            dj=meta.get("dj", 5),
+            conflict=meta.get("conflict", "I00"),
+            terminal=terminal,
+        )
+        engine, fleet, data = prepared.build(
+            day,
+            seed,
+            name,
+            model=model,
+            operating=config,
+            continuation=carry[4] if carry else None,
+        )
+    else:
+        engine, fleet, data = prepared.build(
+            day, seed, name, model=model, carry=carry[:3] if carry else None
+        )
     signature = engine.input_signature()
+    exposure = tashu.Exposure(engine.snapshot) if operating else None
+    if operating:
+        signature["districts_sha256"] = _digest(data.districts)
+        if (
+            meta.get("operating_basis")
+            and signature["operating_basis_sha256"] != meta["operating_basis"]
+        ):
+            raise ValueError("학습과 비교의 대전 K·지점·센터 구성이 다릅니다.")
     if (
         dispatch_record({day.isoformat(): signature}, prepared.dispatch)
         != meta["dispatch"]
     ):
         raise ValueError(f"{day} {name}의 실제 배차 조건이 학습 기록과 다릅니다.")
     collector = SampleCollector(
-        engine, signature=signature, originals=carry[3] if carry else None
+        engine,
+        signature=signature,
+        originals=carry[3] if carry else None,
+        districts=data.districts if operating else None,
     )
     overlap = OverlapDiagnostic(engine)
     key = uuid4().hex
@@ -189,6 +272,7 @@ def _play(
         prepared.purpose,
         meta["forecast"]["version"],
         kind,
+        split=meta.get("split"),
         history=name == "E0-A" and model.width == 28,
     )
     policy = {"kind": kind, "execution": execution}
@@ -234,6 +318,7 @@ def _play(
                     (w.trip.trip_id, w.trip) for w in carry[1].rentals
                 )
 
+            decisions = DecisionAudit(name) if operating and name != "B" else None
             audit = None
             if prepared.area.id == "seoul" and "truck_model" in meta:
                 from .seoul_trucks import SeoulInterventionAudit
@@ -245,9 +330,14 @@ def _play(
                     audit.observe(result)
                 if meter:
                     meter.record(result)
+                if exposure:
+                    exposure.step(result)
                 collector.on_step(result)
                 overlap.on_step(result)
-                recorder(result)
+                if decisions:
+                    recorder(result, policy_decisions=decisions.record(result.plan))
+                else:
+                    recorder(result)
 
             report = run_day(
                 engine,
@@ -258,6 +348,8 @@ def _play(
                 progress=progress,
                 weights=prepared.experiment.weights,
             )
+        if decisions:
+            report["policy_decisions"] = decisions.summary()
         if meter and terminal:
             meter.payments(engine.settlement.payments)
         if audit is not None:
@@ -276,7 +368,7 @@ def _play(
             dispatch_rounds=dict(fleet.dispatch_rounds),
         )
         operations = {}
-        if "truck_model" in meta:
+        if exposure or "truck_model" in meta:
             active = peak = 0
             for at in sorted(activity):
                 active += activity[at]
@@ -288,6 +380,8 @@ def _play(
                     for k in ("empty_minutes", "excess_minutes")
                 },
             }
+            if exposure:
+                operations.update(exposure.totals)
             report["operations"] = operations
         paid = report["mileage"]["episode_approved_points"]
         if (
@@ -300,9 +394,17 @@ def _play(
             raise ValueError("자전거 보존·단계·마일리지 승인·차량 거리를 확인하세요.")
         state = engine.mileage_state
         initial = report["mileage"]["budget"]["opening_remaining"]
-        if not engine.budget or initial - engine.budget.remaining != paid:
+        if operating:
+            from .operating_budget import check_calendar_budget
+
+            check_calendar_budget(report["mileage"]["budget"], paid)
+        elif not engine.budget or initial - engine.budget.remaining != paid:
             raise ValueError("정산 포함 승인액이 월 원장과 다릅니다.")
-        if carry and initial != engine.budget.limit - carry[0].city_spent:
+        if (
+            not operating
+            and carry
+            and initial != engine.budget.limit - carry[0].city_spent
+        ):
             raise ValueError("전날 마감 잔액과 오늘 시작 잔액이 다릅니다.")
         sample = collector.finish(report, day=day.isoformat(), seed=seed, policy=name)
         meta["dispatch_rounds"] = report["dispatch_rounds"]
@@ -311,13 +413,17 @@ def _play(
     if not terminal:
         walks, rides = engine.walk_opening, tuple(engine.in_transit.values())
         next_carry = (state, walks, rides, collector.next_originals(rides, walks))
+        if operating:
+            next_carry += (TashuContinuation(engine),)
     return (
         sample,
         next_carry,
         signature,
         {
             "replay_id": key,
+            **({"split": meta["split"]} if meta.get("calendar") else {}),
             "source_hash": meta["files"]["report.json"],
+            **({"policy_decisions": report["policy_decisions"]} if decisions else {}),
             "model_id": policy.get("run_id"),
             **operations,
             **(_seoul_exposure(report) if prepared.area.id == SEOUL else {}),
@@ -344,12 +450,29 @@ def _budget_evidence(report):
     budget = mileage["budget"]
     potential = mileage["episode_potential_points"]
     approved = mileage["episode_approved_points"]
-    if not 0 <= approved <= potential or approved > budget["opening_remaining"]:
+    operating = budget.get("period") == "operating-day-v1"
+    if operating:
+        from .operating_budget import check_calendar_budget
+
+        check_calendar_budget(budget, approved)
+    if not 0 <= approved <= potential or (
+        not operating and approved > budget["opening_remaining"]
+    ):
         raise ValueError("정산 포함 잠재 지급액·승인액과 시작 잔액을 확인하세요.")
     return {
         "potential_points": potential,
         "opening_remaining": budget["opening_remaining"],
-        "remaining_after_settlement": budget["opening_remaining"] - approved,
+        "remaining_after_settlement": budget["remaining_after_settlement"]
+        if operating
+        else budget["opening_remaining"] - approved,
+        **(
+            {
+                "calendar_days": budget["calendar_days"],
+                "operating_day": report["operating_day"],
+            }
+            if operating
+            else {}
+        ),
         "exhausted_at": budget["exhausted_at"],
         **({"daily": budget["daily"]} if "daily" in budget else {}),
         **mileage.get("seoul_thresholds", {}),
@@ -371,6 +494,7 @@ def _sample_days(
 ):
     carry = {}
     c0_carry = None
+    previous_ids = {}
     previous = None
     for index, day in enumerate(days):
         terminal = index + 1 == len(days) or days[index + 1] != day + timedelta(days=1)
@@ -395,7 +519,15 @@ def _sample_days(
                 name,
                 variants.get(name, model),
                 carry.get(name),
-                {**meta, "previous_hash": previous},
+                {
+                    **meta,
+                    "previous_hash": previous,
+                    **(
+                        {"previous_replay": previous_ids.get(name)}
+                        if meta.get("protocol")
+                        else {}
+                    ),
+                },
                 terminal,
                 tick,
                 meters.get(f"{condition}:{name}"),
@@ -410,6 +542,9 @@ def _sample_days(
                     f"{day} 정책별 초기 재고·시드·원장·배차 조건이 다릅니다."
                 )
             common = current
+            if meta.get("protocol"):
+                extra["previous_replay"] = previous_ids.get(name)
+                previous_ids[name] = None if terminal else extra["replay_id"]
             items[name] = extra
             samples.append(sample)
             carry[name] = following
@@ -457,7 +592,16 @@ def _case(prepared, days, seed, condition, model, meta, progress, comparison=Non
     names = POLICIES if condition == "baseline" else POLICIES[1:]
     rows = []
     for samples, items, common in _sample_days(
-        prepared, days, seed, condition, model, meta, progress, names, {}, comparison
+        prepared,
+        days,
+        seed,
+        condition,
+        model,
+        {**meta, "dj": stock or 5} if meta.get("calendar") else meta,
+        progress,
+        names,
+        {},
+        comparison,
     ):
         for row in common_day(samples, policies=names):
             rows.append(
@@ -492,7 +636,12 @@ def _matrix(
     generators = {}
     fixed = None
     with ExitStack() as stack:
-        for condition, settings in meta["matrix"].items():
+        cases = meta.get("cases")
+        settings_by_label = (
+            {k: v["resources"] for k, v in cases.items()} if cases else meta["matrix"]
+        )
+        for condition, settings in settings_by_label.items():
+            case = cases[condition] if cases else {}
             progress(f"{condition} · 편성 준비")
             scenario = ResourceScenario.restore(area.id, settings)
             cache = stack.enter_context(DayCache(days))
@@ -505,9 +654,12 @@ def _matrix(
                 experiment,
                 dispatch=dispatch,
                 resources=scenario,
-                daily_budget=meta.get("daily_budget", False),
+                daily_budget=case.get("daily_budget", meta.get("daily_budget", False)),
+                date_split=registered_identity(area.id, meta["split"])
+                if meta.get("calendar")
+                else None,
             )
-            if prepared.holidays != variants["T"].holidays:
+            if prepared.holidays != variants.get("T", model).holidays:
                 raise ValueError("공휴일 판본이 달라졌습니다.")
             for index, day in enumerate(days, start=1):
                 progress(f"{condition} · {day} · 입력 준비 {index}/{len(days)}")
@@ -523,9 +675,9 @@ def _matrix(
                 meta["seed"],
                 condition,
                 model,
-                {**meta, "condition": condition, "resources": settings},
+                {**meta, **case, "condition": condition, "resources": settings},
                 progress,
-                MATRIX_POLICIES,
+                tuple(case.get("policies", MATRIX_POLICIES)),
                 variants,
                 comparison,
             )
@@ -537,7 +689,12 @@ def _matrix(
             for condition, stream in generators.items():
                 groups[condition], items, common = next(stream)
                 evidence[condition] = (items, common)
-            for row in common_matrix(groups, movement_carry):
+            daily = (
+                tashu.matched_rows(groups, cases, movement_carry)
+                if cases
+                else common_matrix(groups, movement_carry)
+            )
+            for row in daily:
                 condition = row["condition"]
                 items, common = evidence[condition]
                 rows.append({**row, **items[row["policy"]], "input_hash": common})
@@ -614,6 +771,12 @@ def read_batch(region, key, *, verify=True):
         not in (1, 2, 3, 4, 5, 6, 7, 8, *_WITH_PRESET, *_WITH_DISPATCH)
     ):
         raise ValueError("비교표 지역·ID·판본이 다릅니다.")
+    if region == "daejeon" and (
+        batch.get("calendar")
+        or (batch.get("split") or {}).get("version") not in (None, "v001")
+        or any("split" in row for row in batch.get("rows", ()))
+    ):
+        batch_days(batch)
     if (batch["schema"] in (*_OLD_RESOURCES, RESOURCE_SCHEMA)) != (
         "resources" in batch
     ):
@@ -635,6 +798,18 @@ def read_batch(region, key, *, verify=True):
     matrix = batch["schema"] in (*_OLD_MATRICES, MATRIX_SCHEMA)
     if matrix != ("matrix" in batch) or matrix != ("truck_model" in batch):
         raise ValueError("정책 비교 판본과 모델 설정이 다릅니다.")
+    protocol = batch.get("protocol")
+    if (
+        protocol
+        and (
+            protocol != tashu.PROTOCOL
+            or not batch.get("calendar")
+            or region != "daejeon"
+        )
+        or ("cases" in batch) != bool(protocol)
+        or bool(batch.get("calendar")) != bool(protocol)
+    ):
+        raise ValueError("비교 판본 또는 조건표가 다릅니다.")
     if verify:
         current = batch["schema"] in (BATCH_SCHEMA, RESOURCE_SCHEMA, MATRIX_SCHEMA)
         if current and (
@@ -643,9 +818,16 @@ def read_batch(region, key, *, verify=True):
             or batch["citizen_summary"] != summarize(batch)
         ):
             raise ValueError("시민 반응 요약과 일별 근거가 다릅니다.")
-        if matrix and any(batch[k] != v for k, v in _matrix_results(batch).items()):
+        summary = (
+            tashu.results(batch, batch_days(batch))
+            if protocol
+            else _matrix_results(batch)
+            if matrix
+            else {}
+        )
+        if any(batch[k] != v for k, v in summary.items()):
             raise ValueError("정책 분석과 일별 근거가 다릅니다.")
-        if matrix:
+        if matrix or protocol:
             csv_path = folder / "pairs.csv"
             if csv_path.resolve() != csv_path or csv_path.read_bytes() != pairs_csv(
                 batch["analysis"]
@@ -657,8 +839,17 @@ def read_batch(region, key, *, verify=True):
                 batch["costs"]
             ).encode("utf-8-sig"):
                 raise ValueError("비용 CSV와 비교표가 다릅니다.")
+        inputs_by_id = (
+            {r["replay_id"]: r["input_hash"] for r in batch["rows"]} if protocol else {}
+        )
         for row in batch["rows"]:
             record = read_manifest(row["replay_id"], region)
+            if (
+                record.get("calendar") != batch.get("calendar")
+                or batch.get("calendar")
+                and record.get("split") != batch["split"]
+            ):
+                raise ValueError("재생 기록과 비교표의 날짜표가 다릅니다.")
             if record.get("dispatch") != batch.get("dispatch") or (
                 batch["schema"] in _WITH_DISPATCH
                 and (
@@ -668,6 +859,53 @@ def read_batch(region, key, *, verify=True):
             ):
                 raise ValueError("지도 기록과 비교표의 배차 설정이 다릅니다.")
             settings = batch.get("resources")
+            daily = batch.get("daily_budget", False)
+            if protocol:
+                case = batch["cases"][row["condition"]]
+                settings = case["resources"]
+                daily = case["daily_budget"]
+                resources = ResourceScenario.restore(region, settings)
+                if (
+                    any(
+                        record.get(k) != batch[k]
+                        for k in (
+                            "cases",
+                            "protocol",
+                            "options",
+                            "conflict",
+                            "operating_basis",
+                        )
+                    )
+                    or any(record.get(k) != v for k, v in case.items())
+                    or any(
+                        record.get(k) != batch.get(k)
+                        for k in (
+                            "code_sha256",
+                            "preflight_sha256",
+                            "truck_preflight_sha256",
+                            "forecast",
+                            "input_version",
+                            "mapping_version",
+                        )
+                    )
+                    or record.get("previous_replay") != row["previous_replay"]
+                    or record["previous_hash"]
+                    != inputs_by_id.get(row["previous_replay"])
+                    or record["signature"]["operating_basis_sha256"]
+                    != batch["operating_basis"]
+                    or record.get("model_steps") != batch["model_steps"]
+                    or record["policy"].get("run_id") != row["model_id"]
+                    or (
+                        row["policy"] == "E0-A"
+                        and (
+                            record["policy"]["checksum"] != batch["policy_sha256"]
+                            or record["policy"]["steps"] != batch["model_steps"]
+                        )
+                    )
+                    or _common(record["signature"], record["previous_hash"])
+                    != row["input_hash"]
+                ):
+                    raise ValueError("운영일 재생의 조건표·주간 연결이 다릅니다.")
             if matrix:
                 if row["policy"].startswith("T"):
                     mileage = (
@@ -696,10 +934,23 @@ def read_batch(region, key, *, verify=True):
                     or record["policy"].get("run_id") != row["model_id"]
                 ):
                     raise ValueError("재생 기록의 T 실행 정보가 다릅니다.")
+            if batch.get("calendar"):
+                signature = record["signature"]
+                scenario = resources or ResourceScenario(region)
+                scenario.verify(row["day"], signature)
+                if (
+                    signature.get("citizen_response")
+                    != scenario.response(row["seed"], operating=True).settings()
+                    or signature.get("excess_percent") != 200
+                    or signature.get("limits", {}).get("city_daily", False) is not daily
+                ):
+                    raise ValueError(
+                        "대전 운영일 시민 반응·보상·일 한도 판본이 다릅니다."
+                    )
             if record.get("resources") != settings or (
                 resources is not None
                 and (
-                    (not matrix and row["condition"] != "baseline")
+                    (not matrix and not protocol and row["condition"] != "baseline")
                     or resources.verify(row["day"], record["signature"], legacy=legacy)
                     != row["available_peak"]
                 )
@@ -715,8 +966,7 @@ def read_batch(region, key, *, verify=True):
                 or record["condition"] != row["condition"]
                 or record["day"] != row["day"]
                 or record["seed"] != row["seed"]
-                or record.get("daily_budget", False)
-                is not batch.get("daily_budget", False)
+                or record.get("daily_budget", False) is not daily
                 or record["files"]["report.json"] != row["source_hash"]
                 or checksum(replay_dir / "report.json") != row["source_hash"]
                 or checksum(replay_dir / "timeline.jsonl.gz")
@@ -725,9 +975,9 @@ def read_batch(region, key, *, verify=True):
                 raise ValueError("지도 기록과 비교표의 조건이 다릅니다.")
             if current or matrix or batch["schema"] in (9, 10):
                 report = json.loads((replay_dir / "report.json").read_bytes())
-                if ("daily" in row) is not batch.get("daily_budget", False) or row.get(
-                    "daily"
-                ) != report["mileage"]["budget"].get("daily"):
+                if ("daily" in row) is not daily or row.get("daily") != report[
+                    "mileage"
+                ]["budget"].get("daily"):
                     raise ValueError("재생 기록과 지자체 일일 한도 근거가 다릅니다.")
                 if (
                     region == SEOUL
@@ -737,6 +987,20 @@ def read_batch(region, key, *, verify=True):
                     raise ValueError("서울 고갈·과잉 시간과 재생 기록이 다릅니다.")
                 if current and row["citizen_activity"] != report["citizen_activity"]:
                     raise ValueError("재생 기록과 시민 반응 근거가 다릅니다.")
+                if protocol and (
+                    any(row[k] != v for k, v in report_totals(report).items())
+                    or report["steps"] != 144
+                    or report["balance_error"]
+                    or report["scenario"] != row["policy"]
+                    or (
+                        report["settlement"] is not None
+                        and row["pending_trips"]
+                        != report["settlement"]["operating_end"]["unsettled_trips"]
+                    )
+                    or row.get("policy_decisions") != report.get("policy_decisions")
+                    or any(row[k] != v for k, v in report["operations"].items())
+                ):
+                    raise ValueError("대전 재생의 판단·운영 근거가 다릅니다.")
                 if matrix and any(
                     row[k] != report["operations"][k]
                     for k in ("empty_minutes", "excess_minutes", "active_peak")
@@ -769,7 +1033,9 @@ def list_batches(region):
                     labels[path.name] = (
                         f"{batch['created']} · {batch['model_id']} · {len(batch['campaign']['rows'])}건 · C0 포함"
                     )
-                if batch.get("daily_budget"):
+                if batch.get("options", {}).get("budget_pair"):
+                    labels[path.name] += " · 일일 한도 ON/OFF"
+                elif batch.get("daily_budget"):
                     labels[path.name] += " · 일일 한도 ON"
                 if settings := batch.get("dispatch"):
                     labels[path.name] += (
@@ -780,14 +1046,11 @@ def list_batches(region):
                         f" · {7 if 'campaign' in batch else 6}개 정책 · T {batch['truck_model']['run_id']}"
                     )
                 if "resources" in batch:
-                    labels[path.name] += (
-                        " · 자원 진단 · "
-                        + ResourceScenario.restore(
-                            region,
-                            batch["resources"],
-                            legacy=batch["schema"] in _OLD_RESOURCES,
-                        ).label
-                    )
+                    labels[path.name] += " · 자원 진단 · " + ResourceScenario.restore(
+                        region,
+                        batch["resources"],
+                        legacy=batch["schema"] in _OLD_RESOURCES,
+                    ).comparison_label(bool(batch.get("calendar")))
             except (KeyError, TypeError, ValueError, OSError):
                 labels[path.name] = f"손상된 기록 · {path.name[:8]}"
     return dict(sorted(labels.items(), key=lambda item: item[1], reverse=True))
@@ -824,23 +1087,26 @@ def compare_independent(
     episode_days: int | None = None,
     campaign_source: str | Path | None = None,
     daily_budget: bool = False,
+    carry_mode=None,
+    capacities=None,
+    candidate=None,
+    budget_pair=False,
     progress=lambda message: None,
 ):
     """검증일을 임의로 교체하지 않는다. 마지막 시험 구간은 열지 않는다."""
     from ..policy_checkpoints import load_recorded_policy
 
-    if truck is None and sweep != "selected":
+    if region == SEOUL and truck is None and sweep != "selected":
         raise ValueError("일괄 진단에는 T 모델을 지정하세요.")
     if resources is not None and (
         not isinstance(resources, ResourceScenario)
         or resources.region != region
-        or stress
+        or (stress and region == SEOUL)
     ):
         raise ValueError(
             "운영 자원 진단은 같은 지역에서 기존 민감도 검사와 따로 실행하세요."
         )
     area = get_region(region)
-    days = validation_days(region)
     if campaign_source is not None and region != SEOUL:
         raise ValueError("C0 비교는 서울에서만 지원합니다.")
     if episode_days is not None:
@@ -862,9 +1128,16 @@ def compare_independent(
     split = verify_registered_split(drive, region, spec["date_split"]["version"])
     if split.identity() != spec["date_split"]:
         raise ValueError("학습 날짜표가 변경되었습니다.")
+    if episode_days is None:
+        days = split.comparison_days() if split.calendar else validation_days(region)
     split.require_days(days, DateRole.VALIDATION)
     training = tuple(date.fromisoformat(k) for k in spec["inputs"]["days"])
     split.require_training_days(training)
+    if split.calendar:
+        from .periods import check_operating_dates
+
+        check_operating_dates(split, training, DateRole.TRAIN)
+        check_operating_dates(split, days, DateRole.VALIDATION)
     check_unused(days, region)
     reg = load_independent_preflight(
         preregistration(area, run_id),
@@ -882,6 +1155,21 @@ def compare_independent(
         raise ValueError("기준선 등록과 모델의 조건이 다릅니다.")
     criteria = Criteria(**reg["criteria"])
     inputs = area.inputs()
+    if split.calendar:
+        if carry_mode not in (None, "basic", "full"):
+            raise ValueError("대전 주간 이월 방식이 다릅니다.")
+        if any(r["operating_day"]["history"] != "U0" for r in reg["inputs"].values()):
+            raise ValueError("E0-A는 U0 검산을 등록하세요.")
+        inputs = inputs.for_operating_day(split, capacities)
+    elif (
+        carry_mode is not None
+        or capacities is not None
+        or candidate is not None
+        or budget_pair
+        or (truck is None and sweep != "selected")
+        or (resources is not None and stress)
+    ):
+        raise ValueError("신규 대전 날짜표에만 운영일 입력을 지정할 수 있습니다.")
     if spec["predictor_version"] != inputs.average_version:
         raise ValueError("학습과 검증의 과거 평균 판본이 다릅니다.")
     seed = _evaluation_seed(region, purpose, spec["seed"], evaluation_seed)
@@ -906,6 +1194,15 @@ def compare_independent(
         "region": region,
         "purpose": purpose,
         "independent_batch": batch_id,
+        **(
+            {
+                "split": split.identity(),
+                "calendar": split.calendar,
+                "carry_mode": carry_mode or "basic",
+            }
+            if split.calendar
+            else {}
+        ),
         "daily_budget": daily_budget,
         "created": datetime.now(KST).isoformat(timespec="seconds"),
         "model_id": run_id,
@@ -917,9 +1214,11 @@ def compare_independent(
         "minutes": dispatch.cadence.minutes,
         "dispatch": dispatch_meta,
         "forecast": {"version": inputs.average_version},
-        "input_version": area.input_version,
-        "mapping_version": "regional-supply-v1",
-        "assumptions": area.assumptions,
+        "input_version": TASHU_INPUT_VERSION if split.calendar else area.input_version,
+        "mapping_version": TASHU_FLEET_VERSION
+        if split.calendar
+        else "regional-supply-v1",
+        "assumptions": TASHU_ASSUMPTIONS if split.calendar else area.assumptions,
         "code_sha256": code_hash(),
         "preflight_sha256": reg["sha256"],
         **({"opening_mode": reg["opening_mode"]} if "opening_mode" in reg else {}),
@@ -929,7 +1228,7 @@ def compare_independent(
         meta["evaluation_seed"] = seed
     if truck is not None:
         if (
-            stress
+            (stress and not split.calendar)
             or not isinstance(truck, dict)
             or set(truck) != {"run_id", "steps", "checksum"}
         ):
@@ -944,13 +1243,67 @@ def compare_independent(
             expected_dispatch=dispatch_meta,
             mileage=MileageReference(run_id, steps, policy_sha256),
         )
+        if split.calendar:
+            from .independent_preflight import check_paired_ledgers
+
+            truck_reg = load_independent_preflight(
+                preregistration(area, truck["run_id"]),
+                region=region,
+                expected_digest=joint.preflight_sha256,
+                require_main=purpose == "main",
+            )
+            check_paired_ledgers(reg, truck_reg)
+            meta["truck_preflight_sha256"] = truck_reg["sha256"]
         target = resources or ResourceScenario(region)
-        scenarios = comparison_scenarios(target, sweep)
+        scenarios = comparison_scenarios(target, sweep, operating=bool(split.calendar))
         meta["sweep"] = sweep
-        meta["matrix"] = {c.label: asdict(c) for c in scenarios}
+        meta["matrix"] = {
+            c.comparison_label(bool(split.calendar)): asdict(c) for c in scenarios
+        }
         meta["truck_model"] = {**truck, "training_partner": joint.training_partner}
     elif resources is not None:
         meta["resources"] = asdict(resources)
+    if split.calendar:
+        from ..engine.operating import training_basis
+
+        basis = training_basis(spec["inputs"]["days"])
+        if basis != training_basis(reg["inputs"]):
+            raise ValueError("학습과 검산의 편성·충돌 조건·K가 다릅니다.")
+        roster, conflict, operating_basis = basis
+        if resources and (
+            resources.tashu_roster not in (None, roster)
+            or resources.response_multiplier != 1
+            or resources.behavior != "regional"
+            or resources.staffing_percent != 100
+        ):
+            raise ValueError(
+                "선정 편성을 유지하고 시민 반응은 민감도 조건으로 지정하세요."
+            )
+        options = {
+            "roster": roster,
+            "candidate": candidate
+            if candidate is not None
+            else "T+E0-A"
+            if truck
+            else "E0-A",
+            "truck": truck is not None,
+            "stress": stress,
+            "sweep": sweep,
+            "daily_budget": daily_budget,
+            "budget_pair": budget_pair,
+            "carry_mode": meta["carry_mode"],
+        }
+        meta.pop("resources", None)
+        meta.update(
+            protocol=tashu.PROTOCOL,
+            options=options,
+            cases=tashu.schedule(**options),
+            sweep=sweep,
+            conflict=conflict,
+            operating_basis=operating_basis,
+        )
+        if truck:
+            meta["matrix"] = {k: v["resources"] for k, v in meta["cases"].items()}
     rows = []
     reports = {}
     costs = []
@@ -967,13 +1320,14 @@ def compare_independent(
             historical="opening_mode" in reg,
         ) as audit,
     ):
+        audit.report["date_split"] = split.identity()
         audit.policy(spec["inputs"]["days"], [seed])
         with archive_batch():
             for day in days:
                 progress(f"{day} 입력 확인")
                 audit.begin(day)
-                record_usage([day], "validation", region)
-                forecast = inputs.load_average(drive, day)
+                record_usage(split.usage_days(day), "validation", region)
+                forecast = average_for_split(inputs, split, drive, day)
                 data = audit.load_day(inputs, drive, day, area.directory("cache"))
                 audit.inspect(data, selected=forecast)
                 originals.add(day, data, forecast)
@@ -994,7 +1348,7 @@ def compare_independent(
             )
             audit.published = True
             return batch_id
-        if truck is not None:
+        if truck is not None or split.calendar:
             rows, fixed = _matrix(
                 originals,
                 drive,
@@ -1002,7 +1356,7 @@ def compare_independent(
                 days,
                 experiment,
                 model,
-                joint.variants(),
+                joint.variants() if truck else {},
                 meta,
                 progress,
                 dispatch=dispatch,
@@ -1011,14 +1365,19 @@ def compare_independent(
             batch = {
                 **({"campaign": comparison.report()} if comparison else {}),
                 **meta,
-                "schema": MATRIX_SCHEMA,
+                "schema": MATRIX_SCHEMA if truck else BATCH_SCHEMA,
                 "batch_id": batch_id,
                 "fixed": fixed,
                 "split": split.identity(),
                 "criteria": asdict(criteria),
                 "rows": rows,
             }
-            _save(area, {**batch, **_matrix_results(batch)})
+            summary = (
+                tashu.results(batch, batch_days(batch))
+                if split.calendar
+                else _matrix_results(batch)
+            )
+            _save(area, {**batch, **summary})
             audit.published = True
             return batch_id
         baseline = None
@@ -1038,6 +1397,7 @@ def compare_independent(
                     resources=resources,
                     dispatch=dispatch,
                     daily_budget=daily_budget,
+                    date_split=split,
                 )
                 if set(spec["holidays"]) != {d.isoformat() for d in prepared.holidays}:
                     raise ValueError("공휴일 판본이 달라졌습니다.")
@@ -1105,7 +1465,7 @@ def compare_independent(
 def _matrix_results(batch):
     """저장·다시 열기 모두 같은 집계 경로를 이용한다."""
     region = batch["region"]
-    expected = [(d.isoformat(), batch["seed"]) for d in validation_days(region)]
+    expected = [(d.isoformat(), batch["seed"]) for d in batch_days(batch)]
     criteria = Criteria(**batch["criteria"])
     reports = {}
     costs = []
@@ -1113,7 +1473,8 @@ def _matrix_results(batch):
     if (
         {r["condition"] for r in rows} != set(batch["matrix"])
         or len({r["replay_id"] for r in rows}) != len(rows)
-        or ResourceScenario(region).label not in batch["matrix"]
+        or ResourceScenario(region).comparison_label(bool(batch.get("calendar")))
+        not in batch["matrix"]
     ):
         raise ValueError("기준 편성·정책별 재생 기록을 확인하세요.")
     legacy = batch.get("schema") in _OLD_MATRICES
@@ -1121,7 +1482,10 @@ def _matrix_results(batch):
         region, list(batch["matrix"].values())[-1], legacy=legacy
     )
     requested = {
-        s.label: asdict(s) for s in comparison_scenarios(target, batch["sweep"])
+        s.comparison_label(bool(batch.get("calendar"))): asdict(s)
+        for s in comparison_scenarios(
+            target, batch["sweep"], operating=bool(batch.get("calendar"))
+        )
     }
     if legacy:
         for config in requested.values():
@@ -1129,7 +1493,12 @@ def _matrix_results(batch):
     if batch["matrix"] != requested:
         raise ValueError("요청한 일괄 검증 조건이 누락되거나 섞였습니다.")
     for label, settings in batch["matrix"].items():
-        if ResourceScenario.restore(region, settings, legacy=legacy).label != label:
+        if (
+            ResourceScenario.restore(region, settings, legacy=legacy).comparison_label(
+                bool(batch.get("calendar"))
+            )
+            != label
+        ):
             raise ValueError("편성 조건과 표시 이름이 다릅니다.")
         group = [row for row in rows if row["condition"] == label]
         reports[label] = aggregate_days(

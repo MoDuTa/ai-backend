@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from ..date_split import DateRole, load_registered_split
+from ..date_split import comparison_dates
 from ..engine import SimulationEngine, Trip
 from ..engine.citizens import SECONDS_PER_METER
 from ..mileage_rules import RULES
@@ -17,6 +17,7 @@ from .day import STEPS, ratio
 from .p68 import Criteria
 from .request_samples import (
     DIRECTIONS,
+    DISTRICTS,
     FAILED,
     PENDING,
     RENT,
@@ -102,6 +103,25 @@ def _whole(value: float) -> int:
     return result
 
 
+def report_totals(report):
+    """일별 수집과 재조회에서 같은 단위로 운행·승인·정산 근거를 계산한다."""
+    reward = report["reward"]
+    city = reward["seoul"]
+    settlement = report["settlement"]
+    final = settlement["final"] if settlement else {}
+    return {
+        "approved_points": city["approved_points"],
+        "distance_m": _whole(city["distance_km"] * 1000),
+        "work_seconds": _whole(city["handling_minutes"] * 60),
+        "terminal": settlement is not None,
+        "unsettled_trips": final.get("unsettled_trips"),
+        "unsettled_points": final.get("unsettled_points"),
+        "operations_measured": reward["distance_measured"]
+        and reward["handling_measured"],
+        "data_coverage": ratio(report["coverage"]["initialized"], report["stations"]),
+    }
+
+
 class SampleCollector:
     """run_day 직전에 생성해 on_step을 연결한다. 수집 중 정책이나 원장을 변경하지 않는다."""
 
@@ -111,11 +131,14 @@ class SampleCollector:
         *,
         signature: dict | None = None,
         originals: Mapping[str, Trip] | None = None,
+        districts=None,
     ):
         self.engine = engine
         initial = engine.snapshot
-        if initial.at.time() != time():
-            raise ValueError("자정 초기 상태에서 수집을 시작하세요.")
+        if initial.at.time() != time(
+            1 if getattr(engine, "operating_day", None) else 0
+        ):
+            raise ValueError("운영일 초기 상태에서 수집을 시작하세요.")
         self.start = initial.at
         self.inputs = engine.input_signature() if signature is None else signature
         self.originals = dict(originals or {})
@@ -171,6 +194,8 @@ class SampleCollector:
             for w in walks
             if w.retry_context and w.retry_context[1]
         ]
+        if districts is not None:
+            source.locate((*data.trips, *data.carry_in), self.originals, districts)
         self._sample = RequestSample(source)
         self.walk_tail = {}
         # 반납 재시도의 최초 시도는 전날에 있다. 오늘의 도착 사건·원 권역은 유지한다.
@@ -289,9 +314,10 @@ class SampleCollector:
             or city["approved_points"] != mileage["episode_approved_points"]
         ):
             raise ValueError("하루 승인액과 마감 정산 승인액이 일치하지 않습니다.")
-        final = settlement["final"] if settlement else {}
         pending = (
-            settlement["midnight"]["unsettled_trips"]
+            settlement[
+                "operating_end" if self.inputs.get("operating_day") else "midnight"
+            ]["unsettled_trips"]
             if settlement
             else len(self.engine.mileage_state.pending)
         )
@@ -300,20 +326,10 @@ class SampleCollector:
             "seed": seed,
             "policy": policy,
             "region": self.inputs["citizen_response"]["region"],
-            "approved_points": city["approved_points"],
-            "distance_m": _whole(city["distance_km"] * 1000),
-            "work_seconds": _whole(city["handling_minutes"] * 60),
-            "terminal": settlement is not None,
+            **report_totals(report),
             "pending_trips": pending,
-            "unsettled_trips": final.get("unsettled_trips"),
-            "unsettled_points": final.get("unsettled_points"),
-            "operations_measured": reward["distance_measured"]
-            and reward["handling_measured"],
             "full": summary,
             "return_limit": self.inputs["return_limit"],
-            "data_coverage": ratio(
-                report["coverage"]["initialized"], report["stations"]
-            ),
         }
         meta["settled"] = settlement_status(meta) == "정산 완료" if settlement else None
         continuing = frozenset()
@@ -397,6 +413,13 @@ def _common(samples, policies):
             (peaks != peaks[0]) & eligible
         ):
             raise ValueError("원 대여·반납 권역 또는 피크 구간이 다릅니다.")
+        if source.original is not None:
+            original = source.original[kind][positions[0]]
+            for item, pos in zip(days, positions, strict=True):
+                if item.sample.source.original is None or not np.array_equal(
+                    item.sample.source.original[kind][pos][eligible], original[eligible]
+                ):
+                    raise ValueError("원 요청의 행정구·시각이 다릅니다.")
         bands[kind] = np.where(eligible, groups[0], -1)
     return days, positions, bands
 
@@ -406,12 +429,12 @@ def common_day(samples: Iterable[DaySample], *, policies=POLICIES) -> list[dict]
     return _common_rows(samples, _policies(policies))
 
 
-def common_matrix(groups, movement_carry=None):
+def common_matrix(groups, movement_carry=None, *, policies=MATRIX_POLICIES):
     """조건별로 분모가 달라지지 않도록 같은 날 모든 조합의 원 요청을 한 번만 교집합한다."""
     samples = []
     keys = {}
     for condition, group in groups.items():
-        for name in MATRIX_POLICIES:
+        for name in policies:
             keys[f"{condition}:{name}"] = (condition, name)
         for sample in group:
             samples.append(
@@ -430,34 +453,46 @@ def common_matrix(groups, movement_carry=None):
         yield row
 
 
-def _common_movement(day, positions, complete, carry):
+def _common_movement(day, positions, complete, carry, hist=None):
     """공통 대여 결말이 있는 원 운행만 한 번 세고, 이월된 이동 시간까지 합산한다."""
     sample = day.sample
     key = day.meta["policy"]
-    # 이월 중인 운행만 메모리에 남긴다. None은 이미 공통 분모에 센 운행,
-    # 숫자는 최초 대여 결과가 다음 날 확정될 때까지 보류한 이동 초다.
+    # 공통 분모 포함 여부와 누적 이동 초를 보관해 종료 시 분포에 한 번만 넣는다.
     previous = carry.pop(key, {})
     following = {}
     eligible = np.zeros(len(sample.seconds), dtype=bool)
     eligible[positions[complete]] = True
     total = float(sample.seconds[eligible].sum())
+    finished = eligible.copy() if hist is not None else None
     for trip_id in sorted(previous.keys() | day.continuing | day.walk_tail.keys()):
         i = sample.source.index[trip_id]
-        pending = previous.get(trip_id, 0.0)
-        if pending is None:
+        counted, pending = previous.get(trip_id, (False, 0.0))
+        if finished is not None:
+            finished[i] = False
+        if counted:
             if eligible[i]:
                 raise ValueError("이월 운행이 공통 대여 요청에 중복되었습니다.")
             total += float(sample.seconds[i])
         elif eligible[i]:
             total += pending
         elif sample.first[RENT][i] == PENDING and trip_id in day.continuing:
-            following[trip_id] = pending + float(sample.seconds[i])
+            following[trip_id] = (False, pending + float(sample.seconds[i]))
             continue
         else:
             continue
         total += day.walk_tail.get(trip_id, 0.0)
         if trip_id in day.continuing:
-            following[trip_id] = None
+            following[trip_id] = (True, pending + float(sample.seconds[i]))
+        elif hist is not None:
+            key_seconds = str(
+                pending + float(sample.seconds[i]) + day.walk_tail.get(trip_id, 0.0)
+            )
+            hist[key_seconds] = hist.get(key_seconds, 0) + 1
+    if hist is not None:
+        for seconds, n in zip(
+            *np.unique(sample.seconds[finished], return_counts=True), strict=True
+        ):
+            hist[str(float(seconds))] = hist.get(str(float(seconds)), 0) + int(n)
     if following:
         carry[key] = following
     return total
@@ -507,11 +542,29 @@ def _common_rows(samples, policies, movement_carry=None):
             },
             "peak": counts({k: v[first] for k, v in days[0].peaks.items()}),
         }
+        if source.original is not None:
+            basis = {kind: source.original[kind][first] for kind in DIRECTIONS.values()}
+            row["by_district"] = {
+                name: counts(
+                    {kind: value[:, 0] == number for kind, value in basis.items()}
+                )
+                for number, name in enumerate(DISTRICTS)
+            }
+            row["peaks"] = {
+                band: counts(
+                    {
+                        kind: (value[:, 1] >= h) & (value[:, 1] < h + 2)
+                        for kind, value in basis.items()
+                    }
+                )
+                for band, h in (("am", 7), ("pm", 17))
+            }
+            row["movement_histogram"] = {}
         if movement_carry is not None:
             for center, group in row["by_center"].items():
                 group.update(d.original_counts[center])
             row["common_extra_seconds"] = _common_movement(
-                d, positions[i], complete, movement_carry
+                d, positions[i], complete, movement_carry, row.get("movement_histogram")
             )
         row["excluded_requests"] = (
             d.meta["full"]["rental"]["original"] - row["requests"]
@@ -542,6 +595,12 @@ def _metrics(rows):
         service["common_seconds_per_request"] = ratio(
             sum(r["common_extra_seconds"] for r in rows), service["requests"]
         )
+    if "by_district" in rows[0]:
+        for field in ("by_district", "peaks"):
+            service[field] = {
+                name: _service([r[field][name] for r in rows])
+                for name in rows[0][field]
+            }
     return {
         **service,
         **{key: sum(r[key] for r in rows) for key in COST},
@@ -587,7 +646,7 @@ def _delta(base, model):
     }
 
 
-def _validate(rows, expected, policies):
+def _validate(rows, expected, policies, *, operating=False):
     if (
         not expected
         or len(set(expected)) != len(expected)
@@ -606,7 +665,19 @@ def _validate(rows, expected, policies):
         if key in by_key or type(row["seed"]) is not int:
             raise ValueError("정책·날짜·시드 중복 또는 잘못된 시드입니다.")
         by_key[key] = row
-        for bucket in (row, row["peak"], *row["by_center"].values()):
+        buckets = [
+            row,
+            row["peak"],
+            *(row["by_center"][name] for name in sorted(row["by_center"])),
+        ]
+        if operating:
+            districts = row.get("by_district", {})
+            peaks = row.get("peaks", {})
+            if set(districts) != set(DISTRICTS) or set(peaks) != {"am", "pm"}:
+                raise ValueError("대전 구별·피크별 표본이 누락되었습니다.")
+            buckets.extend(districts[name] for name in DISTRICTS)
+            buckets.extend((peaks["am"], peaks["pm"]))
+        for bucket in buckets:
             if any(type(bucket[k]) is not int or bucket[k] < 0 for k in SERVICE) or any(
                 bucket[n] > bucket[d]
                 for d, n in zip(SERVICE[::2], SERVICE[1::2], strict=True)
@@ -625,7 +696,14 @@ def _validate(rows, expected, policies):
             or row["full"]["extra_seconds"] < 0
         ):
             raise ValueError("우회 시간은 음이 아닌 유한한 수여야 합니다.")
-        if policies == MATRIX_POLICIES:
+        if operating and any(
+            sum(b[k] for b in districts.values()) != row[k]
+            or sum(b[k] for b in peaks.values()) != row["peak"][k]
+            or row["peak"][k] > row[k]
+            for k in SERVICE
+        ):
+            raise ValueError("대전 구별·피크별 표본 합계가 다릅니다.")
+        if operating or policies == MATRIX_POLICIES:
             for direction in DIRECTIONS:
                 originals = [
                     center.get(direction + "_original")
@@ -650,12 +728,7 @@ def _validate(rows, expected, policies):
         ) or not (opening <= movements <= daily + opening):
             raise ValueError("추가 이동시간 계산에 사용한 원 운행 수를 확인하세요.")
         denominators = [
-            (r["rental_attempts"], r["return_attempts"], r["requests"])
-            for r in (
-                row,
-                row["peak"],
-                *(row["by_center"][name] for name in sorted(row["by_center"])),
-            )
+            (r["rental_attempts"], r["return_attempts"], r["requests"]) for r in buckets
         ]
         signature = (denominators, set(row["by_center"]), row.get("input_hash"))
         if totals.setdefault(key[:2], signature) != signature:
@@ -727,12 +800,7 @@ def _judge(rows, metrics, criteria, safety, expected, center_changes):
     )
     hold.update(candidate_service=service, candidate_efficiency=efficiency)
     region = rows[0]["region"]
-    months = (1, 9) if region == "seoul" else (1, 8)
-    registered = {
-        d.isoformat()
-        for d in load_registered_split(region).dates(DateRole.VALIDATION)
-        if d.month in months
-    }
+    registered = {str(d) for d in comparison_dates(region, rows[0].get("split"))}
     if (
         len(expected) != 14
         or {d for d, _ in expected} != registered
@@ -829,6 +897,12 @@ def aggregate_days(
     policies = _policies(policies)
     rows, expected = list(rows), list(expected)
     index = _validate(rows, expected, policies)
+    if any(row.get("split") != rows[0].get("split") for row in rows):
+        raise ValueError("비교할 정책의 날짜표가 다릅니다.")
+    if rows and rows[0].get("split") is not None:
+        registered = comparison_dates(rows[0]["region"], rows[0]["split"])
+        if {d for d, _ in expected} != {str(d) for d in registered}:
+            raise ValueError("등록된 검증 주간과 실제 평가일이 다릅니다.")
     metrics = {
         name: _metrics([index[day, seed, name] for day, seed in expected])
         for name in policies

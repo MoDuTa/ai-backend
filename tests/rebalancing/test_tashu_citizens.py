@@ -482,6 +482,57 @@ def test_actual_points_are_counted_for_both_policies_but_only_cost_e0a():
         assert report["reward"]["losses"]["approved_points"] == pytest.approx(expected)
 
 
+@pytest.mark.parametrize(
+    ("amount", "enabled", "expected", "reason"),
+    [
+        (0, True, 0, "city_monthly"),
+        (3100, True, 100, "city_daily"),
+        (3100, False, 300, None),
+    ],
+)
+def test_quote_priority_calendar_report_and_csv(amount, enabled, expected, reason):
+    import json
+
+    from ai_backend.rebalancing.evaluation.independent_comparison import (
+        _budget_evidence,
+    )
+    from ai_backend.ui.independent_workspace import daily_csv, daily_rows
+
+    cap = limits(FIRST, amount, daily=enabled)
+    sim = simulation(
+        [ride("r", FIRST)], actions=offers(A="rental_100", B="return_200"), cap=cap
+    )
+    assert sim._ledger.quote("r", RENT, "A", FIRST, 200) == (200 if not enabled else 0)
+    report = run_day(sim, mock=False)
+    evidence = _budget_evidence(json.loads(json.dumps(report)))
+    first, second = evidence["calendar_days"]
+    assert first["approved_points"] == expected and second["approved_points"] == 0
+    assert first["rejections"] == ({reason: 2 if amount == 0 else 1} if reason else {})
+    assert report["reward"]["losses"]["approved_points"] == pytest.approx(
+        expected * 0.0002
+    )
+    if enabled:
+        assert first["daily"]["closing_remaining"] == 0
+        assert first["daily"]["denied"] == int(reason == "city_daily")
+        assert (
+            first["daily"]["below_100_at"]
+            == (FIRST + (5 * M if amount else 0 * S)).isoformat()
+        )
+    row = {
+        **evidence,
+        "overlap": {},
+        "terminal": True,
+        "unsettled_trips": 0,
+        "unsettled_points": 0,
+    }
+    batch = {"calendar": "tashu", "daily_budget": enabled, "rows": [row], "region": DJ}
+    [display] = daily_rows(batch)
+    assert ("다음 날 00시" in daily_csv(batch)) == enabled
+    if enabled:
+        assert display["calendar_0_approved_points"] == expected
+        assert display["calendar_1_opening_remaining"] == (amount - expected) // 30
+
+
 def test_failed_retry_after_competition_is_final(draws):
     sim = simulation(
         [ride("empty", FIRST), Trip("take", FIRST + S, FIRST + 10 * M, "B", "A")],
