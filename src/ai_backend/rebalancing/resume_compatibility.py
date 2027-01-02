@@ -28,6 +28,38 @@ _PPO_OPTIMIZATION_HASHES = (
     "20f49cab3c65a9d2c15ab3434bb263d8c35884b75e94c139afc85d1ab17e41f2",
 )
 
+# #165(26c3b65f)와 #176(5b0cd3d7)의 통합 학습 코드. 새 선택을 쓰지 않는
+# 정책에만 적용하며, 날짜·입력·배차·보상 등은 이어서 체크포인트와 대조한다.
+_PPO_WITH_TRUCK_SELECTION = (
+    "dddda91b967e4fd38ba6105b35a29c6e7cf8deddcc4fd00f92c268a6bc6e46b9"
+)
+
+
+def _allows_truck_selection_upgrade(previous, current):
+    if (
+        current["training_sha256"] != _PPO_WITH_TRUCK_SELECTION
+        or previous["training_sha256"] not in _PPO_OPTIMIZATION_HASHES
+        or previous.get("policy") != current.get("policy")
+        or previous.get("region") != current.get("region")
+        or current.get("region") not in ("seoul", "daejeon")
+    ):
+        return False
+    predictor = current.get("predictor_version")
+    if (
+        not isinstance(predictor, str)
+        or predictor.startswith("model-c:")
+        or predictor != previous.get("predictor_version")
+    ):
+        return False
+    kind = current.get("policy", {}).get("policy")
+    if kind == "T":
+        return (
+            previous.get("mileage_partner")
+            == current.get("mileage_partner")
+            == {"policy": "C"}
+        )
+    return kind in ("E", "F", "E0-A")
+
 
 def normalize_resume_code(previous, current):
     """전체 해시는 기록에 보존한다. 비교용 사본에서만 평가 코드 차이를 허용한다."""
@@ -58,7 +90,7 @@ def normalize_resume_code(previous, current):
             and previous_hash
             in _PPO_OPTIMIZATION_HASHES[: _PPO_OPTIMIZATION_HASHES.index(expected)]
         )
-        if not compatible:
+        if not compatible and not _allows_truck_selection_upgrade(previous, current):
             raise ValueError(
                 "재개 조건이 다릅니다: training_sha256 · 학습 코드가 변경되었습니다."
             )

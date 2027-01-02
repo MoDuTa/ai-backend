@@ -1,7 +1,9 @@
 """공유 날짜표부터 실제 CPU PPO 저장·재개까지, 합성 대여소만 사용한다."""
 
+import json
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
+from hashlib import sha256
 from threading import Event
 
 import pytest
@@ -326,6 +328,71 @@ def test_truck_training_from_calendar(tmp_path, monkeypatch, region):
     check_truck_pair(tmp_path, region, req, ref, final, e.spec["dispatch"])
     check_matrix(tmp_path, monkeypatch, region, ref, final)
     check_legacy_truck(record, region)
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("policy", ["E0-A", "T"])
+def test_resume_after_ppo_and_truck_selection_integration(
+    tmp_path, monkeypatch, region, policy
+):
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    from ai_backend.rebalancing import policy_checkpoints, regions
+    from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
+    from ai_backend.rebalancing.resume_compatibility import (
+        _PPO_OPTIMIZATION_HASHES,
+        _PPO_WITH_TRUCK_SELECTION,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    request = replace(
+        fixture_inputs(monkeypatch, tmp_path, region),
+        policy=policy,
+        run_id="before-ppo",
+        dispatch=DispatchSettings("R10", "R1"),
+        experiment=TRUCK_EXPERIMENT if policy == "T" else Experiment(lead_minutes=2),
+    )
+
+    def train(run):
+        train_region(tmp_path, run, lambda **_: None, Event())
+        return read_latest(
+            regions.get_region(region).run_path(run.run_id), region=region
+        )
+
+    train(request)
+    folder = regions.get_region(region).run_path(request.run_id) / "step-000000008"
+    manifest = folder / "manifest.json"
+    previous = json.loads(manifest.read_bytes())
+    previous["spec"]["training_sha256"] = _PPO_OPTIMIZATION_HASHES[0]
+    original = json.dumps(previous).encode()
+    manifest.write_bytes(original)
+    (folder / "COMPLETE").write_text(sha256(original).hexdigest(), encoding="ascii")
+    resume = read_latest(folder.parent, region=region).request(12, device="cpu")
+
+    code_hash = policy_checkpoints._code_hash
+    monkeypatch.setattr(
+        policy_checkpoints,
+        "_code_hash",
+        lambda *, training_only=False: (
+            _PPO_WITH_TRUCK_SELECTION if training_only else code_hash()
+        ),
+    )
+    with pytest.raises(ValueError, match="학습 조건"):
+        train(replace(resume, dispatch=DispatchSettings("R10", "R2")))
+    area = regions.get_region(region)
+    altered_inputs = replace(area.inputs(), average_version="changed-average")
+    with monkeypatch.context() as changed:
+        changed.setitem(
+            regions._REGIONS, region, replace(area, inputs=lambda: altered_inputs)
+        )
+        with pytest.raises(ValueError, match="training_sha256"):
+            train(resume)
+    assert read_latest(folder.parent, region=region).steps == 8
+    resumed = train(resume)
+    assert resumed.steps == 12
+    assert resumed.spec["training_sha256"] == _PPO_WITH_TRUCK_SELECTION
+    assert manifest.read_bytes() == original
 
 
 def check_matrix(tmp_path, monkeypatch, region, ref, truck):

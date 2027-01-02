@@ -350,10 +350,11 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
             raise ValueError(
                 "저장 단계의 학습 조건이 바뀌었습니다. 목록을 새로고침하세요."
             )
-        # 복원 단계와 같은 기준으로 검사하고 저장한 전체 해시는 보존한다.
+        # 요청이 저장 조건과 같음을 확인했다. 실제 입력은 환경 복원에서 다시 대조한다.
         normalize_resume_code(
             saved.spec.copy(),
             {
+                **saved.spec,
                 "code_sha256": timing.info["code_sha256"] if timing else _code_hash(),
                 "training_sha256": _code_hash(training_only=True),
             },

@@ -900,6 +900,45 @@ def test_resume_accepts_verified_ppo_optimization(run, old):
 
 
 @pytest.mark.parametrize(
+    "change",
+    [
+        {"training_sha256": "1" * 64},
+        {"region": "daejeon"},
+        {"predictor_version": "model-c:retrospective"},
+        {"mileage_partner": {"policy": "C2"}},
+    ],
+    ids=[
+        "unknown-code",
+        "different-region",
+        "different-predictor",
+        "different-partner",
+    ],
+)
+def test_truck_selection_upgrade_rejects_other_conditions(change):
+    from ai_backend.rebalancing.resume_compatibility import (
+        _PPO_OPTIMIZATION_HASHES,
+        _PPO_WITH_TRUCK_SELECTION,
+        normalize_resume_code,
+    )
+
+    previous = {
+        "code_sha256": "2" * 64,
+        "training_sha256": _PPO_OPTIMIZATION_HASHES[0],
+        "region": "seoul",
+        "policy": {"policy": "T"},
+        "predictor_version": "historical",
+        "mileage_partner": {"policy": "C"},
+    }
+    current = {
+        **previous,
+        "code_sha256": "3" * 64,
+        "training_sha256": _PPO_WITH_TRUCK_SELECTION,
+    }
+    with pytest.raises(ValueError, match="training_sha256"):
+        normalize_resume_code(previous, {**current, **change})
+
+
+@pytest.mark.parametrize(
     "width,space",
     [
         (56, ActionSpace.MILEAGE),
