@@ -245,3 +245,32 @@ def test_stop_after_local_save_skips_drive(tmp_path, monkeypatch, model):
         )
     assert "로컬" in cache.candidates()
     assert not cache.drive.exists()
+
+
+@pytest.mark.parametrize(
+    ("key", "bad"), [("valid_count", True), ("mean", False), ("scale", True)]
+)
+def test_mixed_boolean_stats_are_not_numbers(model, key, bad):
+    from ai_backend.rebalancing.normalization_cache import _restore
+
+    stats = {k: v.tolist() for k, v in model.normalization_buffers().items()}
+    stats[key][0] = bad
+    with pytest.raises(ValueError):
+        _restore(model, stats)
+
+
+def test_invalid_coverage_does_not_mutate_statistics():
+    torch = pytest.importorskip("torch")
+    from ai_backend.rebalancing.mileage_model import MileageModel
+    from ai_backend.rebalancing.normalization_cache import _restore
+    from ai_backend.rebalancing.observations import SlotLayout
+
+    model = MileageModel(SlotLayout(("1",), ("c",)), state_width=24)
+    buffers = model.normalization_buffers()
+    original = {k: v.clone() for k, v in buffers.items()}
+    stats = {k: v.tolist() for k, v in buffers.items()}
+    stats["valid_count"][0] = 3
+    stats["reward_scale"] = 123.0
+    with pytest.raises(ValueError, match="필수 통계"):
+        _restore(model, stats, tashu=True)
+    assert all(torch.equal(v, original[k]) for k, v in buffers.items())

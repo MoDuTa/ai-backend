@@ -445,12 +445,24 @@ def test_frozen_batch_uses_only_reserved_dates_once(
         assert (e, f, frozen) == (["E"], ["F"], {"E": 1440, "F": 1440})
         return {7: (None, None)}, {7: entry["policies"]["7"]}
 
-    def simulate(day, *args, **kwargs):
-        return {"date": day.isoformat(), "citizen_seed": kwargs["seed"]}
+    def load_day(root, day, cache):
+        from types import SimpleNamespace
 
-    def inspect(audit, day, **predictors):
-        # 이 잠금 검사에서는 입력과 예측기를 날짜·빈 객체로 대체했다.
-        assert audit.current["day"] == executed[-1] == day.isoformat()
+        from ai_backend.rebalancing.engine.budget import KST
+
+        at = datetime.combine(day, datetime.min.time(), KST)
+        return SimpleNamespace(initial=SimpleNamespace(at=at), opening=object())
+
+    def simulate(data, *args, **kwargs):
+        return {
+            "date": data.initial.at.date().isoformat(),
+            "citizen_seed": kwargs["seed"],
+        }
+
+    def inspect(audit, data, **predictors):
+        assert (
+            audit.current["day"] == executed[-1] == data.initial.at.date().isoformat()
+        )
         assert set(predictors) == {"average", "model_c"}
         audit.current["status"] = "ready"
         audit.current = None
@@ -485,7 +497,7 @@ def test_frozen_batch_uses_only_reserved_dates_once(
     )
     monkeypatch.setattr(
         "ai_backend.rebalancing.adapters.seoul.load_seoul_day",
-        lambda root, day, cache: day,
+        load_day,
     )
     monkeypatch.setattr(
         "ai_backend.rebalancing.adapters.seoul_average.load_seoul_average",

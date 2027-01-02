@@ -1,7 +1,8 @@
-"""서울 검증 구간 전용. 하루 경계 직전의 물리 상태와 관측 시계를 따로 복원한다."""
+"""서울 자정과 대전 01시의 물리 상태·관측 시계·진행 작업을 따로 복원한다."""
 
 from copy import deepcopy
 from dataclasses import replace
+from datetime import timedelta
 
 from .seoul_boundary import movement
 
@@ -30,20 +31,19 @@ def _edge_amount(left, right):
     )
 
 
-class SeoulContinuation:
+class _Continuation:
     """한 정책의 마감 직후에만 만들고 새 엔진에는 이전 엔진 참조를 남기지 않는다."""
 
     def __init__(self, engine):
         if (
-            engine._region != "seoul"
-            or not engine._seoul_working_loads
-            or engine.failed
+            engine.failed
             or engine.settlement is not None
-            or engine._midnight_ledger is None
             or engine._queue.pending_trucks()
+            or not engine._window
             or engine._window.snapshot.at != engine.snapshot.at
+            or engine._region != self.region
         ):
-            raise ValueError("서울 미정산 자정 상태만 이월할 수 있습니다.")
+            raise ValueError("이월 지역·마감 관측·미완료 사건을 확인하세요.")
         # 원본 하루 전체, 사건 큐와 진단 로그가 다음 날까지 남지 않게 한다.
         self.snapshot = engine.snapshot
         self.balance = engine.balance
@@ -52,33 +52,38 @@ class SeoulContinuation:
         self.tail = engine._window.tail.copy()
         self.cutoff_budget = engine.policy_budget
         self.budget = engine.budget
-        fleet = engine._vehicles
-        self.trucks, self.groups = deepcopy((fleet.trucks, fleet.groups))
-        self.depots = fleet.depots
-        self.settings = fleet.settings
-        self.cadence = fleet.cadence
-        self.partial = fleet._partial_service.copy()
-        self.motion = fleet._in_motion.copy()
-        self.last_at = fleet._last_at
         self.carry = (
             engine.mileage_state,
             engine.walk_opening,
             tuple(engine.in_transit.values()),
         )
         self.audit = None
+        fleet = engine._vehicles
+        self.has_fleet = fleet is not None
+        if not self.has_fleet:
+            return
+        self.trucks, self.groups = deepcopy((fleet.trucks, fleet.groups))
+        self.depots = fleet.depots
+        self.settings = fleet.settings
+        self.cadence = fleet.cadence
+        self.roster = getattr(fleet.fleet_plan, "tashu_roster", None)
+        self.partial = fleet._partial_service.copy()
+        self.motion = fleet._in_motion.copy()
+        self.last_at = fleet._last_at
 
-    def prepare(self, data, fleet):
+    def _vehicles(self, data, fleet):
+        if self.has_fleet != (fleet is not None):
+            raise ValueError("이월 차량 구성 불일치")
+        if fleet is None:
+            return
         if (
-            data.region != "seoul"
-            or self.snapshot.at != data.initial.at
-            or fleet.trucks.keys() != self.trucks.keys()
+            fleet.trucks.keys() != self.trucks.keys()
             or fleet.depots != self.depots
             or fleet.settings != self.settings
             or fleet.cadence != self.cadence
+            or getattr(fleet.fleet_plan, "tashu_roster", None) != self.roster
         ):
-            raise ValueError("서울 이월 날짜 또는 차량 기준판 불일치")
-        if any(t.trip_id in self.held for t in data.trips):
-            raise ValueError("보류 중인 서울 운행 ID 재사용")
+            raise ValueError("이월 차량 기준판 불일치")
         for key, t in self.trucks.items():
             if t.center_id != fleet.trucks[key].center_id or any(
                 v.station_no not in data.locations
@@ -92,6 +97,13 @@ class SeoulContinuation:
         fleet._partial_service = self.partial.copy()
         fleet._in_motion = self.motion.copy()
         fleet._last_at = self.last_at
+
+    def prepare(self, data, fleet):
+        if self.snapshot.at != data.initial.at or data.region != self.region:
+            raise ValueError("이월 지역 또는 날짜 불일치")
+        if any(t.trip_id in self.held for t in data.trips):
+            raise ValueError("보류 중인 운행 ID 재사용")
+        self._vehicles(data, fleet)
         initial = replace(
             data.initial,
             stations=tuple(_align(data.initial.stations, self.snapshot)),
@@ -113,6 +125,9 @@ class SeoulContinuation:
         engine._fleet.held.update(self.held)
         engine._fleet.initial += len(self.held)
         engine._balance = engine._fleet.measure(engine.snapshot)
+        self._audit(engine, before, after)
+
+    def _audit(self, engine, before, after):
         self.audit = movement(
             self.balance,
             engine.balance,
@@ -127,3 +142,114 @@ class SeoulContinuation:
         )
         if self.budget != engine.budget:
             raise ValueError("서울 월 원장 잔액 이월 불일치")
+
+
+class SeoulContinuation(_Continuation):
+    region = "seoul"
+
+    def __init__(self, engine):
+        if (
+            engine.settlement is not None
+            or not engine._seoul_working_loads
+            or engine._midnight_ledger is None
+        ):
+            raise ValueError("서울 미정산 자정 상태만 이월할 수 있습니다.")
+        super().__init__(engine)
+
+
+class TashuContinuation(_Continuation):
+    """자정 준비 6회 또는 같은 블록의 미정산 144회 뒤에만 인계한다."""
+
+    region = "daejeon"
+
+    def __init__(self, engine):
+        self.source = engine.operating_day
+        if (
+            not self.source
+            or engine._end_ledger is None
+            or engine.snapshot.at != engine.operating_end
+            or (self.source.terminal and not self.source.preparing)
+        ):
+            raise ValueError("대전 중간일 또는 준비 종료 01시만 이월할 수 있습니다.")
+        super().__init__(engine)
+        self.daily = engine.daily_budget
+        self.predictor = type(engine._predictor)
+        self.locations = dict(engine._vehicles.locations) if self.has_fleet else None
+        self.response = engine._fleet.response.settings()
+        self.seed = engine._fleet.response.seed
+        self.late = tuple(engine._window._late)
+        planner = engine._planner
+        self.plans = (
+            planner._period_end,
+            planner._ranges.copy(),
+            planner._plans.copy(),
+            planner._status.copy(),
+            planner.conflicts.copy(),
+        )
+        self.conditions = {
+            s.station_no: (s.center_id, s.capacity, s.operating)
+            for s in self.snapshot.stations
+        }
+
+    def prepare(self, data, fleet):
+        if self.conditions != {
+            s.station_no: (s.center_id, s.capacity, s.operating)
+            for s in data.initial.stations
+        }:
+            raise ValueError("대전 이월 지점·센터·K 기준판 불일치")
+        if any(t.trip_id in self.carry[0].finished for t in data.trips):
+            raise ValueError("처리 완료 운행 ID 재사용")
+        aligned = super().prepare(data, fleet)
+        initial, self.adjustment = self.source.adjust(
+            aligned.initial, first=self.source.preparing
+        )
+        return replace(aligned, initial=initial, carry_in=self.carry[2])
+
+    def _audit(self, engine, before, after):
+        current = engine.operating_day
+        if (
+            not current
+            or current.preparing
+            or replace(
+                current,
+                terminal=self.source.terminal,
+                preparing=self.source.preparing,
+                policy=self.source.policy if self.source.preparing else current.policy,
+            )
+            != self.source
+            or (self.has_fleet and self.locations != engine._vehicles.locations)
+            or type(engine._predictor) is not self.predictor
+            or self.seed != engine._fleet.response.seed
+            or self.response != engine._fleet.response.settings()
+            or engine.mileage_state != self.carry[0]
+            or engine.budget != self.budget
+            or engine.daily_budget != self.daily
+            or engine.walk_opening != self.carry[1]
+            or tuple(engine.in_transit.values()) != self.carry[2]
+        ):
+            raise ValueError("대전 블록·정책·원장·진행 상태 이월 불일치")
+        self.audit = movement(
+            self.balance,
+            engine.balance,
+            rollover=True,
+            registered=self.adjustment["added"],
+            retired=self.adjustment["removed"],
+        )
+        self.audit.update(
+            self.adjustment,
+            cutoff=engine.observation_cutoff.isoformat(),
+            source="preparation" if self.source.preparing else "U4",
+        )
+        engine.boundary_audit = self.audit
+        engine._window._late = list(self.late)
+        planner = engine._planner
+        end, ranges, plans, status, conflicts = self.plans
+        if end != engine.snapshot.at + timedelta(hours=1):
+            raise ValueError("대전 자정 계획 만료 시각 불일치")
+        planner._period_end = end
+        planner._ranges = ranges.copy()
+        planner._plans = plans.copy()
+        planner._status = status.copy()
+        planner.conflicts = conflicts.copy()
+        if self.source.preparing:
+            engine._ledger.assumptions["history"] = self.carry[0].tashu_history

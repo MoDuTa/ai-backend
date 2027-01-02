@@ -53,12 +53,58 @@ def _calendar_file(day, total=1):
     )
 
 
-def demo_files(tenant, region, at, *, with_truck=False):
+def _demo_forecast(put, root, region, source, at):
+    slots = [at + timedelta(minutes=i * 10) for i in range(-1, 289)]
+    folder = root + "/forecast/c/"
+    hashes = {}
+    for i, target in enumerate(TARGETS):
+        training = lgb.Dataset(
+            np.arange(10, dtype="float64")[:, None],
+            label=np.full(10, i + 1),
+            feature_name=["slot"],
+        )
+        booster = lgb.train(
+            {"objective": "regression", "num_threads": 1, "verbose": -1},
+            training,
+            num_boost_round=1,
+        )
+        hashes[target + ".txt"] = put(
+            folder + target + ".txt", booster.model_to_string().encode()
+        )
+    hashes["features.parquet"] = put(
+        folder + "features.parquet",
+        _parquet(
+            {
+                "sourceStationId": [source] * len(slots),
+                "predictionAt": slots,
+                "availableAt": [t - timedelta(minutes=3) for t in slots],
+                "slot": [t.hour * 6 + t.minute // 10 for t in slots],
+            },
+            region=region,
+            run_id="c",
+        ),
+    )
+    return put(
+        folder + "manifest.json",
+        _dump(
+            {
+                "region": region,
+                "format": "lightgbm-encoded-120m-v1",
+                "run_id": "c",
+                "feature_columns": ["slot"],
+                "sha256": hashes,
+                "local_only": False,
+            }
+        ),
+    )
+
+
+def demo_files(tenant, region, at, *, with_truck=False, with_forecast=True):
+    """정책 복원만 대조할 때는 지도학습 모델 생성 없이 과거 평균을 유지한다."""
     center = "이수" if tenant == "001" else "mock-1"
     source = "101" if tenant == "001" else "ST0003"
     station = "svc-" + tenant
     day = at.date().replace(day=1) - timedelta(days=1)
-    slots = [at + timedelta(minutes=i * 10) for i in range(-1, 289)]
 
     items = {}
 
@@ -136,48 +182,8 @@ def demo_files(tenant, region, at, *, with_truck=False):
     }
     mileage = put(root + "/policy/mileage/e/manifest.json", _dump(manifest))
 
-    folder = root + "/forecast/c/"
-    hashes = {}
-    for i, target in enumerate(TARGETS):
-        training = lgb.Dataset(
-            np.arange(10, dtype="float64")[:, None],
-            label=np.full(10, i + 1),
-            feature_name=["slot"],
-        )
-        booster = lgb.train(
-            {"objective": "regression", "num_threads": 1, "verbose": -1},
-            training,
-            num_boost_round=1,
-        )
-        hashes[target + ".txt"] = put(
-            folder + target + ".txt", booster.model_to_string().encode()
-        )
-    hashes["features.parquet"] = put(
-        folder + "features.parquet",
-        _parquet(
-            {
-                "sourceStationId": [source] * len(slots),
-                "predictionAt": slots,
-                "availableAt": [t - timedelta(minutes=3) for t in slots],
-                "slot": [t.hour * 6 + t.minute // 10 for t in slots],
-            },
-            region=region,
-            run_id="c",
-        ),
-    )
-    forecast = put(
-        folder + "manifest.json",
-        _dump(
-            {
-                "region": region,
-                "format": "lightgbm-encoded-120m-v1",
-                "run_id": "c",
-                "feature_columns": ["slot"],
-                "sha256": hashes,
-                "local_only": False,
-            }
-        ),
-    )
+    if with_forecast:
+        forecast = _demo_forecast(put, root, region, source, at)
     calendar = put(
         root + f"/calendar/h/{at.year}.json", _calendar_file(at.year * 10000 + 101)
     )
@@ -193,7 +199,7 @@ def demo_files(tenant, region, at, *, with_truck=False):
         "stations": {"day": str(day), "sha256": services},
         "average": {"version": "a", "sha256": average},
         "mileage": {"version": "e", "sha256": mileage},
-        "forecast": {"version": "c", "sha256": forecast},
+        **({"forecast": {"version": "c", "sha256": forecast}} if with_forecast else {}),
         "probe": {
             "at": at.isoformat(),
             "stationId": station,

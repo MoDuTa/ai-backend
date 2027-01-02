@@ -36,6 +36,8 @@ class Opening:
     assumed_receipt: bool = False
     # 과거 운행 파일을 확인한 독립 실험만 사용한다. 실측 시각을 만들지 않는다.
     replay_cutoff: datetime | None = None
+    # 직전 6칸과 마감 후 꼬리(6)의 양방향 수집이 확인된 경우만 지정한다.
+    observed_slots: frozenset[tuple[str, int]] | None = None
 
     def __post_init__(self):
         if self.replay_cutoff is None:
@@ -47,6 +49,7 @@ class Opening:
             or self.stations
             or self.centers
             or self.covered
+            or self.observed_slots is not None
             or not self.trades
             or any(
                 t.at != t.received_at
@@ -134,7 +137,12 @@ class CutoffWindow:
         ):
             raise ValueError("첫 관측에 중복되거나 미등록인 대여소·센터가 있습니다.")
 
-        # 0~5는 [22:58,23:58), 6은 [23:58,00:00). 마지막 칸은 다음 결정에서만 쓴다.
+        # 0~5는 마감 직전 60분, 6은 그 뒤 2분이다. 마지막 칸은 다음 결정에서만 쓴다.
+        if opening.observed_slots is not None and any(
+            key not in initial.by_station or type(i) is not int or not 0 <= i <= 6
+            for key, i in opening.observed_slots
+        ):
+            raise ValueError("첫 관측의 지점 또는 수집 구간이 잘못되었습니다.")
         start = boundary - 6 * WINDOW
         counts = Counter()
         self._late = []
@@ -146,6 +154,11 @@ class CutoffWindow:
             if not start <= trade.at < initial.at:
                 continue
             index = (trade.at - start) // WINDOW
+            if (
+                opening.observed_slots is not None
+                and (trade.station_no, index) not in opening.observed_slots
+            ):
+                continue
             # 발생 시각과 수신 시각 모두 마감 미만이어야 이번 관측에 포함한다.
             if trade.received_at < (boundary if index < 6 else boundary + WINDOW):
                 counts[trade.station_no, index, trade.kind] += 1
@@ -155,6 +168,12 @@ class CutoffWindow:
         def usage(key, index):
             rentals = counts[key, index, EventKind.RENTAL]
             returns = counts[key, index, EventKind.RETURN]
+            if opening.observed_slots is not None:
+                return (
+                    Usage(rentals, returns)
+                    if (key, index) in opening.observed_slots
+                    else Usage()
+                )
             if rentals or returns or key in opening.covered:
                 return Usage(rentals, returns)
             return Usage()

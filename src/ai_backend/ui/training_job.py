@@ -128,8 +128,10 @@ class TrainingJob:
             and (task is None or task.done())
         )
 
-    def start_policy(self, drive: Path, request: RunRequest) -> Task[None] | None:
-        return self.policies[request.region].start(self, drive, request)
+    def start_policy(
+        self, drive: Path, request: RunRequest, **options
+    ) -> Task[None] | None:
+        return self.policies[request.region].start(self, drive, request, **options)
 
     def start_policy_task(
         self, region: str, work: Callable[[], Awaitable[None]]

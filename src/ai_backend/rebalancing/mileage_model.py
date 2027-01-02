@@ -151,14 +151,50 @@ class StationPolicy(nn.Module):
             )
         }
 
-    def check_training_coverage(self) -> None:
-        """학습 표본이 없는 열을 임의 통계로 본 실험에 배포하지 않는다."""
+    def check_training_coverage(self, *, tashu=False, stats=None) -> None:
+        """캐시 후보는 복사 전에, 저장·추론 모델은 현재 버퍼에서 표본을 검사한다."""
+        if stats is None:
+            stats = self.normalization_buffers()
+        counts = stats["valid_count"].tolist()
+        if tashu:
+            if self.width not in (24, TRUCK_WIDTH):
+                raise ValueError("대전 운영일 통계는 E0-A 24열 또는 T 57열입니다.")
+            if (
+                not all(torch.isfinite(v).all() for v in stats.values())
+                or (stats["valid_count"] < 0).any()
+                or (stats["scale"] <= 0).any()
+                or stats["reward_scale"] < 1
+                or (stats["mean"][self._raw] != 0).any()
+                or (stats["scale"][self._raw] != 1).any()
+            ):
+                raise ValueError("대전 정규화 통계·척도·원값 전달 열을 확인하세요.")
+            # 최근 실적이 없는 이웃의 -1은 원값으로 전달하되 통계 표본에서는 제외한다.
+            required = 19 if self.width == 24 else self.width
+            missing = [
+                name
+                for name, n in zip(
+                    self.columns[:required], counts[:required], strict=True
+                )
+                if n <= 0
+            ]
+            if missing:
+                raise ValueError(
+                    "대전 학습일 필수 통계에 유효 표본이 없습니다: "
+                    + ", ".join(missing)
+                )
+            if max(counts) > counts[0] or (
+                self.width == 24
+                and (
+                    not counts[19] == counts[20] == counts[21]
+                    or not counts[22] == counts[23] <= counts[19]
+                    or any(counts[i] != counts[i + 1] for i in (4, 6, 8))
+                )
+            ):
+                raise ValueError("대전 학습일 유효 표본 수가 일치하지 않습니다.")
         if self.width == 77:
             missing = [
                 name
-                for name, count in zip(
-                    self.columns, self.valid_count.tolist(), strict=True
-                )
+                for name, count in zip(self.columns, counts, strict=True)
                 if not count
             ]
             if missing:

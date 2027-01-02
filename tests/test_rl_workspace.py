@@ -282,7 +282,11 @@ def test_start_truck_with_rule_mileage(tmp_path, monkeypatch, region):
 
     def page():
         rl_workspace.rl_workspace(
-            slot, lambda: tmp_path, lambda: True, get_region_id=lambda: region
+            slot,
+            lambda: tmp_path,
+            lambda: True,
+            get_region_id=lambda: region,
+            models_dir=tmp_path / "models-t",
         )
 
     async def check():
@@ -336,6 +340,7 @@ def test_start_truck_with_rule_mileage(tmp_path, monkeypatch, region):
             assert request.dispatch == DispatchSettings("T08", "R2", split_mode="fixed")
             if region == "seoul":
                 assert request.seoul_balanced_t
+            assert request.models_dir == tmp_path / "models-t"
             assert request.mileage_partner is None
             assert request.model_id == (selected if region == "seoul" else None)
             assert request.mileage_rule == ("C3" if region == "seoul" else "C1")
@@ -538,13 +543,16 @@ def test_calendar_previews_roles_and_passes_only_training_days(tmp_path, monkeyp
     monkeypatch.setattr(rl_workspace, "available", lambda: True)
     seoul = load_registered_split("seoul")
     daejeon = load_registered_split("daejeon")
-    for split in (seoul, daejeon):
+    for split in (seoul, daejeon, load_registered_split("daejeon", "v002")):
         publish_date_split(tmp_path, split)
     region = "seoul"
     captured = []
 
-    def train(drive, request, report, stop):
+    options = []
+
+    def train(drive, request, report, stop, **kw):
         captured.append(request)
+        options.append(kw)
 
     monkeypatch.setattr(rl_training, "run_worker", train)
 
@@ -597,10 +605,54 @@ def test_calendar_previews_roles_and_passes_only_training_days(tmp_path, monkeyp
             region = "daejeon"
             await user.should_see("학습 24일 · 건너뜀 7일", retries=40)
             assert first.value == "2026-01"
+            [version] = user.find(kind=ui.select, marker="rl-split-version").elements
+            with user:
+                version.set_value("v002")
+            await user.should_see("공유 날짜표 v002", retries=40)
+            await user.should_see("학습 22일 · 건너뜀 9일")
+            await user.should_see("2026-01-11 · 검증 직전일 · 다음 날 운행·정산 중첩")
             await user.should_not_see(marker="rl-date-2025-11-01")
             region = "seoul"
             await user.should_see("학습 0일 · 건너뜀 30일", retries=40)
             assert first.value == "2025-11"
+            region = "daejeon"
+            await user.should_see("공유 날짜표 v002", retries=40)
+            assert version.value == "v002"
+            [policy] = user.find(kind=ui.toggle).elements
+            [roster] = user.find(
+                kind=ui.select, content="신규 실행 · 선정 편성"
+            ).elements
+            [conflict] = user.find(
+                kind=ui.select, content="신규 실행 · 선정 재고 충돌 처리"
+            ).elements
+            [capacities] = user.find(
+                kind=ui.textarea,
+                content="대전 01시 · 선정 지점별 K (JSON) · 재개 시에도 입력",
+            ).elements
+            with user:
+                policy.set_value("T")
+                roster.set_value("TRK-01")
+                conflict.set_value("I02")
+                capacities.set_value('{"ST0002":12}')
+                [partner] = user.find(
+                    kind=ui.select, content="T 학습 중 마일리지 정책"
+                ).elements
+                assert not partner.enabled and partner.value == "C1"
+            start.click()
+            for _ in range(40):
+                if len(captured) == 2 and not slot.occupied:
+                    break
+                await asyncio.sleep(0.05)
+            assert len(captured) == 2
+            assert (
+                captured[1].split_version == "v002"
+                and captured[1].model_id is None
+                and captured[1].mileage_rule == "C1"
+                and captured[1].dispatch.routing_preset == "T08"
+            )
+            assert options[1]["capacities"] == {"ST0002": 12}
+            assert options[1]["roster"] == "TRK-01" and options[1]["conflict"] == "I02"
+            assert "capacities" not in options[0]
 
     asyncio.run(check())
 
@@ -1099,6 +1151,41 @@ def test_regional_rl_jobs_share_one_dashboard_and_stop_independently(
     asyncio.run(check())
 
 
+def test_tashu_policy_slot_forwards_operating_options(tmp_path, monkeypatch):
+    from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT
+
+    slot = TrainingJob()
+    day = date(2026, 5, 2)
+    request = RunRequest(
+        "operating",
+        "T",
+        day,
+        day + timedelta(days=1),
+        42,
+        288,
+        region="daejeon",
+        split_version="v002",
+        parallel_envs=2,
+        experiment=TRUCK_EXPERIMENT,
+    )
+    options = rl_workspace._training_options(request, '{"ST0002":12}', "TRK-01", "I02")
+    received = []
+
+    def worker(root, config, report, stop, *, queued_at, **kwargs):
+        received.append((config, kwargs))
+
+    monkeypatch.setattr(rl_training, "run_worker", worker)
+
+    async def check():
+        async with user_simulation(lambda: ui.label("test")) as user:
+            await user.open("/")
+            await slot.start_policy(tmp_path, request, **options)
+            assert received == [(request, options)]
+            assert slot.policies["seoul"].status is None
+
+    asyncio.run(check())
+
+
 def test_same_policy_checkpoint_cannot_be_reopened_from_another_dashboard(
     tmp_path, monkeypatch
 ):
@@ -1114,7 +1201,7 @@ def test_same_policy_checkpoint_cannot_be_reopened_from_another_dashboard(
     monkeypatch.setattr(
         rl_training,
         "_train",
-        lambda _, request, *args: processed.append(request.region),
+        lambda _, request, *args, **options: processed.append(request.region),
     )
     folder = get_region("seoul").run_path("same-id")
     folder.parent.mkdir(parents=True)

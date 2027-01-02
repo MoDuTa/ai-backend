@@ -135,8 +135,18 @@ def _normalization(model: StationPolicy) -> Tensor:
 
 
 @torch.no_grad()
-def _calibrate(env: RebalancingEnv, model: StationPolicy, seed: int) -> None:
-    """지급 없는 학습일만 한 번 돌며 통계를 고정한다. 비활성 슬롯과 평가일은 제외한다."""
+def _calibrate(
+    env: RebalancingEnv, model: StationPolicy, seed: int, *, spec=None
+) -> None:
+    """학습일의 0번 행동으로 통계를 고정한다. T는 규칙 지급을 유지한다."""
+    tashu = bool(spec and spec["execution"].get("calendar"))
+    if tashu:
+        from .date_split import check_calendar_inputs
+
+        check_calendar_inputs(spec)
+        if tuple(sorted(spec["inputs"]["days"])) != tuple(map(str, env.days)):
+            raise ValueError("정규화 대상과 등록한 학습일이 다릅니다.")
+        env.check_policy(spec["policy"])
     sums = np.zeros(model.width, dtype=np.float64)
     squares = np.zeros_like(sums)
     count = np.zeros(model.width, dtype=np.int64)
@@ -148,9 +158,16 @@ def _calibrate(env: RebalancingEnv, model: StationPolicy, seed: int) -> None:
     zeros = np.zeros(len(env.layout.station_ids), dtype=np.int64)
     for i, day in enumerate(env.days):
         obs, _ = env.reset(seed=seed + i, options={"day": day})
+        if env.current.tashu_operating != tashu:
+            raise ValueError("대전 운영일 정규화에는 등록한 학습일 명세가 필요합니다.")
         while True:
             features = torch.from_numpy(obs[env.current.active]).to(model.mean.device)
             values, valid = model.transform(features)
+            if tashu:
+                if not torch.isfinite(values[valid]).all():
+                    raise ValueError("학습일 관측에 비유한 값이 있습니다.")
+                if model.width == 24:
+                    valid[:, 22:24] &= features[:, 22:24] >= 0
             count += valid.sum(dim=0).cpu().numpy()
             x = values.masked_fill(~valid, 0.0).cpu().numpy().astype(np.float64)
             sums += x.sum(axis=0)
@@ -167,6 +184,8 @@ def _calibrate(env: RebalancingEnv, model: StationPolicy, seed: int) -> None:
             city_sums += values_city
             city_squares += np.square(values_city)
             obs, reward, done, truncated, _ = env.step(zeros)
+            if tashu and (truncated or not np.isfinite(reward)):
+                raise ValueError("대전 학습일 정산 또는 보상 통계를 확인하세요.")
             reward_squares += reward**2
             steps += 1
             if done or truncated:
@@ -771,12 +790,17 @@ def _train[T: StationPolicy](
     if not resume:
         with measure("calibrate"):
             if normalization:
-                normalization.prepare(model, spec, lambda: _calibrate(env, model, seed))
+                normalization.prepare(
+                    model, spec, lambda: _calibrate(env, model, seed, spec=spec)
+                )
                 if normalization.only:
                     return model.eval(), []
             else:
-                _calibrate(env, model, seed)
-                model.check_training_coverage()
+                _calibrate(env, model, seed, spec=spec)
+                # 구판 77열도 빈 열을 진단할 수 있도록 계산과 학습 진입 검사를 분리한다.
+                model.check_training_coverage(
+                    tashu=bool(spec and spec["execution"].get("calendar"))
+                )
         env.reset(seed=seed)
     optimizer = torch.optim.Adam(model.parameters(), lr=settings.learning_rate)
     if resume:

@@ -402,8 +402,10 @@ function installReplay(map, data, colors, generation, operationsFactory = null, 
   }
   function showClock(clock, value) {
     if (!clock) return;
-    const minute = Math.floor(value / 60);
-    const text = String(Math.floor(minute / 60)).padStart(2, '0') + ':' + String(minute % 60).padStart(2, '0');
+    const minute = Math.floor(value / 60) + (data.start_hour || 0) * 60;
+    const nextDay = data.start_hour && minute >= 1440;
+    const hour = Math.floor(minute / 60) % (data.start_hour ? 24 : 25);
+    const text = (nextDay ? '다음 날 ' : '') + String(hour).padStart(2, '0') + ':' + String(minute % 60).padStart(2, '0');
     if (clock.textContent !== text) clock.textContent = text;
   }
   map.on('zoomend', sizePins);

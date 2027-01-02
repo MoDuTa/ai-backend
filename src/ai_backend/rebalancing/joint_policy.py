@@ -48,6 +48,10 @@ class ActionSpace(StrEnum):
     def masks(self, city: CityObservation) -> np.ndarray:
         """대여소 순서로 펼친 허용 행동. 비활성·규칙 위임의 0은 자리표시다."""
         mask = np.repeat(city.active[:, None], self.width, axis=1)
+        if self is ActionSpace.MILEAGE and not city.allow_rental:
+            for i, offer in enumerate(MILEAGE):
+                if offer.rental_points:
+                    mask[:, i] = False
         if self is ActionSpace.TRUCK:
             if city.truck_delegate is None:
                 raise ValueError("T 전용 관측이 필요합니다.")
@@ -215,12 +219,22 @@ class IndependentPolicy:
                 return {}, type(exc).__name__
 
         def offers():
-            return run(self.mileage, view, Mileage)
+            values, error = run(self.mileage, view, Mileage)
+            if view.tashu_operating:
+                from .engine.operating import rental_allowed
+
+                if not rental_allowed(view.at) and any(
+                    v.rental_points for v in values.values()
+                ):
+                    if not self.allow_partial:
+                        raise ValueError("대여 중지 시간에 금지된 지급 행동입니다.")
+                    return {}, "ValueError"
+            return values, error
 
         def dispatch():
-            if self.truck is None:
+            if self.truck is None or not state.allow_truck_call:
                 return {}, None
-            return run(self.truck, state, TruckIntervention)
+            return run(self.truck, state.truck_input(), TruckIntervention)
 
         if self.truck_first:
             interventions, truck_error = dispatch()

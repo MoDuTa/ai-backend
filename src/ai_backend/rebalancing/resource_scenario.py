@@ -1,12 +1,13 @@
 """저장한 E0-A를 평가할 때만 적용하는 운영 자원 진단 조건."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date
 
 from ai_backend.features.regions import DAEJEON, SEOUL
 
 from .engine.citizens import M0, M1, RESPONSE_MULTIPLIERS, CitizenResponse
-from .fieldops.supply import STAFFING_PERCENTS, seoul_supply
+from .fieldops.shifts import tashu_schedule
+from .fieldops.supply import STAFFING_PERCENTS, seoul_supply, verify_tashu_routes
 
 RESOURCE_SCHEMA = "resource-v3"
 # 수락률·편성을 동시에 변화시키지 않도록 서울 재탐색 대조군은 별도 실험으로 둔다.
@@ -33,7 +34,20 @@ def _sensitivities(region, behavior):
     return M0, M1 if use_m1 else M0
 
 
-def response_label(region, behavior):
+TASHU_BEHAVIORS = {
+    "regional": (M1, "distance_v1"),
+    "tashu_reference": (M0, "nearby"),
+    "alternate_return": (M0, "distance_v1"),
+    "tashu_nearby": (M1, "nearby"),
+}
+
+
+def response_label(region, behavior, *, operating=False):
+    if operating:
+        response = ResourceScenario(region, behavior=behavior).response(
+            0, operating=True
+        )
+        return f"M0/{'M1' if response.return_sensitivity == M1 else 'M0'} · {response.retry_profile}"
     pair = "/".join("M1" if v == M1 else "M0" for v in _sensitivities(region, behavior))
     return f"{pair} · {BEHAVIORS[behavior]}"
 
@@ -44,9 +58,18 @@ class ResourceScenario:
     staffing_percent: int = 100
     response_multiplier: float = 1.0
     behavior: str = "regional"
+    # 구판 asdict와 저장 형식에 새 키를 넣지 않는다.
+    tashu_roster = None
 
     def __post_init__(self):
-        if not isinstance(self.behavior, str) or self.behavior not in BEHAVIORS:
+        if self.tashu_roster is not None:
+            if self.region != DAEJEON:
+                raise ValueError("TRK 편성은 대전 전용입니다.")
+            tashu_schedule(self.tashu_roster)
+        if not isinstance(self.behavior, str) or (
+            self.behavior not in BEHAVIORS
+            and not (self.region == DAEJEON and self.behavior in TASHU_BEHAVIORS)
+        ):
             raise ValueError("등록된 시민 반응 조건을 선택하세요.")
         if self.behavior in RETRY_BEHAVIORS and (
             self.region != SEOUL or self.response_multiplier != 1
@@ -67,9 +90,24 @@ class ResourceScenario:
         ):
             raise ValueError("시민 반응 배율은 0·0.5·1 중 하나입니다.")
 
-    def response(self, seed: int) -> CitizenResponse:
+    def response(self, seed: int, *, operating=False) -> CitizenResponse:
         """독립형 B/C 진단, 학습, 평가에서 같은 지역별 R2 조건을 사용한다."""
         # 지역 기준에서 반납만 바꾸거나, 두 방향 모두 M1로 가정해 전이 영향을 본다.
+        if operating:
+            if self.region != DAEJEON or self.behavior not in TASHU_BEHAVIORS:
+                raise ValueError("대전 운영일 시민 반응 조합을 확인하세요.")
+            returns, retry = TASHU_BEHAVIORS[self.behavior]
+            return CitizenResponse(
+                seed=seed,
+                region=self.region,
+                tashu_operating=True,
+                retry_profile=retry,
+                maximize_utility=True,
+                return_sensitivity=returns,
+                response_multiplier=self.response_multiplier,
+            )
+        if self.tashu_roster or self.behavior not in BEHAVIORS:
+            raise ValueError("대전 01시 시민 반응을 구판에서 사용할 수 없습니다.")
         rental, returns = _sensitivities(self.region, self.behavior)
         return CitizenResponse(
             seed=seed,
@@ -83,17 +121,25 @@ class ResourceScenario:
             response_multiplier=self.response_multiplier,
         )
 
+    def comparison_label(self, operating=False):
+        if not operating:
+            return self.label
+        return f"{response_label(self.region, self.behavior, operating=True)} · 수락 {self.response_multiplier:g}배"
+
     @property
     def label(self):
         roster = (
             f"편성 {self.staffing_percent}%"
             if self.region == SEOUL
-            else "모의 차량 1대"
+            else self.tashu_roster or "모의 차량 1대"
         )
         suffix = (
             ""
             if self.behavior == "regional"
-            else " · " + response_label(self.region, self.behavior)
+            else " · "
+            + response_label(
+                self.region, self.behavior, operating=self.behavior not in BEHAVIORS
+            )
         )
         return f"{roster} · 수락 {self.response_multiplier:g}배{suffix}"
 
@@ -102,13 +148,19 @@ class ResourceScenario:
         keys = {"region", "staffing_percent", "response_multiplier"}
         if not legacy:
             keys.add("behavior")
+            if isinstance(settings, dict) and settings.get("tashu_roster") is not None:
+                keys.add("tashu_roster")
         if (
             not isinstance(settings, dict)
             or set(settings) != keys
             or settings["region"] != region
         ):
             raise ValueError("운영 자원 실험 설정과 지역을 확인하세요.")
-        return cls(**settings)
+        return (
+            TashuResources(**settings)
+            if "tashu_roster" in settings
+            else cls(**settings)
+        )
 
     def verify(self, day, signature, *, legacy=False):
         """실행한 엔진의 입력을 대조하고 예정 편성의 최대 가용 대수를 반환한다."""
@@ -119,7 +171,7 @@ class ResourceScenario:
                 region=self.region, response_multiplier=self.response_multiplier
             )
             if legacy
-            else self.response(0)
+            else self.response(0, operating=bool(signature.get("operating_day")))
         )
         if (
             fleet["region"] != self.region
@@ -130,6 +182,13 @@ class ResourceScenario:
         ):
             raise ValueError("운영 자원 설정과 실제 시뮬레이션 입력이 다릅니다.")
         if self.region == DAEJEON:
+            if signature.get("operating_day"):
+                if legacy:
+                    raise ValueError("구판 자원 조건을 대전 운영일에 쓸 수 없습니다.")
+                schedule = verify_tashu_routes(
+                    signature["routes"], day, roster=self.tashu_roster or "TRK-02"
+                )
+                return min(11, 2 * schedule.morning.drivers)
             if (
                 fleet["owned"] != {"mock-1": 1}
                 or fleet["schedules"]
@@ -150,11 +209,33 @@ class ResourceScenario:
         return sum(v.morning + v.afternoon for v in expected.values())
 
 
-def comparison_scenarios(target: ResourceScenario, sweep: str = "selected"):
+@dataclass(frozen=True, slots=True)
+class TashuResources(ResourceScenario):
+    """대전 운영일에서 TRK 편성을 명시한 경우에만 저장한다."""
+
+    tashu_roster: str = "TRK-02"
+
+
+def comparison_scenarios(
+    target: ResourceScenario, sweep: str = "selected", *, operating=False
+):
     """화면의 건수와 실제 검증에 같은 조건 목록을 사용한다."""
     region = target.region
-    baseline = ResourceScenario(region)
-    normal = ResourceScenario(region, target.staffing_percent)
+    if target.tashu_roster and not operating:
+        raise ValueError("TRK 편성은 대전 운영일 전용입니다.")
+    baseline = replace(
+        target, staffing_percent=100, response_multiplier=1.0, behavior="regional"
+    )
+    normal = replace(baseline, staffing_percent=target.staffing_percent)
+    if operating and sweep in ("sensitivity", "tashu_factors"):
+        if region != DAEJEON:
+            raise ValueError("대전 운영일 전용 대조입니다.")
+        names = (
+            ("regional", "tashu_reference")
+            if sweep == "sensitivity"
+            else tuple(TASHU_BEHAVIORS)
+        )
+        return tuple(replace(baseline, behavior=k) for k in names)
     if sweep == "selected":
         cases = (baseline, normal, target)
     elif sweep == "staffing" and region == SEOUL:
@@ -195,4 +276,11 @@ def comparison_scenarios(target: ResourceScenario, sweep: str = "selected"):
         )
     else:
         raise ValueError("이 지역에서 사용할 수 없는 정책 비교 조건입니다.")
+    if target.tashu_roster:
+        cases = tuple(
+            replace(
+                baseline, behavior=c.behavior, response_multiplier=c.response_multiplier
+            )
+            for c in cases
+        )
     return tuple(dict.fromkeys(cases))

@@ -22,6 +22,7 @@ from .fieldops.routing_settings import DispatchSettings
 from .gym_env import DATE_SAMPLING, RebalancingEnv, policy_spec
 from .joint_policy import ActionSpace
 from .mileage_model import JointModel, MileageModel, StationPolicy, TruckModel
+from .normalization_cache import numeric_statistics
 from .observations import SlotLayout
 from .regions import SEOUL, get_region
 from .resume_compatibility import normalize_resume_code
@@ -64,6 +65,23 @@ def _observation(env: RebalancingEnv) -> str:
     return h.hexdigest()
 
 
+def _check_progress(spec, steps, prefix, env, schedule):
+    env.check_policy(spec["policy"])
+    days = tuple(sorted(spec["inputs"]["days"]))
+    if (
+        not isinstance(schedule, dict)
+        or schedule.get("position")
+        != ((steps // 144 - 1) % len(days) + 1 if steps >= 144 else 0)
+        or days != tuple(map(str, env.days))
+        or len(prefix) != steps % spec["inputs"]["max_steps"]
+        or (
+            len(prefix)
+            and tuple(np.shape(prefix)) != (len(prefix), len(env.layout.station_ids))
+        )
+    ):
+        raise ValueError("대전 재개 학습일·단계·행동 수가 일치하지 않습니다.")
+
+
 def _verified(path: Path, expected: str) -> bytes:
     if path.resolve() != path or not path.is_file():
         raise ValueError(f"체크포인트 파일 경로 오류: {path.name}")
@@ -93,7 +111,6 @@ def _read(
         manifest["local_only"] is not True
         or manifest["run_id"] != root.name
         or manifest["steps"] != step
-        or sum(r["steps"] for r in manifest["updates"]) != step
     ):
         raise ValueError("체크포인트의 실행 ID 또는 학습 기록이 올바르지 않습니다.")
 
@@ -105,14 +122,37 @@ def _read(
 
 
 def _restore_policy(model: StationPolicy, manifest: dict, state: dict) -> None:
+    tashu = bool(manifest["spec"]["execution"].get("calendar"))
+    if tashu:
+        from .normalization_cache import coverage_notes
+
+    # strict=True도 dtype을 자동 변환한다. 모델에 쓰기 전에 CPU로 읽은 원본을 대조한다.
+    expected = model.state_dict()
+    if (
+        not isinstance(state, dict)
+        or state.keys() != expected.keys()
+        or any(
+            not isinstance(tensor, torch.Tensor)
+            or tensor.dtype != expected[key].dtype
+            or tensor.shape != expected[key].shape
+            or tensor.layout != torch.strided
+            or tensor.device.type != "cpu"
+            for key, tensor in state.items()
+        )
+    ):
+        raise ValueError("정책 텐서의 항목·자료형·크기 또는 저장 형식이 다릅니다.")
     model.load_state_dict(state, strict=True)
-    model.check_training_coverage()
+    model.check_training_coverage(tashu=tashu)
+    if tashu and manifest.get("optional_missing") != coverage_notes(model):
+        raise ValueError("대전 정규화 선택 열 근거가 다릅니다.")
     if (
         (model.scale <= 0).any()
         or (model.valid_count < 0).any()
         or (model.city_scale <= 0).any()
         or (model.city_count < 0).any()
-        or _stats(model) != manifest["normalization"]
+        or model.reward_scale < 1
+        or not numeric_statistics(manifest.get("normalization"))
+        or manifest["normalization"] != _stats(model)
         or not all(torch.isfinite(value).all() for value in model.state_dict().values())
     ):
         raise ValueError("정책의 표준화 통계 또는 가중치가 잘못되었습니다.")
@@ -217,6 +257,11 @@ class CheckpointRun:
             if split != self.date_split:
                 raise ValueError("선택한 날짜표와 공유 날짜표의 내용이 다릅니다.")
         split.require_training_days(env.days)
+        if split.calendar:
+            from .date_split import DateRole
+            from .evaluation.periods import check_operating_dates
+
+            check_operating_dates(split, env.days, DateRole.TRAIN)
         spec = {
             "run_id": self.run_id,
             "input_version": self.input_version,
@@ -231,7 +276,12 @@ class CheckpointRun:
             "purpose": self.purpose,
             "date_split": split.identity(),
             "execution": execution_version(
-                self.region, self.purpose, self.predictor_version, kind, history=history
+                self.region,
+                self.purpose,
+                self.predictor_version,
+                kind,
+                history=history,
+                split=split.identity(),
             ),
             **({"assumptions": assumptions} if assumptions else {}),
             "code_sha256": _code_hash(),
@@ -256,7 +306,11 @@ class CheckpointRun:
         spec["dispatch"] = dispatch_record(spec["inputs"]["days"], self.dispatch)
         if kind in ("E0-A", "T"):
             spec["independent"] = self.independent or {}
-            spec["mapping_version"] = "regional-supply-v1"
+            spec["mapping_version"] = spec["execution"]["dispatch"]
+            if split.calendar:
+                from .regions import TASHU_ASSUMPTIONS
+
+                spec["assumptions"] = TASHU_ASSUMPTIONS
         if kind == "T":
             spec["mileage_partner"] = (
                 env.fixed_mileage.reference.metadata()
@@ -293,6 +347,15 @@ class CheckpointRun:
             "date_schedule": env.episode_schedule if prefix else env.date_schedule(),
             "observation_sha256": _observation(env) if prefix else None,
         }
+        if spec["execution"].get("calendar"):
+            from .normalization_cache import coverage_notes
+
+            model.check_training_coverage(tashu=True)
+            _check_progress(spec, steps, prefix, env, manifest["date_schedule"])
+            manifest["optional_missing"] = coverage_notes(model)
+            manifest["replay_proof"] = env.replay_proof() if prefix else None
+            if prefix and manifest["replay_proof"]["position"] != len(prefix):
+                raise ValueError("재생할 행동 수가 진행 단계와 다릅니다.")
         with TemporaryDirectory(dir=root, prefix=".pending-") as tmp:
             stage = Path(tmp) / "checkpoint"
             stage.mkdir()
@@ -345,8 +408,53 @@ class CheckpointRun:
             raise ValueError(f"재개 조건이 다릅니다: {', '.join(changed)}")
         if steps < manifest["steps"]:
             raise ValueError("목표 단계가 완료한 단계보다 작습니다.")
+        tashu = bool(spec["execution"].get("calendar"))
+        if tashu:
+            if (
+                "training_sha256" not in manifest["spec"]
+                or "replay_proof" not in manifest
+            ):
+                raise ValueError("대전 학습 코드 또는 재생 근거가 없습니다.")
+            actions = saved.get("actions")
+            if (
+                not isinstance(actions, torch.Tensor)
+                or actions.dtype != torch.uint8
+                or actions.ndim not in (1, 2)
+                or not isinstance(saved.get("dispatch"), list)
+                or (
+                    not len(actions)
+                    and (
+                        saved["dispatch"]
+                        or manifest["replay_proof"] is not None
+                        or manifest["observation_sha256"] is not None
+                    )
+                )
+            ):
+                raise ValueError("대전 재개 행동·배차 기록이 잘못되었습니다.")
+            _check_progress(
+                spec, manifest["steps"], actions, env, manifest.get("date_schedule")
+            )
         _restore_policy(model, manifest, state)
         optimizer.load_state_dict(saved["optimizer"])
+        if tashu:
+            for group in optimizer.param_groups:
+                if group["lr"] != spec["ppo"]["learning_rate"]:
+                    raise ValueError("저장된 최적화기 학습률이 다릅니다.")
+                for parameter in group["params"]:
+                    state = optimizer.state.get(parameter)
+                    # 유효 선택이 없었던 정책망은 아직 모멘트가 없을 수 있다.
+                    if state is not None and (
+                        not {"exp_avg", "exp_avg_sq", "step"} <= state.keys()
+                        or any(
+                            state[key].shape != parameter.shape
+                            for key in ("exp_avg", "exp_avg_sq")
+                        )
+                        or not all(
+                            torch.isfinite(value).all() for value in state.values()
+                        )
+                        or (state["exp_avg_sq"] < 0).any()
+                    ):
+                        raise ValueError("저장된 Adam 갱신 상태가 잘못되었습니다.")
         rng.set_state(saved["rng"])
         prefix = list(saved["actions"].numpy())
         env.restore_date_schedule(manifest.get("date_schedule"))
@@ -361,4 +469,8 @@ class CheckpointRun:
                         raise ValueError("재개 시 기존 행동을 재현할 수 없습니다.")
         if prefix and _observation(env) != manifest["observation_sha256"]:
             raise ValueError("재개 시 관측 또는 행동 마스크가 달라졌습니다.")
+        if tashu and prefix and env.replay_proof() != manifest["replay_proof"]:
+            raise ValueError(
+                "재생한 운영일의 원장·시민·재고·차량 또는 날짜 순열이 다릅니다."
+            )
         return prefix, manifest["updates"]

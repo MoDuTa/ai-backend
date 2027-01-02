@@ -11,6 +11,7 @@ import numpy as np
 from .contracts import NetworkSnapshot, PolicyInput, StationState
 from .contracts.independent import HistoricalMileageView, MileageStation, MileageView
 from .contracts.state import _identifier
+from .engine.operating import rental_allowed
 from .fieldops.shifts import EMERGENCY_PERCENT, REGIONAL_SHIFTS
 from .neighborhood import aggregate, valid_range
 
@@ -333,6 +334,9 @@ class CityObservation:
     missing_location: np.ndarray | None = None
     truck_delegate: np.ndarray | None = None
     truck_half_duplicate: np.ndarray | None = None
+    allow_rental: bool = True
+    tashu_operating: bool = False
+    truck_status: tuple[tuple[str, str], ...] = ()
 
     @property
     def width(self) -> int:
@@ -455,6 +459,8 @@ def inactive_reason(
     if not station.operating:
         return "closed"
     if not station.capacity:
+        if obs.tashu_operating:
+            return "missing_capacity"
         raise ValueError(f"{key}의 관측 수용량은 양수여야 합니다.")
     if station.inventory is None:
         return "missing_inventory"
@@ -462,13 +468,53 @@ def inactive_reason(
         return "missing_center"
     if key not in obs.forecasts or key not in obs.projections:
         return "missing_forecast"
-    if not valid_range(obs, key):
+    if obs.tashu_operating and (
+        obs.dispatch_open is None or obs.rostered_trucks is None
+    ):
+        return "missing_schedule"
+    if not valid_range(obs, key) or (
+        obs.tashu_operating and obs.ranges[key].maximum > station.capacity
+    ):
         return "missing_range"
     if not obs.complete_routes and (
         station.pending_delivery is None or station.pending_pickup is None
     ):
         return "missing_work"
     return None
+
+
+def truck_status(obs, station, reason, center):
+    """대전 01시의 마스크와 검증 기록이 공유하는 첫 판정 사유."""
+    if station is None or not station.operating:
+        return "excluded", "absent" if station is None else "closed"
+    if obs.dispatch_open is False:
+        return "delegated", "closed_dispatch"
+    if not obs.dispatch_due:
+        return "delegated", "between_rounds"
+    if (
+        obs.rostered_trucks is not None
+        and obs.rostered_trucks.get(station.center_id) == 0
+    ):
+        return "delegated", "zero_roster"
+    if reason:
+        return "deferred", reason
+    if center.active_trucks == 0:
+        return "delegated", "zero_working"
+    if station.inventory == 0:
+        return "delegated", "empty"
+    if 100 * station.inventory >= EMERGENCY_PERCENT[obs.region] * station.capacity:
+        return "delegated", "emergency_pickup"
+    if (
+        station.in_progress
+        or station.arrival_protected
+        or station.pending_delivery
+        or station.pending_pickup
+        or station.next_eta is not None
+    ):
+        return "delegated", "protected_work"
+    if station.inventory == obs.ranges[station.station_no].target:
+        return "forced_zero", "at_target"
+    return "choice", "eligible"
 
 
 def _training_rows(
@@ -574,7 +620,9 @@ def encode_observation(
         reasons.append(reason)
         if reason is None:
             stations[i] = _station_row(station, observation, emergency)
-            if state_width == TRUCK_WIDTH and observation.region == "seoul":
+            if state_width == TRUCK_WIDTH and (
+                observation.region == "seoul" or observation.tashu_operating
+            ):
                 # currentPlan에는 최초 L−U가 없다. 새 계획을 계산하는 회차에서만 노출한다.
                 plan = observation.range_plans.get(key)
                 if plan is None or plan.calculated_at != at:
@@ -596,14 +644,16 @@ def encode_observation(
     ):
         array.setflags(write=False)
     if state_width == TRUCK_WIDTH:
-        if snapshot.lead_minutes != 2 or observation.rostered_trucks is None:
+        if snapshot.lead_minutes != 2 or (
+            observation.rostered_trucks is None and not observation.tashu_operating
+        ):
             raise ValueError("T는 2분 전 관측과 센터별 근무 차량 수가 필요합니다.")
         # 센터별 실제 적재 현황과 이 회차에 편성된 차량 수를 구분한다.
         rows = np.zeros((n, TRUCK_WIDTH), dtype=np.float32)
         rows[:, : len(STATION_COLUMNS)] = stations
         rows[active, len(STATION_COLUMNS) : -1] = centers[center_index[active]]
         roster = np.array(
-            [observation.rostered_trucks.get(k, 0) for k in layout.center_ids]
+            [(observation.rostered_trucks or {}).get(k, 0) for k in layout.center_ids]
         )
         rows[active, -1] = roster[center_index[active]]
         # 긴급·기배정·비근무는 기존 배차 규칙에 위임한다. 명시적 0%와 구분한다.
@@ -611,9 +661,27 @@ def encode_observation(
         for name in ("is_empty", "is_emergency_overflow", "has_pending_task"):
             delegate |= rows[:, TRUCK_COLUMNS.index(name)] > 0
         duplicate = None
-        if observation.region == "seoul":
+        statuses = ()
+        if observation.tashu_operating:
+            by_center = {c.center_id: c for c in snapshot.centers}
+            statuses = tuple(
+                truck_status(
+                    observation,
+                    s,
+                    reasons[i],
+                    by_center.get(s.center_id) if s else None,
+                )
+                for i, s in enumerate(
+                    snapshot.by_station.get(k) for k in layout.station_ids
+                )
+            )
+            delegate = np.array(
+                [mode == "delegated" for mode, _ in statuses], dtype=bool
+            )
+        if observation.region == "seoul" or observation.tashu_operating:
             # 근무 시작 시각에도 마감 당시 0대이면 T 대신 규칙으로 처리한다.
-            delegate |= rows[:, TRUCK_COLUMNS.index("active_trucks")] == 0
+            if not observation.tashu_operating:
+                delegate |= rows[:, TRUCK_COLUMNS.index("active_trucks")] == 0
             stock = rows[:, TRUCK_COLUMNS.index("inventory")]
             goal = rows[:, TRUCK_COLUMNS.index("target_inventory")]
             lower = rows[:, TRUCK_COLUMNS.index("min_inventory")]
@@ -644,6 +712,8 @@ def encode_observation(
             training_rows=rows,
             truck_delegate=delegate,
             truck_half_duplicate=duplicate,
+            truck_status=statuses,
+            tashu_operating=observation.tashu_operating,
         )
     stats, nearby, supply = aggregate(
         observation,
@@ -720,6 +790,20 @@ def _neighbors(row: MileageStation, by_id: dict[str, MileageStation]):
     )
 
 
+def mileage_reason(s, centers):
+    if s is None:
+        return "absent"
+    if not s.operating:
+        return "closed"
+    if s.inventory is None:
+        return "missing_inventory"
+    if not s.capacity:
+        return "missing_capacity"
+    if s.center_id not in centers:
+        return "missing_mapping"
+    return None
+
+
 def encode_mileage(
     view: MileageView,
     layout: SlotLayout,
@@ -761,17 +845,7 @@ def encode_mileage(
     )
     for i, key in enumerate(layout.station_ids):
         s = by_id.get(key)
-        reason = None
-        if s is None:
-            reason = "absent"
-        elif not s.operating:
-            reason = "closed"
-        elif s.inventory is None:
-            reason = "missing_inventory"
-        elif not s.capacity:
-            reason = "missing_capacity"
-        elif s.center_id not in centers:
-            reason = "missing_mapping"
+        reason = mileage_reason(s, centers)
         reasons.append(reason)
         if reason:
             continue
@@ -831,4 +905,6 @@ def encode_mileage(
         stats,
         rows,
         missing_location,
+        allow_rental=not view.tashu_operating or rental_allowed(view.at),
+        tashu_operating=view.tashu_operating,
     )

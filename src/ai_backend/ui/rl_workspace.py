@@ -45,6 +45,23 @@ POLICIES = {
 DEVICE_OPTIONS = {"auto": "자동 감지", "cpu": "CPU", "cuda": "GPU (NVIDIA CUDA)"}
 
 
+def _training_options(request, capacities, roster, conflict, saved=None):
+    if request.region != "daejeon" or request.split_version == "v001":
+        return {}
+    from ai_backend.rebalancing.engine.operating import training_basis
+    from ai_backend.rebalancing.regions import parse_tashu_capacities
+
+    if saved is not None:
+        roster, conflict, _ = training_basis(saved.spec["inputs"]["days"])
+    if roster not in ("TRK-01", "TRK-02") or conflict not in ("I00", "I02"):
+        raise ValueError("대전 선정 편성과 재고 충돌 방식을 선택하세요.")
+    return {
+        "capacities": parse_tashu_capacities(capacities),
+        "roster": roster,
+        "conflict": conflict,
+    }
+
+
 def _integer(value):
     if value is None or not float(value).is_integer():
         raise ValueError("시드, 목표 단계와 예산은 정수로 입력하세요.")
@@ -399,10 +416,17 @@ def rl_workspace(
                 )
             else:
                 request = new_request(region, precompute)
+            options = _training_options(
+                request,
+                capacities.value,
+                roster.value,
+                conflict.value,
+                saved if resuming else None,
+            )
         except (ValueError, TypeError) as exc:
             ui.notify(str(exc), type="warning")
             return
-        if slot.start_policy(drive, request) is None:
+        if slot.start_policy(drive, request, **options) is None:
             ui.notify(blocked_message(request.region), type="warning")
         controls()
 
@@ -489,8 +513,13 @@ def rl_workspace(
         for field in fields:
             field.set_enabled(not running)
         independent = policy.value in ("E0-A", "T")
+        operating = get_region_id() == "daejeon" and dates.version.value != "v001"
+        if operating and partner.value != "C1":
+            partner.set_value("C1")
+        if operating and predictor.value != "average":
+            predictor.set_value("average")
         partner.set_visibility(policy.value == "T")
-        partner.set_enabled(not running and policy.value == "T")
+        partner.set_enabled(not running and policy.value == "T" and not operating)
         truck_hint.set_visibility(policy.value == "T")
         for elem in (
             budget,
@@ -512,7 +541,7 @@ def rl_workspace(
         amp_bf16.set_enabled(not running and device.value != "cpu")
         if device.value == "cpu":
             amp_bf16.set_value(False)
-        selectable = policy.value != "E0-A"
+        selectable = policy.value != "E0-A" and not operating
         for elem in (
             predictor,
             load_models,
@@ -536,6 +565,14 @@ def rl_workspace(
         share.set_enabled(not running and can_share)
         local_only.set_visibility(not can_share)
         saved = runs.get(picker.value)
+        capacities.set_visibility(
+            operating
+            or bool(saved and (saved.spec.get("date_split") or {}).get("calendar"))
+        )
+        for field in (roster, conflict):
+            field.set_visibility(operating)
+        for field in (capacities, roster, conflict):
+            field.set_enabled(not running)
         resume.set_enabled(
             enabled
             and saved is not None
@@ -634,13 +671,15 @@ def rl_workspace(
             )
             for field, value in zip(fields[1:], values[1:], strict=True):
                 field.set_value(value)
-            dispatch.preview(region, policy.value)
+            if region == "daejeon" and dates.version.value != "v001":
+                update_dispatch()
+            else:
+                preview_dispatch()
             policy_hint.set_text(
                 "대전 비교용 E는 미지급, 대여 100·200P, 반납 100·200P 중 하나를 고르고 규칙으로 배차합니다."
                 if area.mileage_only
                 else "E는 미지급, 대여 100·200P, 반납 100·200P 중 하나를 고르고 배차를 위임합니다. F는 트럭 개입률 0·50·100%를 조합한 15개 행동 중 하나를 고릅니다."
             )
-            assumptions.set_text(area.assumptions)
             assumptions.set_visibility(bool(area.assumptions))
             forecast_hint.set_text(
                 f"모의 센터 {area.centers}곳 · 정책 관측에 공휴일 미반영"
@@ -831,12 +870,12 @@ def rl_workspace(
                     .classes("w-full")
                 )
                 truck_hint = ui.label(
-                    "T · 57열 · 개입률 0·50·100% · 적용 2분 전 마감 · 시민 반응 R2(서울 반납 M1, 그 외 M0, 최대 효용) · 과거 평균 또는 120분 모델 C 선택. 기본 지급은 C1이며 C0는 서울시 별도 적립 기준, 나머지는 월 예산표를 사용합니다. 고정 E0-A는 같은 지역·용도·날짜표와 지점 구성이 필요하며 T 학습일 안에서 학습한 모델만 선택하세요."
+                    "T · 57열 · 개입률 0·50·100% · 적용 2분 전 마감 · 시민 반응 R2(서울·대전 01시 반납 M1, 대전 구판 M0). 대전 01시는 과거 평균 B v2와 C1(P11 A)으로 고정합니다. 서울·대전 구판은 과거 평균 또는 120분 모델 C를 선택합니다. 기본 지급은 C1이며 서울 C0만 별도 적립 기준을 사용합니다. 고정 E0-A는 같은 지역·용도·날짜표와 지점 구성이 필요하며 T 학습일 안에서 학습한 모델만 선택하세요."
                 ).classes("subtle")
                 assumptions = ui.label().classes("text-amber-900 font-semibold")
                 purpose = purpose_field().classes("w-full")
                 ui.label(
-                    "E0-A·T 과거 본 실험은 자정 결정을 보류하고 00:10부터 판단합니다. "
+                    "대전 01시 판본은 00:58 마감으로 시작합니다. 자정 시작 과거 본 실험은 00:10부터 판단합니다. "
                     "전날 거래는 발생 즉시 수신했다고 가정하며 실제 수신 지연은 검증하지 않습니다."
                 ).classes("subtle")
                 dates = LearningCalendar(get_drive, get_region_id)
@@ -851,16 +890,51 @@ def rl_workspace(
                         "도시 월 예산 (P)", value=DEFAULT_MONTHLY_BUDGET, min=0, step=1
                     ).props("outlined dense")
                     response = response_field()
+                capacities = ui.textarea(
+                    "대전 01시 · 선정 지점별 K (JSON) · 재개 시에도 입력"
+                ).classes("w-full")
+                roster = ui.select(["TRK-01", "TRK-02"], label="신규 실행 · 선정 편성")
+                conflict = ui.select(
+                    ["I00", "I02"], label="신규 실행 · 선정 재고 충돌 처리"
+                )
                 dispatch = DispatchPanel()
+
+                def preview_dispatch():
+                    region = get_region_id()
+                    operating = region == "daejeon" and dates.version.value != "v001"
+                    from ai_backend.rebalancing.regions import TASHU_ASSUMPTIONS
+
+                    if supported(region):
+                        assumptions.set_text(
+                            TASHU_ASSUMPTIONS
+                            if operating
+                            else get_region(region).assumptions
+                        )
+                    dispatch.preview(region, policy.value, operating)
+
+                def update_dispatch():
+                    if get_region_id() == "daejeon":
+                        dispatch.algorithm.set_value(
+                            "T08"
+                            if dates.version.value != "v001"
+                            else DEFAULT_DISPATCH.routing_preset
+                        )
+                        dispatch.split_mode.set_value(
+                            "fixed"
+                            if dates.version.value != "v001"
+                            else DEFAULT_DISPATCH.split_mode
+                        )
+                    preview_dispatch()
+                    controls()
+
+                dates.version.on_value_change(update_dispatch)
                 for field in (
                     dispatch.algorithm,
                     dispatch.cadence,
                     dispatch.split_mode,
                     policy,
                 ):
-                    field.on_value_change(
-                        lambda: dispatch.preview(get_region_id(), policy.value)
-                    )
+                    field.on_value_change(preview_dispatch)
                 device = (
                     ui.select(DEVICE_OPTIONS, label="학습 장치", value="auto")
                     .props("outlined dense")

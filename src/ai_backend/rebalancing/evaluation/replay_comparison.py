@@ -92,7 +92,32 @@ def check_replay_inputs(first, second, region=SEOUL, *, strict=False):
         for meta in (first, second)
         if "observation_schema_version" in meta.get("execution", {})
     }
-    if len(versions) > 1:
+    tashu = first.get("protocol") == "tashu-comparison-v1"
+    if tashu or second.get("protocol") == "tashu-comparison-v1":
+        from .independent_comparison import _common
+        from .tashu_comparison import schedule
+
+        if (
+            region != "daejeon"
+            or not first.get("independent_batch")
+            or not first.get("calendar")
+            or any(
+                first.get(k) != second.get(k)
+                for k in ("protocol", "calendar", "split", "options", "previous_hash")
+            )
+        ):
+            raise ValueError("대전 정책 비교 판본·이월 상태가 다릅니다.")
+        cases = schedule(**first["options"])
+        for meta in (first, second):
+            if (
+                meta.get("cases") != cases
+                or meta["scenario"] not in cases[meta["condition"]]["policies"]
+                or _common(meta["signature"], meta["previous_hash"])
+                != meta["block_input_hash"]
+            ):
+                raise ValueError("대전 조건표와 재생 입력이 다릅니다.")
+    continued = tashu and bool(first.get("previous_hash"))
+    if len(versions) > 1 and not tashu:
         raise ValueError("정책의 관측 판본이 다릅니다.")
     independent = bool(
         first.get("independent_batch") or second.get("independent_batch")
@@ -124,7 +149,7 @@ def check_replay_inputs(first, second, region=SEOUL, *, strict=False):
         raise ValueError("종료 정산 시한이 다른 기록입니다.")
     if sig1.get("citizen_response") != sig2.get("citizen_response"):
         raise ValueError("시민 반응 모형이 다른 재생 기록입니다.")
-    if sig1.get("opening_sha256") != sig2.get("opening_sha256"):
+    if not continued and sig1.get("opening_sha256") != sig2.get("opening_sha256"):
         raise ValueError("첫 관측의 기준 재고 또는 전날 거래가 다릅니다.")
     # 반납 상한이 기록되지 않은 이전 실행은 거치대 100%에서 반납을 막았다.
     if sig1.get("return_limit", "100%") != sig2.get("return_limit", "100%"):
@@ -152,7 +177,8 @@ def check_replay_inputs(first, second, region=SEOUL, *, strict=False):
     if any(sig1[k] != sig2[k] for k in fields):
         raise ValueError("대여소·초기 재고·수요 또는 지급 조건이 다릅니다.")
     if (
-        first["minutes"]
+        not continued
+        and first["minutes"]
         and second["minutes"]
         and (
             sig1["network_sha256"] != sig2["network_sha256"]
@@ -196,7 +222,15 @@ def compare_replays(left, right, region=SEOUL, *, road_cache=None):
     )
     first, second = a[0], b[0]
     warnings = check_replay_inputs(first, second, region)
-    if a[2] != b[2]:
+
+    def stations(rows):
+        if first.get("protocol") == "tashu-comparison-v1" and first.get(
+            "previous_hash"
+        ):
+            return [{k: v for k, v in s.items() if k != "inventory"} for s in rows]
+        return rows
+
+    if stations(a[2]) != stations(b[2]):
         raise ValueError("대여소·초기 재고·수요 또는 지급 조건이 다릅니다.")
     if any(r["steps"] != 144 or r["balance_error"] for _, r, _, _ in (a, b)):
         raise ValueError("완주 또는 자전거 수량 보존을 확인할 수 없습니다.")

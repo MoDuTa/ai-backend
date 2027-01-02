@@ -257,3 +257,170 @@ def test_shared_calendar_training_validation_and_condition_comparison(
         for side in ("baseline", "candidate"):
             assert row[side]["rental"] == row[side]["return"] == 1
     assert rows["weather_unknown"]["pairs"] == rows["calendar_unknown"]["pairs"] == 0
+
+
+def test_replacement_registration_to_comparison_without_training(tmp_path, monkeypatch):
+    from ai_backend.rebalancing import date_split
+    from ai_backend.rebalancing.evaluation import independent_comparison as comparison
+    from ai_backend.rebalancing.evaluation.holdout import record_usage
+    from ai_backend.rebalancing.evaluation.independent_preflight import _split
+    from ai_backend.rebalancing.evaluation.periods import check_operating_dates
+    from ai_backend.rebalancing.evaluation.recording import encode
+    from ai_backend.rebalancing.fieldops.dispatch_checkpoint import dispatch_record
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
+    from ai_backend.rebalancing.version import execution_version
+
+    monkeypatch.chdir(tmp_path)
+    original = (
+        date_split.files("ai_backend")
+        .joinpath("config", "rl_date_splits.toml")
+        .read_text(encoding="utf-8")
+    )
+    config = tmp_path / "config"
+    config.mkdir()
+    plan = (
+        original[original.index("[daejeon.v002]") :]
+        .replace("v002", "v003")
+        .replace(
+            "replacements = []",
+            'replacements = [{original=2026-01-12, start=2026-02-02, reason="검증 입력 결손"}]',
+        )
+    )
+    (config / "rl_date_splits.toml").write_text(
+        original + "\n" + plan, encoding="utf-8"
+    )
+    monkeypatch.setattr(date_split, "files", lambda _: tmp_path)
+    split = load_registered_split(DAEJEON, "v003")
+    identity = split.identity()
+    publish_date_split(tmp_path, split)
+    assert verify_registered_split(tmp_path, DAEJEON, "v003") == split
+    days = comparison.validation_days(DAEJEON, identity)
+    assert (
+        len(days) == 14 and days[0] == date(2026, 2, 2) and days[7] == date(2026, 8, 8)
+    )
+    split.require_days([date(2026, 1, 12), *days], DateRole.VALIDATION)
+    split.require_days([date(2026, 2, 1), date(2026, 2, 9)], DateRole.EXCLUDED)
+    train = [date(2026, 1, 2)]
+    assert _split(DAEJEON, train, "development", 42, "v003") == identity
+    with pytest.raises(ValueError, match="학습"):
+        _split(DAEJEON, train + [days[0]], "development", 42, "v003")
+    spec = {
+        "inputs": {"days": {str(train[0]): {}}},
+        "date_split": identity,
+        "execution": execution_version(DAEJEON, "main", "average", "T", split=identity),
+    }
+    assert (
+        check_policy_evaluation(tmp_path, DAEJEON, spec, validation_days=days)
+        == identity
+    )
+    with pytest.raises(ValueError, match="두 주"):
+        check_policy_evaluation(
+            tmp_path, DAEJEON, spec, validation_days=[date(2026, 1, 12)]
+        )
+    with pytest.raises(ValueError, match="봉인"):
+        check_policy_evaluation(tmp_path, DAEJEON, spec, test_days=[date(2026, 9, 1)])
+    with pytest.raises(ValueError, match="입력 미비"):
+        check_operating_dates(
+            split, train, DateRole.TRAIN, missing={date(2026, 1, 3): "정산 누락"}
+        )
+    key = "c" * 32
+    choice = DispatchSettings("T08", "R1", split_mode="fixed")
+    routes = {"routing": choice.routing.input_signature()}
+    batch = {
+        "region": DAEJEON,
+        "dispatch": dispatch_record({str(days[0]): {"routes": routes}}, choice),
+        "minutes": 10,
+        "split": identity,
+        "calendar": split.calendar,
+        "schema": comparison.BATCH_SCHEMA,
+        "batch_id": key,
+        "rows": [{"day": str(d), "split": identity} for d in days],
+    }
+    folder = comparison._root(get_region(DAEJEON)) / key
+    folder.mkdir(parents=True)
+
+    def reread():
+        raw = encode(batch).encode()
+        (folder / "summary.json").write_bytes(raw)
+        (folder / "COMPLETE").write_text(sha256(raw).hexdigest(), encoding="ascii")
+        return comparison.read_batch(DAEJEON, key, verify=False)
+
+    # 달력만 남은 비교표를 구판 형식으로 읽으면 선정 판본과 조건표를 잃는다.
+    with pytest.raises(ValueError, match="비교 판본"):
+        reread()
+    batch["protocol"] = comparison.tashu.PROTOCOL
+    batch["options"] = {
+        "roster": "TRK-02",
+        "candidate": "E0-A",
+        "truck": False,
+        "stress": False,
+        "sweep": "selected",
+        "carry_mode": "basic",
+        "daily_budget": False,
+        "budget_pair": False,
+    }
+    batch["cases"] = comparison.tashu.schedule(**batch["options"])
+    assert comparison.batch_days(reread()) == days
+    assert (
+        check_policy_evaluation(tmp_path, DAEJEON, spec, validation_days=days)
+        == identity
+    )
+    batch["rows"][0]["day"] = "2026-01-12"
+    with pytest.raises(ValueError, match="검증일"):
+        reread()
+    with pytest.raises(ValueError, match="검증일"):
+        check_policy_evaluation(tmp_path, DAEJEON, spec, validation_days=days)
+    batch["rows"][0]["day"] = str(days[0])
+    reread()
+    record_usage([date(2026, 2, 9)], "training", DAEJEON)
+    other = tmp_path / "other"
+    other.mkdir()
+    with pytest.raises(ValueError, match="사용 이력"):
+        publish_date_split(other, split)
+    with pytest.raises(ValueError, match="사용 이력"):
+        check_policy_evaluation(tmp_path, DAEJEON, spec, validation_days=days)
+
+
+def test_selection_and_calibration_respect_usage_without_changing_shared_id(
+    tmp_path, monkeypatch
+):
+    from ai_backend.rebalancing.evaluation.calibrate import selected
+    from ai_backend.rebalancing.evaluation.holdout import record_usage
+    from ai_backend.rebalancing.evaluation.periods import (
+        check_baseline_validation,
+        selection_dates,
+    )
+    from ai_backend.ui.rl_calendar import _preview
+
+    monkeypatch.chdir(tmp_path)
+    split = load_registered_split(DAEJEON, "v002")
+    old = load_registered_split(DAEJEON)
+    publish_date_split(tmp_path, old)
+    with pytest.raises(FileNotFoundError):
+        check_baseline_validation(
+            tmp_path,
+            DAEJEON,
+            date(2026, 1, 2),
+            "development",
+            routing_rule=True,
+            split_version="v002",
+        )
+    publish_date_split(tmp_path, split)
+    identity = split.identity()
+    days = selected(split)
+    assert selection_dates(tmp_path, identity, days)["days"] == [str(d) for d in days]
+    with pytest.raises(ValueError, match="01시"):
+        selection_dates(tmp_path, old.identity(), days)
+    with pytest.raises(ValueError, match="학습"):
+        selection_dates(tmp_path, identity, [*days[:-1], date(2026, 8, 31)])
+    record_usage([days[-1]], "validation", DAEJEON)
+    preview, rows = _preview(tmp_path, DAEJEON, split.version)
+    assert preview.identity() == identity
+    assert days[-1] not in selected(split)
+    assert all(
+        r.role == DateRole.EXCLUDED and "사용 이력" in r.exclusion_reason
+        for r in rows
+        if r.day in (days[-1], days[-1] - timedelta(days=1))
+    )
+    with pytest.raises(ValueError, match="사용 이력"):
+        selection_dates(tmp_path, identity, days)
