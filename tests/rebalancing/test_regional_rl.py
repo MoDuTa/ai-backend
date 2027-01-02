@@ -3,7 +3,6 @@
 import json
 from datetime import date, datetime, timedelta, timezone
 from threading import Event
-from types import SimpleNamespace
 
 import pytest
 
@@ -197,36 +196,95 @@ def test_legacy_results_and_holdout_locks_are_local_to_city(city):
         holdout.check_unused([DAY], CITY)
 
 
-def test_supervised_model_and_month_must_match_region(city, tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        supervised,
-        "read_model_run",
-        lambda *_: SimpleNamespace(manifest={"region": "seoul"}),
-    )
-    with pytest.raises(ValueError, match="지역"):
-        supervised.ModelCSource(tmp_path, tmp_path, tmp_path, (DAY,), region=CITY)
-    selected = SimpleNamespace(
-        manifest={"region": CITY},
-        horizon=SimpleNamespace(max_minutes=120, dataset_root=lambda root: root),
-        columns=["station_no"],
-        profile="features-test",
-        algorithm="lightgbm",
-        training_months=("2025-01",),
+@pytest.mark.parametrize(
+    ("region", "other_region", "station"),
+    [("seoul", "daejeon", "101"), ("daejeon", "seoul", "ST0100")],
+)
+def test_supervised_model_and_month_must_match_region(
+    tmp_path, monkeypatch, monthly_model, region, other_region, station
+):
+    from dataclasses import replace
+
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from ai_backend.training.model_c_metrics import ScoringFeatures
+
+    valid = replace(
+        monthly_model,
+        manifest={"region": region, "max_minutes": 120},
         validation_months=(),
-        tuning_validation_months=(),
     )
+    weights = tmp_path / "test-weights.txt"
+    weights.write_text("synthetic weight bytes", encoding="utf-8")
+    valid = replace(valid, files=dict.fromkeys(valid.horizon.targets, weights))
+    selected = replace(valid, manifest={**valid.manifest, "region": other_region})
+    snapshots = []
+
+    def snapshot(run, folder):
+        copied = replace(run, folder=folder)
+        snapshots.append(copied)
+        return copied
+
     monkeypatch.setattr(supervised, "read_model_run", lambda *_: selected)
-    monkeypatch.setattr(
-        supervised, "snapshot_model", lambda *_: SimpleNamespace(identity="test")
+    monkeypatch.setattr(supervised, "snapshot_model", snapshot)
+
+    def load():
+        return supervised.ModelCSource(
+            tmp_path, tmp_path, tmp_path, (DAY,), region=region
+        )
+
+    with pytest.raises(ValueError, match="지역"):
+        load()
+    selected = replace(valid, training_months=("2025-02",))
+    with pytest.raises(supervised.PeriodConflict, match="지도학습에 사용한 월 이후"):
+        load()
+    assert not snapshots
+
+    selected = valid
+    model = load()
+    assert model.model is snapshots[0]
+    assert (model.metadata["region"], model.metadata["training_months"]) == (
+        region,
+        ("2025-01",),
     )
-    model = supervised.ModelCSource(tmp_path, tmp_path, tmp_path, (DAY,), region=CITY)
-    month = tmp_path / selected.profile / "2025-02"
+    month = valid.horizon.dataset_root(tmp_path) / valid.profile / "2025-02"
     month.mkdir(parents=True)
-    (month / "manifest.json").write_text(
-        '{"month":"2025-02","max_minutes":120}', encoding="utf8"
-    )
+    manifest = {
+        "region": region,
+        "month": "2025-02",
+        "max_minutes": 120,
+        "dataset_id": "sample",
+    }
+
+    def write_manifest(**changes):
+        (month / "manifest.json").write_text(
+            json.dumps({**manifest, **changes}), encoding="utf8"
+        )
+
+    write_manifest(region=other_region)
     with pytest.raises(ValueError, match="지역"):
         model(DAY)
+    write_manifest(month="2025-03")
+    with pytest.raises(ValueError, match="기준월"):
+        model(DAY)
+
+    write_manifest()
+    pq.write_table(
+        pa.table(
+            {"station_no": [station], "prediction_at_kst": [datetime(2025, 2, 12)]}
+        ),
+        month / "features.parquet",
+    )
+    scorer = ScoringFeatures(
+        "x.station_no",
+        "",
+        1,
+        lambda batch: {key: np.zeros(batch.num_rows) for key in valid.horizon.targets},
+    )
+    monkeypatch.setattr(supervised, "restore_lightgbm", lambda *args: scorer)
+    assert station in model(DAY).slots[0]
 
 
 def test_daejeon_day_validation_accepts_an_earlier_registered_day(
