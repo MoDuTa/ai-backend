@@ -48,18 +48,19 @@ class Surrogate:
     limited: int
 
 
-def surrogate(log_ratio: Tensor, advantage: Tensor, clip: float) -> Surrogate:
+def clipped_surrogate(log_ratio: Tensor, advantage: Tensor, clip: float):
     ratios = log_ratio.exp()
     if not torch.isfinite(ratios).all():
         raise FloatingPointError("지점별 행동 확률비가 유한하지 않습니다.")
     bounded = ratios.clamp(1 - clip, 1 + clip)
     direct, clipped = ratios * advantage, bounded * advantage
     # 불리한 방향으로 움직인 경우 비율이 범위를 벗어나도 목적함수는 제한되지 않는다.
-    return Surrogate(
-        -torch.minimum(direct, clipped).mean(),
-        int((ratios != bounded).sum()),
-        int((clipped < direct).sum()),
-    )
+    return -torch.minimum(direct, clipped), ratios != bounded, clipped < direct
+
+
+def surrogate(log_ratio: Tensor, advantage: Tensor, clip: float) -> Surrogate:
+    loss, outside, limited = clipped_surrogate(log_ratio, advantage, clip)
+    return Surrogate(loss.mean(), int(outside.sum()), int(limited.sum()))
 
 
 def check_support(logs: Tensor, allowed: Tensor) -> None:

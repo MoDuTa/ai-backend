@@ -27,11 +27,11 @@ from .ppo_objective import (
     AdvantageStats,
     PolicyEpoch,
     check_support,
+    clipped_surrogate,
     exact_kl,
     normalize_advantages,
     normalized_entropy,
     summarize_kl,
-    surrogate,
 )
 from .training_device import resolve_device
 
@@ -323,17 +323,27 @@ def _selection_masks(model: StationPolicy, steps: list[_Step]) -> list[Tensor]:
 
 @torch.no_grad()
 def _policy_epoch(
-    model: StationPolicy, steps: list[_Step], masks: list[Tensor], indices: list[int]
+    model: StationPolicy,
+    steps: list[_Step],
+    masks: list[Tensor],
+    indices: list[int],
+    batch_size: int,
 ) -> PolicyEpoch:
     divergences, centers, operating = [], [], []
-    for i in indices:
-        step, mask = steps[i], masks[i]
-        logs = model.log_probs(step.rows)
-        divergences.append(
-            exact_kl(step.old_distribution, logs, step.rows.allowed)[mask]
-        )
-        centers.append(step.rows.centers[mask])
-        operating.append(step.truck_operating)
+    for start in range(0, len(indices), batch_size):
+        batch = indices[start : start + batch_size]
+        rows = [steps[i].rows for i in batch]
+        allowed = torch.cat([row.allowed for row in rows])
+        old = torch.cat([steps[i].old_distribution for i in batch])
+        logs = model.batch_log_probs(rows)
+        kl = exact_kl(old, logs, allowed)
+        for i, values in zip(
+            batch, kl.split([len(row.features) for row in rows]), strict=True
+        ):
+            mask = masks[i]
+            divergences.append(values[mask])
+            centers.append(steps[i].rows.centers[mask])
+            operating.append(steps[i].truck_operating)
     return summarize_kl(divergences, centers, operating, model.layout.center_ids)
 
 
@@ -448,35 +458,47 @@ def _update(
         order = _epoch_order(sizes, rng, settings.seoul_balanced_t)
         for start in range(0, len(order), settings.batch_size):
             # 센터 문맥과 도시 가치는 강제 선택 행도 사용한다. 행동 비교 직전에만 거른다.
-            actor, critic, entropy = [], [], []
             batch = order[start : start + settings.batch_size]
             if seoul:
                 if not any(sizes[i] for i in batch):
                     empty_batches += 1
                 elif not update_actor:
                     skipped_batches += 1
-            for i in batch:
-                step = steps[i]
-                critic.append((model.value(step.rows) - targets[i]).square())
-                if not update_actor or not sizes[i]:
-                    continue
-                logs = model.log_probs(step.rows)
-                mask = masks[i]
-                chosen = logs.gather(1, step.actions[:, None]).squeeze(1)
-                delta = (chosen - step.old_log_probs)[mask]
-                term = surrogate(delta, advantages[i], settings.clip)
-                actor.append(term.loss)
-                entropy.append(
-                    normalized_entropy(logs[mask], step.rows.allowed[mask]).mean()
+            critic_values = (
+                model.batch_values([steps[i].rows for i in batch]) - targets[batch]
+            ).square()
+            loss = 0.5 * critic_values.mean()
+            actor_batch = [i for i in batch if sizes[i]] if update_actor else []
+            if actor_batch:
+                rows = [steps[i].rows for i in actor_batch]
+                choice_counts = [sizes[i] for i in actor_batch]
+                lengths = torch.tensor(choice_counts, device=advantages.device)
+                times = torch.arange(
+                    len(rows), device=advantages.device
+                ).repeat_interleave(lengths, output_size=sum(choice_counts))
+                mask = torch.cat([masks[i] for i in actor_batch])
+                allowed = torch.cat([row.allowed for row in rows])[mask]
+                logs = model.batch_log_probs(rows)[mask]
+                actions = torch.cat([steps[i].actions for i in actor_batch])[mask]
+                old = torch.cat([steps[i].old_log_probs for i in actor_batch])[mask]
+                delta = logs.gather(1, actions[:, None]).squeeze(1) - old
+                losses, outside, effective = clipped_surrogate(
+                    delta, advantages[actor_batch][times], settings.clip
                 )
-                clipped += term.outside
-                limited += term.limited
-                joint.append(delta.detach().double().sum().item())
-            critic_values = torch.stack(critic)
-            value_loss = critic_values.mean()
-            loss = 0.5 * value_loss
-            if actor:
-                actor_values, entropy_values = torch.stack(actor), torch.stack(entropy)
+                entropy = normalized_entropy(logs, allowed)
+                # 원래 목적함수와 같이 지점 평균을 구한 뒤 시각별로 같은 비중을 준다.
+                actor_values = (
+                    losses.new_zeros(len(rows)).index_add(0, times, losses) / lengths
+                )
+                entropy_values = (
+                    entropy.new_zeros(len(rows)).index_add(0, times, entropy) / lengths
+                )
+                clipped += int(outside.sum())
+                limited += int(effective.sum())
+                log_sums = delta.new_zeros(len(rows), dtype=torch.float64).index_add(
+                    0, times, delta.detach().double()
+                )
+                joint.extend(log_sums.tolist())
                 policy_loss = actor_values.mean()
                 exploration = entropy_values.mean()
                 loss = loss + policy_loss - settings.entropy_coef * exploration
@@ -492,9 +514,9 @@ def _update(
                 model.parameters(), 0.5, error_if_nonfinite=True
             )
             optimizer.step()
-            actor_batches += int(bool(actor))
+            actor_batches += bool(actor_batch)
         if update_actor:
-            epoch = _policy_epoch(model, steps, masks, indices)
+            epoch = _policy_epoch(model, steps, masks, indices, settings.batch_size)
             epochs.append(epoch)
             if settings.target_kl is not None and epoch.mean > settings.target_kl:
                 update_actor = False

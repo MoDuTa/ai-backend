@@ -15,6 +15,13 @@ LEGACY_TRAINING_HASHES = {
     "16f28ba65abdeb7f5c4f3a5015df9fe2da1a9181f0a37c73500fc81961cc6dfe": _WITH_T08,
 }
 
+# 검증한 PPO 연산 최적화만 이전 학습 코드에서 새 판본으로 이어 갈 수 있다.
+# 환경·배차 등 임의 변경이 생기면 현재 해시가 이 목록에 없으므로 허용하지 않는다.
+_PPO_OPTIMIZATION_HASHES = (
+    "dbedcc56c7ff61edb9dfa5f3b879a0de8c50ec37756a8dfbe65c919a8a6d086b",
+    "f9baee93fd4adfbd20054cc354108eab71848dd7fc63a8eb722ce80ed6fbfc33",
+)
+
 
 def normalize_resume_code(previous, current):
     """전체 해시는 기록에 보존한다. 비교용 사본에서만 평가 코드 차이를 허용한다."""
@@ -38,8 +45,16 @@ def normalize_resume_code(previous, current):
             raise ValueError(
                 "재개 조건이 다릅니다: code_sha256 · 학습 코드 호환 근거가 없는 구판입니다."
             )
-    if previous["training_sha256"] != expected:
-        raise ValueError(
-            "재개 조건이 다릅니다: training_sha256 · 학습 코드가 변경되었습니다."
+    previous_hash = previous["training_sha256"]
+    if previous_hash != expected:
+        compatible = (
+            expected in _PPO_OPTIMIZATION_HASHES
+            and previous_hash
+            in _PPO_OPTIMIZATION_HASHES[: _PPO_OPTIMIZATION_HASHES.index(expected)]
         )
+        if not compatible:
+            raise ValueError(
+                "재개 조건이 다릅니다: training_sha256 · 학습 코드가 변경되었습니다."
+            )
+        previous["training_sha256"] = expected
     previous["code_sha256"] = new

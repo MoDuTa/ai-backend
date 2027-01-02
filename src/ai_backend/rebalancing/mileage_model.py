@@ -204,9 +204,55 @@ class StationPolicy(nn.Module):
             raise ValueError("모델과 행동 마스크의 크기가 다릅니다.")
         return logits.masked_fill(~rows.allowed, -torch.inf).log_softmax(dim=1)
 
+    def batch_log_probs(self, rows: list[ActiveRows]) -> Tensor:
+        """같은 미니배치의 시각들을 모으되 센터 문맥은 시각마다 따로 계산한다."""
+        features = torch.cat([row.features for row in rows])
+        allowed = torch.cat([row.allowed for row in rows])
+        n = len(self.layout.center_ids)
+        centers = torch.cat([row.centers + i * n for i, row in enumerate(rows)])
+        encoded = self.encoder(self.normalize(features))
+        totals = encoded.new_zeros((len(rows) * n, encoded.shape[1])).index_add(
+            0, centers, encoded
+        )
+        counts = torch.bincount(centers, minlength=len(rows) * n)
+        context = (totals / counts.clamp_min(1)[:, None])[centers]
+        logits = self.actor(torch.cat((encoded, context), dim=1)).float()
+        return logits.masked_fill(~allowed, -torch.inf).log_softmax(dim=1)
+
+    def batch_values(self, rows: list[ActiveRows]) -> Tensor:
+        """도시 관측을 시각별로 집계하고 가치망은 미니배치 전체에서 한 번 실행한다."""
+        counts = [len(row.features) for row in rows]
+        features = self.normalize(torch.cat([row.features for row in rows]))
+        lengths = torch.tensor(counts, device=features.device)
+        times = torch.arange(len(rows), device=features.device).repeat_interleave(
+            lengths, output_size=len(features)
+        )
+        pooled = features.new_zeros((len(rows), self.width)).index_add(
+            0, times, features
+        )
+        pooled = pooled / lengths.clamp_min(1)[:, None]
+        if self.width in (*MILEAGE_WIDTHS, TRUCK_WIDTH):
+            inputs = torch.cat((pooled, (lengths > 0).to(pooled.dtype)[:, None]), dim=1)
+        else:
+            inputs = torch.cat(
+                (
+                    pooled,
+                    self._city_value_input(
+                        torch.stack([row.city_stats for row in rows])
+                    ),
+                ),
+                dim=1,
+            )
+        return self.critic(inputs).squeeze(-1).float()
+
     def city_valid(self, stats: Tensor) -> Tensor:
         # 조건 없는 열은 끝에 붙인 상수 1을 참조한다.
-        return torch.cat((stats, stats.new_ones(1)))[self._city_valid_index] > 0
+        return (
+            torch.cat((stats, torch.ones_like(stats[..., :1])), dim=-1).index_select(
+                -1, self._city_valid_index
+            )
+            > 0
+        )
 
     def value_input(self, rows: ActiveRows) -> Tensor:
         """E와 F 모두 같은 도시 집계와 활성 지점 평균을 사용한다. 강제 선택 행도 포함한다."""
@@ -217,13 +263,15 @@ class StationPolicy(nn.Module):
         )
         if self.width in (*MILEAGE_WIDTHS, TRUCK_WIDTH):
             return torch.cat((pooled, pooled.new_tensor([bool(len(rows.features))])))
-        stats = rows.city_stats
+        return torch.cat((pooled, self._city_value_input(rows.city_stats)))
+
+    def _city_value_input(self, stats: Tensor) -> Tensor:
         valid = self.city_valid(stats)
         # 보정 전 연결 시험을 제외하고 학습 때 관측하지 못한 선택 통계는 사용하지 않는다.
         valid = valid & ((self.city_count > 0) | (self.city_count[0] == 0))
         normalized = (stats - self.city_mean) / self.city_scale
-        masks = (stats[self._city_masks] > 0).to(stats.dtype)
-        return torch.cat((pooled, normalized.masked_fill(~valid, 0.0), masks))
+        masks = (stats.index_select(-1, self._city_masks) > 0).to(stats.dtype)
+        return torch.cat((normalized.masked_fill(~valid, 0.0), masks), dim=-1)
 
     def value(self, rows: ActiveRows) -> Tensor:
         return self.critic(self.value_input(rows)).squeeze(-1)

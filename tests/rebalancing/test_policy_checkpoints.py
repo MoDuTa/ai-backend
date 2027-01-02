@@ -875,3 +875,65 @@ def test_dispatch_replay_rejects_incomplete_or_mismatched_history():
         trace.next_saved(at, "D", True)
     with pytest.raises(ValueError, match="남았"), trace.replay([row]):
         pass
+
+
+def test_resume_accepts_verified_ppo_optimization(run):
+    old = "dbedcc56c7ff61edb9dfa5f3b879a0de8c50ec37756a8dfbe65c919a8a6d086b"
+    train_mileage(environment(), steps=3, settings=SETTINGS, checkpoint=run)
+    folder = ROOT / "step-000000003"
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    manifest["spec"]["training_sha256"] = old
+    data = json.dumps(manifest).encode()
+    (folder / "manifest.json").write_bytes(data)
+    (folder / "COMPLETE").write_text(sha256(data).hexdigest(), encoding="ascii")
+    _, updates = train_mileage(
+        environment(), steps=6, settings=SETTINGS, checkpoint=run, resume=True
+    )
+    assert sum(update.steps for update in updates) == 6
+
+
+@pytest.mark.parametrize(
+    "width,space",
+    [
+        (56, ActionSpace.MILEAGE),
+        (77, ActionSpace.JOINT),
+        (24, ActionSpace.MILEAGE),
+        (57, ActionSpace.TRUCK),
+    ],
+)
+def test_batched_network_preserves_value_and_center_context(width, space):
+    from ai_backend.rebalancing.mileage_model import (
+        ActiveRows,
+        JointModel,
+        MileageModel,
+        TruckModel,
+    )
+
+    layout = SlotLayout(("A", "B", "C"), ("C", "D"))
+    model_type = {
+        ActionSpace.MILEAGE: MileageModel,
+        ActionSpace.JOINT: JointModel,
+        ActionSpace.TRUCK: TruckModel,
+    }[space]
+    model = model_type(layout, state_width=width)
+    generator = torch.Generator().manual_seed(17)
+    rows = []
+    for count in (3, 1, 0, 2):
+        allowed = torch.rand((count, space.width), generator=generator) > 0.25
+        allowed[:, 0] = True
+        rows.append(
+            ActiveRows(
+                torch.rand((count, width), generator=generator),
+                torch.arange(count) % 2,
+                allowed,
+                torch.rand(model.city_mean.shape, generator=generator),
+            )
+        )
+    torch.testing.assert_close(
+        model.batch_values(rows), torch.stack([model.value(row) for row in rows])
+    )
+    active = [row for row in rows if len(row.features)]
+    torch.testing.assert_close(
+        model.batch_log_probs(active),
+        torch.cat([model.log_probs(row) for row in active]),
+    )
