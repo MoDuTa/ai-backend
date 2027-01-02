@@ -272,7 +272,7 @@ def test_demo_checkpoint_dispatch_matches_training_day(kind):
     from ai_backend.inference.split_demo import demo_files
     from ai_backend.rebalancing.version import check_checkpoint
 
-    files = demo_files("001", "seoul", AT, with_truck=True)
+    files = demo_files("001", "seoul", AT, with_truck=True, with_forecast=False)
     key = "mileage/e" if kind == "mileage" else "truck/t"
     record = json.loads(files[f"models/seoul/policy/{key}/manifest.json"])
     assert record["schema"] == 3
@@ -317,7 +317,7 @@ def test_truck_release_checks_training_partner(partner, allowed):
     from ai_backend.api.independent_artifacts import Release, _truck_policy
     from ai_backend.inference.split_demo import demo_files
 
-    files = demo_files("001", "seoul", AT, with_truck=True)
+    files = demo_files("001", "seoul", AT, with_truck=True, with_forecast=False)
     release = json.loads(files["models/seoul/active.json"])
     path = "models/seoul/policy/truck/t/manifest.json"
     record = json.loads(files[path])
@@ -439,7 +439,7 @@ def test_seoul_t_saved_cadence(cadence, minutes):
     from ai_backend.inference.split_truck import scheduled_truck
     from ai_backend.rebalancing.contracts import PolicyInput
 
-    files = demo_files("001", "seoul", AT, with_truck=True)
+    files = demo_files("001", "seoul", AT, with_truck=True, with_forecast=False)
     spec = json.loads(files["models/seoul/policy/truck/t/manifest.json"])["spec"]
     spec["dispatch"]["cadence"] = cadence
     for day in spec["inputs"]["days"].values():
@@ -472,7 +472,7 @@ def test_seoul_split_bundle_loads_history_and_gates_intermediate_round():
     from ai_backend.rebalancing.policy_checkpoints import _stats
     from ai_backend.rebalancing.version import execution_version
 
-    files = demo_files("001", "seoul", AT, with_truck=True)
+    files = demo_files("001", "seoul", AT, with_truck=True, with_forecast=False)
     active = json.loads(files["models/seoul/active.json"])
     for folder, kind in (("truck/t", "truck"), ("mileage/e", "mileage")):
         root = f"models/seoul/policy/{folder}/"

@@ -637,3 +637,27 @@ def test_operating_partner_blocked_before_worker():
     assert req.split_version == "v001"
     with pytest.raises(ValueError, match="규칙"):
         replace(req, split_version="v002", dispatch=TASHU_DISPATCH)
+
+
+@pytest.mark.parametrize("truck", [False, True])
+def test_operating_checkpoint_rejected_before_service_weights(tmp_path, truck):
+    from types import SimpleNamespace
+
+    from ai_backend.api.independent_artifacts import _mileage, _truck_policy
+
+    run, env, _, _ = setup_run(tmp_path, truck)
+    spec = replace(run, purpose="main").prepare(env, SETTINGS, 42, False)
+    record = {"schema": 3, "local_only": False, "steps": 144, "spec": spec}
+    check_checkpoint(record, "daejeon", "main")
+    body = json.dumps(record).encode()
+    ref = SimpleNamespace(version="test", sha256=sha256(body).hexdigest())
+    release = SimpleNamespace(
+        mileage=ref, truck=ref, region="daejeon", format="split-v2"
+    )
+
+    def read(key, limit):
+        assert key.endswith("/manifest.json")
+        return body
+
+    with pytest.raises(ValueError, match="운영 묶음"):
+        (_truck_policy if truck else _mileage)(read, release)

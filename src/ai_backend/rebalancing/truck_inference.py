@@ -12,6 +12,7 @@ from .joint_policy import IndependentPolicy
 from .policies import ForecastMileage, NoMileage
 from .regions import get_region
 from .truck_partner import MileageReference
+from .version import has_truck_choices
 
 
 @dataclass(frozen=True)
@@ -91,7 +92,7 @@ class TruckInference:
             or spec["predictor_version"] != get_region(region).inputs().average_version
         ):
             raise ValueError("선택한 T 모델·가중치·과거 평균 판본을 확인하세요.")
-        if not any(sum(u["actions"]) > u["forced_actions"] for u in record["updates"]):
+        if not has_truck_choices(record.get("updates")):
             raise ValueError("T의 유효 선택이 없어 검증할 수 없습니다.")
         split = verify_registered_split(drive, region, spec["date_split"]["version"])
 

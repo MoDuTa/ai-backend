@@ -38,7 +38,7 @@ from ai_backend.rebalancing.mileage_model import MileageModel
 from ai_backend.rebalancing.observations import HISTORY_WIDTH, SlotLayout
 from ai_backend.rebalancing.policy_checkpoints import _restore_policy
 from ai_backend.rebalancing.predictors import HistoricalAveragePredictor
-from ai_backend.rebalancing.version import check_checkpoint
+from ai_backend.rebalancing.version import check_checkpoint, has_truck_choices
 
 from .independent import IndependentRuntime
 from .independent_input import LEAD, REGIONS, StationRef
@@ -256,20 +256,6 @@ def _restore_deployed_policy(read, root, manifest, model):
     """학습 통계와 정책 가중치만 CPU에 복원한다. 잘못된 자료형의 암묵적 변환을 막는다."""
     raw = _verified(read, root + "/policy.pt", manifest["sha256"]["policy.pt"], 8 * MIB)
     state = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
-    expected = model.state_dict()
-    if (
-        not isinstance(state, dict)
-        or state.keys() != expected.keys()
-        or any(
-            not isinstance(value, torch.Tensor)
-            or value.dtype != expected[key].dtype
-            or value.shape != expected[key].shape
-            or value.layout != torch.strided
-            or value.device.type != "cpu"
-            for key, value in state.items()
-        )
-    ):
-        raise ValueError("PPO 가중치의 이름·자료형·크기가 정책 구조와 다릅니다.")
     _restore_policy(model, manifest, state)
     model.eval().requires_grad_(False)
 
@@ -290,7 +276,7 @@ def _mileage(read: Reader, release: Release):
     layout = SlotLayout(tuple(policy["station_ids"]), tuple(policy["center_ids"]))
     if (
         manifest.get("local_only") is not False
-        or type(manifest["steps"]) is not int
+        or type(manifest.get("steps")) is not int
         or manifest["steps"] <= 0
         or policy_spec(layout, ActionSpace.MILEAGE, width) != policy
     ):
@@ -514,9 +500,9 @@ def _truck_policy(read, release):
     if (
         policy != truck_spec(layout)
         or manifest.get("local_only") is not False
-        or type(manifest["steps"]) is not int
+        or type(manifest.get("steps")) is not int
         or manifest["steps"] <= 0
-        or not any(sum(r["actions"]) > r["forced_actions"] for r in manifest["updates"])
+        or not has_truck_choices(manifest.get("updates"))
     ):
         raise ValueError("트럭 정책 판본·학습 이력·게시 조건을 확인하세요.")
     with torch.device("cpu"):

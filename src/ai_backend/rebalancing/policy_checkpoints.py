@@ -120,6 +120,19 @@ def _read(
     return manifest, load("policy.pt"), load("resume.pt") if resume else {}
 
 
+def _matches_normalization(model: StationPolicy, stats: dict) -> bool:
+    # JSON의 true와 1은 파이썬 비교에서 같다. 표본 수는 정수, 나머지는 수치만 허용한다.
+    if not isinstance(stats, dict) or stats != _stats(model):
+        return False
+    for key, raw in stats.items():
+        allowed = (int,) if key.endswith("count") else (int, float)
+        if any(
+            type(x) not in allowed for x in (raw if isinstance(raw, list) else [raw])
+        ):
+            return False
+    return True
+
+
 def _restore_policy(model: StationPolicy, manifest: dict, state: dict) -> None:
     tashu = bool(manifest["spec"]["execution"].get("calendar"))
     if tashu:
@@ -149,7 +162,8 @@ def _restore_policy(model: StationPolicy, manifest: dict, state: dict) -> None:
         or (model.valid_count < 0).any()
         or (model.city_scale <= 0).any()
         or (model.city_count < 0).any()
-        or _stats(model) != manifest["normalization"]
+        or model.reward_scale < 1
+        or not _matches_normalization(model, manifest.get("normalization"))
         or not all(torch.isfinite(value).all() for value in model.state_dict().values())
     ):
         raise ValueError("정책의 표준화 통계 또는 가중치가 잘못되었습니다.")

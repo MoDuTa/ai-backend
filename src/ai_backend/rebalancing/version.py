@@ -273,6 +273,27 @@ def _check_tashu_training(spec, days, kind):
     training_basis(days)
 
 
+def has_truck_choices(updates: list) -> bool:
+    """강제 결정만 남은 T 또는 합계가 성립하지 않는 갱신 이력은 사용하지 않는다."""
+    if not isinstance(updates, list):
+        return False
+    found = False
+    for row in updates:
+        if not isinstance(row, dict):
+            return False
+        actions, forced = row.get("actions"), row.get("forced_actions")
+        if (
+            not isinstance(actions, list)
+            or len(actions) != 3
+            or any(type(n) is not int or n < 0 for n in actions)
+            or type(forced) is not int
+            or not 0 <= forced <= sum(actions)
+        ):
+            return False
+        found |= sum(actions) > forced
+    return found
+
+
 def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> None:
     """목록 조회는 두 용도를 표시하되 자동 로드 경로에서는 호출자가 용도를 지정한다."""
     if type(record.get("schema")) is not int or record["schema"] not in (
