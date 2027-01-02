@@ -254,6 +254,7 @@ def deployment_workspace(models: Path, drive, region: str, output: Path):
             return build_split_bundle(output, region, bundle_version, inputs)
 
         try:
+            at = local_slot(slot)
             status.set_text("모델을 복원하고 지정 회차의 입력을 확인하고 있어요.")
             target, coverage = await run.io_bound(
                 operation,
@@ -268,12 +269,13 @@ def deployment_workspace(models: Path, drive, region: str, output: Path):
                 path(average),
                 path(calendars),
                 path(center_map) if center_map.value.strip() else None,
-                local_slot(slot),
+                at,
                 approval.value,
                 path(neighbors) if neighbors.value.strip() else None,
             )
             packages = await run.io_bound(saved_packages, output, region)
             package_picker.set_options(list(packages), value=target.name)
+            check_slot.set_value(at.replace(tzinfo=None).isoformat())
             status.set_text("패키지 생성 완료 · " + show_coverage(coverage))
             ui.notify(f"{place} {target.name} 패키지를 저장했어요.", type="positive")
         except Exception as exc:  # noqa: BLE001 - 화면에서 파일·모델 검증 실패를 표시한다.

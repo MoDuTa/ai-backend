@@ -113,6 +113,7 @@ def dashboard(
     workflow_dir: Path = DEFAULT_WORKFLOWS_DIR,
     tuning_dir: Path = storage_settings.OPTUNA,
     *,
+    deployments_dir: Path = storage_settings.DEPLOYMENTS,
     training_job: TrainingJob | None = None,
     state: TabState | None = None,
 ) -> None:
@@ -1295,7 +1296,7 @@ def dashboard(
                     deployment_panels[area] = panel
                     panel.set_visibility(area == SEOUL)
                     deployment_refreshers[area] = deployment_workspace(
-                        models_dir, lambda: source_root, area, models_dir.parent / "deployments"
+                        models_dir, lambda: source_root, area, deployments_dir.resolve()
                     )
 
     async def tab_changed(event) -> None:
@@ -1470,6 +1471,7 @@ def main() -> None:
         help="모델 C 학습 결과 폴더",
     )
     parser.add_argument("--workflow-dir", type=Path, default=DEFAULT_WORKFLOWS_DIR)
+    parser.add_argument("--deployments-dir", type=Path, default=storage_settings.DEPLOYMENTS)
     parser.add_argument(
         "--tuning-dir",
         type=Path,
@@ -1491,6 +1493,7 @@ def main() -> None:
             args.models_dir.resolve(),
             args.workflow_dir.resolve(),
             args.tuning_dir.resolve(),
+            deployments_dir=args.deployments_dir.resolve(),
             training_job=training_job,
             state=state,
         )

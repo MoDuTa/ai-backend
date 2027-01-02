@@ -6,6 +6,7 @@ from pathlib import Path
 DATA = Path("data")
 TRAINING_SETS = DATA / "training_sets"
 MODEL_C = DATA / "models/model_c"
+DEPLOYMENTS = DATA / "deployments"
 OPTUNA = DATA / "optuna"
 WORKFLOWS = DATA / "workflows"
 EVALUATION = DATA / "evaluation"
