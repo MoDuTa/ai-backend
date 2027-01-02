@@ -283,7 +283,12 @@ def test_supervised_model_and_month_must_match_region(
         1,
         lambda batch: {key: np.zeros(batch.num_rows) for key in valid.horizon.targets},
     )
-    monkeypatch.setattr(supervised, "restore_lightgbm", lambda *args: scorer)
+
+    def restore(_db, model_snapshot, _threads):
+        assert model_snapshot is snapshots[0]
+        return scorer
+
+    monkeypatch.setattr(supervised, "restore_lightgbm", restore)
     assert station in model(DAY).slots[0]
 
 
