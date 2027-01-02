@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
@@ -514,6 +515,33 @@ def test_eta_uses_remaining_targets_and_unseen_bounds():
     assert "00:00:53 ~ 00:05:23" in progress_text(
         replace(event, eta_low_s=low, eta_high_s=high)
     )
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_ppo_discards_finished_tuning_but_not_running_tuning(monkeypatch, region):
+    from ai_backend.ui import training_job
+
+    monkeypatch.setattr(training_job.background_tasks, "create", asyncio.create_task)
+    job = training_job.TrainingJob()
+
+    async def check():
+        tuning = job.start_task("tuning", lambda: asyncio.sleep(0))
+        receive = job.tuning_sink()
+        failed = replace(
+            snapshot(Execution("seoul", "demo")), stage="error", status="FAILED"
+        )
+        receive(failed)
+        assert job.start_policy_task(region, lambda: asyncio.sleep(0)) is None
+        assert job.tuning == failed
+        await tuning
+        policy = job.start_policy_task(region, lambda: asyncio.sleep(0))
+        assert job.occupied and job.tuning is None
+        receive(replace(failed, seq=2))
+        assert job.tuning is None
+        await policy
+        assert not job.occupied
+
+    asyncio.run(check())
 
 
 def test_live_slot_is_independent_and_discards_late_callbacks():

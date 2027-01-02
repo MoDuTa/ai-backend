@@ -156,7 +156,11 @@ class TrainingDiagnostics:
 
     @contextmanager
     def measure(self, stage):
-        """wall에는 하위 구간이 포함된다. 서로 합산 가능한 값은 exclusive_seconds이다."""
+        """같은 스레드의 하위 구간만 exclusive_seconds에서 뺀다.
+
+        수집 스레드의 대기와 다른 스레드의 작업은 겹칠 수 있다.
+        병렬 수집의 경과 시간은 parallel_rollout.wall_seconds로 확인한다.
+        """
         stack = self._measurement.__dict__.setdefault("stack", [])
         stack.append(0.0)
         start = perf_counter()

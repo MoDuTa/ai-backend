@@ -120,6 +120,11 @@ class TrainingJob:
     def _exclusive_job_running(self) -> bool:
         return self._task is not None and not self._task.done()
 
+    def _clear_tuning_progress(self) -> None:
+        # 새 작업을 허용한 뒤에만 이전 튜닝의 표시와 늦은 콜백을 함께 무효화한다.
+        with self._lock:
+            self._tuning_token = self._tuning = None
+
     def can_start_policy(self, region: str) -> bool:
         task = self._policy_tasks.get(region)
         return (
@@ -139,6 +144,7 @@ class TrainingJob:
         # 대시보드 이벤트 루프에서 검사와 예약 사이에는 await가 없다.
         if not self.can_start_policy(region):
             return None
+        self._clear_tuning_progress()
         task = background_tasks.create(work(), name=f"{region}-rl")
         self._policy_tasks[region] = task
 
@@ -160,9 +166,7 @@ class TrainingJob:
         # between checking the current task and reserving its replacement.
         if self.occupied:
             return None
-        # A different dashboard task must not revive a previous failed tuning run.
-        with self._lock:
-            self._tuning_token = self._tuning = None
+        self._clear_tuning_progress()
         task = background_tasks.create(work(), name=name, context=context)
         self._task = task
         task.add_done_callback(self._clear_task)

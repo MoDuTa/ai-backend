@@ -41,7 +41,11 @@ _TRUCK_SELECTION_BEFORE_PPO = (
 )
 # e5c6abd3(#177)과 b2f8a438(#176 통합본). 운영일 변경은 PPO 최적화와 분리한다.
 _TASHU_BEFORE_PPO = "ead81cf23e4d2a6a67132010e70a2340eee64e7b10495b362455f52b3c97fd79"
-_PPO_WITH_TASHU = "32d62bf764360706301a6c855c5769d2e7ad062275578f61265a7f47a7d6c114"
+# 두 번째 판본은 training_diagnostics.measure 설명만 바뀌었다.
+_PPO_WITH_TASHU = (
+    "32d62bf764360706301a6c855c5769d2e7ad062275578f61265a7f47a7d6c114",
+    "2a1d3d90f4b4141964f902d9675b96b48aaf042b508d68b0934e26108cee9cc6",
+)
 
 
 def _same_conditions(previous, current):
@@ -104,10 +108,12 @@ def _allows_integration(previous, current):
     """검증한 방향으로만 재개한다. 구판의 자정 기준을 대전 01시로 이관하지 않는다."""
     source = previous["training_sha256"]
     target = current["training_sha256"]
-    if target not in (_PPO_WITH_TRUCK_SELECTION, _PPO_WITH_TASHU):
+    if target != _PPO_WITH_TRUCK_SELECTION and target not in _PPO_WITH_TASHU:
         return False
+    if source == _PPO_WITH_TASHU[0]:
+        return target == _PPO_WITH_TASHU[1] and _same_conditions(previous, current)
     if source == _TASHU_BEFORE_PPO:
-        return target == _PPO_WITH_TASHU and _allows_ppo_upgrade_after_selection(
+        return target in _PPO_WITH_TASHU and _allows_ppo_upgrade_after_selection(
             previous, current
         )
     for spec in (previous, current):
@@ -120,7 +126,7 @@ def _allows_integration(previous, current):
             return False
     if source == _PPO_WITH_TRUCK_SELECTION:
         return (
-            target == _PPO_WITH_TASHU
+            target in _PPO_WITH_TASHU
             and current.get("region") in ("seoul", "daejeon")
             and current.get("policy", {}).get("policy") in ("E", "F", "E0-A", "T")
             and _same_conditions(previous, current)

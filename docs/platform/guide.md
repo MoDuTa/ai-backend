@@ -1012,6 +1012,8 @@ uv run --locked python -m ai_backend.training.train_model_c --region daejeon --p
 BF16을 지원하는 NVIDIA GPU에서는 새 학습의 **GPU BF16 혼합 정밀도**를 선택할 수 있다. 이 옵션은 PPO 신경망 갱신에 적용한다. 이어 학습은 저장된 환경 수와 정밀도 설정을 사용한다. 실행별 시간 기록에서 `ppo_update`는 신경망 갱신, `collect`는 단일 환경 수집, `parallel_rollout`은 병렬 수집의 전체 경과 시간이다. `parallel_rollout_steps_per_second`는 병렬 수집의 전체 경과 시간당 완료 단계 수다. 같은 실행에 B·C 검산 시간과 단일 환경에서 하루를 끝까지 수집한 E0-A 측정값이 있으면 14일 평가 예상 시간을 기록한다. 해당 측정값이 없으면 `evaluation_estimate`를 비워 둔다.
 
 
+병렬 수집의 경과 시간은 진단 기록의 `phases.parallel_rollout.wall_seconds`에서 확인한다. `exclusive_seconds`는 같은 스레드에서 호출한 하위 구간만 뺀다. 결과를 기다리는 시간과 다른 스레드의 배차 계산 시간이 겹칠 수 있으므로 여러 스레드의 값을 합산하면 경과 시간이 과대 집계될 수 있다.
+
 서울 E·F와 대전 E는 **강화학습 → 학습 장치**에서 자동 감지, CPU, GPU(NVIDIA CUDA)를 선택합니다. 플랫폼을 구동하는 PC의 장치를 사용합니다. Windows·Linux에서 다음 명령 중 하나로 실행하세요. 두 그룹은 함께 설치하지 않습니다.
 
 ```powershell
