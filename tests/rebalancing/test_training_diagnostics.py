@@ -27,7 +27,8 @@ def reports(region):
 def test_capture_failure_only_when_independent(monkeypatch, tmp_path, policy):
     monkeypatch.chdir(tmp_path)
 
-    def fail(*args):
+    def fail(*args, capacities, roster, conflict):
+        assert (capacities, roster, conflict) == (None, None, "I00")
         raise ValueError("민감한 경로·원자료 예외")
 
     monkeypatch.setattr(rl_training, "_train", fail)
@@ -115,7 +116,20 @@ def test_optional_sampler_failure_keeps_training(tmp_path, monkeypatch, complete
     def no_thread(self):
         raise RuntimeError("thread unavailable")
 
-    def train(drive, req, report, stop, store, timing, check_precompute=None):
+    def train(
+        drive,
+        req,
+        report,
+        stop,
+        store,
+        timing,
+        check_precompute=None,
+        *,
+        capacities,
+        roster,
+        conflict,
+    ):
+        assert (capacities, roster, conflict) == (None, None, "I00")
         assert check_precompute is None
         with timing.measure("collect"):
             pass

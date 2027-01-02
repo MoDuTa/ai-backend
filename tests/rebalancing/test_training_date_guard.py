@@ -263,6 +263,9 @@ def test_old_environment_rejects_operating_calendar(kind):
     check_checkpoint(record, "daejeon")
     spec["date_split"] = load_registered_split("daejeon", "v001").identity()
     check_checkpoint(record, "daejeon")
+    spec["date_split"] = dict(spec["date_split"], version="v002")
+    with pytest.raises(ValueError, match="체크포인트의 날짜표 판본"):
+        check_checkpoint(record, "daejeon")
     spec["date_split"] = load_registered_split("daejeon", "v002").identity()
     with pytest.raises(ValueError, match="독립 정책"):
         check_checkpoint(record, "daejeon")

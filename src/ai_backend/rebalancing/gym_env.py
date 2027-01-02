@@ -321,7 +321,8 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         at = engine.snapshot.at
         hour = 1 if getattr(engine, "operating_day", None) else 0
         if at.date() != day or at.hour != hour or at.minute:
-            raise ValueError("선택한 날짜의 한국 시간 운영일 시작 시각을 확인하세요.")
+            start = "01시" if hour else "자정"
+            raise ValueError(f"선택한 날짜의 한국 시간 {start} 시작 시각을 확인하세요.")
         self.dispatch_history = engine.track_dispatch()
         city = self._observe(engine)
         self._engine, self._city = engine, city

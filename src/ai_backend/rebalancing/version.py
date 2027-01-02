@@ -385,6 +385,14 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
             raise ValueError(
                 f"{kind} 체크포인트의 지역·관측 판본·기준선 기록을 확인하세요."
             )
+    split = spec.get("date_split")
+    if (
+        region == "daejeon"
+        and split
+        and split.get("version") != "v001"
+        and not split.get("calendar")
+    ):
+        raise ValueError("체크포인트의 날짜표 판본과 운영일 달력이 다릅니다.")
     predictor = spec["predictor_version"]
     if "model_period_sha256" in spec:
         period = spec["model_period_sha256"]
@@ -403,7 +411,7 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
         predictor,
         kind,
         history=history,
-        split=spec.get("date_split"),
+        split=split,
     )
     actual = spec.get("execution")
     legacy_truck = (
