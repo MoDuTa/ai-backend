@@ -1,11 +1,13 @@
 """저장된 PPO 학습 곡선과 별도 검증한 체크포인트를 구분한다."""
 
+import re
 from datetime import datetime, timedelta, timezone
 
 from nicegui import run, ui
 
 from ai_backend.rebalancing.regions import get_region
 from ai_backend.rebalancing.resource_scenario import ResourceScenario
+from ai_backend.rebalancing.resume_compatibility import normalize_resume_code
 
 from .rl_runs import SavedRun, read_step
 
@@ -97,6 +99,18 @@ def reference(saved, batch):
     return step, digest
 
 
+def _same_run_spec(previous: dict, current: dict) -> bool:
+    """재개 시 허용한 평가 코드와 PyTorch 빌드 차이만 비교용 사본에 반영한다."""
+    if previous == current:
+        return True
+    normalized = previous.copy()
+    normalize_resume_code(normalized, current)
+    build = r"\+(cpu|cu[0-9]+)$"
+    if re.sub(build, "", normalized["torch"]) == re.sub(build, "", current["torch"]):
+        normalized["torch"] = current["torch"]
+    return normalized == current
+
+
 def validation_points(saved):
     """재생 원본 대조는 사용자가 조회할 때만 실행한다. 모델을 실행하지 않는다."""
     from ai_backend.rebalancing.evaluation.independent_comparison import (
@@ -125,7 +139,7 @@ def validation_points(saved):
             if step not in checked:
                 checkpoint = read_step(folder, step, region=region)
                 if (
-                    checkpoint.spec != saved.spec
+                    not _same_run_spec(checkpoint.spec, saved.spec)
                     or checkpoint.updates != saved.updates[: len(checkpoint.updates)]
                     or (step == saved.steps and checkpoint.checksum != saved.checksum)
                 ):

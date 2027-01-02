@@ -63,15 +63,34 @@ def test_training_trends_isolate_run_scope(region, policy):
 
 
 @pytest.mark.parametrize("region,policy", [("seoul", "E0-A"), ("daejeon", "T")])
+@pytest.mark.parametrize(
+    "old_code,old_torch",
+    [
+        ("a", "2.16.0+cu132"),  # 동일 명세
+        ("b", "2.16.0+cu132"),  # 평가 코드만 변경
+        ("a", "2.16.0+cpu"),  # 빌드만 변경
+        ("b", "2.16.0+cpu"),
+    ],
+)
 def test_validation_requires_exact_step_hash_and_split(
-    monkeypatch, tmp_path, region, policy
+    monkeypatch, tmp_path, region, policy, old_code, old_torch
 ):
     from ai_backend.rebalancing.evaluation import independent_comparison as comparison
     from ai_backend.rebalancing.resource_scenario import ResourceScenario
 
     monkeypatch.chdir(tmp_path)
     model = saved(region, policy)
-    older = replace(model, steps=10, checksum="d" * 64, updates=model.updates[:1])
+    model.spec.update(
+        code_sha256="a" * 64, training_sha256="c" * 64, torch="2.16.0+cu132"
+    )
+    old_spec = dict(model.spec, code_sha256=old_code * 64, torch=old_torch)
+    older = replace(
+        model,
+        steps=10,
+        checksum="d" * 64,
+        updates=model.updates[:1],
+        spec=old_spec.copy(),
+    )
     meta = {
         "region": region,
         "purpose": "development",
@@ -115,6 +134,16 @@ def test_validation_requires_exact_step_hash_and_split(
     assert skipped == 0 and verified == ["batch"]
     assert rows[0]["steps"] == 10 and rows[0]["rental_rate"] == 10
     assert rows[0]["return_rate"] is None and rows[0]["km"] == 2.4
+    assert older.spec == old_spec
+    for change in (
+        {"training_sha256": "e" * 64},
+        {"torch": "2.15.0+cpu"},
+        {"ppo": {"learning_rate": 0.02}},
+    ):
+        older = replace(older, spec={**old_spec, **change})
+        assert rl_trends.validation_points(model) == ([], 1)
+    older = replace(older, spec=old_spec, updates=[{"steps": 10}])
+    assert rl_trends.validation_points(model) == ([], 1)
     monkeypatch.setattr(rl_trends, "read_step", lambda folder, n, region: model)
     assert rl_trends.validation_points(model) == ([], 1)
     assert verified == ["batch"]
