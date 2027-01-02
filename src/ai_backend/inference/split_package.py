@@ -96,7 +96,11 @@ def _checkpoint_export(source: ModelSource, folder: Path, region: str, kind: str
     }
     compact["inputs"] = {
         "days": {
-            day: {key: item[key] for key in ("forecast_model", "routes") if key in item}
+            day: {
+                key: item[key]
+                for key in ("forecast_model", "routes", "seoul_campaign")
+                if key in item
+            }
             for day, item in spec["inputs"]["days"].items()
         }
     }

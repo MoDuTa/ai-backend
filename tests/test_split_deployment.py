@@ -21,6 +21,8 @@ from ai_backend.inference.split_package import (
     build_split_bundle,
     release_at,
 )
+from ai_backend.rebalancing import truck_partner
+from ai_backend.rebalancing.engine.seoul_campaign import SeoulCampaign
 from ai_backend.ui.deployment_models import list_deployment_models
 from ai_backend.ui.deployment_workspace import _to_source
 
@@ -132,6 +134,40 @@ def test_build_and_restore_from_catalog(tmp_path, monkeypatch, region, tenant, t
     policy.write_bytes(b"bad")
     with pytest.raises(ValueError, match="SHA-256"):
         release_at(folder, inputs.slot)
+
+
+def test_build_and_restore_truck_with_seoul_campaign(tmp_path, monkeypatch):
+    if not hasattr(truck_partner, "truck_rules"):
+        pytest.skip("서울 C0와 T의 학습 계약(#165)이 필요합니다.")
+    monkeypatch.chdir(tmp_path)
+    inputs = candidate_inputs(tmp_path, "seoul", "001")
+    manifest = inputs.truck.folder / "manifest.json"
+    original = json.loads(manifest.read_bytes())
+    spec = original["spec"]
+    spec["mileage_partner"] = {"policy": "C0"}
+    day, data = next(iter(spec["inputs"]["days"].items()))
+    campaign_day = date.fromisoformat(day).replace(month=5)
+    campaign = SeoulCampaign(
+        campaign_day, False, frozenset({"101"}), frozenset(), "synthetic"
+    ).signature()
+    spec["inputs"]["days"] = {
+        campaign_day.isoformat(): {**data, "seoul_campaign": campaign}
+    }
+    write_record(inputs.truck.folder, original)
+    checksum = digest(manifest)
+    (inputs.truck.folder / "COMPLETE").write_text(checksum, encoding="ascii")
+    inputs = replace(inputs, truck=ModelSource(inputs.truck.folder, checksum))
+
+    folder, coverage = build_split_bundle(
+        tmp_path / "deployments", "seoul", "c0", inputs
+    )
+    release, restored = release_at(folder, inputs.slot)
+    assert restored == coverage
+    assert release.truck.version == "c0"
+    deployed = folder / "files/models/seoul/policy/truck/c0/manifest.json"
+    [day] = json.loads(deployed.read_bytes())["spec"]["inputs"]["days"].values()
+    assert day["seoul_campaign"] == campaign
+    assert "source_path" not in day
 
 
 @pytest.mark.parametrize(("region", "tenant"), [("seoul", "001"), ("daejeon", "002")])
