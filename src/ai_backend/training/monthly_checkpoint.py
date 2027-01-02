@@ -19,6 +19,7 @@ from ai_backend.training.inventory_benchmarks import (
     HISTORY_DAYS,
     InventoryScores,
     StockErrors,
+    inventory_sample_basis,
 )
 from ai_backend.training.model_c_data import month_end
 
@@ -187,6 +188,7 @@ def restore_stock(row):
             int(key): StockErrors(**value) for key, value in row["by_hour"].items()
         },
         by_capacity=errors(row["by_capacity"]),
+        sample_basis=inventory_sample_basis(row.get("sample_basis")),
     )
 
 

@@ -537,6 +537,10 @@ def test_resume_real_inventory_and_history(tmp_path, minutes, monkeypatch):
             ]
             assert comp["overall"]["samples"] == 2
             assert sum(row["samples"] for row in comp["periods"].values()) == 2
+            for row in comp["monthly"].values():
+                assert set(row["sample_basis"]) == {
+                    "version", "observed_sha256", "common_sha256"
+                }
         history.rename(tmp_path / "detached")
         with pytest.raises(OSError, match="rental"):
             run(cp)

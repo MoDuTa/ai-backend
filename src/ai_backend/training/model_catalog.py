@@ -31,7 +31,11 @@ from ai_backend.training.feature_selection import (
     training_columns,
     training_groups,
 )
-from ai_backend.training.inventory_benchmarks import METHODS, PERIODS
+from ai_backend.training.inventory_benchmarks import (
+    METHODS,
+    PERIODS,
+    inventory_sample_basis,
+)
 from ai_backend.training.model_c_data import manifest_target_basis, parse_months
 from ai_backend.training.model_c_metrics import (
     SELECTION_METRICS,
@@ -846,6 +850,8 @@ def read_inventory_comparison(report: object) -> dict | None:
                 observed_samples=observed,
                 observation_coverage_pct=finite_value(row.get("observation_coverage_pct")),
             )
+            if basis := inventory_sample_basis(row.get("sample_basis")):
+                result["sample_basis"] = basis
         return result
 
     if not isinstance(report, dict):

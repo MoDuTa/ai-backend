@@ -129,10 +129,18 @@ def _cohort(model, report, policy, key, comparison, metric, samples, paired):
             if not n or n != rule.get("samples") or not _valid(rule.get(metric)):
                 return None
             if stock:
-                if row.get("observed_samples") != count:
+                basis = row.get("sample_basis") or {}
+                version = basis.get("version")
+                digest = basis.get("common_sha256" if paired else "observed_sha256")
+                if row.get("observed_samples") != count or not version or not digest:
                     return None
                 signature.extend(
-                    [row.get("candidate_samples"), row["observed_samples"]]
+                    [
+                        row.get("candidate_samples"),
+                        row["observed_samples"],
+                        version,
+                        digest,
+                    ]
                 )
             signature.extend([n, round(rule[metric], 10)])
             if paired:
