@@ -39,13 +39,25 @@ _PPO_WITH_TRUCK_SELECTION = (
 _TRUCK_SELECTION_BEFORE_PPO = (
     "14493402884d272b011d3e96bb9df1f6795c9652c77125b17a8cc0827b68908e"
 )
+# e5c6abd3(#177)과 b2f8a438(#176 통합본). 운영일 변경은 PPO 최적화와 분리한다.
+_TASHU_BEFORE_PPO = "ead81cf23e4d2a6a67132010e70a2340eee64e7b10495b362455f52b3c97fd79"
+_PPO_WITH_TASHU = "32d62bf764360706301a6c855c5769d2e7ad062275578f61265a7f47a7d6c114"
+
+
+def _same_conditions(previous, current):
+    # PyTorch 빌드 표기는 호출자가 정규화한 뒤 버전까지 대조한다.
+    ignored = {"code_sha256", "training_sha256", "torch"}
+    return all(
+        previous.get(key) == current.get(key)
+        for key in (previous.keys() | current.keys()) - ignored
+    )
 
 
 def _allows_ppo_upgrade_after_selection(previous, current):
     """#165 적용 후의 독립 정책만 단일 환경·FP32 그대로 #176으로 옮긴다."""
     if (
-        previous["training_sha256"] != _TRUCK_SELECTION_BEFORE_PPO
-        or current["training_sha256"] != _PPO_WITH_TRUCK_SELECTION
+        previous["training_sha256"]
+        not in (_TRUCK_SELECTION_BEFORE_PPO, _TASHU_BEFORE_PPO)
         or current.get("region") not in ("seoul", "daejeon")
         or current.get("policy", {}).get("policy") not in ("E0-A", "T")
     ):
@@ -60,18 +72,12 @@ def _allows_ppo_upgrade_after_selection(previous, current):
         or (predictor.startswith("model-c:") and not current.get("model_period_sha256"))
     ):
         return False
-    # PyTorch 빌드 표기는 호출자가 정규화한 뒤 버전까지 대조한다.
-    ignored = {"code_sha256", "training_sha256", "torch"}
-    return all(
-        previous.get(key) == current.get(key)
-        for key in (previous.keys() | current.keys()) - ignored
-    )
+    return _same_conditions(previous, current)
 
 
 def _allows_truck_selection_upgrade(previous, current):
     if (
-        current["training_sha256"] != _PPO_WITH_TRUCK_SELECTION
-        or previous["training_sha256"] not in _PPO_OPTIMIZATION_HASHES
+        previous["training_sha256"] not in _PPO_OPTIMIZATION_HASHES
         or previous.get("policy") != current.get("policy")
         or previous.get("region") != current.get("region")
         or current.get("region") not in ("seoul", "daejeon")
@@ -92,6 +98,36 @@ def _allows_truck_selection_upgrade(previous, current):
             == {"policy": "C"}
         )
     return kind in ("E", "F", "E0-A")
+
+
+def _allows_integration(previous, current):
+    """검증한 방향으로만 재개한다. 구판의 자정 기준을 대전 01시로 이관하지 않는다."""
+    source = previous["training_sha256"]
+    target = current["training_sha256"]
+    if target not in (_PPO_WITH_TRUCK_SELECTION, _PPO_WITH_TASHU):
+        return False
+    if source == _TASHU_BEFORE_PPO:
+        return target == _PPO_WITH_TASHU and _allows_ppo_upgrade_after_selection(
+            previous, current
+        )
+    for spec in (previous, current):
+        split = spec.get("date_split", {})
+        if (
+            split.get("calendar")
+            or spec.get("execution", {}).get("calendar")
+            or (spec.get("region") == "daejeon" and split.get("version") != "v001")
+        ):
+            return False
+    if source == _PPO_WITH_TRUCK_SELECTION:
+        return (
+            target == _PPO_WITH_TASHU
+            and current.get("region") in ("seoul", "daejeon")
+            and current.get("policy", {}).get("policy") in ("E", "F", "E0-A", "T")
+            and _same_conditions(previous, current)
+        )
+    if source == _TRUCK_SELECTION_BEFORE_PPO:
+        return _allows_ppo_upgrade_after_selection(previous, current)
+    return _allows_truck_selection_upgrade(previous, current)
 
 
 def normalize_resume_code(previous, current):
@@ -123,11 +159,7 @@ def normalize_resume_code(previous, current):
             and previous_hash
             in _PPO_OPTIMIZATION_HASHES[: _PPO_OPTIMIZATION_HASHES.index(expected)]
         )
-        if not (
-            compatible
-            or _allows_truck_selection_upgrade(previous, current)
-            or _allows_ppo_upgrade_after_selection(previous, current)
-        ):
+        if not compatible and not _allows_integration(previous, current):
             raise ValueError(
                 "재개 조건이 다릅니다: training_sha256 · 학습 코드가 변경되었습니다."
             )

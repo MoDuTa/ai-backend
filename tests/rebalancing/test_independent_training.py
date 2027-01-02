@@ -333,7 +333,10 @@ def test_truck_training_from_calendar(tmp_path, monkeypatch, region):
 
 @pytest.mark.parametrize("region", ["seoul", "daejeon"])
 @pytest.mark.parametrize("policy", ["E0-A", "T"])
-@pytest.mark.parametrize("source", ["before-selection", "develop-1f921747"])
+@pytest.mark.parametrize(
+    "source",
+    ["before-selection", "develop-1f921747", "ppo-2bbbdaaf", "develop-e5c6abd3"],
+)
 def test_resume_after_ppo_and_truck_selection_integration(
     tmp_path, monkeypatch, region, policy, source
 ):
@@ -368,6 +371,16 @@ def test_resume_after_ppo_and_truck_selection_integration(
         previous["spec"].update(
             code_sha256="76d969d549980a96c855191100017756e4bc3e413269256669441ecc38f43f9e",
             training_sha256="14493402884d272b011d3e96bb9df1f6795c9652c77125b17a8cc0827b68908e",
+        )
+    elif source == "ppo-2bbbdaaf":
+        previous["spec"].update(
+            code_sha256="fad16b4aee428cfde218770255f19ddfdcb280c4e5fddd6547acfcadccbb6701",
+            training_sha256="dddda91b967e4fd38ba6105b35a29c6e7cf8deddcc4fd00f92c268a6bc6e46b9",
+        )
+    elif source == "develop-e5c6abd3":
+        previous["spec"].update(
+            code_sha256="37b9cbfec90c8cdaf972453c62f05c926378ad73ec29e3fe2dbad9810f2e7b83",
+            training_sha256="ead81cf23e4d2a6a67132010e70a2340eee64e7b10495b362455f52b3c97fd79",
         )
     else:
         previous["spec"]["training_sha256"] = _PPO_OPTIMIZATION_HASHES[0]
