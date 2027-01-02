@@ -26,10 +26,12 @@ from .experiment_settings import (
     purpose_field,
     response_field,
 )
+from .rl_actions import action_panel
 from .rl_calendar import LearningCalendar
 from .rl_dispatch import DispatchPanel, dispatch_label
 from .rl_runs import RunRequest, SavedRun, list_runs, prediction_models
 from .rl_training import INSTALL, available
+from .rl_trends import learning_dashboard
 from .training_job import JOB_BUSY_MESSAGE
 from .workspace_elements import workspace_heading
 
@@ -80,7 +82,7 @@ def _details(saved: SavedRun):
         _metric("마지막 평균 보상", f"{saved.reward(last):,.2f}")
         _metric("정책 손실", f"{last['policy_loss']:.6f}")
         _metric("가치 손실", f"{last['value_loss']:.4f}")
-    if len(saved.updates) > 1:
+    if len(saved.updates) > 1 and saved.policy not in ("E0-A", "T"):
         ui.label("갱신별 10분 평균 보상").classes("text-sm font-semibold")
         ui.echart(
             {
@@ -576,6 +578,9 @@ def rl_workspace(
                 goal = status.request.steps
             target.set_value(goal)
             with detail:
+                if saved.policy in ("E0-A", "T"):
+                    learning_dashboard(saved, list(runs.values()), picker.set_value)
+                    action_panel(saved)
                 if not saved.has_date_split:
                     ui.label(
                         "날짜표 판본이 없어 이어서 학습할 수 없습니다. 새 학습을 시작하세요."
