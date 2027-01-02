@@ -16,6 +16,7 @@ from ai_backend.simulation import DAY, EPOCH, daejeon
 
 from ..contracts import NetworkSnapshot, StationState
 from ..engine import ReturnLimit, Trip
+from ..engine.operating import rental_allowed
 from ..regions import TASHU_RACKS, TASHU_STOCK
 from .base import CityDay
 from .recent import RecentHour
@@ -89,6 +90,123 @@ def load_experiment_day(drive: Path, day: date, cache: Path) -> CityDay:
             publication=publication,
         )
         return replace(data, recent_quality=recent.summary(points.index))
+
+
+def operating_capacities(day, points, model_ids, capacities):
+    """운영일 시작 월에 고정한 전월 기준판으로 K와 실행 근거를 만든다."""
+    import json
+    from hashlib import sha256
+
+    from ..engine.operating import operating_basis
+    from ..regions import TASHU_DEPOT, _capacity_table
+
+    def digest(obj):
+        return sha256(
+            json.dumps(obj, sort_keys=True, allow_nan=False).encode()
+        ).hexdigest()
+
+    month = day.strftime("%Y-%m")
+    table = _capacity_table(capacities)
+    if (
+        set(model_ids) != set(points.index)
+        or len(set(model_ids.values())) != len(model_ids)
+        or any(not isinstance(k, str) or not k.strip() for k in model_ids.values())
+    ):
+        raise ValueError("대전 전월 기준판 내부 ID가 누락 또는 중복됐습니다.")
+    if isinstance(next(iter(table.values())), dict):
+        rows = table.get(month)
+        if not rows or set(rows) != set(model_ids.values()):
+            raise ValueError(
+                f"{month} 대전 전체 지점의 내부 ID별 선정된 K가 필요합니다."
+            )
+        selected = {key: rows[value] for key, value in model_ids.items()}
+        plan = digest(["monthly-id-v1", table])
+    else:
+        if set(table) != set(points.index):
+            raise ValueError("대전 전체 지점의 선정된 K가 필요합니다.")
+        selected = table
+        # 외부 번호가 같아도 내부 ID가 바뀌면 같은 고정 표로 간주하지 않는다.
+        plan = digest(["fixed-v1", table, model_ids])
+    locations = sorted(
+        (key, model_ids[key], float(row.latitude), float(row.longitude))
+        for key, row in points.iterrows()
+    )
+    return selected, {
+        "month": month,
+        "plan": plan,
+        "snapshot": digest([month, locations]),
+        "stations": operating_basis(
+            StationState(key, TASHU_DEPOT, size, 0, True)
+            for key, size in selected.items()
+        ),
+    }
+
+
+def load_operating_day(drive, day, cache, *, capacities, dj=5, opening=None):
+    """고정한 전월 기준판으로 D 01시~D+1 01시를 읽는다. K는 외부 선정값만 받는다."""
+    if type(dj) is not int or dj not in (3, 5, 7):
+        raise ValueError("DJ-A/B/C 재고가 필요합니다.")
+    snapshot, points = daejeon.stations(drive, day)
+    capacities, evidence = operating_capacities(
+        day, points, snapshot.model_ids, capacities
+    )
+    start = (day - EPOCH).days * DAY + 3600
+    stop = start + DAY
+    months = {}
+    frames = []
+    with daejeon.rental_publication(drive) as publication:
+        for offset in (0, 1):
+            date_key = day + timedelta(days=offset)
+            frame = daejeon.daily_trips(
+                drive, date_key, cache, months=months, publication=publication
+            )
+            if frame.attrs.get("warning"):
+                raise ValueError(frame.attrs["warning"])
+            if offset:
+                frame = frame.loc[
+                    frame.start.between(stop - 3600, stop, inclusive="left")
+                ]
+            else:
+                frame = frame.loc[(frame.start >= start) | (frame.end >= start)]
+            frames.append(frame)
+    frame = pd.concat(frames, ignore_index=True)
+    if frame.id.duplicated().any():
+        raise ValueError("대전 운영일 운행 ID 중복")
+    linked = snapshot.linked_trips(frame)
+    trips, carry, unmapped = _rides(frame, linked, day)
+    # _rides의 자정 기준 분리를 운영일 격자에 맞춘다. 01시 정각 반납은 이월한다.
+    first = datetime.combine(day, time(1), KST)
+    carry = (*carry, *(t for t in trips if t.start < first))
+    requested = tuple(t for t in trips if t.start >= first)
+    eligible = tuple(t for t in requested if rental_allowed(t.start))
+    if not eligible:
+        raise ValueError("운영일의 대여 가능 요청이 없습니다.")
+    return CityDay(
+        region=DAEJEON,
+        basis_month=snapshot.basis_date.strftime("%Y-%m"),
+        initial=NetworkSnapshot(
+            first,
+            tuple(
+                StationState(key, None, capacities[key], dj, True)
+                for key in sorted(points.index)
+            ),
+        ),
+        locations={
+            key: (row.latitude, row.longitude) for key, row in points.iterrows()
+        },
+        trips=eligible,
+        carry_in=tuple(t for t in carry if rental_allowed(t.start)),
+        external=frozenset(),
+        issues={},
+        excluded={"unmapped": unmapped, "closed": len(requested) - len(eligible)},
+        unmapped_local_trips=int((~linked & frame.start.ge(start)).sum()),
+        affected_trips=0,
+        missing_history_months=(),
+        districts=points.district.dropna().to_dict(),
+        return_limit=ReturnLimit.UNLIMITED,
+        opening=opening,
+        capacity_evidence=evidence,
+    )
 
 
 def load_daejeon_day(

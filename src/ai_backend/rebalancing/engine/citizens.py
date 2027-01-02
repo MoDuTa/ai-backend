@@ -11,6 +11,7 @@ from ..contracts import NetworkSnapshot, StationAction
 from .events import EventKind, Trip
 from .mileage import policy_points
 from .network import Interval, ReturnLimit
+from .operating import rental_allowed
 
 SECONDS_PER_METER = 0.75  # 100m에 1.25분
 RADIUS_M = 300
@@ -55,7 +56,7 @@ class Sensitivity:
 
 
 M0 = Sensitivity()
-M1 = Sensitivity(0.002, 0.004)  # 서울 반납 비교용, κ=1 가정
+M1 = Sensitivity(0.002, 0.004)  # 반납지 선택 기울기, κ=1 가정
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +114,7 @@ class CitizenChoice:
     draw: float | None
     original_nominal: int = 0
     offered_nominal: int = 0
+    retry_draw: float | None = None
 
     @property
     def incremental_points(self) -> float:
@@ -195,8 +197,20 @@ class CitizenResponse:
     return_sensitivity: Sensitivity = M0
     maximize_utility: bool = False
     response_multiplier: float = 1.0
-    # 독립형 서울만 명시적으로 사용한다. 기존 재현 및 타 지역은 설정을 유지한다.
     retry_profile: str | None = None
+    tashu_operating: bool = False
+
+    def for_operating_day(self):
+        if self.tashu_operating:
+            return self
+        return replace(
+            self,
+            tashu_operating=True,
+            rental_sensitivity=M0,
+            return_sensitivity=M1,
+            maximize_utility=True,
+            retry_profile="distance_v1",
+        )
 
     def __post_init__(self):
         if (
@@ -204,9 +218,21 @@ class CitizenResponse:
             or self.response_multiplier not in RESPONSE_MULTIPLIERS
         ):
             raise ValueError("시민 반응 배율은 0·0.5·1 중 하나입니다.")
-        if self.retry_profile is not None and (
-            self.region != "seoul"
-            or self.retry_profile not in ("nearby", "distance_v1", "half_v1", "off")
+        if self.tashu_operating and (
+            self.region != "daejeon"
+            or self.retry_profile not in ("nearby", "distance_v1")
+            or not self.maximize_utility
+            or self.rental_sensitivity != M0
+            or self.return_sensitivity not in (M0, M1)
+        ):
+            raise ValueError("대전 운영일 시민 반응 판본을 확인하세요.")
+        if (
+            self.retry_profile is not None
+            and not self.tashu_operating
+            and (
+                self.region != "seoul"
+                or self.retry_profile not in ("nearby", "distance_v1", "half_v1", "off")
+            )
         ):
             raise ValueError("서울 대여 재탐색 조건을 확인하세요.")
         if type(self.seed) is not int or (
@@ -234,6 +260,7 @@ class CitizenResponse:
             "rental": asdict(self.rental_sensitivity),
             "return": asdict(self.return_sensitivity),
             "maximize_utility": self.maximize_utility,
+            **({"tashu_operating": "D-1"} if self.tashu_operating else {}),
             **({"retry_profile": self.retry_profile} if self.retry_profile else {}),
             **(
                 {"response_multiplier": float(self.response_multiplier)}
@@ -310,14 +337,18 @@ class CitizenResponse:
             raise ValueError(f"기대 적립액은 0~{nominal} 범위여야 합니다.")
         return points
 
-    def _candidate(self, trip_id, kind, at, original, interval, options, actions):
+    def _candidate(self, trip, kind, at, original, interval, options, actions, audit):
         """인지와 무관한 기회 집계도 같은 후보 규칙을 쓴다. 추첨이나 예약은 하지 않는다."""
         available = (
             interval.can_rent if kind is EventKind.RENTAL else interval.can_return
         )
         if not actions or not available(original):
             return None
+        trip_id = trip.trip_id
         base = self._points(actions, original, trip_id, at, kind)
+        if audit is not None:
+            audit["original_nominal"] += policy_points(actions.get(original), kind)
+            audit["original_displayed"] += base
         best = None
         best_score = -float("inf")
         checked = 0
@@ -325,12 +356,31 @@ class CitizenResponse:
             if checked >= MAX_OPTIONS or option.meters > RADIUS_M:
                 break
             station = option.station_no
-            if not interval.operating(station):
+            if station == original or not interval.operating(station):
                 continue
             checked += 1
+            if audit is not None:
+                audit["screened"] += 1
             if not available(station):
                 continue
+            if (
+                self.tashu_operating
+                and kind is EventKind.RENTAL
+                and not rental_allowed(at + option.delay)
+            ):
+                if audit is not None:
+                    audit["paid_closed"] += 1
+                continue
             points = self._points(actions, station, trip_id, at, kind)
+            if (
+                self.tashu_operating
+                and kind is EventKind.RETURN
+                and points > base
+                and at - trip.start + option.travel(kind).delay > timedelta(minutes=60)
+            ):
+                if audit is not None:
+                    audit["d1_excluded"] += 1
+                continue
             if points <= base:
                 continue
             if not self.maximize_utility:
@@ -350,6 +400,8 @@ class CitizenResponse:
         *,
         retry: bool = False,
         opportunities: list[Opportunity] | None = None,
+        operating_start: datetime | None = None,
+        audit=None,
     ) -> CitizenChoice | None:
         rental = kind is EventKind.RENTAL
         at, original = (
@@ -359,23 +411,44 @@ class CitizenResponse:
         if retry:
             # 실패 후 무상 재탐색은 지급액과 무관하며 새로운 선택 기회로 세지 않는다.
             available = interval.can_rent if rental else interval.can_return
+            closed = False
+            if self.tashu_operating and not rental:
+                return None
             for option in nearby:
+                if self.tashu_operating and option.meters > (
+                    RADIUS_M if self.retry_profile == "nearby" else EMPTY_RETRY_RADIUS_M
+                ):
+                    break
                 if interval.operating(option.station_no) and available(
                     option.station_no
                 ):
+                    if self.tashu_operating and not rental_allowed(at + option.delay):
+                        closed = True
+                        continue
                     probability = 1.0
+                    draw = None
                     if self.retry_profile is not None:
                         if rental:
                             probability = self.empty_retry_probability(option.meters)
-                            if (
-                                self.draw(
-                                    trip.requested_at or trip.start,
-                                    trip.trip_id,
-                                    kind,
-                                    "empty_retry",
-                                )
-                                >= probability
-                            ):
+                            draw = self.draw(
+                                trip.requested_at or trip.start,
+                                trip.trip_id,
+                                kind,
+                                "empty_retry",
+                            )
+                            if audit is not None:
+                                band = retry_band(option.meters)
+                                audit[f"band_{band}_eligible"] += 1
+                                audit[f"band_{band}_probability"] = probability
+                                audit[
+                                    f"band_{band}_started"
+                                    if draw < probability
+                                    else f"band_{band}_declined"
+                                ] += 1
+                                audit[
+                                    "started" if draw < probability else "declined"
+                                ] += 1
+                            if draw >= probability:
                                 return None
                         elif option.meters > RADIUS_M:
                             return None
@@ -389,13 +462,16 @@ class CitizenResponse:
                         0,
                         probability if self.retry_profile else 0,
                         None,
+                        retry_draw=draw if self.tashu_operating else None,
                     )
+            if audit is not None:
+                audit["closed" if closed else "no_candidate"] += 1
             return None
         requested = trip.requested_at or trip.start
         awareness_draw = self.draw(requested, trip.trip_id, kind, "aware")
         aware = awareness_draw < self.awareness_rate
         best = self._candidate(
-            trip.trip_id, kind, at, original, interval, nearby, actions
+            trip, kind, at, original, interval, nearby, actions, audit
         )
         if opportunities is not None:
             opportunities.append(
@@ -405,12 +481,19 @@ class CitizenResponse:
                     awareness_draw,
                     aware,
                     best is not None,
-                    requested.date() < at.date(),
+                    requested < operating_start
+                    if operating_start is not None
+                    else requested.date() < at.date(),
                 )
             )
         if not aware or best is None:
             return None
         option, base, points = best
+        if audit is not None:
+            audit["offered_nominal"] += policy_points(
+                actions.get(option.station_no), kind
+            )
+            audit["offered_displayed"] += points
         return CitizenChoice(
             at,
             trip.trip_id,
@@ -424,3 +507,9 @@ class CitizenResponse:
             policy_points(actions.get(original), kind),
             policy_points(actions.get(option.station_no), kind),
         )
+
+
+def retry_band(meters):
+    return next(
+        edge for edge in range(100, EMPTY_RETRY_RADIUS_M + 1, 100) if meters <= edge
+    )

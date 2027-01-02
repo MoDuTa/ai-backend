@@ -85,7 +85,7 @@ def _forecast_candidate(run: ModelRun) -> DeploymentCandidate:
     folder = run.artifact_dir
     reason = None
     weights = ()
-    digest = ""
+    manifest_digest = run.manifest_sha256
     try:
         if run.manifest.get("region") != run.region:
             raise ValueError("학습 명세에 지역이 필요합니다.")
@@ -93,17 +93,23 @@ def _forecast_candidate(run: ModelRun) -> DeploymentCandidate:
         forecast_files(dict(record, format=LIVE_FORMAT), split=True)
         manifest = folder / "manifest.json"
         marker = folder / "COMPLETE"
-        if not direct_path(folder, manifest) or not direct_path(folder, marker):
+        if (
+            not manifest_digest
+            or not direct_path(folder, manifest)
+            or not direct_path(folder, marker)
+        ):
             raise ValueError("모델 명세 또는 완료 표시 경로 오류")
-        digest = checksum(manifest)
-        if marker.exists() and marker.read_text(encoding="ascii").strip() != digest:
+        if (
+            marker.exists()
+            and marker.read_text(encoding="ascii").strip() != manifest_digest
+        ):
             raise ValueError("모델 명세의 완료 체크섬 불일치")
         weights = tuple(
             (path, run.manifest["model_sha256"][target])
             for target, path in run.files.items()
         )
-        for path, digest in weights:
-            _check_file(folder, path, digest, 256 * MIB)
+        for path, weight_digest in weights:
+            _check_file(folder, path, weight_digest, 256 * MIB)
     except _INVALID as exc:
         reason = str(exc) or type(exc).__name__
 
@@ -133,13 +139,15 @@ def _forecast_candidate(run: ModelRun) -> DeploymentCandidate:
         metrics=metrics,
         weights=weights,
         blocked_reason=reason,
-        manifest_sha256=digest,
+        manifest_sha256=manifest_digest,
     )
 
 
 def _check_policy(saved: SavedRun) -> None:
     if saved.policy not in ("E0-A", "T") or saved.spec["purpose"] != "main":
         raise ValueError("본학습 E0-A 또는 T만 지원합니다.")
+    if saved.policy == "T" and saved.spec["predictor_version"].startswith("model-c:"):
+        raise ValueError("운영 트럭은 과거 평균으로 학습한 T만 지원합니다.")
     from ai_backend.rebalancing.gym_env import policy_spec
     from ai_backend.rebalancing.joint_policy import ActionSpace
     from ai_backend.rebalancing.observations import SlotLayout
@@ -153,6 +161,10 @@ def _check_policy(saved: SavedRun) -> None:
         sum(row["actions"]) > row["forced_actions"] for row in saved.updates
     ):
         raise ValueError("T가 직접 선택한 행동 기록이 없습니다.")
+    if saved.policy == "T":
+        from ai_backend.inference.split_truck import check_deployment_campaign
+
+        check_deployment_campaign(saved.spec)
 
 
 def policy_candidate(
@@ -196,7 +208,7 @@ def policy_candidate(
         blocked_reason=reason,
         steps=saved.steps,
         available_steps=available,
-        manifest_sha256=checksum(folder / "manifest.json"),
+        manifest_sha256=saved.manifest_sha256,
     )
 
 

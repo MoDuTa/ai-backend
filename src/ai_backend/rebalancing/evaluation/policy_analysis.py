@@ -187,7 +187,9 @@ def analyze(batch, reports, criteria, expected):
     lookup = {}
     totals = {}
     summary = []
-    reference = ResourceScenario(batch["region"]).label
+    reference = ResourceScenario(batch["region"]).comparison_label(
+        bool(batch.get("calendar"))
+    )
     for condition, report in reports.items():
         for name, metrics in report["metrics"].items():
             key = (condition, name)
@@ -266,9 +268,109 @@ def analyze(batch, reports, criteria, expected):
     return {"summary": summary, "pairs": pairs, "min_tested_staffing": staffing}
 
 
+def tashu_evidence(row):
+    if (
+        not row["operations_measured"]
+        or (row["data_coverage"] or 0) < 0.9
+        or row["return_limit"] != "unlimited"
+        or settlement_status(row) not in ("정산 완료", "이월")
+    ):
+        return False
+    return all(
+        rate["status"] != "hold"
+        for c in row.get("policy_decisions", {}).get("components", {}).values()
+        for rate in c["application"].values()
+    )
+
+
+def enough_tashu_samples(metrics):
+    return all(
+        metrics[key] >= 1000
+        and metrics[key] * 5 >= 4 * metrics["full"][direction]["original"]
+        for key, direction in (
+            ("rental_attempts", "rental"),
+            ("requests", "rental"),
+            ("return_attempts", "return"),
+        )
+    )
+
+
+def tashu_screen(base, other, left, right, criteria):
+    """동일 분모에서 정수로 판정한다. 0건인 기준선에 상대 개선을 부여하지 않는다."""
+    from .request_samples import DISTRICTS
+
+    reasons = []
+    if not all(map(tashu_evidence, (*left, *right))):
+        reasons.append("자료·적용률·정산")
+    if not all(map(enough_tashu_samples, (base, other))):
+        reasons.append("공통 표본")
+
+    def safe(a, b, d, factor, minimum):
+        n, f = d + "_attempts", d + "_failures"
+        if a[n] != b[n]:
+            raise ValueError("공통 표본의 방향별 분모가 다릅니다.")
+        return a[n] >= minimum and (b[f] - a[f]) * factor <= a[n]
+
+    for d in DIRECTIONS:
+        if base["by_district"]["unknown"][d + "_attempts"] * 100 > base[
+            d + "_attempts"
+        ] or not all(
+            safe(base["by_district"][k], other["by_district"][k], d, 100, 1000)
+            for k in DISTRICTS
+            if k != "unknown"
+        ):
+            reasons.append("구별 " + d)
+        if not all(
+            safe(base["peaks"][k], other["peaks"][k], d, 1000, 1) for k in ("am", "pm")
+        ):
+            reasons.append("피크 " + d)
+    if (
+        not safe(base, other, "return", 1000, 1)
+        or other["abandonments"] > base["abandonments"]
+    ):
+        reasons.append("반납·포기")
+    if (
+        not base["requests"]
+        or sum(r["common_extra_seconds"] for r in right)
+        - sum(r["common_extra_seconds"] for r in left)
+        > 10 * base["requests"]
+    ):
+        reasons.append("추가 이동")
+    if any(
+        r["approved_points"] > criteria.max_points_per_day
+        or not criteria.allows_distance(r["distance_m"])
+        for r in right
+    ):
+        reasons.append("일 운영 상한")
+    costs = ("approved_points", "distance_m")
+    a, b = base["rental_failures"], other["rental_failures"]
+    extra = left[0]["policy"] != "C"
+    service = (b < a if extra else a > 0 and b * 20 <= a * 19) and all(
+        10 * other[k] <= 11 * base[k] for k in costs
+    )
+    efficiency = (
+        safe(base, other, "rental", 1000, 1)
+        and all(other[k] <= base[k] for k in costs)
+        and any(
+            other[k] < base[k]
+            if extra
+            else base[k] > 0 and 10 * other[k] <= 9 * base[k]
+            for k in costs
+        )
+    )
+    if not (service or efficiency):
+        reasons.append("단독 대비 추가 이득" if extra else "서비스·효율")
+    return {
+        "screen": "보류" if reasons else "사람 검토",
+        "reason": ", ".join(dict.fromkeys(reasons)),
+        "service": service,
+        "efficiency": efficiency,
+    }
+
+
 def pairs_csv(analysis):
     stream = StringIO(newline="")
-    columns = [k for k in analysis["pairs"][0] if k != "centers"]
+    columns = [k for k in analysis["pairs"][0] if k not in ("centers", "matched")]
     writer = csv.DictWriter(stream, columns, extrasaction="ignore")
     writer.writeheader()
     writer.writerows(analysis["pairs"])

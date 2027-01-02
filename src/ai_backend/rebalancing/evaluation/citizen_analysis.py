@@ -34,6 +34,9 @@ def citizen_evidence(report, settlement, *, retry_profile=None):
         kind: {key: report["citizens"][kind][key] for key in COUNTS}
         for kind in DIRECTIONS
     }
+    if report.get("operating_day"):
+        for kind in DIRECTIONS:
+            daily[kind]["audit"] = report["citizens"][kind]["audit"]
     if retry_profile is not None:
         retries = report["rental_retry"]
         daily["rental"].update(
@@ -158,10 +161,18 @@ def summarize(batch):
         groups[row["condition"], row["policy"]].append(row)
     result = []
     for (condition, policy), group in groups.items():
-        settings = batch.get("matrix", {}).get(condition, batch.get("resources", {}))
-        model = response_label(batch["region"], settings.get("behavior", "regional"))
+        settings = batch.get("cases", {}).get(condition, {}).get(
+            "resources"
+        ) or batch.get("matrix", {}).get(condition, batch.get("resources", {}))
+        model = response_label(
+            batch["region"],
+            settings.get("behavior", "regional"),
+            operating=bool(batch.get("calendar")),
+        )
         label = (
-            ResourceScenario.restore(batch["region"], settings).label
+            model
+            if batch.get("calendar") and "resources" in batch
+            else ResourceScenario.restore(batch["region"], settings).label
             if "resources" in batch
             else condition
         )

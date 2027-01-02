@@ -37,6 +37,18 @@ def target_boundaries(db, staged, cutoffs, training, intervals, *, estimates):
             intervals, zip(observed[::2], observed[1::2], strict=True), strict=True
         ):
             if last is None:
+                if minutes == 120:
+                    rows.append(
+                        {
+                            "partition": "training"
+                            if month in training
+                            else "validation",
+                            "kind": "transactions",
+                            "minutes": minutes,
+                            "empty_month": month,
+                            "split_end": boundary.isoformat(),
+                        }
+                    )
                 continue
             start = (
                 last.replace(tzinfo=KST)
@@ -55,6 +67,23 @@ def target_boundaries(db, staged, cutoffs, training, intervals, *, estimates):
                 }
             )
     return rows
+
+
+def empty_target_month(row):
+    """120분 정답이 없었다는 증빙은 관측 시각을 임의로 채우지 않는다."""
+    if "empty_month" not in row:
+        return None
+    month = row["empty_month"]
+    if (
+        row.keys() != {"partition", "kind", "minutes", "empty_month", "split_end"}
+        or row["kind"] != "transactions"
+        or type(row["minutes"]) is not int
+        or row["minutes"] != 120
+        or not isinstance(month, str)
+        or parse_months([month]) != (month,)
+    ):
+        raise ValueError("유효한 120분 정답이 없는 월의 근거가 올바르지 않습니다.")
+    return month
 
 
 def optuna_period_evidence(study):
@@ -121,14 +150,23 @@ def add_optuna_boundaries(boundaries, evidence, validation_months):
         seen = set()
         for row in evidence["targets"]:
             partition = row["partition"]
-            start, end, cutoff = (
-                datetime.fromisoformat(row[key])
-                for key in ("prediction_at", "target_end", "split_end")
-            )
+            month = empty_target_month(row)
+            cutoff = datetime.fromisoformat(row["split_end"])
             minutes = row["minutes"]
-            if any(stamp.utcoffset() is None for stamp in (start, end, cutoff)):
+            if cutoff.utcoffset() is None:
                 raise ValueError
-            month = start.astimezone(KST).strftime("%Y-%m")
+            invalid_target = False
+            if month is None:
+                start, end = (
+                    datetime.fromisoformat(row[key])
+                    for key in ("prediction_at", "target_end")
+                )
+                if start.utcoffset() is None or end.utcoffset() is None:
+                    raise ValueError
+                month = start.astimezone(KST).strftime("%Y-%m")
+                invalid_target = (
+                    end != start + timedelta(minutes=minutes) or end > cutoff
+                )
             key = (partition, month, minutes)
             expected = cutoffs[partition].get(month)
             if expected is None or cutoff != datetime.combine(expected, time.min, KST):
@@ -142,8 +180,7 @@ def add_optuna_boundaries(boundaries, evidence, validation_months):
                 row["kind"] != "transactions"
                 or type(minutes) is not int
                 or minutes not in intervals
-                or end != start + timedelta(minutes=minutes)
-                or end > cutoff
+                or invalid_target
                 or key in seen
             ):
                 raise ValueError

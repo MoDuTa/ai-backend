@@ -540,3 +540,60 @@ def test_tashu_average_uses_only_verified_prior_month_and_keeps_station_id(drive
     save()
     with pytest.raises(ValueError, match="선행 56일"):
         inputs.load_average(drive, DAY)
+
+
+@pytest.mark.parametrize(
+    "drive",
+    [
+        {
+            "05": [
+                "2026-05-01 00:55:00,ST0002,2026-05-01 01:00:00,ST0003",
+                "2026-05-02 00:10:00,ST0002,2026-05-02 00:20:00,ST0003",
+                "2026-05-02 01:00:00,ST0002,2026-05-02 01:10:00,ST0003",
+            ]
+        }
+    ],
+    indirect=True,
+)
+def test_operating_day_half_open_boundaries(drive):
+    from ai_backend.rebalancing.date_split import load_registered_split
+    from ai_backend.rebalancing.regions import get_region
+
+    inputs = get_region("daejeon").inputs()
+    split = load_registered_split("daejeon", "v002")
+    with pytest.raises(ValueError, match="K"):
+        inputs.for_operating_day(split, None)
+    load = inputs.for_operating_day(split, {"ST0002": 10, "ST0003": 11}, dj=3).load_day
+    data = load(drive, DAY, drive / "cache")
+    from ai_backend.rebalancing.adapters.daejeon import operating_capacities
+
+    by_month = {"2026-05": {"a": 10, "b": 11}, "2026-08": {"a": 10, "new": 14}}
+    monthly = inputs.for_operating_day(split, by_month, dj=3)
+    by_month["2026-05"]["a"] = 77
+    current = monthly.load_day(drive, DAY, drive / "cache")
+    assert current.initial == data.initial
+    assert current.capacity_evidence["month"] == "2026-05"
+    snapshot, points = daejeon.stations(drive, DAY)
+    assert snapshot.model_ids == {"ST0002": "a", "ST0003": "b"}
+    reused = {"ST0002": "a", "ST0003": "new"}
+    with pytest.raises(ValueError, match="내부 ID"):
+        operating_capacities(DAY, points, reused, by_month)
+    with pytest.raises(ValueError, match="내부 ID"):
+        operating_capacities(DAY, points, snapshot.model_ids, {"2026-05": {"a": 10}})
+    with pytest.raises(ValueError, match="내부 ID"):
+        operating_capacities(DAY, points, snapshot.model_ids, {"2026-08": {"a": 10}})
+    august = DAY.replace(month=8)
+    sizes, evidence = operating_capacities(august, points, reused, by_month)
+    assert sizes == {"ST0002": 10, "ST0003": 14}
+    assert current.capacity_evidence["plan"] != evidence["plan"]
+    _, changed = operating_capacities(
+        august, points, reused, {"ST0002": 10, "ST0003": 11}
+    )
+    assert changed["plan"] != data.capacity_evidence["plan"]
+    assert data.initial.at.hour == 1 and data.return_limit == ReturnLimit.UNLIMITED
+    assert [s.inventory for s in data.initial.stations] == [3, 3]
+    assert [t.start.strftime("%d %H:%M") for t in data.trips] == [
+        "01 23:59",
+        "02 00:10",
+    ]
+    assert [t.end for t in data.carry_in] == [data.initial.at]

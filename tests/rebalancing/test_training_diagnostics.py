@@ -4,7 +4,7 @@ import json
 from dataclasses import replace
 from datetime import date
 from threading import Event
-from time import perf_counter
+from time import perf_counter, sleep
 
 import pytest
 from test_independent_training import fixture_inputs
@@ -27,7 +27,8 @@ def reports(region):
 def test_capture_failure_only_when_independent(monkeypatch, tmp_path, policy):
     monkeypatch.chdir(tmp_path)
 
-    def fail(*args):
+    def fail(*args, capacities, roster, conflict):
+        assert (capacities, roster, conflict) == (None, None, "I00")
         raise ValueError("민감한 경로·원자료 예외")
 
     monkeypatch.setattr(rl_training, "_train", fail)
@@ -93,10 +94,76 @@ def test_partial_day_not_counted_as_full_estimate(tmp_path, monkeypatch, region,
     assert row["evaluation_estimate"]["baseline_policy_days"] == 42
     assert row["evaluation_estimate"]["extra_policy_days"] == extra
     assert row["day_seconds"]["collection_day"]["repeated"] is None
+    assert row["parallel_rollout_steps_per_second"] is None
     assert (
         row["phases"]["collect"]["exclusive_seconds"]
         < row["phases"]["collect"]["wall_seconds"]
     )
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_parallel_rollout_is_not_a_single_day_estimate(tmp_path, monkeypatch, region):
+    from concurrent.futures import ThreadPoolExecutor
+
+    pytest.importorskip("gymnasium")
+    pytest.importorskip("torch")
+    from ai_backend.rebalancing import mileage_training
+
+    class Environment:
+        episode_steps = 144
+        day = 0
+        step = 0
+        current = None
+
+        def reset(self):
+            self.day += 1
+            self.step = 0
+
+        def simulate_step(self, action, *, training):
+            if self.day == 1 and self.step == 0:
+                sleep(0.005)
+            self.step += 1
+            return self.day, self.step
+
+        def after_step(self, city, result):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(mileage_training, "_sample", lambda *args: (0,))
+    monkeypatch.setattr(
+        mileage_training,
+        "_finish_step",
+        lambda env, model, city, sample, result: result,
+    )
+    request = RunRequest(
+        "parallel",
+        "E0-A",
+        date(2025, 1, 2),
+        date(2025, 1, 3),
+        0,
+        288,
+        region=region,
+        experiment=Experiment(lead_minutes=2),
+        parallel_envs=2,
+    )
+    with TrainingDiagnostics(request) as clock, ThreadPoolExecutor(2) as executor:
+        clock.baseline_day(1, 1.0)
+        clock.baseline_day(2, 2.0)
+        with clock.measure("parallel_rollout"):
+            samples = mileage_training._parallel_rollout(
+                Environment(), None, None, 288, executor, clock.measure
+            )
+        assert samples == [(day, step) for day in range(2) for step in range(1, 145)]
+    [row] = reports(region)
+    assert row["collected_step"] == 288
+    assert row["phases"]["parallel_collect"]["calls"] == 288
+    elapsed = row["phases"]["parallel_rollout"]["wall_seconds"]
+    assert row["parallel_rollout_steps_per_second"] == pytest.approx(288 / elapsed)
+    assert "collection_day" not in row["day_seconds"]
+    assert row["evaluation_estimate"] is None
 
 
 @pytest.mark.parametrize("completed", [0, 144])
@@ -115,7 +182,20 @@ def test_optional_sampler_failure_keeps_training(tmp_path, monkeypatch, complete
     def no_thread(self):
         raise RuntimeError("thread unavailable")
 
-    def train(drive, req, report, stop, store, timing, check_precompute=None):
+    def train(
+        drive,
+        req,
+        report,
+        stop,
+        store,
+        timing,
+        check_precompute=None,
+        *,
+        capacities,
+        roster,
+        conflict,
+    ):
+        assert (capacities, roster, conflict) == (None, None, "I00")
         assert check_precompute is None
         with timing.measure("collect"):
             pass

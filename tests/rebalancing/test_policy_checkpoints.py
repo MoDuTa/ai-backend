@@ -875,3 +875,267 @@ def test_dispatch_replay_rejects_incomplete_or_mismatched_history():
         trace.next_saved(at, "D", True)
     with pytest.raises(ValueError, match="남았"), trace.replay([row]):
         pass
+
+
+@pytest.mark.parametrize(
+    "old",
+    [
+        "dbedcc56c7ff61edb9dfa5f3b879a0de8c50ec37756a8dfbe65c919a8a6d086b",
+        "3c5eb171c999927049e160032b5d01317e2fdf1d76ab3b3a1be3c34ed5013d4e",
+        "32d62bf764360706301a6c855c5769d2e7ad062275578f61265a7f47a7d6c114",
+    ],
+    ids=["before-optimization", "before-parallel-timing-fix", "before-timing-note"],
+)
+def test_resume_accepts_verified_ppo_optimization(run, old):
+    train_mileage(environment(), steps=3, settings=SETTINGS, checkpoint=run)
+    folder = ROOT / "step-000000003"
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    manifest["spec"]["training_sha256"] = old
+    data = json.dumps(manifest).encode()
+    (folder / "manifest.json").write_bytes(data)
+    (folder / "COMPLETE").write_text(sha256(data).hexdigest(), encoding="ascii")
+    _, updates = train_mileage(
+        environment(), steps=6, settings=SETTINGS, checkpoint=run, resume=True
+    )
+    assert sum(update.steps for update in updates) == 6
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"training_sha256": "1" * 64},
+        {"region": "daejeon"},
+        {"predictor_version": "model-c:retrospective"},
+        {"mileage_partner": {"policy": "C2"}},
+    ],
+    ids=[
+        "unknown-code",
+        "different-region",
+        "different-predictor",
+        "different-partner",
+    ],
+)
+def test_truck_selection_upgrade_rejects_other_conditions(change):
+    from ai_backend.rebalancing.resume_compatibility import (
+        _PPO_OPTIMIZATION_HASHES,
+        _PPO_WITH_TRUCK_SELECTION,
+        normalize_resume_code,
+    )
+
+    previous = {
+        "code_sha256": "2" * 64,
+        "training_sha256": _PPO_OPTIMIZATION_HASHES[0],
+        "region": "seoul",
+        "policy": {"policy": "T"},
+        "predictor_version": "historical",
+        "mileage_partner": {"policy": "C"},
+    }
+    current = {
+        **previous,
+        "code_sha256": "3" * 64,
+        "training_sha256": _PPO_WITH_TRUCK_SELECTION,
+    }
+    with pytest.raises(ValueError, match="training_sha256"):
+        normalize_resume_code(previous, {**current, **change})
+
+
+def test_develop_selection_upgrade_requires_same_training_conditions():
+    from ai_backend.rebalancing.resume_compatibility import normalize_resume_code
+    from ai_backend.rebalancing.version import code_hash
+
+    # 1f921747의 T는 모델 C와 서울 C2를 이미 선택할 수 있었다.
+    previous = {
+        "code_sha256": "76d969d549980a96c855191100017756e4bc3e413269256669441ecc38f43f9e",
+        "training_sha256": "14493402884d272b011d3e96bb9df1f6795c9652c77125b17a8cc0827b68908e",
+        "region": "seoul",
+        "policy": {"policy": "T", "version": 6},
+        "predictor_version": "model-c:" + "a" * 64,
+        "model_period_sha256": "b" * 64,
+        "mileage_partner": {"policy": "C2"},
+        "ppo": {"epochs": 4},
+    }
+    current = {
+        **previous,
+        "code_sha256": code_hash(),
+        "training_sha256": code_hash(training_only=True),
+    }
+    normalized = previous.copy()
+    normalize_resume_code(normalized, current)
+    assert normalized == current
+    for change in (
+        {"region": "daejeon"},
+        {"policy": {"policy": "T", "version": 7}},
+        {"predictor_version": "model-c:" + "c" * 64},
+        {"model_period_sha256": "d" * 64},
+        {"mileage_partner": {"policy": "C"}},
+        {"inputs": {"days": {}}},
+        {"rewards": {"approved_points": 1}},
+        {"training_sha256": "e" * 64},
+    ):
+        with pytest.raises(ValueError, match="training_sha256"):
+            normalize_resume_code(previous.copy(), {**current, **change})
+    for invalid in (
+        {"ppo": {"parallel_envs": 2}},
+        {"ppo": {"amp_bf16": True}},
+        {"model_period_sha256": None},
+        {"policy": {"policy": "F"}},
+    ):
+        with pytest.raises(ValueError, match="training_sha256"):
+            normalize_resume_code({**previous, **invalid}, {**current, **invalid})
+    with pytest.raises(ValueError, match="training_sha256"):
+        normalize_resume_code(current.copy(), previous)
+    with pytest.raises(ValueError, match="training_sha256"):
+        normalize_resume_code({**previous, "training_sha256": "f" * 64}, current)
+
+
+@pytest.mark.parametrize(
+    "width,space",
+    [
+        (56, ActionSpace.MILEAGE),
+        (77, ActionSpace.JOINT),
+        (24, ActionSpace.MILEAGE),
+        (57, ActionSpace.TRUCK),
+    ],
+)
+def test_batched_network_preserves_value_and_center_context(width, space):
+    from ai_backend.rebalancing.mileage_model import (
+        ActiveRows,
+        JointModel,
+        MileageModel,
+        TruckModel,
+    )
+
+    layout = SlotLayout(("A", "B", "C"), ("C", "D"))
+    model_type = {
+        ActionSpace.MILEAGE: MileageModel,
+        ActionSpace.JOINT: JointModel,
+        ActionSpace.TRUCK: TruckModel,
+    }[space]
+    model = model_type(layout, state_width=width)
+    generator = torch.Generator().manual_seed(17)
+    rows = []
+    for count in (3, 1, 0, 2):
+        allowed = torch.rand((count, space.width), generator=generator) > 0.25
+        allowed[:, 0] = True
+        rows.append(
+            ActiveRows(
+                torch.rand((count, width), generator=generator),
+                torch.arange(count) % 2,
+                allowed,
+                torch.rand(model.city_mean.shape, generator=generator),
+            )
+        )
+    torch.testing.assert_close(
+        model.batch_values(rows), torch.stack([model.value(row) for row in rows])
+    )
+    active = [row for row in rows if len(row.features)]
+    torch.testing.assert_close(
+        model.batch_log_probs(active),
+        torch.cat([model.log_probs(row) for row in active]),
+    )
+
+
+def test_parallel_episodes_resume_with_same_date_and_rng_state(run, monkeypatch):
+    from threading import Barrier
+
+    original = RebalancingEnv.simulate_step
+    barrier = Barrier(2, timeout=10)
+
+    def simulate(env, action, **options):
+        # 수집이 실제로 두 CPU 작업을 동시에 제출하는지 확인한다.
+        if env._max_steps == 2 and env._steps < 2:
+            from threading import current_thread
+
+            if current_thread().name.startswith("ThreadPoolExecutor"):
+                barrier.wait()
+        return original(env, action, **options)
+
+    monkeypatch.setattr(RebalancingEnv, "simulate_step", simulate)
+    parallel = replace(SETTINGS, rollout_steps=4, parallel_envs=2)
+    expected, reports = train_mileage(environment(limit=2), steps=8, settings=parallel)
+    train_mileage(environment(limit=2), steps=4, settings=parallel, checkpoint=run)
+    with pytest.raises(ValueError, match="ppo"):
+        train_mileage(
+            environment(limit=2),
+            steps=8,
+            settings=replace(parallel, parallel_envs=1),
+            checkpoint=run,
+            resume=True,
+        )
+    restored, actual = train_mileage(
+        environment(limit=2), steps=8, settings=parallel, checkpoint=run, resume=True
+    )
+    assert [row.actions for row in actual] == [row.actions for row in reports]
+    assert [row.truncated for row in actual] == [2, 2]
+    for name, tensor in expected.state_dict().items():
+        torch.testing.assert_close(tensor, restored.state_dict()[name], rtol=0, atol=0)
+
+
+def test_bf16_requires_cuda_and_leaves_checkpoint_absent(run):
+    with pytest.raises(ValueError, match="BF16"):
+        train_mileage(
+            environment(),
+            steps=3,
+            settings=replace(SETTINGS, amp_bf16=True),
+            checkpoint=run,
+            device="cpu",
+        )
+    assert not ROOT.exists()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not torch.cuda.is_bf16_supported(including_emulation=False),
+    reason="BF16을 지원하는 실제 CUDA 장치 필요",
+)
+def test_bf16_resume_uses_fp32_checkpoint_weights(run):
+    settings = replace(SETTINGS, amp_bf16=True)
+    train_mileage(
+        environment(), steps=3, settings=settings, checkpoint=run, device="cuda"
+    )
+    with pytest.raises(ValueError, match="ppo"):
+        train_mileage(
+            environment(),
+            steps=6,
+            settings=SETTINGS,
+            checkpoint=run,
+            device="cuda",
+            resume=True,
+        )
+    model, reports = train_mileage(
+        environment(),
+        steps=6,
+        settings=settings,
+        checkpoint=run,
+        device="cuda",
+        resume=True,
+    )
+    assert len(reports) == 2
+    assert all(
+        p.dtype == torch.float32 and torch.isfinite(p).all() for p in model.parameters()
+    )
+    assert load_policy(run.run_id, device="cpu").mean.device.type == "cpu"
+
+
+@pytest.mark.parametrize("limit", [2, 144])
+def test_lightweight_training_step_preserves_observations_and_terminal_reward(limit):
+    full, lightweight = environment(limit=limit), environment(limit=limit)
+    full.reset(seed=42)
+    lightweight.reset(seed=42)
+    for _ in range(limit):
+        city = lightweight.current
+        np.testing.assert_array_equal(
+            city.joined(active_only=True), city.joined()[city.active]
+        )
+        action = np.zeros(len(city.active), dtype=np.int64)
+        _, reward, done, cut, info = full.step(action)
+        obs, value, terminal, truncated, training = lightweight.simulate_step(
+            action, training=True
+        )
+        assert obs is None
+        assert (reward, done, cut) == (value, terminal, truncated)
+        assert all(info[key] == item for key, item in training.items())
+        if not (terminal or truncated):
+            np.testing.assert_array_equal(
+                full.current.joined(), lightweight.current.joined()
+            )

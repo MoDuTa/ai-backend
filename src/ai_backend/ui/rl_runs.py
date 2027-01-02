@@ -2,11 +2,12 @@
 
 import json
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date, timedelta
 from hashlib import sha256
 from pathlib import Path
 
+from ai_backend.features.data_versions import checksum
 from ai_backend.rebalancing.date_split import check_split_version
 from ai_backend.rebalancing.engine import CitizenResponse
 from ai_backend.rebalancing.engine.mileage import (
@@ -21,12 +22,17 @@ from ai_backend.rebalancing.experiment_settings import (
 from ai_backend.rebalancing.fieldops.dispatch_checkpoint import saved_dispatch
 from ai_backend.rebalancing.fieldops.routing_settings import (
     DEFAULT_DISPATCH,
+    TASHU_DISPATCH,
     DispatchSettings,
 )
 from ai_backend.rebalancing.normalization_cache import NormalizationCache
 from ai_backend.rebalancing.regions import SEOUL, get_region
 from ai_backend.rebalancing.training_device import DEVICES
-from ai_backend.rebalancing.truck_partner import MileageReference
+from ai_backend.rebalancing.truck_partner import (
+    MileageReference,
+    rule_name,
+    truck_rules,
+)
 from ai_backend.rebalancing.version import DEVELOPMENT, check_checkpoint, check_purpose
 
 
@@ -51,13 +57,33 @@ class RunRequest:
     selected_days: tuple[date, ...] | None = None
     split_id: str | None = None
     mileage_partner: MileageReference | None = None
-    dispatch: DispatchSettings = DEFAULT_DISPATCH
+    mileage_rule: str = "C1"
+    dispatch: DispatchSettings | None = None
     precompute_only: bool = False
     share_statistics: bool = False
     mileage_history: bool = False
     seoul_balanced_t: bool = False
+    parallel_envs: int = 1
+    amp_bf16: bool = False
 
     def __post_init__(self):
+        if type(self.amp_bf16) is not bool or (
+            self.amp_bf16 and (self.device == "cpu" or self.precompute_only)
+        ):
+            raise ValueError("BF16 혼합 정밀도는 학습 장치 GPU에서 선택하세요.")
+        if type(self.parallel_envs) is not int or self.parallel_envs not in (1, 2):
+            raise ValueError("병렬 학습 환경은 1개 또는 2개입니다.")
+        if self.parallel_envs == 2 and (
+            self.policy not in ("E0-A", "T")
+            or self.mileage_partner
+            or self.precompute_only
+            or self.model_id
+            or self.steps % 288
+            or len(self.days) < 2
+        ):
+            raise ValueError(
+                "병렬 환경은 과거 평균 E0-A 또는 규칙 지급 T, 2일 이상, 288단계 배수가 필요합니다."
+            )
         if self.completed and (self.precompute_only or self.share_statistics):
             raise ValueError("재개 시에는 체크포인트의 통계를 사용합니다.")
         if type(self.seoul_balanced_t) is not bool or (
@@ -70,6 +96,25 @@ class RunRequest:
         ):
             raise ValueError("과거 평균 28열은 서울 E0-A 전용입니다.")
         check_split_version(self.split_version)
+        if (
+            self.region == "daejeon"
+            and self.split_version != "v001"
+            and self.policy not in ("E0-A", "T")
+        ):
+            raise ValueError("대전 신규 날짜표는 E0-A·T 전용입니다.")
+        operating = self.region == "daejeon" and self.split_version != "v001"
+        if operating and self.model_id is not None:
+            raise ValueError("대전 01시 운영일은 과거 평균 B v2를 사용하세요.")
+        if self.dispatch is None:
+            object.__setattr__(
+                self, "dispatch", TASHU_DISPATCH if operating else DEFAULT_DISPATCH
+            )
+        if (
+            operating
+            and isinstance(self.dispatch, DispatchSettings)
+            and self.dispatch.routing_preset != "T08"
+        ):
+            raise ValueError("대전 운영일 학습은 T08 고정 분할을 사용하세요.")
         if self.split_id is not None and not re.fullmatch(
             r"[0-9a-f]{64}", self.split_id
         ):
@@ -85,7 +130,16 @@ class RunRequest:
             )
         area = get_region(self.region)
         area.run_path(self.run_id)
+        if self.mileage_rule not in truck_rules(self.region) or (
+            self.mileage_rule != "C1"
+            and (self.policy != "T" or self.mileage_partner is not None)
+        ):
+            raise ValueError(
+                "선택한 지역·학습 정책에서 지원하지 않는 T 마일리지 규칙입니다."
+            )
         if self.mileage_partner is not None:
+            if operating:
+                raise ValueError("대전 운영일 T 학습은 규칙 지급 C만 지원합니다.")
             if self.policy != "T" or not isinstance(
                 self.mileage_partner, MileageReference
             ):
@@ -98,14 +152,14 @@ class RunRequest:
         if self.policy in ("E0-A", "T"):
             baseline = TRUCK_EXPERIMENT if self.policy == "T" else DEFAULT_EXPERIMENT
             if (
-                self.model_id is not None
+                (self.policy == "E0-A" and self.model_id is not None)
                 or self.intercept != -1.5
                 or self.experiment.lead_minutes != 2
                 or self.experiment.weights != baseline.weights
                 or self.experiment.trucks_per_center != 1
             ):
                 raise ValueError(
-                    f"{self.policy}의 2분 마감·R2·기준 보상·차량·과거 평균 설정을 확인하세요."
+                    f"{self.policy}의 2분 마감·R2·기준 보상·차량·예측기 설정을 확인하세요."
                 )
             object.__setattr__(self, "budget", None if self.policy == "E0-A" else 0)
         else:
@@ -156,6 +210,9 @@ class RunRequest:
             "split": self.split_version,
             "seed": self.seed,
             "model": self.model_id,
+            **(
+                {"mileage_rule": self.mileage_rule} if self.mileage_rule != "C1" else {}
+            ),
             "partner": self.mileage_partner.metadata()
             if self.mileage_partner
             else None,
@@ -164,6 +221,8 @@ class RunRequest:
             "budget": self.budget,
             "dispatch": asdict(self.dispatch),
         }
+        if self.region == "daejeon" and self.split_version != "v001":
+            selection["split_id"] = self.split_id
         if self.mileage_history:
             selection["mileage_history"] = True
         key = sha256(json.dumps(selection, sort_keys=True).encode()).hexdigest()
@@ -203,6 +262,7 @@ class SavedRun:
     checksum: str
     modified: float
     device_label: str = "CPU"
+    manifest_sha256: str = field(default="", compare=False, kw_only=True)
 
     @property
     def policy(self):
@@ -241,6 +301,8 @@ class SavedRun:
         if self.policy == "E0-A":
             return "학습 · 지자체 예산 제한 없음 · 개인 한도 적용"
         if self.policy == "T":
+            if self.spec.get("mileage_partner") == {"policy": "C0"}:
+                return "서울 C0 · 별도 적립 한도 · 지자체 월 예산 미적용"
             return "월 예산표 · " + ", ".join(
                 f"{m} {a:,}P"
                 for m, a in sorted(
@@ -318,8 +380,13 @@ class SavedRun:
             split_id=split.get("split_id"),
             dispatch=self.dispatch,
             seoul_balanced_t=self.spec.get("ppo", {}).get("seoul_balanced_t", False),
+            parallel_envs=self.spec.get("ppo", {}).get("parallel_envs", 1),
+            amp_bf16=self.spec.get("ppo", {}).get("amp_bf16", False),
             mileage_history=self.policy == "E0-A"
             and self.spec["policy"].get("version") == 8,
+            mileage_rule=rule_name(self.spec["mileage_partner"])
+            if self.policy == "T"
+            else "C1",
             mileage_partner=MileageReference.parse(self.spec["mileage_partner"])
             if self.policy == "T"
             else None,
@@ -357,21 +424,26 @@ def read_latest(folder: Path, *, region: str = SEOUL) -> SavedRun | None:
     return read_step(folder, steps[0], region=region)
 
 
-def read_step(folder: Path, steps: int, *, region: str = SEOUL) -> SavedRun:
+def read_step(
+    folder: Path, steps: int, *, region: str, verify_policy: bool = False
+) -> SavedRun:
+    """지정 단계의 기록을 읽고, 검증 요청 시 가중치 파일도 대조한다."""
     if (
         folder != get_region(region).run_path(folder.name)
         or type(steps) is not int
         or steps <= 0
     ):
-        raise ValueError("잘못된 실행 경로 또는 학습 단계")
+        raise ValueError("잘못된 실행 경로 또는 단계")
     path = folder / f"step-{steps:09d}"
     manifest = path / "manifest.json"
     marker = path / "COMPLETE"
-    for file in (manifest, marker, path / "policy.pt", path / "resume.pt"):
+    policy = path / "policy.pt"
+    for file in (manifest, marker, policy, path / "resume.pt"):
         if file.resolve() != file or not file.is_file():
             raise ValueError("저장 파일 누락 또는 경로 오류")
     data = manifest.read_bytes()
-    if sha256(data).hexdigest() != marker.read_text(encoding="ascii"):
+    manifest_digest = sha256(data).hexdigest()
+    if manifest_digest != marker.read_text(encoding="ascii"):
         raise ValueError("명세 체크섬 불일치")
     record = json.loads(data)
     check_checkpoint(record, region)
@@ -379,17 +451,20 @@ def read_step(folder: Path, steps: int, *, region: str = SEOUL) -> SavedRun:
         record["local_only"] is not True
         or record["run_id"] != folder.name
         or record["steps"] != steps
-        or sum(u["steps"] for u in record["updates"]) != steps
     ):
         raise ValueError("실행 기록 불일치")
+    policy_checksum = record["sha256"]["policy.pt"]
+    if verify_policy and checksum(policy) != policy_checksum:
+        raise ValueError("체크포인트 체크섬 불일치: policy.pt")
     saved = SavedRun(
         folder.name,
         steps,
         record["spec"],
         record["updates"],
-        record["sha256"]["policy.pt"],
+        policy_checksum,
         manifest.stat().st_mtime,
         device_label=record.get("device_label", "CPU"),
+        manifest_sha256=manifest_digest,
     )
     if saved.policy not in ("E", "F", "E0-A", "T") or not saved.days:
         raise ValueError("지원하지 않는 정책 또는 학습 날짜")

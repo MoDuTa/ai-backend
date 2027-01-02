@@ -12,6 +12,7 @@ from .joint_policy import IndependentPolicy
 from .policies import ForecastMileage, NoMileage
 from .regions import get_region
 from .truck_partner import MileageReference
+from .version import has_truck_choices
 
 
 @dataclass(frozen=True)
@@ -23,7 +24,8 @@ class _RuleWithTruck:
     def evaluate(self, state):
         offers = (NoMileage() if self.unpaid else ForecastMileage()).decide(state)
         return SeparateDecision(
-            {k: a.mileage for k, a in offers.items()}, self.interventions(state)
+            {k: a.mileage for k, a in offers.items()},
+            self.interventions(state.truck_input()) if state.allow_truck_call else {},
         )
 
 
@@ -38,6 +40,9 @@ class TruckInference:
     mileage: MileageReference | None
     policy: SplitPolicy
     training_partner: dict
+    predictor_version: str
+    model_period_sha256: str | None = None
+    preflight_sha256: str | None = None
 
     @property
     def name(self):
@@ -86,10 +91,20 @@ class TruckInference:
         if (
             spec["policy"]["policy"] != "T"
             or record["sha256"]["policy.pt"] != checksum
-            or spec["predictor_version"] != get_region(region).inputs().average_version
+            or (
+                not spec["predictor_version"].startswith("model-c:")
+                and spec["predictor_version"]
+                != get_region(region).inputs().average_version
+            )
         ):
-            raise ValueError("선택한 T 모델·가중치·과거 평균 판본을 확인하세요.")
-        if not any(sum(u["actions"]) > u["forced_actions"] for u in record["updates"]):
+            raise ValueError("선택한 T 모델·가중치·예측기 판본을 확인하세요.")
+        if spec["predictor_version"].startswith("model-c:") and not spec.get(
+            "model_period_sha256"
+        ):
+            raise ValueError(
+                "T 저장본에 모델 C 기간 근거 해시가 없습니다. 새 학습을 시작하세요."
+            )
+        if not has_truck_choices(record.get("updates")):
             raise ValueError("T의 유효 선택이 없어 검증할 수 없습니다.")
         split = verify_registered_split(drive, region, spec["date_split"]["version"])
 
@@ -126,6 +141,15 @@ class TruckInference:
                 device=device,
             )
             check_training(other["spec"])
+            if split.calendar:
+                from .engine.operating import capacity_months, training_basis
+
+                capacity_months(spec["inputs"]["days"], other["spec"]["inputs"]["days"])
+
+                if training_basis(spec["inputs"]["days"]) != training_basis(
+                    other["spec"]["inputs"]["days"]
+                ):
+                    raise ValueError("E0-A와 T의 학습 편성·충돌 조건·K가 다릅니다.")
             if (
                 other["spec"]["policy"]["policy"] != "E0-A"
                 or other["sha256"]["policy.pt"] != mileage.checksum
@@ -147,4 +171,7 @@ class TruckInference:
             mileage,
             policy,
             spec["mileage_partner"],
+            spec["predictor_version"],
+            spec.get("model_period_sha256"),
+            spec["independent"]["preflight_sha256"] if split.calendar else None,
         )

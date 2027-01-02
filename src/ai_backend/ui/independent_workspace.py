@@ -31,6 +31,7 @@ from ai_backend.rebalancing.resource_scenario import (
     comparison_scenarios,
 )
 
+from .replay_actions import replay_actions
 from .rl_dispatch import dispatch_label
 from .rl_runs import list_runs
 
@@ -118,7 +119,32 @@ def _dispatch_summary(config):
 
 def _headings(batch):
     headings = HEADINGS
-    if batch.get("daily_budget"):
+    if batch.get("calendar"):
+        headings = headings | {"pending_trips": "01시 미결"}
+    if batch.get("protocol"):
+        headings = headings | {
+            "day_cap": "일 한도",
+            "above_upper_minutes": "S>U(대여소·분)",
+            "at_least_400_minutes": "4K 이상(대여소·분)",
+        }
+        for component in ("C", "E0-A", "T"):
+            for band, label in (("day", "일"), ("am", "오전"), ("pm", "오후")):
+                headings[f"{component}_{band}"] = f"{component} {label} 정상 판단/기회"
+    if (
+        batch.get("daily_budget") or batch.get("options", {}).get("budget_pair")
+    ) and batch.get("calendar"):
+        for index, period in enumerate(("01~24시", "다음 날 00시 이후(정산 포함)")):
+            for field, label in (
+                ("date", "처리일"),
+                ("limit", "일 한도(P)"),
+                ("opening_remaining", "일 기초 잔액(P)"),
+                ("approved_points", "승인(P)"),
+                ("closing_remaining", "일 마감 잔액(P)"),
+                ("below_100_at", "100P 미만 시각"),
+                ("denied", "일 한도 거절(건)"),
+            ):
+                headings = headings | {f"calendar_{index}_{field}": f"{period} {label}"}
+    elif batch.get("daily_budget"):
         headings = headings | {
             "day_limit": "일일 한도(P)",
             "day_paid": "자정 전 승인(P)",
@@ -139,7 +165,7 @@ def _headings(batch):
             "scheduled": "정기 배차 회차",
             "emergency": "긴급 후보 회차",
         }
-    if "matrix" in batch:
+    if "matrix" in batch or batch.get("protocol"):
         return headings | {
             "common_extra_seconds": "공통 요청 추가 이동(초)",
             "available_peak": "최대 가용(대)",
@@ -165,7 +191,35 @@ def daily_rows(batch):
     for row in batch["rows"]:
         values = {**row["overlap"], **row, "settlement_status": settlement_status(row)}
         values.update(batch.get("resources", {}))
-        if cap := row.get("daily"):
+        if batch.get("protocol"):
+            values["day_cap"] = "ON" if "daily" in row else "OFF"
+            for component, info in (
+                row.get("policy_decisions", {}).get("components", {}).items()
+            ):
+                for band, item in info["application"].items():
+                    state = {
+                        "pass": "통과",
+                        "hold": "보류",
+                        "not_applicable": "비대상",
+                    }[item["status"]]
+                    values[f"{component}_{band}"] = (
+                        f"{item['success']}/{item['opportunities']} · {state}"
+                    )
+        if batch.get("calendar") and "daily" in row:
+            for index, part in enumerate(row["calendar_days"]):
+                cap = part["daily"]
+                values.update(
+                    {
+                        f"calendar_{index}_{k}": v
+                        for k, v in {
+                            **cap,
+                            "date": part["date"],
+                            "approved_points": part["approved_points"],
+                            "below_100_at": cap["below_100_at"] or "없음",
+                        }.items()
+                    }
+                )
+        elif cap := row.get("daily"):
             values.update(
                 day_limit=cap["limit"],
                 day_paid=cap["approved_points"],
@@ -301,6 +355,53 @@ def _budget_label(batch):
 
 
 def _report(batch, open_saved):
+    if batch.get("protocol") == "tashu-comparison-v1":
+        from ai_backend.rebalancing.evaluation.policy_analysis import pairs_csv
+
+        analysis = batch["analysis"]
+        summary = analysis["summary"]
+        ui.label(f"대전 01시 · {summary['candidate']} · {summary['verdict']}").classes(
+            "font-semibold"
+        )
+        ui.label(
+            f"{batch['batch_id']} · {batch['options']['roster']} · {batch['conflict']} · 시드 {batch['seed']}"
+        )
+        if batch["options"]["budget_pair"]:
+            ui.label("일 한도 OFF·ON 대조 · 같은 요청과 월 배정표 사용")
+        else:
+            _budget_label(batch)
+        if summary["truck_requires_rule_service"]:
+            ui.label("단독 T는 규칙 C의 정상 서비스 지원 전까지 진단용입니다.")
+        labels = {
+            "condition": "조건",
+            "base": "기준",
+            "policy": "정책",
+            "rental_rate_pp": "대여 차이(%p)",
+            "return_rate_pp": "반납 차이(%p)",
+            "abandonment_rate_pp": "포기 차이(%p)",
+            "approved_delta": "승인 차이(P)",
+            "km_saved": "절감(km)",
+            "screen": "판정",
+            "reason": "근거",
+        }
+        _table(
+            labels,
+            [
+                {**{k: p[k] for k in labels}, "id": i}
+                for i, p in enumerate(analysis["pairs"])
+            ],
+            "id",
+        )
+        ui.button(
+            "비교 CSV",
+            icon="download",
+            on_click=lambda: ui.download(
+                pairs_csv(analysis).encode("utf-8-sig"),
+                f"pairs-{batch['batch_id']}.csv",
+            ),
+        )
+        _details(batch, open_saved)
+        return
     _budget_label(batch)
     if "campaign" in batch:
         _campaign_report(batch["campaign"])
@@ -337,9 +438,9 @@ def _report(batch, open_saved):
             batch["resources"],
             legacy=batch["schema"] != RESOURCE_SCHEMA,
         )
-        ui.label(f"운영 자원 진단 · {scenario.label} · 공식 채택 제외").classes(
-            "font-semibold"
-        )
+        ui.label(
+            f"운영 자원 진단 · {scenario.comparison_label(bool(batch.get('calendar')))} · 공식 채택 제외"
+        ).classes("font-semibold")
         ui.label(
             "최대 가용 대수는 근무표 기준입니다. 실제 동시 출동 대수와 다를 수 있습니다."
         ).classes("subtle")
@@ -605,6 +706,8 @@ def _details(batch, open_saved):
                     costs_csv(batch["costs"]).encode("utf-8-sig"), f"costs-{uid}.csv"
                 ),
             )
+    elif batch.get("protocol"):
+        ui.label("승인액과 주행거리를 별도로 비교합니다.")
     else:
         ui.label("미정산 건이 있어 비용 합산을 보류했습니다.")
     with ui.expansion("일별 표와 중복 대응", icon="table_view").classes("w-full"):
@@ -641,6 +744,15 @@ def _details(batch, open_saved):
         await open_saved(pick.value)
 
     ui.button("선택한 하루 지도 재생", icon="map", on_click=replay)
+    replay_actions(batch, pick)
+
+
+def _operating_model(region, model):
+    return bool(
+        region == "daejeon"
+        and model
+        and (model.spec.get("date_split") or {}).get("calendar")
+    )
 
 
 def _execute(
@@ -657,6 +769,12 @@ def _execute(
     episode_days=None,
     campaign_source=None,
     daily_budget=False,
+    capacity_json=None,
+    carry_mode=None,
+    candidate=None,
+    budget_pair=False,
+    *,
+    models_dir: Path,
 ):
     from ai_backend.rebalancing.evaluation.independent_comparison import (
         compare_independent,
@@ -671,6 +789,16 @@ def _execute(
                 raise InterruptedError("비교 중단 · 완료된 하루만 보관했습니다.")
             queue.put(message)
 
+        options = {}
+        if _operating_model(region, model):
+            from ai_backend.rebalancing.regions import parse_tashu_capacities
+
+            options = {
+                "capacities": parse_tashu_capacities(capacity_json),
+                "carry_mode": carry_mode,
+                "candidate": candidate,
+                "budget_pair": budget_pair,
+            }
         return compare_independent(
             drive,
             region,
@@ -682,16 +810,26 @@ def _execute(
             resources=resources,
             truck=truck,
             sweep=sweep,
+            models_dir=models_dir,
             **({"campaign_source": campaign_source} if campaign_source else {}),
             **({"daily_budget": True} if daily_budget else {}),
             **({"episode_days": episode_days} if episode_days else {}),
             progress=progress,
+            **options,
         )
     finally:
         slot.release()
 
 
-def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
+def independent_workspace(
+    region,
+    get_drive,
+    open_saved,
+    slot,
+    refresh_saved,
+    *,
+    models_dir=Path("data/models"),
+):
     version = 0
     queue = SimpleQueue()
     stop = Event()
@@ -735,6 +873,12 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         stress.set_value(False)
         model.set_options({}, value=None)
         daily_cap.set_value(False)
+        capacities.set_value("")
+        factors.set_value("selected")
+        candidate.set_value("T+E0-A")
+        full.set_value(False)
+        stock.set_value(False)
+        paired.set_value(False)
         history.set_options({}, value=None)
         output.clear()
         status.set_text("목록을 갱신하세요.")
@@ -805,6 +949,13 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                         "": "T 제외",
                         **{
                             k: f"{k} · {r.steps:,}단계 · {_dispatch_label(r)} · {'개발' if r.spec['purpose'] == 'development' else '본 실험'}"
+                            + (
+                                " · 모델 C " + r.spec["predictor_version"][-8:]
+                                if r.spec.get("predictor_version", "").startswith(
+                                    "model-c:"
+                                )
+                                else " · 과거 평균"
+                            )
                             for k, r in trucks.items()
                         },
                     },
@@ -826,6 +977,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                 drive = get_drive()
                 if not drive or model.value not in models:
                     raise ValueError("Drive와 E0-A 저장 모델을 선택하세요.")
+                operating = _operating_model(region, models[model.value])
                 reference = None
                 if truck.value:
                     saved = trucks[truck.value]
@@ -854,15 +1006,26 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                     drive,
                     region,
                     models[model.value],
-                    stress.value,
+                    stock.value if operating else stress.value,
                     stop,
                     queue,
-                    None if resource.value == "standard" else choices[resource.value],
+                    None
+                    if operating or resource.value == "standard"
+                    else choices[resource.value],
                     reference,
-                    sweep.value if truck.value else "selected",
+                    factors.value
+                    if operating
+                    else sweep.value
+                    if truck.value
+                    else "selected",
                     length or None,
                     source,
                     daily_cap.value,
+                    capacities.value if operating else None,
+                    "full" if full.value else "basic",
+                    candidate.value if truck.value else "E0-A",
+                    paired.value,
+                    models_dir=models_dir,
                 )
                 if key and length:
                     key = "episode-" + key
@@ -995,6 +1158,26 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
             value="selected",
         ).classes("w-full")
         sweep.set_visibility(False)
+        with ui.column().classes("w-full gap-2") as operating_panel:
+            capacities = ui.textarea(
+                "대전 01시 · 학습과 동일한 지점별 K (JSON)"
+            ).classes("w-full")
+            candidate = ui.select(
+                ["E0-A", "T", "T+E0-A"], label="비교 후보", value="T+E0-A"
+            )
+            stock = ui.checkbox("DJ-A·C, 전체 이월, 시민 반응 대조 포함")
+            full = ui.checkbox("기본 이월에 전체 이월 추가")
+            factors = ui.select(
+                {
+                    "selected": "기본",
+                    "sensitivity": "시민 반응 대조",
+                    "tashu_factors": "시민 반응 요인별 대조",
+                },
+                label="추가 민감도",
+                value="selected",
+            )
+            paired = ui.checkbox("일 한도 ON·OFF 쌍으로 비교")
+        operating_panel.set_visibility(False)
         estimate = ui.label().classes("subtle")
 
         episode = None
@@ -1023,6 +1206,38 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
             ).classes("w-full")
 
         def change_condition():
+            operating = _operating_model(region, models.get(model.value))
+            operating_panel.set_visibility(operating)
+            if operating:
+                from ai_backend.rebalancing.engine.operating import training_basis
+                from ai_backend.rebalancing.evaluation.tashu_comparison import schedule
+
+                for control in (resource, stress, sweep):
+                    control.set_visibility(False)
+                candidate.set_visibility(bool(truck.value))
+                full.set_visibility(not stock.value)
+                try:
+                    roster, conflict, _ = training_basis(
+                        models[model.value].spec["inputs"]["days"]
+                    )
+                    cases = schedule(
+                        truck=bool(truck.value),
+                        roster=roster,
+                        candidate=candidate.value if truck.value else "E0-A",
+                        stress=stock.value,
+                        sweep=factors.value,
+                        carry_mode="full" if full.value else "basic",
+                        daily_budget=daily_cap.value,
+                        budget_pair=paired.value,
+                    )
+                except (ValueError, KeyError, TypeError):
+                    estimate.set_text("선정 편성과 저장 조건을 확인하세요.")
+                    return
+                count = 14 * sum(len(case["policies"]) for case in cases.values())
+                estimate.set_text(
+                    f"01시 · {roster} · {conflict} · 7일씩 두 주 · 총 {count}건"
+                )
+                return
             length = episode.value if episode is not None else 0
             extra = int(campaign is not None and campaign.value != "off")
             if episode is not None:
@@ -1081,6 +1296,9 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
             else:
                 estimate.set_text("")
 
+        if region == "daejeon":
+            for field in (model, candidate, stock, full, factors, paired, daily_cap):
+                field.on_value_change(change_condition)
         sweep.on_value_change(change_condition)
         resource.on_value_change(change_condition)
         truck.on_value_change(change_condition)
@@ -1102,6 +1320,12 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
         output = ui.column().classes("w-full gap-3")
         controls = (
             model,
+            capacities,
+            candidate,
+            stock,
+            full,
+            factors,
+            paired,
             daily_cap,
             truck,
             sweep,
@@ -1120,16 +1344,28 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
 def _matrix_report(batch):
     from ai_backend.rebalancing.evaluation.policy_analysis import pairs_csv
 
+    from .policy_dashboard import policy_dashboard
+
     truck = batch["truck_model"]
+    forecast = batch.get("forecast", {})
     analysis = batch["analysis"]
-    reference = ResourceScenario(batch["region"]).label
+    reference = ResourceScenario(batch["region"]).comparison_label(
+        bool(batch.get("calendar"))
+    )
     ui.label("6개 정책 성능 분석 · 공식 채택 제외").classes("text-lg font-semibold")
+    if forecast.get("model"):
+        ui.label(
+            f"공통 배차 예측기 · 모델 C {forecast['algorithm']} · {forecast['model'][-8:]} · 회고 실험"
+        )
+    else:
+        ui.label("공통 배차 예측기 · 과거 평균")
     if dispatch := batch.get("dispatch"):
         ui.label(_dispatch_summary(dispatch))
     ui.label(
         f"E0-A {batch['model_id']} ({batch['model_steps']:,}단계) · T {truck['run_id']} ({truck['steps']:,}단계) · T 학습 당시 지급 {truck['training_partner']['policy']} · 시드 {batch['seed']}"
     )
     ui.label(batch["batch_id"]).classes("font-mono select-all subtle")
+    policy_dashboard(batch)
 
     def delta(x):
         return "미산출" if x is None else f"{x:+.3f}"

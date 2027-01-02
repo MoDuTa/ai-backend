@@ -20,6 +20,7 @@ from ai_backend.features.regions import (
     regional_output,
     shared_artifact_dir,
 )
+from ai_backend.training.demand_baselines import saved_provenance
 from ai_backend.training.evaluation_context import (
     FLOW_SCORING_VERSION,
     comparison_context_from_references,
@@ -30,7 +31,11 @@ from ai_backend.training.feature_selection import (
     training_columns,
     training_groups,
 )
-from ai_backend.training.inventory_benchmarks import METHODS, PERIODS
+from ai_backend.training.inventory_benchmarks import (
+    METHODS,
+    PERIODS,
+    inventory_sample_basis,
+)
 from ai_backend.training.model_c_data import manifest_target_basis, parse_months
 from ai_backend.training.model_c_metrics import (
     SELECTION_METRICS,
@@ -100,6 +105,7 @@ class ModelRun:
     report_fallbacks: list[tuple[Path, str]] = field(
         default_factory=list, compare=False, repr=False
     )
+    manifest_sha256: str = field(default="", compare=False, kw_only=True)
 
     @property
     def region(self) -> str:
@@ -299,7 +305,10 @@ def read_json(path: Path) -> dict:
 
 def read_model_run(folder: Path, source: str) -> ModelRun:
     artifact_dir = artifacts_directory(folder)
-    manifest = read_json(artifact_dir / "manifest.json")
+    raw_manifest = (artifact_dir / "manifest.json").read_bytes()
+    manifest = json.loads(raw_manifest.decode("utf-8-sig"))
+    if not isinstance(manifest, dict):
+        raise TypeError("JSON 객체를 읽을 수 없습니다. manifest.json")
     columns = manifest["feature_columns"]
     profile = manifest["profile"]
     if (
@@ -359,6 +368,7 @@ def read_model_run(folder: Path, source: str) -> ModelRun:
         parse_months(manifest.get("validation_months", [])),
         files,
         manifest,
+        manifest_sha256=sha256(raw_manifest).hexdigest(),
     )
 
 
@@ -681,6 +691,7 @@ def read_report(
                 result["demand_comparison"] = {
                     "overall": overall,
                     "monthly": monthly,
+                    **saved_provenance(comparison, monthly, region),
                     "notes": {
                         month: note for month, note in comparison.get("notes", {}).items()
                         if month in result["monthly"] and isinstance(note, str) and note
@@ -859,6 +870,8 @@ def read_inventory_comparison(report: object) -> dict | None:
                 observed_samples=observed,
                 observation_coverage_pct=finite_value(row.get("observation_coverage_pct")),
             )
+            if basis := inventory_sample_basis(row.get("sample_basis")):
+                result["sample_basis"] = basis
         return result
 
     if not isinstance(report, dict):

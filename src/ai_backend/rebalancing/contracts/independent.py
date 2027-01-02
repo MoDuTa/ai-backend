@@ -1,7 +1,7 @@
 """지급 정책이 읽을 수 있는 값만 복사한다. 기존 E/F의 관측 계약은 유지한다."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from types import MappingProxyType
 from typing import Protocol
@@ -28,6 +28,8 @@ class MileageView:
     at: datetime
     cutoff: datetime
     stations: tuple[MileageStation, ...]
+    # 시간 제약은 정책 열에 포함하지 않고 행동 집합에만 적용한다.
+    tashu_operating: bool = field(default=False, kw_only=True)
 
     @classmethod
     def from_input(cls, state: PolicyInput):
@@ -55,6 +57,7 @@ class MileageView:
             state.snapshot.at,
             state.snapshot.observation_cutoff,
             rows,
+            tashu_operating=state.tashu_operating,
         )
 
 
@@ -81,7 +84,11 @@ class HistoricalMileageView(MileageView):
                         f.next_30m.returns,
                     ),
                 )
-                for key, f in state.forecasts.items()
+                for key, f in (
+                    state.forecasts
+                    if state.mileage_averages is None
+                    else state.mileage_averages
+                ).items()
             )
         return cls(base.region, base.at, base.cutoff, base.stations, rows)
 

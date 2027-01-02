@@ -8,10 +8,11 @@ from shutil import copytree
 import pytest
 from test_inference_package import _forecast_candidate, write_record
 
-from ai_backend.features.regions import shared_artifact_dir
+from ai_backend.features.regions import regional_output, shared_artifact_dir
 from ai_backend.rebalancing.regions import get_region
 from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.run_history import SELECTED_FEATURE_MODELS
+from ai_backend.ui import deployment_models
 from ai_backend.ui.deployment_models import list_deployment_models, policy_candidate
 
 
@@ -56,11 +57,39 @@ def test_local_and_shared_forecasts(tmp_path, monkeypatch):
     assert list_deployment_models(local, drive, region="daejeon") == ([], [])
 
 
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_forecast_candidate_pins_the_parsed_manifest(tmp_path, monkeypatch, region):
+    monkeypatch.chdir(tmp_path)
+
+    models = tmp_path / "models"
+    source, record = _forecast_candidate(tmp_path, "slot_10min")
+    folder = regional_output(models, region) / "run-test"
+    copytree(source, folder)
+    record.update(region=region, run_title="기존 판본")
+    write_record(folder, record)
+    expected = sha256((folder / "manifest.json").read_bytes()).hexdigest()
+    discover = deployment_models.discover_model_runs
+
+    def replace_after_read(*args, **kwargs):
+        result = discover(*args, **kwargs)
+        write_record(folder, {**record, "run_title": "교체 판본"})
+        return result
+
+    monkeypatch.setattr(deployment_models, "discover_model_runs", replace_after_read)
+    rows, errors = list_deployment_models(models, region=region)
+    assert not errors
+    [candidate] = rows
+    assert candidate.title == "기존 판본"
+    assert candidate.manifest_sha256 == expected
+    assert expected != sha256((folder / "manifest.json").read_bytes()).hexdigest()
+
+
 @pytest.mark.parametrize(("region", "tenant"), [("seoul", "001"), ("daejeon", "002")])
 def test_policy_candidates_and_earlier_step(tmp_path, monkeypatch, region, tenant):
     pytest.importorskip("gymnasium")
     pytest.importorskip("torch")
     from ai_backend.inference.split_demo import demo_files
+    from ai_backend.rebalancing.version import execution_version
 
     monkeypatch.chdir(tmp_path)
     at = datetime(2026, 1, 2, 8, tzinfo=timezone(timedelta(hours=9)))
@@ -92,11 +121,55 @@ def test_policy_candidates_and_earlier_step(tmp_path, monkeypatch, region, tenan
         assert row.steps == 288 and row.available_steps == (288, 144)
         assert row.metrics["policy_loss"] == 0.2
         row.verify_weights()
+        manifest = row.folder / "manifest.json"
+        original = manifest.read_bytes()
+        read_step = deployment_models.read_step
+
+        def replace_after_read(
+            *args, folder=row.folder, manifest_bytes=original, read=read_step, **kwargs
+        ):
+            result = read(*args, **kwargs)
+            record = json.loads(manifest_bytes)
+            record["updates"][0]["policy_loss"] = 0.9
+            write_record(folder, record)
+            return result
+
+        with monkeypatch.context() as changed:
+            changed.setattr(deployment_models, "read_step", replace_after_read)
+            selected = policy_candidate(region, row.run_id, row.steps)
+        assert selected.metrics["policy_loss"] == 0.2
+        assert selected.manifest_sha256 == sha256(original).hexdigest()
+        assert selected.manifest_sha256 != sha256(manifest.read_bytes()).hexdigest()
+        manifest.write_bytes(original)
     earlier = policy_candidate(region, "truck", 144)
     assert earlier.steps == 144 and earlier.folder.name == "step-000000144"
     assert earlier.blocked_reason and "직접 선택" in earlier.blocked_reason
     policy_candidate(region, "mileage", 144).verify_weights()
-    (earlier.folder.parent / "step-000000288" / "COMPLETE").write_text("broken")
+
+    latest = earlier.folder.parent / "step-000000288"
+    record = json.loads((latest / "manifest.json").read_bytes())
+    spec = record["spec"]
+    model = "model-" + "a" * 64
+    spec["predictor_version"] = "model-c:" + model
+    spec["model_period_sha256"] = "2" * 64
+    spec["execution"] = execution_version(
+        region, "main", spec["predictor_version"], "T"
+    )
+    for day in spec["inputs"]["days"].values():
+        day.update(
+            forecast_model=model,
+            forecast_inference="dynamic-v1",
+            profiles_sha256="1" * 64,
+        )
+    write_record(latest, record)
+    digest = sha256((latest / "manifest.json").read_bytes()).hexdigest()
+    (latest / "COMPLETE").write_text(digest, encoding="ascii")
+    rows, errors = list_deployment_models(tmp_path / "models", region=region)
+    assert not errors
+    truck = next(row for row in rows if row.kind == "truck")
+    assert truck.blocked_reason and "과거 평균" in truck.blocked_reason
+
+    (latest / "COMPLETE").write_text("broken")
     rows, errors = list_deployment_models(tmp_path / "models", region=region)
     assert [row.kind for row in rows] == ["mileage"]
     assert len(errors) == 1 and "체크섬" in errors[0]

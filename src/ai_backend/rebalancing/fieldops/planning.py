@@ -78,6 +78,7 @@ def _adjust(
     visits: list[Visit],
     need: Need,
     damaged: int,
+    protect_imminent: bool = False,
 ) -> StationWork:
     key = station.station_no
     if need.source == "closed":
@@ -93,7 +94,7 @@ def _adjust(
     wait = False
     # 첫 QR 이후에는 수량도 고정한다. 다음으로 도착 임박, 그 외에는 기존 순서를 보호한다.
     for visit in sorted(visits, key=lambda v: (not v.started, not v.imminent)):
-        if visit.started:
+        if visit.started or (protect_imminent and visit.imminent):
             retained.append(visit)
             if (visit.pickup and need.delivery) or (visit.delivery and need.pickup):
                 wait = True
@@ -129,6 +130,7 @@ def plan_work(
     checked_at: datetime | None = None,
     emergency_percent: int = DEFAULT_EMERGENCY_PERCENT,
     emergency_only: bool = False,
+    protect_imminent: bool = False,
 ) -> WorkPlan:
     """전역 결정 한 건에서 모든 센터의 유지·취소·추가분을 산출한다.
 
@@ -202,7 +204,7 @@ def plan_work(
             centers[station.center_id].append(_adjust(station, [], need, 0))
             continue
         centers[station.center_id].append(
-            _adjust(station, existing, need, damaged.get(key, 0))
+            _adjust(station, existing, need, damaged.get(key, 0), protect_imminent)
         )
     return WorkPlan(
         at,

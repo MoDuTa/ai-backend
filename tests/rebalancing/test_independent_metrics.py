@@ -3,7 +3,7 @@
 import json
 from copy import deepcopy
 from dataclasses import asdict, replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -1346,3 +1346,41 @@ def test_policy_analysis_gates(region):
     right[0]["requests"] += 1
     with pytest.raises(ValueError, match="공통 분모"):
         check()
+
+
+def test_aggregate_uses_replacement_calendar_instead_of_month_filter(monkeypatch):
+    from ai_backend.rebalancing import date_split
+
+    base = load_registered_split("daejeon", "v002")
+    first = date(2026, 2, 2)
+    change = date_split.WeekReplacement(date(2026, 1, 12), first, "입력 누락")
+    rows, expected = _period("daejeon")
+    split = date_split.DateSplit(
+        base.region,
+        "v003",
+        base.first,
+        base.last,
+        tuple(
+            date_split.SplitDay(row.day, DateRole.VALIDATION)
+            if first <= row.day < first + timedelta(days=7)
+            else date_split.SplitDay(row.day, DateRole.EXCLUDED, "대체 주간 경계")
+            if row.day in (first - timedelta(days=1), first + timedelta(days=7))
+            else row
+            for row in base.days
+        ),
+        base.calendar,
+        (change,),
+    )
+    monkeypatch.setattr(date_split, "load_registered_split", lambda *_: split)
+    mapping = dict(
+        zip(
+            [day for day, _ in expected], map(str, split.comparison_days()), strict=True
+        )
+    )
+    for row in rows:
+        row.update(day=mapping[row["day"]], split=split.identity())
+    actual = [(mapping[d], seed) for d, seed in expected]
+    assert _judge(rows, actual)["verdict"] == "미통과"
+    rows[-1]["split"] = base.identity()
+    with pytest.raises(ValueError, match="날짜표"):
+        _judge(rows, actual)

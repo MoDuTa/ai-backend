@@ -72,7 +72,9 @@ class DaySettlement:
                 (self.final.snapshot.at - self.midnight.snapshot.at).total_seconds()
                 // 60
             ),
-            "midnight": self.midnight.summary(),
+            (
+                "operating_end" if self.midnight.snapshot.at.hour == 1 else "midnight"
+            ): self.midnight.summary(),
             "final": self.final.summary(),
             "deferred_units": sum(
                 n for t in self.midnight.trucks.values() for _, _, n in t["visits"][1:]

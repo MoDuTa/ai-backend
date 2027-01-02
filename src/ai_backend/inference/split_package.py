@@ -96,7 +96,11 @@ def _checkpoint_export(source: ModelSource, folder: Path, region: str, kind: str
     }
     compact["inputs"] = {
         "days": {
-            day: {key: item[key] for key in ("forecast_model", "routes") if key in item}
+            day: {
+                key: item[key]
+                for key in ("forecast_model", "routes", "seoul_campaign")
+                if key in item
+            }
             for day, item in spec["inputs"]["days"].items()
         }
     }
@@ -109,6 +113,9 @@ def _checkpoint_export(source: ModelSource, folder: Path, region: str, kind: str
                 if key in item["routes"]
             }
     if kind == "T":
+        from .split_truck import check_deployment_campaign
+
+        check_deployment_campaign(spec)
         compact["rewards"] = {"approved_points": spec["rewards"]["approved_points"]}
     updates = (
         [
@@ -149,6 +156,8 @@ def release_at(folder: Path, slot: datetime):
     from ai_backend.api.independent_artifacts import Release, load_release
     from ai_backend.api.independent_bundle import local_reader
 
+    from .split_truck import LoadedTruckPolicy
+
     manifest = verify_deployment_package(folder)
     if manifest.release is None:
         raise ValueError("분리 API 배포안이 들어 있는 패키지가 필요합니다.")
@@ -176,14 +185,32 @@ def release_at(folder: Path, slot: datetime):
     sources = {row.source_id for row in runtime.stations.values()}
     forecast = runtime.forecast.coverage_at(slot) & sources
     dispatch = runtime.average.coverage_at(slot, full_plan=True) & sources
+    policy_centers = set(runtime.mileage.layout.center_ids)
     if not forecast or not dispatch:
         raise ValueError("지정 회차에 예측·배차 입력을 연결할 대여소가 필요합니다.")
-    return release, {
+    coverage = {
         "mapped": len(sources),
         "forecast": len(forecast),
         "average": len(dispatch),
         "unmapped": len(runtime.unsupported_station_ids),
+        "mileage_center_unmapped": sum(
+            row.center_id not in policy_centers for row in runtime.stations.values()
+        ),
     }
+    if release.truck != "RULE":
+        truck = runtime.truck
+        if not isinstance(truck, LoadedTruckPolicy):
+            raise ValueError("트럭 T의 학습 대여소·센터 명세가 없습니다.")
+        truck_stations = set(truck.layout.station_ids)
+        truck_centers = set(truck.layout.center_ids)
+        mapped = sum(
+            row.source_id in truck_stations and row.center_id in truck_centers
+            for row in runtime.stations.values()
+        )
+        if not mapped:
+            raise ValueError("트럭 T에 연결되는 운영 대여소·센터 매핑이 없습니다.")
+        coverage.update(truck_mapped=mapped, truck_unmapped=len(sources) - mapped)
+    return release, coverage
 
 
 def _check_slot(slot: datetime) -> None:

@@ -30,10 +30,86 @@ class RegionalInputs:
     training_sets: Callable[[Path], Path] | None = None
     load_hourly: Callable[[Path, date], dict[datetime, dict[str, int]]] | None = None
 
+    def for_operating_day(self, split, capacities, *, dj=5):
+        from dataclasses import replace
+        from functools import partial
+
+        from .adapters.daejeon import load_operating_day
+        from .date_split import DAEJEON_CALENDAR
+
+        if split.region != DAEJEON or split.calendar != DAEJEON_CALENDAR:
+            raise ValueError("대전 01시 날짜표가 필요합니다.")
+        if not capacities:
+            raise ValueError("대전 01시 입력에는 전 지점의 선정된 K가 필요합니다.")
+        table = _capacity_table(capacities)
+        return replace(
+            self,
+            load_day=partial(load_operating_day, capacities=table, dj=dj),
+        )
+
     def datasets(self, drive: Path) -> Path:
         if self.training_sets is None:
             raise ValueError("이 지역의 모델 C 검증은 지원하지 않습니다.")
         return self.training_sets(drive)
+
+
+def _capacity_table(values):
+    """고정 외부 번호 표와 운영 월별 내부 ID 표를 혼합하지 않는다."""
+    import re
+
+    def checked(rows):
+        if (
+            not isinstance(rows, dict)
+            or not rows
+            or any(
+                not isinstance(key, str)
+                or not key.strip()
+                or key != key.strip()
+                or type(k) is not int
+                or k <= 0
+                for key, k in rows.items()
+            )
+        ):
+            raise ValueError("대전 K 표에는 지점 ID와 양의 정수만 사용하세요.")
+        return dict(rows)
+
+    if isinstance(values, dict) and any(isinstance(v, dict) for v in values.values()):
+        if any(
+            not isinstance(m, str) or not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", m)
+            for m in values
+        ):
+            raise ValueError("월별 K 표는 운영 월(YYYY-MM)과 내부 ID로 지정하세요.")
+        return {m: checked(rows) for m, rows in values.items()}
+    return checked(values)
+
+
+def parse_tashu_capacities(raw: str) -> dict[str, int] | dict[str, dict[str, int]]:
+    """보정 CLI와 화면의 선정표에서 중복 지점이나 암묵적인 형 변환을 허용하지 않는다."""
+    import json
+
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("대전 K 표에 중복 지점이 있습니다.")
+        return result
+
+    try:
+        values = json.loads(raw or "", object_pairs_hook=unique)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise ValueError("대전 지점별 K를 JSON 객체로 입력하세요.") from exc
+    return _capacity_table(values)
+
+
+def average_for_split(inputs, split, drive, day):
+    """독립형 날짜표만 01시 입력을 선택한다. 기존 지역 기본값은 바꾸지 않는다."""
+    if not split.calendar:
+        return inputs.load_average(drive, day)
+    from .adapters.daejeon_average import OperatingAverage
+    from .date_split import DAEJEON_CALENDAR
+
+    if split.region != DAEJEON or split.calendar != DAEJEON_CALENDAR:
+        raise ValueError("대전 운영일과 날짜표가 다릅니다.")
+    return OperatingAverage(drive, day)
 
 
 def _seoul_inputs() -> RegionalInputs:
@@ -119,6 +195,11 @@ class Region:
 # 보유 데이터 목록에 표시되는 것과 강화학습 지원 여부는 별개다.
 TASHU_STOCK = 5
 TASHU_RACKS = 10
+TASHU_DEPOT = "ST1220"
+TASHU_GATE = (36.402205, 127.309734)
+TASHU_INPUT_VERSION = "tashu-01h-b-v2-v4-v1"
+TASHU_FLEET_VERSION = "tashu-oesam-v1"
+TASHU_ASSUMPTIONS = "외삼동 ST1220 · 보유 11대 · 모의 근무표 · 지점별 K · 01시 운영일"
 _REGIONS = {
     SEOUL: Region(SEOUL, "서울", "seoul-history-v1", 6, _seoul_inputs),
     DAEJEON: Region(

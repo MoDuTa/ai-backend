@@ -305,3 +305,29 @@ def test_c0_validation_day_with_seoul_riders_and_rules(tmp_path, monkeypatch):
     assert result["mileage"]["episode_approved_points"] == 200
     assert result["mileage"]["budget"] is None
     json.dumps(report, allow_nan=False)
+
+
+def test_truck_keeps_campaign_offers_and_ledger():
+    from ai_backend.rebalancing.contracts import StationAction, TruckIntervention
+
+    sim = SimulationEngine(
+        NetworkSnapshot(AT, STATIONS),
+        [Trip("a", AT, AT + 6 * M, "1", "2")],
+        rider_ids={"a": "user"},
+        policy=campaign(),
+    )
+    action = {"1": StationAction(Mileage.RETURN_200, TruckIntervention.HALF)}
+    with pytest.raises(ValueError, match="외부 행동"):
+        sim.step(action)
+    result = sim.step_campaign_truck(action)
+    assert result.plan.decision.actions["1"] == StationAction(
+        Mileage.RENTAL_100, TruckIntervention.HALF
+    )
+    assert result.plan.decision.actions["2"].mileage is Mileage.RETURN_100
+    assert (
+        sum(
+            p.approved
+            for p in (*result.payments, *sim.step_campaign_truck({}).payments)
+        )
+        == 200
+    )

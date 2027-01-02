@@ -75,6 +75,7 @@ def monthly_counts(
 class TashuSnapshot(Snapshot):
     # 선택한 위치와 내부 ID가 같은 (월, 대여소 번호) 쌍만 보관한다.
     station_months: pd.MultiIndex
+    model_ids: dict[str, str]
 
     def linked_trips(self, trips: pd.DataFrame) -> pd.Series:
         """타슈 원본의 KST 초를 기준으로 출발과 반납 지점을 독립적으로 대조한다."""
@@ -157,6 +158,7 @@ def stations(
         None,
         points,
         pd.MultiIndex.from_frame(ids.loc[matched, ["snapshot_month", "station_no"]]),
+        selected.to_dict(),
     )
     return snapshot, points.set_index("station_no")
 

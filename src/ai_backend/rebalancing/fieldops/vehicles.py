@@ -25,7 +25,7 @@ from .routing import (
     within_shift,
 )
 from .routing_settings import DispatchCadence
-from .shifts import REGIONAL_SHIFTS, Schedule
+from .shifts import REGIONAL_SHIFTS, Schedule, TashuSchedule
 from .snapshot import DispatchInput
 from .supply import FleetPlan
 from .workload import DispatchCheck, reconcile
@@ -113,6 +113,8 @@ class VehicleFleet:
             schedule if fleet_plan is None else REGIONAL_SHIFTS[fleet_plan.region]
         )
         self._center_shifts = fleet_plan.schedules if fleet_plan else {}
+        if fleet_plan and fleet_plan.tashu_roster:
+            self.schedule = next(iter(self._center_shifts.values()))
         # 이동 중 관측 마감이 걸려도 같은 구간에 이동 지연을 다시 적용하지 않는다.
         self._in_motion: dict[str, tuple[Point, int, int]] = {}
         self.capture = None
@@ -276,6 +278,8 @@ class VehicleFleet:
                     self.metrics["handoffs"] += 1
                     self._record(t, at, "handoff", None, 0)
                 t.duty_end = end
+                if isinstance(schedule, TashuSchedule):
+                    t.work_until = schedule.work_until(at, end)
                 # 이미 복귀 시한을 넘길 차량은 따로 마무리한다. 한 차량의 불가피한
                 # 초과근무 때문에 같은 센터의 다른 차량까지 탐색 실패하면 안 된다.
                 home = self.settings.travel(self.settings.distance(t.position, depot))
@@ -367,6 +371,8 @@ class VehicleFleet:
         previous = {
             v.visit_id: (t.truck_id, v) for t in self.trucks.values() for v in t.route
         }
+        if len(previous) != len(visits):
+            raise ValueError("중복 방문입니다.")
         self._staff(at)
         self._last_at = at
         opened = self.dispatch_open(at)
@@ -408,6 +414,7 @@ class VehicleFleet:
         work = plan_work(
             decision,
             reserved,
+            protect_imminent=isinstance(self.schedule, TashuSchedule),
             damaged={s.station_no: s.damaged for s in snapshot.stations if s.damaged},
             goals=goals,
             checked_at=at,
@@ -447,7 +454,9 @@ class VehicleFleet:
         by_center = {key: () for key in self.groups}
         statuses = {}
         if self.cadence == DispatchCadence.R5:
-            if goals is None:
+            if isinstance(self.schedule, TashuSchedule):
+                goals = {}
+            elif goals is None:
                 goals = policy_goals(decision)
             by_center = plan_work(
                 decision,
@@ -591,6 +600,23 @@ class VehicleFleet:
             status = saved["status"]
             for truck in available:
                 route = routes[truck.truck_id]
+                if truck.work_until:
+                    old = previous[truck.truck_id]
+                    locked = protected_head(truck)
+                    valid = within_shift(
+                        truck,
+                        feasible_prefix(truck, old),
+                        at,
+                        self.locations,
+                        self.depots[center],
+                        self.settings,
+                    )
+                    if (locked and route[:1] != locked) or (
+                        not full and not set(valid).issubset(route)
+                    ):
+                        raise ValueError(
+                            "저장한 배차의 보호 방문 또는 소유권이 다릅니다."
+                        )
                 if (
                     within_shift(
                         truck,
@@ -731,6 +757,16 @@ class VehicleFleet:
             self.metrics["blocked_units"] += sum(units(v) for v in t.route)
             t.route = ()
         visit = t.route[0] if t.route else None
+        if (
+            not visit
+            and not t.returning
+            and isinstance(self.schedule, TashuSchedule)
+            and self.schedule.paused(at)
+            and t.duty_end
+            and t.duty_end > at
+        ):
+            # 휴게 중 새 복귀를 지시하지 않는다. 이미 시작한 복귀는 계속한다.
+            return
         destination = (
             self.locations[visit.station_no] if visit else self.depots[t.center_id]
         )

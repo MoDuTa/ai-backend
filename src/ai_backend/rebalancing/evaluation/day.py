@@ -4,7 +4,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
-from math import sqrt
+from math import isclose, sqrt
 from time import perf_counter
 
 from ..contracts import DemandPredictor, NetworkSnapshot
@@ -16,7 +16,7 @@ from ..engine import (
     SimulationEngine,
     StepReward,
 )
-from ..engine.citizens import SECONDS_PER_METER
+from ..engine.citizens import SECONDS_PER_METER, retry_band
 from ..engine.core import STEP
 from ..engine.inventory import cumulative_net
 from ..engine.rewards import REWARD_WEIGHTS
@@ -38,6 +38,10 @@ def _travel(counts, choice, start, stop):
     mode = "walk" if choice.kind is EventKind.RENTAL else "ride"
     if choice.retry and choice.kind is EventKind.RENTAL:
         counts["retry_walk_seconds"] += duration.total_seconds()
+        if choice.retry_draw is not None:
+            counts[f"band_{retry_band(option.meters)}_walk_seconds"] += (
+                duration.total_seconds()
+            )
     counts[mode + "_seconds"] += duration.total_seconds()
     counts[mode + "_m"] += option.meters * (duration / option.delay)
 
@@ -143,7 +147,16 @@ def run_day(
 ) -> dict:
     """on_step은 당일 재생 전용이다. 연속 실행은 마지막 날에만 terminal을 켠다."""
     start = engine.snapshot
-    if start.at.hour or start.at.minute:
+    operating = getattr(engine, "operating_day", None)
+    if operating:
+        if (
+            operating.preparing
+            or start.at.hour != 1
+            or start.at.minute
+            or operating.terminal != terminal
+        ):
+            raise ValueError("대전 01시 운영일과 블록 종료 여부를 확인하세요.")
+    elif start.at.hour or start.at.minute:
         raise ValueError("하루 실행은 한국 시간 자정부터 시작합니다.")
     initial = engine.balance
     rentals, returns, retry, trucks = Counter(), Counter(), Counter(), Counter()
@@ -152,6 +165,11 @@ def run_day(
     mileage = {kind: Counter() for kind in responses}
     limited_by = Counter()
     opening_budget = engine.budget
+    calendar = None
+    if operating and opening_budget:
+        from .operating_budget import CalendarBudget, check_calendar_budget
+
+        calendar = CalendarBudget(engine)
     daily = getattr(engine, "daily_budget", None)
     daily_stop = start.at if daily and daily.remaining < 100 else None
     seoul = (
@@ -166,6 +184,12 @@ def run_day(
         start.at if opening_budget and opening_budget.remaining == 0 else None
     )
     midnight = start.at + timedelta(days=1)
+    if operating:
+        # 이전 운영일에 반납한 뒤 남은 보행만 이월한다. 출발·승인은 반복하지 않는다.
+        for _, end, _ in engine.walk_opening.walks:
+            seconds = (min(end, midnight) - start.at).total_seconds()
+            responses[EventKind.RETURN]["walk_seconds"] += seconds
+            responses[EventKind.RETURN]["walk_m"] += seconds / SECONDS_PER_METER
     for choice in engine.pending_choices.values():
         _travel(responses[choice.kind], choice, start.at, midnight)
     ranges = Counter()
@@ -188,6 +212,9 @@ def run_day(
         actual = engine.snapshot
         full_plan = engine.full_plan
         budget = engine.budget
+        if calendar:
+            calendar.begin(engine)
+            daily = engine.daily_budget
         plan = engine.plan()
         if mock:
             controls["visits"] += schedule_visits(engine)
@@ -195,6 +222,8 @@ def run_day(
             controls["visits"] += sum(len(tasks) for tasks in plan.by_center.values())
         planned = perf_counter()
         result = engine.step()
+        if calendar:
+            calendar.record(result.payments, result.closing_budget)
         if result.midpoint_plan is not None:
             controls["midpoint_visits"] += sum(
                 len(tasks) for tasks in result.midpoint_plan.by_center.values()
@@ -356,9 +385,9 @@ def run_day(
     budget_report = None
     if opening_budget:
         closing = result.closing_budget
-        if (
-            not closing
-            or opening_budget.remaining - closing.remaining != approved_points
+        if not closing or (
+            not calendar
+            and opening_budget.remaining - closing.remaining != approved_points
         ):
             raise RuntimeError("월 예산 잔액과 마일리지 승인 합계가 일치하지 않습니다.")
         budget_report = {
@@ -369,7 +398,7 @@ def run_day(
             "utilization": ratio(closing.limit - closing.remaining, closing.limit),
             "offer_unavailable_at": stopped_at.isoformat() if stopped_at else None,
         }
-        if daily:
+        if daily and not calendar:
             budget_report["daily"] = {
                 "limit": daily.limit,
                 "approved_points": approved_points,
@@ -389,6 +418,26 @@ def run_day(
         before = perf_counter()
         closing_day = engine.settle_day()
         settlement = closing_day.summary(weights)
+        if operating:
+            # 01시 이전에 시작한 반납 우회와 반납 후 보행만 실제 정산 시각까지 센다.
+            stop = closing_day.final.snapshot.at
+            counts = responses[EventKind.RETURN]
+            for move in closing_day.midnight.moves:
+                if move.kind is EventKind.RETURN:
+                    _travel(counts, move, midnight, stop)
+            seconds = sum(
+                (min(end, stop) - midnight).total_seconds()
+                for _, end, _ in closing_day.midnight.walk_opening.walks
+            )
+            seconds += sum(
+                min(e.post_walk_m * SECONDS_PER_METER, (stop - e.at).total_seconds())
+                for e in closing_day.events
+                if e.post_walk_m
+            )
+            counts["walk_seconds"] += seconds
+            counts["walk_m"] += seconds / SECONDS_PER_METER
+        if calendar:
+            calendar.record(closing_day.payments, engine.budget)
         if seoul:
             seoul.record(closing_day.events, closing_day.payments)
             audit.payments(closing_day.payments)
@@ -399,7 +448,15 @@ def run_day(
         execution += perf_counter() - before
     if budget_report is not None:
         # 독립일 마감 후 정산도 같은 처리월의 지급이면 포함한다. 자정 잔액은 변하지 않는다.
-        if terminal and exhausted_at is None and midnight.month == start.at.month:
+        if calendar:
+            budget_report.update(calendar.finish(engine, extra_points))
+            budget_report["period"] = "operating-day-v1"
+            check_calendar_budget(budget_report, approved_points + extra_points)
+        if (
+            terminal
+            and exhausted_at is None
+            and (calendar or midnight.month == start.at.month)
+        ):
             remaining = budget_report["closing_remaining"]
             for payment in closing_day.payments:
                 remaining -= payment.approved
@@ -507,6 +564,48 @@ def run_day(
         - balance.net_inflow
         + initial.net_inflow,
     }
+    if operating:
+        audit_rows = engine.citizen_audit
+        rentals_audit = audit_rows["rental"]
+        rc = responses[EventKind.RENTAL]
+        rentals_audit.update({k: v for k, v in rc.items() if k.startswith("band_")})
+        if (
+            sum(
+                rentals_audit.get(key, 0)
+                for key in ("started", "declined", "closed", "no_candidate")
+            )
+            != rentals[Outcome.EMPTY]
+            or rentals_audit.get("started", 0) != rc["free_moves"]
+        ):
+            raise ValueError("대전 고갈 재탐색 분모·출발 건수 불일치")
+        terms = reward_report["seoul"]
+        for direction, counts in report["citizens"].items():
+            counts["audit"] = audit_rows[direction]
+            counts["detour_minutes"] -= counts.get("retry_walk_seconds", 0) / 60
+        if (
+            not isclose(
+                sum(row["detour_minutes"] for row in report["citizens"].values()),
+                terms["detour_minutes"],
+                abs_tol=1e-7,
+            )
+            or not isclose(
+                rc["retry_walk_seconds"] / 60, terms["retry_minutes"], abs_tol=1e-7
+            )
+            or terms["approved_points"] != approved_points + extra_points
+        ):
+            raise ValueError("실제 이동 시간 또는 승인액과 보상 불일치")
+        report["operating_day"] = {
+            "start": start.at.isoformat(),
+            "end": midnight.isoformat(),
+            "block": operating.block,
+            "mode": operating.mode,
+            "dj": operating.dj,
+            "conflict": operating.conflict,
+            "terminal": terminal,
+            "handover": engine.boundary_audit,
+            "history": engine.mileage_assumptions["history"],
+            "midnight_plan": engine.plan_source,
+        }
     if audit:
         from .seoul_boundary import midnight_audit
 

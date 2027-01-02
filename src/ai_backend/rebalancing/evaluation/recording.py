@@ -4,7 +4,7 @@ import gzip
 import json
 import re
 from collections import defaultdict
-from datetime import date
+from datetime import date, datetime, timedelta
 from hashlib import file_digest, sha256
 
 from ai_backend.features.publish_directory import publish_directory
@@ -42,7 +42,7 @@ def publish(stage, manifest, report):
 
 def _event_version(current, recorded):
     """구판의 이미 끝난 사건만 확인한다. 체크포인트의 실행 계약은 완화하지 않는다."""
-    if not isinstance(recorded, dict):
+    if current.get("calendar") or not isinstance(recorded, dict):
         return current
     environment = recorded.get("environment_version")
     if (
@@ -217,15 +217,46 @@ def read_manifest(key, region=SEOUL):
         return meta
     forecast = meta["forecast"]
     kind = meta["policy"]["kind"]
+    if meta.get("calendar"):
+        from ..date_split import registered_identity
+
+        split = registered_identity(region, meta.get("split"))
+        if meta.get("protocol") == "tashu-comparison-v1":
+            scenario = meta["scenario"]
+            expected_kind = {
+                "B": "none",
+                "C": "rule",
+                "E0-A": "E0-A",
+                "T": "T",
+                "T0": "T",
+                "T+E0-A": "T",
+            }.get(scenario)
+            if (
+                not expected_kind
+                or kind != expected_kind
+                or meta["policy"].get("execution") != meta["execution"]
+                or scenario in ("T0", "T", "T+E0-A")
+                and meta["policy"].get("mileage", {}).get("policy")
+                != {"T0": "B", "T": "C", "T+E0-A": "E0-A"}[scenario]
+            ):
+                raise ValueError("재생 정책과 지급 상대가 다릅니다.")
+        if date.fromisoformat(meta["day"]) not in split.comparison_days():
+            raise ValueError("재생 날짜와 등록된 검증 주간이 다릅니다.")
     expected = execution_version(
         region,
         meta.get("purpose"),
         f"model-c:{forecast['model']}" if "model" in forecast else forecast["version"],
         kind,
+        split=meta.get("split") if meta.get("calendar") else None,
+        truck_comparison=bool(
+            meta.get("truck_model") and meta.get("independent_batch")
+        ),
         history=kind == "E0-A"
         and (meta.get("execution") or {}).get("observation_schema_version")
         == "seoul-mileage-28-v1",
     )
+    if meta.get("calendar") != expected.get("calendar"):
+        raise ValueError("재생 달력의 판본이 다릅니다.")
     expected = _event_version(expected, meta.get("execution"))
     if meta["execution"] != expected:
         raise ValueError("확인되지 않은 재생 판본입니다.")
@@ -272,6 +303,12 @@ def read_diagnostics(key, region=SEOUL):
 
 
 def _response_label(meta):
+    if meta.get("protocol") == "tashu-comparison-v1":
+        from ..resource_scenario import response_label
+
+        return response_label(
+            meta["region"], meta["resources"]["behavior"], operating=True
+        )
     intercept = meta["intercept"]
     if "citizen_response" in meta["signature"] and intercept in PROFILES:
         return PROFILES[intercept][0]
@@ -288,13 +325,14 @@ def _purpose_label(meta):
         return "구판 사건 재생 전용"
     label = "본 실험" if meta["purpose"] == "main" else "개발"
     if meta.get("independent_batch"):
+        if meta.get("protocol") == "tashu-comparison-v1":
+            return f"{label} · {meta['condition']} · DJ {meta['dj']}대 · {meta['carry_mode']} · 일 한도 {'ON' if meta['daily_budget'] else 'OFF'}"
         if "resources" in meta:
             from ..resource_scenario import ResourceScenario
 
-            return (
-                f"{label} · 자원 진단 · "
-                + ResourceScenario.restore(meta["region"], meta["resources"]).label
-            )
+            return f"{label} · 자원 진단 · " + ResourceScenario.restore(
+                meta["region"], meta["resources"]
+            ).comparison_label(bool(meta.get("calendar")))
         return f"{label} · 독립형 {meta['condition']}"
     if meta["execution"]["environment_version"] != ENVIRONMENT_VERSION:
         return f"{label} · 구판 사건 재생 전용"
@@ -370,7 +408,7 @@ class Recorder:
     def write(self, row):
         self.stream.write(encode(row) + "\n")
 
-    def __call__(self, step):
+    def __call__(self, step, *, policy_decisions=None):
         events = []
         rides = []
         for e in step.events:
@@ -435,6 +473,11 @@ class Recorder:
                 "rides": rides,
                 "vehicles": vehicles,
                 "truck_decisions": [check.record() for check in step.dispatch_checks],
+                **(
+                    {"policy_decisions": policy_decisions}
+                    if policy_decisions is not None
+                    else {}
+                ),
                 "trucks": self.positions(),
                 "payments": [
                     {
@@ -538,11 +581,33 @@ def read_replay(key, region=SEOUL, *, operations=False, comparison=False):
             leg(*ride)
         for k, pos in head["trucks"].items():
             trucks[k].append([0, *pos])
+        audit = None
+        frames = []
+        if meta.get("protocol") == "tashu-comparison-v1":
+            from .independent_decisions import DecisionAudit
+
+            start = datetime.fromisoformat(report["operating_day"]["start"])
+            if start.hour != 1 or start.date() != date.fromisoformat(meta["day"]):
+                raise ValueError("운영일 재생 시작 시각이 다릅니다.")
+            if meta["scenario"] != "B":
+                audit = DecisionAudit(meta["scenario"])
+                station_ids = {s["id"] for s in head["stations"]}
         count = 0
         for count, line in enumerate(stream, 1):
             row = json.loads(line)
             if row["until"] != count * 600:
                 raise ValueError("재생 구간이 누락되었습니다.")
+            if audit:
+                item = row.get("policy_decisions")
+                at = start + timedelta(minutes=10 * (count - 1))
+                if (
+                    not item
+                    or item["at"] != at.isoformat()
+                    or item["cutoff"] != (at - timedelta(minutes=2)).isoformat()
+                ):
+                    raise ValueError("정책 결정과 관측 마감이 다릅니다.")
+                audit.replay(at, item["stations"], station_ids)
+                frames.append(item)
             if metrics is not None:
                 metrics.step(row)
             for e in row["events"]:
@@ -588,6 +653,8 @@ def read_replay(key, region=SEOUL, *, operations=False, comparison=False):
             for k, pos in row["trucks"].items():
                 trucks[k].append([row["until"], *pos])
             points += sum(p["approved"] for p in row["payments"])
+    if audit and audit.summary() != report["policy_decisions"]:
+        raise ValueError("재생 시점별 판단과 정책 적용률이 다릅니다.")
     if count != 144 or points != report["mileage"]["approved_points"]:
         raise ValueError("재생 시간 또는 지급 합계가 일치하지 않습니다.")
     policy = meta["policy"]
@@ -639,7 +706,8 @@ def read_replay(key, region=SEOUL, *, operations=False, comparison=False):
             or points + late_points != report["reward"]["seoul"]["approved_points"]
         ):
             raise ValueError("정산 시한 또는 지급 합계가 일치하지 않습니다.")
-        budget_label += f" · 자정 후 정산 {late_points:,}P"
+        end = "01시" if meta.get("calendar") else "자정"
+        budget_label += f" · {end} 후 정산 {late_points:,}P"
     capacity = meta.get("assumptions") or _return_label(meta)
     if "return_capacity" in report:
         capacity += f" · 거치대 초과 반납 {report['return_capacity']['accepted_above_racks']:,}건"
@@ -654,6 +722,11 @@ def read_replay(key, region=SEOUL, *, operations=False, comparison=False):
             "changes": changes,
             "trucks": trucks,
             "offers": [],
+            **(
+                {"start_hour": 1, "decision_frames": frames}
+                if meta.get("calendar")
+                else {}
+            ),
             **(
                 {"comparison_frames": metrics.frames(report)}
                 if metrics is not None

@@ -1,7 +1,7 @@
 """지역별 정책 학습을 별도 프로세스로 실행하고 대시보드에 최근 상태를 보관한다."""
 
 import logging
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from importlib.util import find_spec
 from pathlib import Path
@@ -13,7 +13,11 @@ from uuid import uuid4
 import psutil
 from nicegui import run
 
-from ai_backend.rebalancing.regions import get_region
+from ai_backend.preprocessing.output_lock import output_lock
+from ai_backend.rebalancing.regions import (
+    TASHU_INPUT_VERSION,
+    get_region,
+)
 
 from .rl_runs import RunRequest, prediction_models, read_latest
 from .rl_worker import TrainingPaused as _Paused
@@ -61,7 +65,7 @@ def run_worker(drive, request, report, stop, **options):
 
 
 class PolicyJob:
-    """대시보드의 학습 실행 슬롯을 공유한다. 화면 새로고침과 무관하게 실행한다."""
+    """한 지역의 학습 상태와 중단 요청을 보관한다."""
 
     def __init__(self):
         self._lock = Lock()
@@ -91,11 +95,11 @@ class PolicyJob:
         with self._lock:
             self._status = replace(self._status, **values)
 
-    def start(self, slot, drive: Path, request: RunRequest):
+    def start(self, slot, drive: Path, request: RunRequest, **options):
         queued_at = perf_counter()
-        task = slot.start_task(
-            f"{request.region}-rl",
-            lambda: run.io_bound(self._execute, drive, request, queued_at),
+        task = slot.start_policy_task(
+            request.region,
+            lambda: run.io_bound(self._execute, drive, request, queued_at, **options),
         )
         if task is None:
             return None
@@ -106,11 +110,11 @@ class PolicyJob:
             )
         return task
 
-    def _execute(self, drive, request, queued_at=None):
+    def _execute(self, drive, request, queued_at=None, **options):
         try:
             timing = {"queued_at": queued_at} if request.policy in ("E0-A", "T") else {}
             self.report(stage="학습 프로세스 시작")
-            run_worker(drive, request, self.report, self._stop, **timing)
+            run_worker(drive, request, self.report, self._stop, **timing, **options)
         except _Paused:
             if request.precompute_only:
                 stage = "사전 계산 중단"
@@ -243,7 +247,16 @@ def _prepare(drive, request, report, region, inputs, store, audit):
 
 
 def train_region(
-    drive, request, report, stop, *, queued_at=None, check_precompute=None
+    drive,
+    request,
+    report,
+    stop,
+    *,
+    queued_at=None,
+    check_precompute=None,
+    capacities=None,
+    roster=None,
+    conflict="I00",
 ):
     """입력 준비 실패, 일시 중단, 정상 완료 때 모두 이번 실행의 캐시를 해제한다."""
     from ai_backend.rebalancing.day_cache import DayCache
@@ -253,16 +266,53 @@ def train_region(
         from ai_backend.rebalancing.training_diagnostics import TrainingDiagnostics
 
         diagnostics = TrainingDiagnostics(request, queued_at=queued_at)
-    with diagnostics as timing, DayCache(request.days) as store:
+    with ExitStack() as run_resources:
+        if not request.precompute_only:
+            folder = get_region(request.region).run_path(request.run_id)
+            folder.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                lock = folder.with_name(f".{folder.name}.lock")
+                if lock.resolve() != lock:
+                    raise ValueError("정책 학습 잠금에 외부 연결을 사용할 수 없습니다.")
+                run_resources.enter_context(output_lock(lock))
+            except FileExistsError as exc:
+                raise ValueError(
+                    "같은 지역·실행 ID로 정책 학습이 이미 진행 중입니다."
+                ) from exc
+        timing = run_resources.enter_context(diagnostics)
+        store = run_resources.enter_context(DayCache(request.days))
         try:
-            _train(drive, request, report, stop, store, timing, check_precompute)
+            _train(
+                drive,
+                request,
+                report,
+                stop,
+                store,
+                timing,
+                check_precompute,
+                capacities=capacities,
+                roster=roster,
+                conflict=conflict,
+            )
         except _Paused:
             if timing:
                 timing.info["paused"] = True
             raise
 
 
-def _train(drive, request, report, stop, store, timing=None, check_precompute=None):
+def _train(
+    drive,
+    request,
+    report,
+    stop,
+    store,
+    timing=None,
+    check_precompute=None,
+    *,
+    capacities=None,
+    roster=None,
+    conflict="I00",
+):
     import ortools
     import torch
 
@@ -282,14 +332,22 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
     )
     from ai_backend.rebalancing.policy_checkpoints import CheckpointRun, _code_hash
     from ai_backend.rebalancing.resume_compatibility import normalize_resume_code
-    from ai_backend.rebalancing.training_device import device_label, resolve_device
+    from ai_backend.rebalancing.training_device import (
+        check_bf16,
+        device_label,
+        resolve_device,
+    )
     from ai_backend.rebalancing.version import state_width_for
 
     region = get_region(request.region)
     measure = timing.measure if timing else nullcontext
     days = request.days
     saved = None
-    settings = PPOSettings(seoul_balanced_t=request.seoul_balanced_t)
+    settings = PPOSettings(
+        seoul_balanced_t=request.seoul_balanced_t,
+        parallel_envs=request.parallel_envs,
+        amp_bf16=request.amp_bf16,
+    )
     if request.completed:
         with measure("resume_manifest"):
             saved = read_latest(region.run_path(request.run_id), region=region.id)
@@ -297,6 +355,8 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
             raise ValueError("저장 단계가 바뀌었습니다. 목록을 새로고침하세요.")
     report(stage="학습 장치 확인")
     device = resolve_device(request.device)
+    if request.amp_bf16:
+        check_bf16(device)
     report(device_label=device_label(device))
     if timing:
         timing.info.update(
@@ -311,7 +371,20 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
     if request.split_id is not None and request.split_id != identity["split_id"]:
         raise ValueError("선택 후 공유 날짜표가 바뀌었습니다. 날짜표를 새로고침하세요.")
     split.require_training_days(days)
+    if split.calendar:
+        from ai_backend.rebalancing.date_split import DateRole
+        from ai_backend.rebalancing.evaluation.periods import check_operating_dates
+
+        check_operating_dates(split, days, DateRole.TRAIN)
     if saved:
+        if (
+            request.policy == "T"
+            and request.model_id
+            and not saved.spec.get("model_period_sha256")
+        ):
+            raise ValueError(
+                "T 저장본에 모델 C 기간 근거 해시가 없습니다. 새 학습을 시작하세요."
+            )
         check_resume_dates(saved.spec, identity, days)
         if saved.request(
             request.steps, models_dir=request.models_dir, device=request.device
@@ -325,10 +398,11 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
             raise ValueError(
                 "저장 단계의 학습 조건이 바뀌었습니다. 목록을 새로고침하세요."
             )
-        # 복원 단계와 같은 기준으로 검사하고 저장한 전체 해시는 보존한다.
+        # 요청이 저장 조건과 같음을 확인했다. 실제 입력은 환경 복원에서 다시 대조한다.
         normalize_resume_code(
             saved.spec.copy(),
             {
+                **saved.spec,
                 "code_sha256": timing.info["code_sha256"] if timing else _code_hash(),
                 "training_sha256": _code_hash(training_only=True),
             },
@@ -341,9 +415,11 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
             )
         settings = PPOSettings(**saved.spec["ppo"])
     inputs = region.inputs()
+    if split.calendar:
+        inputs = inputs.for_operating_day(split, capacities)
     checkpoint = CheckpointRun(
         request.run_id,
-        region.input_version,
+        TASHU_INPUT_VERSION if split.calendar else region.input_version,
         f"model-c:{request.model_id}" if request.model_id else inputs.average_version,
         region.mapping_version,
         region.id,
@@ -354,6 +430,17 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
     )
     independent = request.policy in ("E0-A", "T")
     partner = None
+    resources = None
+    if roster is not None or conflict != "I00":
+        from ai_backend.rebalancing.resource_scenario import TashuResources
+
+        if (
+            not split.calendar
+            or not independent
+            or roster not in (None, "TRK-01", "TRK-02")
+        ):
+            raise ValueError("대전 운영일 선정 편성·충돌 설정을 확인하세요.")
+        resources = TashuResources(region.id, tashu_roster=roster or "TRK-02")
     with Preflight(
         region,
         days,
@@ -363,12 +450,14 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
         lead_minutes=request.experiment.lead_minutes,
         historical=independent and request.purpose == "main",
     ) as audit:
+        audit.report["date_split"] = identity
         if not independent:
             _prepare(drive, request, report, region, inputs, store, audit)
         else:
-            from ai_backend.rebalancing.evaluation.holdout import (
-                check_unused,
-                record_usage,
+            from ai_backend.rebalancing.evaluation.holdout import check_unused
+            from ai_backend.rebalancing.evaluation.supervised import (
+                truck_forecast,
+                truck_model_source,
             )
             from ai_backend.rebalancing.independent_run import (
                 IndependentDays,
@@ -396,26 +485,12 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
                     store,
                     request.experiment,
                     training=request.policy == "E0-A",
+                    training_policy=request.policy,
+                    resources=resources,
+                    conflict=conflict,
+                    date_split=split,
                     dispatch=request.dispatch,
                 )
-            with archive_batch():
-                for day in days:
-                    if stop.is_set():
-                        raise _Paused
-                    report(stage=f"{region.label} · {day} 자료와 권역 준비")
-                    with measure("prepare_day"):
-                        audit.begin(day)
-                        record_usage([day], "training", region.id)
-                        with measure("read_files"):
-                            forecast = inputs.load_average(drive, day)
-                            data = audit.load_day(
-                                inputs, drive, day, region.directory("cache")
-                            )
-                        audit.inspect(data, selected=forecast)
-                        prepared.add(day, data, forecast)
-                    timing.info["day_cache_bytes"] = store.size
-                    report(cache_bytes=store.size)
-
             if request.mileage_partner is not None:
                 from ai_backend.rebalancing.truck_partner import FixedMileage
 
@@ -426,10 +501,81 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
                     purpose=request.purpose,
                     split=identity,
                     days=days,
-                    layout=store.layout,
                     holidays=prepared.holidays,
                     device=device,
                 )
+            campaigns = {}
+            if request.mileage_rule == "C0":
+                from ai_backend.rebalancing.evaluation.campaign_comparison import (
+                    CampaignComparison,
+                )
+
+                report(stage="서울 C0 전년도 거치율 명단 준비")
+                campaigns = CampaignComparison(
+                    drive, days, prepared.holidays, "estimate"
+                ).campaigns
+            with (
+                archive_batch(),
+                (
+                    TemporaryDirectory(prefix="rl-t-")
+                    if request.model_id
+                    else nullcontext()
+                ) as tmp,
+            ):
+                source = None
+                if request.model_id:
+                    report(stage="T 모델 C와 월별 피처 판본 확인")
+                    _, paths = prediction_models(request.models_dir, drive, region.id)
+                    if request.model_id not in paths:
+                        raise ValueError(
+                            "선택한 지역에서 동일한 모델 C를 찾지 못했습니다."
+                        )
+                    source = truck_model_source(
+                        paths[request.model_id],
+                        request.model_id,
+                        drive,
+                        region,
+                        days,
+                        request.purpose,
+                        audit,
+                        Path(tmp),
+                        label="T 학습일",
+                        expected_period_sha256=(
+                            saved.spec["model_period_sha256"] if saved else None
+                        ),
+                    )
+                    checkpoint = replace(
+                        checkpoint,
+                        model_period_sha256=source.metadata["model_period_sha256"],
+                    )
+                for day in days:
+                    if stop.is_set():
+                        raise _Paused
+                    report(stage=f"{region.label} · {day} 자료와 권역 준비")
+                    with measure("prepare_day"):
+                        audit.begin(day)
+                        with measure("read_files"):
+                            forecast = truck_forecast(
+                                source,
+                                inputs,
+                                drive,
+                                region.id,
+                                day,
+                                "training",
+                                split=split,
+                                history=partner is not None
+                                and partner.policy.historical_mileage,
+                            )
+                            data = audit.load_day(
+                                inputs, drive, day, region.directory("cache")
+                            )
+                        audit.inspect(data, selected=forecast)
+                        prepared.add(day, data, forecast)
+                    timing.info["day_cache_bytes"] = store.size
+                    report(cache_bytes=store.size)
+
+            if partner and partner.layout != store.layout:
+                raise ValueError("고정 E0-A와 T의 지점·센터 구성이 다릅니다.")
             before = perf_counter()
 
             def diagnostic(done, total):
@@ -473,7 +619,12 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
     def build(day, seed):
         if independent:
             with measure("build_day"):
-                engine = prepared.engine(day, seed)
+                if campaigns:
+                    engine = prepared.build(
+                        day, seed, "C0", comparison_campaign=campaigns[day]
+                    )[0]
+                else:
+                    engine = prepared.engine(day, seed)
                 engine.measure = measure
                 return engine
         data, forecast = store.get(day)
@@ -522,12 +673,10 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
             self.calibrating = bool(options and "day" in options)
             return super().reset(seed=seed, options=options)
 
-        def step(self, action):
+        def after_step(self, city, result):
             nonlocal collected, replay, started
             if not self.calibrating and not replay and started is None:
                 started = perf_counter()
-            city = self.current
-            result = super().step(action)
             if self.calibrating:
                 if request.precompute_only and stop.is_set():
                     raise _Paused
@@ -561,7 +710,6 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
                 if started is not None
                 else 0,
             )
-            return result
 
     def update(row):
         nonlocal saved_steps
@@ -592,6 +740,7 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
             if request.policy == "E0-A"
             else ActionSpace(request.policy),
             fixed_mileage=partner,
+            mileage_rule=request.mileage_rule,
             state_width=state_width_for(
                 request.purpose, request.policy, history=request.mileage_history
             ),

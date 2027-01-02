@@ -1,5 +1,6 @@
 """서울 내부 자전거의 위치를 추적하고 경계 순유입과 실제 수량을 대조한다."""
 
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -12,6 +13,7 @@ from .citizens import (
     Opportunity,
     RentalWalk,
     ReturnOption,
+    retry_band,
 )
 from .events import EventKind, EventQueue, EventResult, Outcome, Trip, TruckCompletion
 from .network import Interval
@@ -82,10 +84,16 @@ class Fleet:
         rentals: tuple[RentalWalk, ...] = (),
     ) -> None:
         self.queue = queue
+        self.started_at = snapshot.at
         self.external = frozenset(external)
         if self.external.intersection(snapshot.by_station):
             raise ValueError("서울 대여소를 외부 지점으로 지정할 수 없습니다.")
         self.response = response
+        self.citizen_audit = (
+            {kind: Counter() for kind in (EventKind.RENTAL, EventKind.RETURN)}
+            if response.tashu_operating
+            else {}
+        )
         self.options = _ordered_options(snapshot, alternatives)
         self.offer_options = (
             self.options
@@ -145,6 +153,22 @@ class Fleet:
             if isinstance(trip, _RedirectedReturn):
                 raise TypeError("이월 대여 예약에 반납 운행이 있습니다.")
             walk.validate(snapshot, self.external)
+            if self.response.tashu_operating:
+                from .operating import rental_allowed
+
+                move = walk.choice
+                if not rental_allowed(trip.start) or (
+                    move.retry
+                    and (
+                        move.retry_draw is None
+                        or not 0 <= move.retry_draw < move.probability
+                        or move.probability
+                        != self.response.empty_retry_probability(
+                            move.alternative.meters
+                        )
+                    )
+                ):
+                    raise ValueError("이월 대여 영업 시각·재탐색 추첨 근거가 다릅니다.")
             # 이미 수락한 대안이다. 다시 제안하거나 지연 시간을 두 번 더하지 않는다.
             self.pending[trip.trip_id] = walk.choice
             queue.schedule_rental(trip)
@@ -292,6 +316,10 @@ class Fleet:
                     self.offer_options,
                     actions,
                     opportunities=opportunities,
+                    operating_start=self.started_at
+                    if self.response.tashu_operating
+                    else None,
+                    audit=self.citizen_audit.get(kind),
                 )
                 if choice is not None:
                     choices.append(choice)
@@ -316,8 +344,25 @@ class Fleet:
                     and result.outcome is Outcome.APPLIED
                     else 0.0,
                     carried_over=not arrival.retry
-                    and arrival.at.date() < result.at.date(),
+                    and (
+                        arrival.at < self.started_at
+                        if self.response.tashu_operating
+                        else arrival.at.date() < result.at.date()
+                    ),
                 )
+            if self.citizen_audit:
+                audit = self.citizen_audit[kind]
+                if result.retry:
+                    band = retry_band(arrival.alternative.meters)
+                    audit[f"band_{band}_{result.outcome.value}"] += 1
+                if kind is EventKind.RETURN and result.outcome is Outcome.APPLIED:
+                    duration = (result.at - event.start).total_seconds()
+                    if duration > 3600:
+                        audit[
+                            "diverted_late" if result.diverted else "original_late"
+                        ] += 1
+                    elif duration < 300:
+                        audit["short_trip"] += 1
             if kind is EventKind.RETURN and (
                 event.origin not in self.external or arrival is not None
             ):
@@ -330,7 +375,13 @@ class Fleet:
                     or result.outcome in (Outcome.EMPTY, Outcome.FULL)
                 ):
                     retry = self.response.choose(
-                        event, kind, interval, self.options, actions, retry=True
+                        event,
+                        kind,
+                        interval,
+                        self.options,
+                        actions,
+                        retry=True,
+                        audit=self.citizen_audit.get(kind),
                     )
                 if retry is not None:
                     choices.append(retry)
