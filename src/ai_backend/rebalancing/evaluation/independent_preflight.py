@@ -1,6 +1,7 @@
 """A07 · 검증 날짜를 열기 전 학습일 B/C의 조건·보상 신호·판정 기준을 고정한다."""
 
 import json
+import re
 from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import asdict
@@ -102,8 +103,17 @@ def _check_inputs(data, region, day, seed, main, *, historical=False):
 
         verify_tashu_routes(data.get("routes"), str(day))
     expected = "OperatingAverage" if operating else "HistoricalAveragePredictor"
-    if data["predictor"] != expected or not data["profiles_sha256"]:
-        raise ValueError("B/C 공통 과거 평균 입력이 필요합니다.")
+    average = data["predictor"] == expected and not data.get("forecast_model")
+    dynamic = (
+        not operating
+        and data["predictor"] == "DynamicForecast"
+        and data.get("forecast_inference") == "dynamic-v1"
+        and data["lead_minutes"] == 2
+        and re.fullmatch("model-[0-9a-f]{64}", data.get("forecast_model") or "")
+        and re.fullmatch("[0-9a-f]{64}", data.get("profiles_sha256") or "")
+    )
+    if not (average or dynamic) or not data["profiles_sha256"]:
+        raise ValueError("B/C 공통 과거 평균 또는 동적 모델 C 입력이 필요합니다.")
     if main:
         if data["lead_minutes"] != 2 or not data["opening_sha256"]:
             raise ValueError("본 진단은 적용 2분 전 관측 근거가 필요합니다.")
@@ -223,7 +233,7 @@ def _baseline(engine, name):
         not report["first_rental"]["attempts"]
         or not report["coverage"]["forecast_and_range"]
     ):
-        raise ValueError("판정 가능한 최초 대여·과거 평균 기준 표본이 없습니다.")
+        raise ValueError("판정 가능한 최초 대여·예측 기준 표본이 없습니다.")
     return {
         **(
             {
@@ -534,6 +544,8 @@ def load_independent_preflight(
             check_operating_dates(
                 load_registered_split(region, split["version"]), days, DateRole.TRAIN
             )
+        if len({d.get("forecast_model") for d in record["inputs"].values()}) != 1:
+            raise ValueError("진단 기간의 예측기 판본이 다릅니다.")
         criteria = Criteria(**record["criteria"])
         for day in days:
             key = day.isoformat()

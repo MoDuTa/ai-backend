@@ -637,6 +637,10 @@ def test_operating_partner_blocked_before_worker():
     assert req.split_version == "v001"
     with pytest.raises(ValueError, match="규칙"):
         replace(req, split_version="v002", dispatch=TASHU_DISPATCH)
+    dynamic = replace(req, model_id="model-" + "a" * 64, mileage_partner=None)
+    assert dynamic.mileage_rule == "C1" and not dynamic.shared_statistics_allowed
+    with pytest.raises(ValueError, match="과거 평균 B v2"):
+        replace(dynamic, split_version="v002", dispatch=TASHU_DISPATCH)
 
 
 @pytest.mark.parametrize("truck", [False, True])

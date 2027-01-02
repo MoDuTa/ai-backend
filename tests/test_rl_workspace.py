@@ -273,7 +273,11 @@ def test_start_truck_with_rule_mileage(tmp_path, monkeypatch, region):
 
     def page():
         rl_workspace.rl_workspace(
-            slot, lambda: tmp_path, lambda: True, get_region_id=lambda: region
+            slot,
+            lambda: tmp_path,
+            lambda: True,
+            get_region_id=lambda: region,
+            models_dir=tmp_path / "models-t",
         )
 
     async def check():
@@ -301,8 +305,20 @@ def test_start_truck_with_rule_mileage(tmp_path, monkeypatch, region):
             [partner] = user.find(
                 kind=ui.select, content="T 학습 중 마일리지 정책"
             ).elements
-            assert partner.value == "rule"
+            assert partner.value == "C1"
+            expected = {"C0", "C1", "C2", "C3"} if region == "seoul" else {"C1"}
+            assert set(partner.options) == expected
+            [predictor] = user.find(
+                kind=ui.select, content="학습용 수요 예측기"
+            ).elements
+            assert predictor.visible and predictor.enabled
+            selected = "model-" + "a" * 64
             if region == "seoul":
+                with user:
+                    predictor.set_options(
+                        {"average": "과거 평균", selected: "모델 C"}, value=selected
+                    )
+                    partner.set_value("C3")
                 [balance] = user.find(marker="rl-seoul-balanced").elements
                 assert balance.visible and not balance.value
                 with user:
@@ -315,7 +331,10 @@ def test_start_truck_with_rule_mileage(tmp_path, monkeypatch, region):
             assert request.dispatch == DispatchSettings("T08", "R2", split_mode="fixed")
             if region == "seoul":
                 assert request.seoul_balanced_t
-            assert request.mileage_partner is None and request.model_id is None
+            assert request.models_dir == tmp_path / "models-t"
+            assert request.mileage_partner is None
+            assert request.model_id == (selected if region == "seoul" else None)
+            assert request.mileage_rule == ("C3" if region == "seoul" else "C1")
 
     asyncio.run(check())
 
@@ -609,7 +628,7 @@ def test_calendar_previews_roles_and_passes_only_training_days(tmp_path, monkeyp
                 [partner] = user.find(
                     kind=ui.select, content="T 학습 중 마일리지 정책"
                 ).elements
-                assert not partner.enabled and partner.value == "rule"
+                assert not partner.enabled and partner.value == "C1"
             start.click()
             for _ in range(40):
                 if len(captured) == 2 and not slot.occupied:
@@ -618,6 +637,8 @@ def test_calendar_previews_roles_and_passes_only_training_days(tmp_path, monkeyp
             assert len(captured) == 2
             assert (
                 captured[1].split_version == "v002"
+                and captured[1].model_id is None
+                and captured[1].mileage_rule == "C1"
                 and captured[1].dispatch.routing_preset == "T08"
             )
             assert options[1]["capacities"] == {"ST0002": 12}

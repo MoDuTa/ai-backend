@@ -681,6 +681,13 @@ class SimulationEngine:
             if self.operating_day
             and hasattr(self._predictor, "training_profiles_sha256")
             else getattr(self._predictor, "profiles_sha256", None),
+            **(
+                {
+                    "mileage_average_sha256": self._predictor.mileage_average.profiles_sha256
+                }
+                if getattr(self._predictor, "mileage_average", None) is not None
+                else {}
+            ),
             "initial_forecast_sha256": digest(sorted(observation.forecasts.items())),
             "initial_ranges_sha256": digest(sorted(observation.ranges.items())),
             "inventory": [self._planner.safety_stock, self._planner.spare_capacity],
@@ -853,9 +860,37 @@ class SimulationEngine:
             )
             if self.operating_day:
                 self._observation = replace(self._observation, tashu_operating=True)
+            average = getattr(self._predictor, "mileage_average", None)
+            if average is not None:
+                self._observation = replace(
+                    self._observation,
+                    mileage_averages=average.predict(visible, full_plan=False),
+                )
             if window and at == self._first:
                 self._recover = full_plan and not self._observation.projections
         return self._observation
+
+    def _campaign_offers(self):
+        if not isinstance(self._policy, SeoulCampaign):
+            raise TypeError("서울 C0 학습에는 지정 명단과 C0 원장이 필요합니다.")
+        return {
+            key: action.mileage
+            for key, action in self._policy.decide(self.observe()).items()
+        }
+
+    def step_campaign_truck(self, actions):
+        # T의 개입률만 허용한다. 지급액은 명단으로 다시 결정한다.
+        decision = SeparateDecision(
+            self._campaign_offers(),
+            {
+                key: row.intervention
+                for key, row in actions.items()
+                if row.intervention is not None
+            },
+        )
+        plan = self._plan_actions(decision.actions())
+        with self._mutating():
+            return self._execute_step(plan)
 
     def plan(self, actions: Mapping[str, StationAction] | None = None) -> StepPlan:
         """직접 전달한 행동이 있으면 내장 정책 대신 사용한다. 계획만으로 재고는 바뀌지 않는다."""
@@ -863,6 +898,9 @@ class SimulationEngine:
             raise ValueError(
                 "서울 C0의 지정 마일리지를 외부 행동으로 바꿀 수 없습니다."
             )
+        return self._plan_actions(actions)
+
+    def _plan_actions(self, actions):
         self._ensure_usable()
         if self._plan is not None:
             if actions is not None and actions != self._plan.decision.actions:

@@ -10,6 +10,7 @@ from ai_backend.features.registry import (
     GROUP_OUTPUT_COLUMNS,
     RL_SUPPLY,
 )
+from ai_backend.training.period_evidence import empty_target_month
 
 from ..contracts.state import check_lead
 from ..date_split import DateRole, DateSplit, load_registered_split
@@ -310,7 +311,13 @@ def check_evidence(row, cutoff: datetime):
 
 
 def check_model_period(
-    model, first_day: date, purpose: str, *, independent=False, lead_minutes=0
+    model,
+    first_day: date,
+    purpose: str,
+    *,
+    independent=False,
+    lead_minutes=0,
+    retrospective=False,
 ):
     check_lead(lead_minutes)
     training = model.get("training_months") or ()
@@ -344,6 +351,10 @@ def check_model_period(
         available = _at(evidence["available_at"], missing, "모델 사용 가능 시각")
         if available and available > cutoff:
             raise PeriodConflict(f"{purpose} 시작 후에 사용 가능한 모델 C입니다.")
+    elif retrospective and generated:
+        # 회고 T는 파일 생성일 대신 아래 분할·정답·추정 근거의 마감을 적용한다.
+        # 실제 발행 시각은 원본에 남긴다. 명시된 available_at은 위에서 계속 검사한다.
+        available = None
     else:
         # 실제 완료 시각이 과거 평가일보다 늦으면 당시 사용 가능했다는 근거가 아니다.
         available = _at(
@@ -373,7 +384,25 @@ def check_model_period(
         }
     # 각 분할·정답 종류별 마지막 학습 표본과 가장 늦게 확인된 추정 근거를 검사한다.
     checked = set()
+    empty = set()
     for index, row in enumerate(evidence.get("targets", [])):
+        empty_month = empty_target_month(row)
+        if empty_month is not None:
+            partition = row["partition"]
+            if not generated or empty_month not in cutoffs.get(partition, {}):
+                raise PeriodConflict("유효 정답이 없는 월이 학습·선정 분할과 다릅니다.")
+            split = _at(row["split_end"], missing, f"targets[{index}].split_end")
+            expected = datetime.combine(cutoffs[partition][empty_month], time.min, KST)
+            key = (partition, empty_month)
+            if split and split != expected:
+                raise PeriodConflict(
+                    f"{partition} {empty_month} 정답의 split_end가 분할 경계 {expected}와 다릅니다."
+                )
+            if key in empty:
+                raise ValueError("유효 정답이 없는 같은 월의 근거가 중복되었습니다.")
+            if split:
+                empty.add(key)
+            continue
         at = _at(row.get("prediction_at"), missing, f"targets[{index}].prediction_at")
         split = _at(row.get("split_end"), missing, f"targets[{index}].split_end")
         if split and split > cutoff and not generated:
@@ -393,7 +422,9 @@ def check_model_period(
         if at:
             month = at.strftime("%Y-%m")
             if month not in months:
-                raise PeriodConflict("모델 정답 기간이 기록된 사용 범위를 벗어났습니다.")
+                raise PeriodConflict(
+                    "모델 정답 기간이 기록된 사용 범위를 벗어났습니다."
+                )
             if generated:
                 if month not in cutoffs[partition]:
                     raise PeriodConflict("모델 정답 월과 학습·선정 분할이 다릅니다.")
@@ -434,15 +465,28 @@ def check_model_period(
             except InsufficientInput as exc:
                 missing.append(str(exc))
     # 구판에는 분할명이 없지만 검증과 튜닝 마지막 월은 각각 확인한다.
-    required = groups if generated else {
-        "training": (training, "학습"),
-        "validation": (validation, "검증"),
-        "tuning": (tuning, "튜닝"),
-        "refit": (refit, "재학습"),
-        "feature_selection": (selection, "피처 선정"),
-    }
+    required = (
+        groups
+        if generated
+        else {
+            "training": (training, "학습"),
+            "validation": (validation, "검증"),
+            "tuning": (tuning, "튜닝"),
+            "refit": (refit, "재학습"),
+            "feature_selection": (selection, "피처 선정"),
+        }
+    )
+    if checked & empty:
+        raise ValueError(
+            "같은 월의 120분 정답 경계와 유효 정답 없음 근거가 충돌합니다."
+        )
+    verified = checked | empty
     for partition, (group, name) in required.items():
-        if group and (partition if generated else None, max(group)) not in checked:
+        if retrospective and generated:
+            for month in sorted(group):
+                if (partition, month) not in verified:
+                    missing.append(f"120분 {name} 정답 경계 ({month})")
+        elif group and (partition if generated else None, max(group)) not in verified:
             missing.append(f"120분 {name} 정답 경계")
     if not selected:
         missing.append("모델 검증·튜닝 월")

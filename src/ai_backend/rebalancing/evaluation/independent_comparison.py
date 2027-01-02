@@ -33,7 +33,6 @@ from ..regions import (
     TASHU_ASSUMPTIONS,
     TASHU_FLEET_VERSION,
     TASHU_INPUT_VERSION,
-    average_for_split,
     get_region,
 )
 from ..resource_scenario import RESOURCE_SCHEMA, ResourceScenario, comparison_scenarios
@@ -44,7 +43,7 @@ from . import tashu_comparison as tashu
 from .citizen_analysis import citizen_evidence, summarize
 from .day import run_day
 from .economics import CostDay, compare_costs, costs_csv
-from .holdout import check_unused, record_usage
+from .holdout import check_unused
 from .independent_decisions import DecisionAudit
 from .independent_metrics import (
     BATCH_SCHEMA,
@@ -274,6 +273,7 @@ def _play(
         kind,
         split=meta.get("split"),
         history=name == "E0-A" and model.width == 28,
+        truck_comparison="truck_model" in meta,
     )
     policy = {"kind": kind, "execution": execution}
     if name == "E0-A":
@@ -850,6 +850,8 @@ def read_batch(region, key, *, verify=True):
                 and record.get("split") != batch["split"]
             ):
                 raise ValueError("재생 기록과 비교표의 날짜표가 다릅니다.")
+            if record.get("forecast") != batch.get("forecast"):
+                raise ValueError("재생 기록과 비교표의 예측기 판본이 다릅니다.")
             if record.get("dispatch") != batch.get("dispatch") or (
                 batch["schema"] in _WITH_DISPATCH
                 and (
@@ -883,7 +885,6 @@ def read_batch(region, key, *, verify=True):
                             "code_sha256",
                             "preflight_sha256",
                             "truck_preflight_sha256",
-                            "forecast",
                             "input_version",
                             "mapping_version",
                         )
@@ -1086,6 +1087,7 @@ def compare_independent(
     evaluation_seed: int | None = None,
     episode_days: int | None = None,
     campaign_source: str | Path | None = None,
+    models_dir: Path = Path("data/models"),
     daily_budget: bool = False,
     carry_mode=None,
     capacities=None,
@@ -1322,12 +1324,57 @@ def compare_independent(
     ):
         audit.report["date_split"] = split.identity()
         audit.policy(spec["inputs"]["days"], [seed])
-        with archive_batch():
+        from .supervised import truck_forecast, truck_model_source
+
+        with archive_batch(), ExitStack() as stack:
+            source = None
+            if truck and joint.predictor_version.startswith("model-c:"):
+                from ai_backend.training.model_catalog import list_model_runs
+
+                selected = joint.predictor_version.removeprefix("model-c:")
+                progress("T 학습에 사용한 모델 C와 검증 월 피처 확인")
+                runs, _ = list_model_runs(models_dir, drive, region=region)
+                folder = next((r.folder for r in runs if r.identity == selected), None)
+                if folder is None:
+                    raise ValueError(
+                        "T 학습에 사용한 모델 C를 찾지 못했습니다. 동일 판본을 복원하세요."
+                    )
+                scratch = Path(
+                    stack.enter_context(TemporaryDirectory(prefix="rl-t-validation-"))
+                )
+                source = truck_model_source(
+                    folder,
+                    selected,
+                    drive,
+                    area,
+                    days,
+                    purpose,
+                    audit,
+                    scratch,
+                    label="T 검증일",
+                    expected_period_sha256=joint.model_period_sha256,
+                )
+                meta["forecast"] = {
+                    "version": joint.predictor_version,
+                    "model": selected,
+                    "algorithm": source.metadata["algorithm"],
+                    "model_period_mode": "retrospective-targets-v1",
+                    "model_period_sha256": source.metadata["model_period_sha256"],
+                    "months": source.months,
+                }
             for day in days:
                 progress(f"{day} 입력 확인")
                 audit.begin(day)
-                record_usage(split.usage_days(day), "validation", region)
-                forecast = average_for_split(inputs, split, drive, day)
+                forecast = truck_forecast(
+                    source,
+                    inputs,
+                    drive,
+                    region,
+                    day,
+                    "validation",
+                    split=split,
+                    history=model.width == 28,
+                )
                 data = audit.load_day(inputs, drive, day, area.directory("cache"))
                 audit.inspect(data, selected=forecast)
                 originals.add(day, data, forecast)

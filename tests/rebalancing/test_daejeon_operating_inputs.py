@@ -110,6 +110,27 @@ def snapshot(at):
     return NetworkSnapshot(at, (SITE,), lead_minutes=2)
 
 
+@pytest.mark.parametrize("usage", ["training", "validation"])
+def test_truck_forecast_uses_both_operating_dates(tmp_path, monkeypatch, usage):
+    from ai_backend.rebalancing.evaluation import holdout
+    from ai_backend.rebalancing.evaluation.supervised import truck_forecast
+
+    calls = []
+    monkeypatch.setattr(
+        holdout,
+        "record_usage",
+        lambda days, role, area: calls.append((tuple(days), role, area)),
+    )
+    inputs = get_region("daejeon").inputs()
+    args = (inputs, tmp_path, "daejeon", DAY, usage)
+    split = load_registered_split("daejeon", "v002")
+    with pytest.raises(ValueError, match="과거 평균 B v2"):
+        truck_forecast(object(), *args, split=split)
+    assert not calls
+    assert isinstance(truck_forecast(None, *args, split=split), OperatingAverage)
+    assert calls == [((DAY, MID.date()), usage, "daejeon")]
+
+
 def test_calendar_selects_only_new_daejeon(tmp_path):
     from ai_backend.rebalancing.adapters.daejeon_average import load_daejeon_average
     from ai_backend.rebalancing.adapters.seoul_average import load_seoul_average

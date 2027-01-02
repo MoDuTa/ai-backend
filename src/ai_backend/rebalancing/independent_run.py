@@ -320,6 +320,20 @@ class IndependentDays:
                 or self.experiment.lead_minutes != 2
             ):
                 raise ValueError("T 조합·지역·용도·공휴일·마감 시각을 확인하세요.")
+            current_model = getattr(forecast, "metadata", {}).get("model")
+            if model.predictor_version.startswith("model-c:") or current_model:
+                if (
+                    model.predictor_version != f"model-c:{current_model}"
+                    or getattr(forecast, "inference_mode", None) != "dynamic-v1"
+                    or forecast.metadata.get("model_period_sha256")
+                    != model.model_period_sha256
+                ):
+                    raise ValueError("T 학습과 검증의 모델 C 판본이 다릅니다.")
+                if (
+                    getattr(model.policy, "historical_mileage", False)
+                    and getattr(forecast, "mileage_average", None) is None
+                ):
+                    raise ValueError("서울 28열 E0-A에는 별도 과거 평균이 필요합니다.")
             options["independent_policy"] = model.policy
         elif policy in ("B", "C"):
             options["policy"] = NoMileage() if policy == "B" else ForecastMileage()

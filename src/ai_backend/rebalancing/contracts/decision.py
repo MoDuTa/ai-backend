@@ -131,11 +131,14 @@ class PolicyInput:
     # 근무 중이어도 정기 배차 사이에는 T가 재배치에 개입할 수 없다.
     dispatch_due: bool = True
     tashu_operating: bool = False
+    mileage_averages: Mapping[str, StationForecast] | None = None
 
     def truck_input(self):
         """시민 제안 후보와 지급 조건을 트럭 호출에 전달하지 않는다."""
-        if self.tashu_operating and self.offer_network is not None:
-            return replace(self, offer_network=None)
+        if self.mileage_averages is not None or (
+            self.tashu_operating and self.offer_network is not None
+        ):
+            return replace(self, offer_network=None, mileage_averages=None)
         return self
 
     @property
@@ -152,6 +155,10 @@ class PolicyInput:
         if self.tashu_operating and self.region != "daejeon":
             raise ValueError("대전 운영일 정책의 지역을 확인하세요.")
         _count(self.safety_stock)
+        if self.mileage_averages is not None:
+            object.__setattr__(
+                self, "mileage_averages", MappingProxyType(dict(self.mileage_averages))
+            )
         if self.rostered_trucks is not None:
             counts = dict(self.rostered_trucks)
             if counts.keys() != {c.center_id for c in self.snapshot.centers}:

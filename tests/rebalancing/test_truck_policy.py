@@ -176,8 +176,15 @@ def test_truck_ppo():
         )
         == 3
     )
+    predictor = "model-c:model-" + "0" * 64
+    version = execution_version("seoul", "main", predictor, "T")
+    assert version["forecast_model_version"] == predictor
+    assert version["predictor_sha256"] == "0" * 64
+    assert version["model_period_mode"] == "retrospective-targets-v1"
+    with pytest.raises(ValueError, match="해시"):
+        execution_version("seoul", "main", predictor[:-1], "T")
     with pytest.raises(ValueError, match="과거 평균"):
-        execution_version("seoul", "main", "model-c:model-" + "0" * 64, "T")
+        execution_version("seoul", "main", predictor, "E0-A")
 
 
 @pytest.mark.parametrize(

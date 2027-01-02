@@ -210,7 +210,9 @@ def test_two_weeks(tmp_path, monkeypatch, truck):
         return city(day)
 
     monkeypatch.setattr(daejeon, "load_operating_day", load_day)
-    monkeypatch.setattr(runner, "average_for_split", lambda *a: FIXED)
+    from ai_backend.rebalancing import regions
+
+    monkeypatch.setattr(regions, "average_for_split", lambda *a: FIXED)
     monkeypatch.setattr(
         runner.Preflight, "inspect", lambda self, data, **kw: self._check_start(data)
     )
@@ -259,6 +261,7 @@ def test_two_weeks(tmp_path, monkeypatch, truck):
         Event(),
         SimpleQueue(),
         truck=reference,
+        models_dir=tmp_path / "custom-models",
         capacity_json='{"A":10,"B":10}',
         carry_mode=opts["carry_mode"],
         candidate=opts["candidate"],
@@ -666,7 +669,14 @@ def test_operating_selector(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "compare_independent", capture)
 
     def page():
-        workspace.independent_workspace(REGION, lambda: tmp_path, None, Lock(), None)
+        workspace.independent_workspace(
+            REGION,
+            lambda: tmp_path,
+            None,
+            Lock(),
+            None,
+            models_dir=tmp_path / "models-t",
+        )
 
     async def check():
         async with user_simulation(page) as user:
@@ -694,6 +704,7 @@ def test_operating_selector(tmp_path, monkeypatch):
             user.find(kind=ui.button, content="14일 비교 시작").click()
             await user.should_see("합성 설정 전달 완료")
             [options] = captured
+            assert options["models_dir"] == tmp_path / "models-t"
             assert (
                 options["stress"]
                 and options["budget_pair"]

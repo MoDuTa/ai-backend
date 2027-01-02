@@ -204,6 +204,66 @@ def test_unavailable_zero_and_fully_loaded_are_distinct(center, mode):
         assert not city.active.any()
 
 
+@pytest.mark.parametrize(
+    "capacity,projected,month,hour,missing,expected",
+    [
+        (10, -1, 3, 0, None, Mileage.RETURN_200),
+        (10, 0, 3, 0, None, Mileage.RETURN_200),
+        (10, 1.99, 3, 0, None, Mileage.RETURN_100),
+        (10, 2, 3, 0, None, Mileage.NONE),
+        (10, 8, 3, 0, None, Mileage.NONE),
+        (10, 8.01, 3, 0, None, Mileage.RENTAL_100),
+        (10, 10, 3, 0, None, Mileage.RENTAL_200),
+        (1, 1, 3, 0, None, Mileage.RENTAL_200),
+        (2, 1, 3, 0, None, Mileage.RETURN_100),
+        (3, 1.5, 3, 0, None, Mileage.RETURN_100),
+        (3, 2, 3, 0, None, Mileage.RENTAL_100),
+        (10, 10, 12, 0, None, Mileage.NONE),
+        (10, 9, 2, 4, None, Mileage.NONE),
+        (10, 10, 2, 5, None, Mileage.RENTAL_200),
+        (10, 1, 1, 4, None, Mileage.RETURN_100),
+        (10, 0, 1, 4, None, Mileage.RETURN_200),
+        (10, 0, 3, 0, "ranges", None),
+        (10, 10, 3, 0, "projections", None),
+    ],
+)
+def test_tashu_c1_matches_p11_a(capacity, projected, month, hour, missing, expected):
+    from ai_backend.rebalancing.contracts.decision import InventoryProjection
+    from ai_backend.rebalancing.gym_env import RebalancingEnv
+    from ai_backend.rebalancing.truck_partner import rule_name
+
+    obs = at(operating(), month, hour)
+    station = replace(obs.snapshot.stations[0], capacity=capacity)
+    obs = replace(
+        obs,
+        snapshot=replace(obs.snapshot, stations=(station,)),
+        ranges={"a": InventoryRange(0, 1, capacity)},
+        projections={"a": InventoryProjection(projected, 0, 20)},
+    )
+    if missing:
+        obs = replace(obs, **{missing: {}})
+    env = RebalancingEnv(
+        [FIRST.date()],
+        LAYOUT,
+        lambda *_: None,
+        space=T,
+        state_width=57,
+        experiment=Experiment(lead_minutes=2),
+        mileage_rule="C1",
+    )
+    assert env.mileage_rule == rule_name({"policy": "C"}) == "C1"
+    offers = {} if expected is None else {"a": expected}
+    for policy in (env._rule, ForecastMileage()):
+        assert {k: a.mileage for k, a in policy.decide(obs).items()} == offers
+    assert _RuleWithTruck(lambda _: {}).evaluate(obs).offers == offers
+    assert (
+        _RuleWithTruck(lambda _: {}, unpaid=True)
+        .evaluate(obs)
+        .offers.get("a", Mileage.NONE)
+        == Mileage.NONE
+    )
+
+
 def test_conflict_is_visible_only_on_recalculation_and_valid_range():
     obs = operating()
     start = obs.snapshot.at
@@ -248,6 +308,7 @@ def test_actor_critic_and_decision_order_are_independent():
     )
     payment_input = replace(
         base,
+        mileage_averages=base.forecasts,
         snapshot=replace(
             base.snapshot, stations=(replace(s, recent_10m=Usage(400, 100)),)
         ),
@@ -285,6 +346,7 @@ def test_actor_critic_and_decision_order_are_independent():
 
         def route(view):
             assert view.offer_network is None and not hasattr(view, "budget")
+            assert view.mileage_averages is None
             calls.append("T")
             return drive.interventions(view)
 
@@ -459,6 +521,13 @@ def test_versioned_policy_signatures_leave_old_masks_untouched():
         args = ("daejeon", "development", "average", kind)
         assert execution_version(*args)["mask_version"] == old
         assert execution_version(*args, split=identity)["mask_version"] == new
+
+    model = "model-c:model-" + "a" * 64
+    for kind in ("T", "E0-A"):
+        args = ("daejeon", "development", model, kind)
+        assert execution_version(*args, truck_comparison=True)["policy"] == kind
+        with pytest.raises(ValueError, match="과거 평균 B v2"):
+            execution_version(*args, split=identity, truck_comparison=True)
 
 
 def test_r1_gym_and_timeline_agree_on_forced_and_selected_zero():

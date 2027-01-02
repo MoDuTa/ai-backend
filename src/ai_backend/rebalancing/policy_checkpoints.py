@@ -223,6 +223,7 @@ class CheckpointRun:
     drive: Path | None = None
     independent: dict | None = None
     dispatch: DispatchSettings | None = None
+    model_period_sha256: str | None = None
 
     def __post_init__(self):
         check_purpose(self.purpose)
@@ -265,6 +266,11 @@ class CheckpointRun:
             "run_id": self.run_id,
             "input_version": self.input_version,
             "predictor_version": self.predictor_version,
+            **(
+                {"model_period_sha256": self.model_period_sha256}
+                if self.model_period_sha256 is not None
+                else {}
+            ),
             "mapping_version": self.mapping_version,
             "region": self.region,
             "purpose": self.purpose,
@@ -305,7 +311,7 @@ class CheckpointRun:
             spec["mileage_partner"] = (
                 env.fixed_mileage.reference.metadata()
                 if env.fixed_mileage
-                else {"policy": "C"}
+                else {"policy": "C" if env.mileage_rule == "C1" else env.mileage_rule}
             )
         check_checkpoint(
             {"schema": CHECKPOINT_SCHEMA, "spec": spec}, self.region, self.purpose
