@@ -329,6 +329,112 @@ def test_truck_training_from_calendar(tmp_path, monkeypatch, region):
     check_legacy_truck(record, region)
 
 
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("policy", ["E0-A", "T"])
+def test_validation_excludes_damaged_policy_weights(
+    tmp_path, monkeypatch, region, policy
+):
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    from ai_backend.rebalancing.evaluation import independent_comparison as comparison
+    from ai_backend.rebalancing.experiment_settings import TRUCK_EXPERIMENT
+    from ai_backend.rebalancing.fieldops.routing_settings import DispatchSettings
+    from ai_backend.rebalancing.regions import get_region
+    from ai_backend.rebalancing.resource_scenario import ResourceScenario
+    from ai_backend.ui import rl_runs, rl_trends
+
+    monkeypatch.chdir(tmp_path)
+    request = fixture_inputs(monkeypatch, tmp_path, region)
+    request = replace(
+        request,
+        policy=policy,
+        experiment=TRUCK_EXPERIMENT if policy == "T" else request.experiment,
+        dispatch=DispatchSettings("R10", "R1"),
+    )
+    folder = get_region(region).run_path(request.run_id)
+    train_region(tmp_path, request, lambda **_: None, Event())
+    checkpoint = read_latest(folder, region=region)
+    if policy == "E0-A":
+        train_region(
+            tmp_path, checkpoint.request(12, device="cpu"), lambda **_: None, Event()
+        )
+    latest = read_latest(folder, region=region)
+
+    def batch(saved):
+        return {
+            "region": region,
+            "purpose": saved.spec["purpose"],
+            "phase": "validation",
+            "schema": comparison.MATRIX_SCHEMA,
+            "split": saved.spec["date_split"],
+            "model_id": saved.run_id,
+            "model_steps": saved.steps,
+            "policy_sha256": saved.checksum,
+            "truck_model": {
+                "run_id": saved.run_id,
+                "steps": saved.steps,
+                "checksum": saved.checksum,
+            },
+            "seed": 42,
+            "created": "2026-12-01",
+            "matrix": {},
+            "reports": {
+                ResourceScenario(region).label: {
+                    "metrics": {
+                        policy: {
+                            "rental_rate": 0.1,
+                            "return_rate": None,
+                            "approved_points": 0,
+                            "distance_m": 1000,
+                        }
+                    }
+                }
+            },
+        }
+
+    batches = {"first": batch(checkpoint), "second": batch(checkpoint)}
+    remaining = []
+    if policy == "E0-A":
+        assert latest.steps > checkpoint.steps
+        batches["latest"] = batch(latest)
+        remaining = ["latest"]
+    monkeypatch.setattr(comparison, "list_batches", lambda _: list(batches))
+    monkeypatch.setattr(
+        comparison, "read_batch", lambda region, key, verify=True: batches[key]
+    )
+
+    saved_step = folder / f"step-{checkpoint.steps:09d}"
+    weights = saved_step / "policy.pt"
+    latest_weights = folder / f"step-{latest.steps:09d}" / "policy.pt"
+    original = weights.read_bytes()
+    metadata = [saved_step / "manifest.json", saved_step / "COMPLETE"]
+    before = [path.read_bytes() for path in metadata]
+    hashed = []
+    checksum = rl_runs.checksum
+
+    def track_checksum(path):
+        hashed.append(path)
+        return checksum(path)
+
+    monkeypatch.setattr(rl_runs, "checksum", track_checksum)
+    assert read_latest(folder, region=region).steps == latest.steps
+    assert not hashed
+    expected_reads = list(dict.fromkeys((weights, latest_weights)))
+
+    def check_records(expected, failures):
+        hashed.clear()
+        records, skipped = rl_trends.validation_points(latest)
+        assert ([row["id"] for row in records], skipped) == (expected, failures)
+        assert hashed == expected_reads
+
+    check_records(["first", "second", *remaining], 0)
+    weights.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+    assert [path.read_bytes() for path in metadata] == before
+    check_records(remaining, 2)
+    weights.write_bytes(original)
+    check_records(["first", "second", *remaining], 0)
+
+
 def check_matrix(tmp_path, monkeypatch, region, ref, truck):
     import os
 

@@ -7,6 +7,7 @@ from datetime import date, timedelta
 from hashlib import sha256
 from pathlib import Path
 
+from ai_backend.features.data_versions import checksum
 from ai_backend.rebalancing.date_split import check_split_version
 from ai_backend.rebalancing.engine import CitizenResponse
 from ai_backend.rebalancing.engine.mileage import (
@@ -373,14 +374,21 @@ def read_latest(folder: Path, *, region: str = SEOUL) -> SavedRun | None:
     return read_step(folder, steps, region=region)
 
 
-def read_step(folder: Path, steps: int, *, region: str) -> SavedRun:
-    """비교표가 가리키는 단계만 읽는다. 최신 단계로 대체하지 않는다."""
-    if folder != get_region(region).run_path(folder.name) or type(steps) is not int or steps <= 0:
+def read_step(
+    folder: Path, steps: int, *, region: str, verify_policy: bool = False
+) -> SavedRun:
+    """지정 단계의 기록을 읽고, 검증 요청 시 가중치 파일도 대조한다."""
+    if (
+        folder != get_region(region).run_path(folder.name)
+        or type(steps) is not int
+        or steps <= 0
+    ):
         raise ValueError("잘못된 실행 경로 또는 단계")
     path = folder / f"step-{steps:09d}"
     manifest = path / "manifest.json"
     marker = path / "COMPLETE"
-    for file in (manifest, marker, path / "policy.pt", path / "resume.pt"):
+    policy = path / "policy.pt"
+    for file in (manifest, marker, policy, path / "resume.pt"):
         if file.resolve() != file or not file.is_file():
             raise ValueError("저장 파일 누락 또는 경로 오류")
     data = manifest.read_bytes()
@@ -395,12 +403,15 @@ def read_step(folder: Path, steps: int, *, region: str) -> SavedRun:
         or sum(u["steps"] for u in record["updates"]) != steps
     ):
         raise ValueError("실행 기록 불일치")
+    policy_checksum = record["sha256"]["policy.pt"]
+    if verify_policy and checksum(policy) != policy_checksum:
+        raise ValueError("체크포인트 체크섬 불일치: policy.pt")
     saved = SavedRun(
         folder.name,
         steps,
         record["spec"],
         record["updates"],
-        record["sha256"]["policy.pt"],
+        policy_checksum,
         manifest.stat().st_mtime,
         device_label=record.get("device_label", "CPU"),
     )

@@ -124,7 +124,7 @@ def validation_points(saved):
     region = saved.spec["region"]
     folder = get_region(region).run_path(saved.run_id)
     rows, skipped = [], 0
-    checked = {}
+    checked: dict[int, str | None] = {}
     for key in list_batches(region):
         try:
             meta = read_batch(region, key, verify=False)
@@ -137,7 +137,9 @@ def validation_points(saved):
                 continue
             step, digest = ref
             if step not in checked:
-                checkpoint = read_step(folder, step, region=region)
+                # 실패한 단계도 한 번의 조회에서 다시 읽지 않는다.
+                checked[step] = None
+                checkpoint = read_step(folder, step, region=region, verify_policy=True)
                 if (
                     not _same_run_spec(checkpoint.spec, saved.spec)
                     or checkpoint.updates != saved.updates[: len(checkpoint.updates)]
@@ -145,7 +147,7 @@ def validation_points(saved):
                 ):
                     raise ValueError("다른 실행의 체크포인트")
                 checked[step] = checkpoint.checksum
-            if checked[step] != digest:
+            if checked[step] is None or checked[step] != digest:
                 raise ValueError("정책 체크섬 불일치")
             batch = read_batch(region, key)
             if batch != meta:

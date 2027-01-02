@@ -129,7 +129,12 @@ def test_validation_requires_exact_step_hash_and_split(
 
     monkeypatch.setattr(comparison, "list_batches", lambda _: ["batch"])
     monkeypatch.setattr(comparison, "read_batch", read)
-    monkeypatch.setattr(rl_trends, "read_step", lambda folder, n, region: older)
+
+    def read_checkpoint(folder, n, *, region, verify_policy):
+        assert verify_policy
+        return older
+
+    monkeypatch.setattr(rl_trends, "read_step", read_checkpoint)
     rows, skipped = rl_trends.validation_points(model)
     assert skipped == 0 and verified == ["batch"]
     assert rows[0]["steps"] == 10 and rows[0]["rental_rate"] == 10
@@ -144,6 +149,6 @@ def test_validation_requires_exact_step_hash_and_split(
         assert rl_trends.validation_points(model) == ([], 1)
     older = replace(older, spec=old_spec, updates=[{"steps": 10}])
     assert rl_trends.validation_points(model) == ([], 1)
-    monkeypatch.setattr(rl_trends, "read_step", lambda folder, n, region: model)
+    older = model
     assert rl_trends.validation_points(model) == ([], 1)
     assert verified == ["batch"]
