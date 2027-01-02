@@ -209,6 +209,8 @@ class IndependentDays:
                 if (
                     model.predictor_version != f"model-c:{current_model}"
                     or getattr(forecast, "inference_mode", None) != "dynamic-v1"
+                    or forecast.metadata.get("model_period_sha256")
+                    != model.model_period_sha256
                 ):
                     raise ValueError("T 학습과 검증의 모델 C 판본이 다릅니다.")
                 if (

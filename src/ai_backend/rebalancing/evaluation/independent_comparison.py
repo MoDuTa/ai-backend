@@ -1002,12 +1002,14 @@ def compare_independent(
                     audit,
                     scratch,
                     label="T 검증일",
+                    expected_period_sha256=joint.model_period_sha256,
                 )
                 meta["forecast"] = {
                     "version": joint.predictor_version,
                     "model": selected,
                     "algorithm": source.metadata["algorithm"],
                     "model_period_mode": "retrospective-targets-v1",
+                    "model_period_sha256": source.metadata["model_period_sha256"],
                     "months": source.months,
                 }
             for day in days:

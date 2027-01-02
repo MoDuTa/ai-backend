@@ -312,6 +312,14 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
         raise ValueError("선택 후 공유 날짜표가 바뀌었습니다. 날짜표를 새로고침하세요.")
     split.require_training_days(days)
     if saved:
+        if (
+            request.policy == "T"
+            and request.model_id
+            and not saved.spec.get("model_period_sha256")
+        ):
+            raise ValueError(
+                "T 저장본에 모델 C 기간 근거 해시가 없습니다. 새 학습을 시작하세요."
+            )
         check_resume_dates(saved.spec, identity, days)
         if saved.request(
             request.steps, models_dir=request.models_dir, device=request.device
@@ -448,6 +456,13 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
                         audit,
                         Path(tmp),
                         label="T 학습일",
+                        expected_period_sha256=(
+                            saved.spec["model_period_sha256"] if saved else None
+                        ),
+                    )
+                    checkpoint = replace(
+                        checkpoint,
+                        model_period_sha256=source.metadata["model_period_sha256"],
                     )
                 for day in days:
                     if stop.is_set():

@@ -1460,11 +1460,34 @@ def test_truck_dynamic_training_and_matrix(
     area = regions.get_region(region)
     inputs = replace(area.inputs(), training_sets=lambda _: tmp_path)
     monkeypatch.setitem(regions._REGIONS, region, replace(area, inputs=lambda: inputs))
+    period_evidence = {
+        "schema_version": 1,
+        "artifact_available_at": "2026-12-10T00:00:00+09:00",
+        "targets": [
+            {
+                "partition": partition,
+                "kind": "transactions",
+                "minutes": 120,
+                "prediction_at": f"{month}-15T12:00:00+09:00",
+                "target_end": f"{month}-15T14:00:00+09:00",
+                "split_end": f"{following}-01T00:00:00+09:00",
+            }
+            for partition, month, following in [
+                ("training", "2024-10", "2024-11"),
+                ("validation", "2024-11", "2024-12"),
+            ]
+        ],
+    }
     selected = replace(
         monthly_model,
         training_months=("2024-10",),
         validation_months=("2024-11",),
-        manifest={"region": region, "max_minutes": 120, "category_values": {}},
+        manifest={
+            "region": region,
+            "max_minutes": 120,
+            "category_values": {},
+            "period_evidence": period_evidence,
+        },
     )
     mid = "model-" + "a" * 64
     monkeypatch.setattr(type(selected), "identity", mid)
@@ -1564,8 +1587,31 @@ def test_truck_dynamic_training_and_matrix(
     monkeypatch.setattr(model_catalog, "list_model_runs", local_models)
     with pytest.raises(ValueError, match="모델 C를 찾지"):
         compare_pair()
+    from ai_backend.rebalancing.evaluation import input_versions
+    from ai_backend.rebalancing.evaluation.periods import KST
+
+    period_hash = saved.spec["model_period_sha256"]
+    assert period_hash == final.spec["model_period_sha256"]
+    # 같은 가중치와 ID를 가진 사본이 검증일 기준으로는 미래가 아니어도,
+    # 학습 시각보다 1초 늦은 근거로 변경되면 피처를 읽기 전에 막는다.
+    period_evidence["available_at"] = (
+        datetime.combine(req.first, time(), KST) - timedelta(seconds=119)
+    ).isoformat()
+    assert selected.identity == mid
+    with monkeypatch.context() as guard:
+        guard.setattr(
+            input_versions,
+            "check_feature_periods",
+            lambda *args, **kwargs: pytest.fail("바뀐 기간 근거에서 검증 피처를 읽음"),
+        )
+        with pytest.raises(ValueError, match="T 학습 당시의 모델 C 기간 근거"):
+            compare_pair(models_dir=truck.models_dir)
+    del period_evidence["available_at"]
+    period_evidence["artifact_available_at"] = "2026-12-11T00:00:00+09:00"
+    period_evidence["targets"].reverse()
     batch = compare.read_batch(region, compare_pair(models_dir=truck.models_dir))
     assert batch["forecast"]["model"] == mid
+    assert batch["forecast"]["model_period_sha256"] == period_hash
     assert len(batch["rows"]) == 6 * len(days)
 
 

@@ -39,6 +39,7 @@ class TruckInference:
     policy: SplitPolicy
     training_partner: dict
     predictor_version: str
+    model_period_sha256: str | None = None
 
     @property
     def name(self):
@@ -94,6 +95,12 @@ class TruckInference:
             )
         ):
             raise ValueError("선택한 T 모델·가중치·예측기 판본을 확인하세요.")
+        if spec["predictor_version"].startswith("model-c:") and not spec.get(
+            "model_period_sha256"
+        ):
+            raise ValueError(
+                "T 저장본에 모델 C 기간 근거 해시가 없습니다. 새 학습을 시작하세요."
+            )
         if not any(sum(u["actions"]) > u["forced_actions"] for u in record["updates"]):
             raise ValueError("T의 유효 선택이 없어 검증할 수 없습니다.")
         split = verify_registered_split(drive, region, spec["date_split"]["version"])
@@ -153,4 +160,5 @@ class TruckInference:
             policy,
             spec["mileage_partner"],
             spec["predictor_version"],
+            spec.get("model_period_sha256"),
         )

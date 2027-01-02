@@ -238,7 +238,7 @@ class ModelCSource:
         profile = selected.profile
         if Path(profile).name != profile or not profile.startswith("features-"):
             raise ValueError("모델의 피처 조합 경로를 확인하세요.")
-        self.model = snapshot_model(selected, scratch / "model")
+        self.model = selected = snapshot_model(selected, scratch / "model")
         self.columns = selected.columns
         self.source = selected.horizon.dataset_root(datasets) / selected.profile
         self.month = None
@@ -358,8 +358,47 @@ class ModelCSource:
         )
 
 
+def truck_model_period_sha256(metadata: dict) -> str:
+    """회고 실험에 적용된 월, 정답 근거와 명시적인 사용 가능 시각을 고정한다."""
+    months = {
+        key: sorted(set(metadata.get(key) or ()))
+        for key in (
+            "training_months",
+            "validation_months",
+            "tuning_months",
+            "copied_validation_months",
+            "refit_months",
+            "feature_selection_months",
+        )
+    }
+    evidence = dict(metadata.get("period_evidence") or {})
+    if evidence.get("schema_version") == 1:
+        # v1 회고 검사는 게시일을 사용하지 않는다. 사본의 발행일은 달라질 수 있다.
+        evidence.pop("artifact_available_at", None)
+        evidence["optuna_training_months"] = sorted(
+            set(evidence.get("optuna_training_months") or ())
+        )
+        evidence["targets"] = sorted(
+            evidence.get("targets", ()), key=lambda row: json.dumps(row, sort_keys=True)
+        )
+    payload = json.dumps(
+        {**months, "period_evidence": evidence}, sort_keys=True, separators=(",", ":")
+    )
+    return sha256(payload.encode()).hexdigest()
+
+
 def truck_model_source(
-    folder, model_id, drive, region, days, purpose, audit, scratch, *, label
+    folder,
+    model_id,
+    drive,
+    region,
+    days,
+    purpose,
+    audit,
+    scratch,
+    *,
+    label,
+    expected_period_sha256=None,
 ):
     """회고 T 학습과 검증 모두 동일한 동적 입력과 마감을 사용한다."""
     from .input_versions import check_feature_periods
@@ -376,6 +415,10 @@ def truck_model_source(
     )
     if source.metadata["model"] != model_id:
         raise ValueError("선택 후 모델 C 판본이 변경되었습니다.")
+    period_sha256 = truck_model_period_sha256(source.metadata)
+    if expected_period_sha256 is not None and period_sha256 != expected_period_sha256:
+        raise ValueError("T 학습 당시의 모델 C 기간 근거와 현재 사본이 다릅니다.")
+    source.metadata["model_period_sha256"] = period_sha256
     audit.model(source.metadata, min(days), label, retrospective=True)
     check_feature_periods(source, days, purpose, label=label)
     return source

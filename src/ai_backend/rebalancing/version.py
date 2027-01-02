@@ -215,6 +215,17 @@ def check_checkpoint(record: dict, region: str, purpose: str | None = None) -> N
                 f"{kind} 체크포인트의 지역·관측 판본·기준선 기록을 확인하세요."
             )
     predictor = spec["predictor_version"]
+    if "model_period_sha256" in spec:
+        period = spec["model_period_sha256"]
+        if (
+            kind != "T"
+            or not predictor.startswith("model-c:")
+            or not isinstance(period, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", period)
+        ):
+            raise ValueError(
+                "T 체크포인트의 모델 C 기간 근거 해시가 올바르지 않습니다."
+            )
     expected = execution_version(
         region, spec.get("purpose"), predictor, kind, history=history
     )
