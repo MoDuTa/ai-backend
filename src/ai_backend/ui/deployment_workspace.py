@@ -15,6 +15,7 @@ from ai_backend.inference.split_package import (
 )
 
 from .deployment_models import list_deployment_models, policy_candidate
+from .deployment_publication import publication_panel
 from .workspace_elements import empty_state, workspace_heading
 
 
@@ -381,4 +382,5 @@ def deployment_workspace(models: Path, drive, region: str, output: Path):
                     check_button = ui.button(
                         "재검증", icon="fact_check", on_click=verify
                     ).props("outline")
+            publication_panel(region, lambda: packages.get(package_picker.value))
     return refresh

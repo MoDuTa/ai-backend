@@ -467,6 +467,8 @@ PyTorch가 텐서 자료형을 암묵적으로 바꾸면 로딩 자체는 성공
 
 [학습 플랫폼 배포 작업](../../src/ai_backend/inference/split_package.py)은 모델 C와 E0-A를 묶고 트럭은 규칙 배차 또는 T 중 하나를 고른다. 정책 변환 시 원본 완료 해시를 대조한다. 관측·행동 정의·정규화·가중치와 복원에 필요한 학습 근거를 보존하고 재개 파일을 제외한다. 공유 검토 근거를 기록한 뒤 선택한 회차에 운영 로더로 복원한다. 같은 입력에서 확인한 E0-A 지급 결과를 저장하고 수요 예측·배차 평균·대여소 매핑 범위를 집계한다. `deployment.json`의 `release`에 운영 조합안을 담고 적용 승인은 게시 절차에서 진행한다.
 
+[S3 게시 도구](../../src/ai_backend/inference/s3_deployment.py)는 운영 경로의 파일에 SHA-256과 조건부 쓰기를 적용한다. 같은 내용은 재사용하고 파일 대조가 끝나면 `models/<지역>/deployments/<묶음 판본>/deployment.json`을 게시한다. 운영 전환에서 원격 파일과 최신 기준판으로 복원한 뒤 `models/<지역>/active.json`을 갱신한다. 직전 포인터는 `models/<지역>/releases/<묶음 판본>/active.json`에 보존한다. 첫 전환은 객체 없음 조건, 기존 포인터 교체는 조회한 ETag의 일치 조건을 사용한다. [S3 조건부 쓰기](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
+
 ### 배포 묶음 점검
 
 - `python -m ai_backend.inference.server --mode split`으로 실행한다. 기존 v1과 통합 v2는 각각 `--mode v1`, `--mode v2`다. [분리형 이미지](../../Dockerfile.split)는 `uv sync --locked --only-group inference-s3 --only-group rl`로 네 가지 회귀 알고리즘과 CPU PyTorch를 설치한다. 모델 파일 복원용 임시 디렉터리에 쓰기 권한이 필요하다. 읽기 전용 컨테이너에서는 `/tmp`에 모델 파일 크기를 고려한 임시 볼륨을 제공한다.
