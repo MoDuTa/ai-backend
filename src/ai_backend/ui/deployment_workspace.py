@@ -2,6 +2,7 @@
 
 import json
 from datetime import date, datetime
+from functools import partial
 from pathlib import Path
 
 from nicegui import run, ui
@@ -14,7 +15,11 @@ from ai_backend.inference.split_package import (
     release_at,
 )
 
-from .deployment_models import list_deployment_models, policy_candidate
+from .deployment_models import (
+    DeploymentCandidate,
+    list_deployment_models,
+    policy_candidate,
+)
 from .workspace_elements import empty_state, workspace_heading
 
 
@@ -43,18 +48,25 @@ def _calendars(path: Path) -> dict[int, Path]:
     return {int(f.stem): f for f in files if f.stem.isascii() and f.stem.isdigit()}
 
 
-def _to_source(row, steps):
+def _to_source(row, steps=None):
     if row is None:
         raise ValueError("필수 모델을 선택하세요.")
     if steps is not None and row.steps != steps:
-        row = policy_candidate(row.region, row.run_id, steps)
+        raise ValueError("선택한 학습 단계의 조회를 완료하세요.")
     if row.blocked_reason is not None:
         raise ValueError(row.blocked_reason)
     return ModelSource(row.folder, row.manifest_sha256)
 
 
+def _candidate_key(row: DeploymentCandidate) -> str:
+    return f"{row.folder.as_posix()}#{row.manifest_sha256}"
+
+
 def deployment_workspace(models: Path, drive, region: str, output: Path):
-    rows = []
+    candidates: dict[str, DeploymentCandidate] = {}
+    earlier: dict[str, DeploymentCandidate] = {}
+    step_requests: dict[str, object] = {}
+    step_errors: dict[str, str] = {}
     busy = False
     pending = False
     packages = {}
@@ -79,20 +91,50 @@ def deployment_workspace(models: Path, drive, region: str, output: Path):
         )
 
     def item(picker):
-        value = picker.value
-        return (
-            rows[int(value)] if isinstance(value, str) and value.isdecimal() else None
-        )
+        return candidates.get(picker.value)
+
+    def policy_selection(picker, step):
+        row = item(picker)
+        if row is None or step.value == row.steps:
+            return row
+        selected = earlier.get(row.kind)
+        if (
+            selected is not None
+            and selected.folder.parent == row.folder.parent
+            and selected.steps == step.value
+        ):
+            return selected
+        return None
 
     def show_details():
         detail.clear()
         with detail:
-            selected = [r for p in (forecast, mileage, truck) if (r := item(p))]
-            for row in selected:
+            for picker, step in (
+                (forecast, None),
+                (mileage, mileage_step),
+                (truck, truck_step),
+            ):
+                base = item(picker)
+                if base is None:
+                    continue
+                row = base if step is None else policy_selection(picker, step)
+                if row is None:
+                    ui.label(
+                        step_errors.get(
+                            base.kind, "선택한 학습 단계의 정보를 불러오는 중이에요."
+                        )
+                    ).classes("subtle")
+                    continue
+                if row.blocked_reason:
+                    ui.label(row.blocked_reason).classes("subtle")
+                    continue
                 text = " · ".join(
                     f"{key.upper()} {value:.3g}" for key, value in row.metrics.items()
                 )
-                ui.label(f"{row.title} · {row.source}").classes("font-medium")
+                parts = [row.title, row.source]
+                if row.steps is not None:
+                    parts.append(f"{row.steps:,}스텝")
+                ui.label(" · ".join(parts)).classes("font-medium")
                 if row.training or row.validation or text:
                     learned = (
                         f"학습 {row.training[0]}~{row.training[-1]}"
@@ -111,8 +153,12 @@ def deployment_workspace(models: Path, drive, region: str, output: Path):
                     f"입력 열 {len(row.columns)}개", icon="table_chart"
                 ).classes("w-full"):
                     ui.label(", ".join(row.columns)).classes("text-sm break-words")
+        update_controls()
 
-    def on_pick(picker, step):
+    def on_pick(kind, picker, step):
+        step_requests.pop(kind, None)
+        step_errors.pop(kind, None)
+        earlier.pop(kind, None)
         row = item(picker)
         step.set_options(
             list(row.available_steps) if row else [], value=row.steps if row else None
@@ -120,21 +166,74 @@ def deployment_workspace(models: Path, drive, region: str, output: Path):
         step.set_visibility(row is not None)
         show_details()
 
+    async def load_step(kind, picker, step):
+        earlier.pop(kind, None)
+        step_errors.pop(kind, None)
+        row, selected_step = item(picker), step.value
+        request = object()
+        step_requests[kind] = request
+        show_details()
+        if row is None or selected_step is None or selected_step == row.steps:
+            return
+        try:
+            selected = await run.io_bound(
+                policy_candidate, region, row.run_id, selected_step
+            )
+            if selected.kind != kind or selected.folder.parent != row.folder.parent:
+                raise ValueError("선택한 실행의 체크포인트가 아닙니다.")
+        except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+            if step_requests.get(kind) is request:
+                step_errors[kind] = f"학습 단계 조회 실패 · {exc}"
+                show_details()
+            return
+        if (
+            step_requests.get(kind) is request
+            and item(picker) is row
+            and step.value == selected_step
+        ):
+            earlier[kind] = selected
+            show_details()
+
     def show_coverage(coverage):
         return (
             f"연결 대여소 {coverage['mapped']:,}곳 · 수요 예측 {coverage['forecast']:,}곳"
             f" · 배차용 평균 {coverage['average']:,}곳 · 모델 범위 밖 {coverage['unmapped']:,}곳"
         )
 
+    def update_controls():
+        selected_mileage = policy_selection(mileage, mileage_step)
+        selected_truck = policy_selection(truck, truck_step)
+        build_button.set_enabled(
+            not busy
+            and item(forecast) is not None
+            and selected_mileage is not None
+            and selected_mileage.blocked_reason is None
+            and (
+                truck.value == "rule"
+                or (
+                    selected_truck is not None and selected_truck.blocked_reason is None
+                )
+            )
+        )
+
     def set_busy(value):
         nonlocal busy
         busy = value
-        for button in (reload_button, build_button, check_button):
-            button.set_enabled(not value)
+        for field in (
+            reload_button,
+            check_button,
+            forecast,
+            mileage,
+            mileage_step,
+            truck,
+            truck_step,
+        ):
+            field.set_enabled(not value)
         spinner.set_visibility(value)
+        update_controls()
 
     async def refresh():
-        nonlocal rows, packages, pending
+        nonlocal candidates, packages, pending
         if busy:
             pending = True
             return
@@ -146,9 +245,15 @@ def deployment_workspace(models: Path, drive, region: str, output: Path):
                 rows, errors = await run.io_bound(
                     list_deployment_models, models, location, region=region
                 )
-                packages = await run.io_bound(saved_packages, output, region)
+                refreshed_packages = await run.io_bound(saved_packages, output, region)
                 if not pending and drive() == location:
                     break
+            for picker in (forecast, mileage, truck):
+                picker.set_value(None)
+            candidates = {
+                _candidate_key(row): row for row in rows if not row.blocked_reason
+            }
+            packages = refreshed_packages
             for kind, picker, step in (
                 ("forecast", forecast, None),
                 ("mileage", mileage, mileage_step),
@@ -157,16 +262,16 @@ def deployment_workspace(models: Path, drive, region: str, output: Path):
                 options = {"rule": "규칙 배차"} if kind == "truck" else {}
                 options.update(
                     {
-                        str(i): f"{row.title} · {row.algorithm} · {row.source}"
-                        for i, row in enumerate(rows)
-                        if row.kind == kind and not row.blocked_reason
+                        key: f"{row.title} · {row.algorithm} · {row.source}"
+                        for key, row in candidates.items()
+                        if row.kind == kind
                     }
                 )
                 picker.set_options(options, value="rule" if kind == "truck" else None)
                 if step is not None:
-                    on_pick(picker, step)
-            count = sum(not row.blocked_reason for row in rows)
-            status.set_text(f"배포 후보 {count}개")
+                    on_pick(kind, picker, step)
+            count = len(candidates)
+            catalog_status.set_text(f"배포 후보 {count}개")
             show_details()
             if not count:
                 with detail:
@@ -194,8 +299,9 @@ def deployment_workspace(models: Path, drive, region: str, output: Path):
                 if package_picker.value in packages
                 else None,
             )
+            package_warning.set_text("")
         except (OSError, ValueError) as exc:
-            status.set_text(f"목록 조회 실패 · {exc}")
+            catalog_status.set_text(f"목록 조회 실패 · {exc}")
         finally:
             set_busy(False)
 
@@ -210,7 +316,7 @@ def deployment_workspace(models: Path, drive, region: str, output: Path):
 
     async def build():
         nonlocal packages
-        if busy:
+        if busy or not build_button.enabled:
             return
         set_busy(True)
 
@@ -231,12 +337,7 @@ def deployment_workspace(models: Path, drive, region: str, output: Path):
                 raise TypeError(
                     "센터 매핑은 서비스 ID와 학습 ID의 JSON 객체여야 합니다."
                 )
-            [c, e, t] = [
-                _to_source(row, step) if row is not None else None
-                for row, step in selected
-            ]
-            if c is None or e is None:
-                raise ValueError("수요 예측과 마일리지 모델을 선택하세요.")
+            c, e, t = selected
             inputs = BundleInputs(
                 c,
                 e,
@@ -259,9 +360,15 @@ def deployment_workspace(models: Path, drive, region: str, output: Path):
             target, coverage = await run.io_bound(
                 operation,
                 (
-                    (item(forecast), None),
-                    (item(mileage), mileage_step.value),
-                    (item(truck), truck_step.value),
+                    _to_source(item(forecast)),
+                    _to_source(
+                        policy_selection(mileage, mileage_step), mileage_step.value
+                    ),
+                    None
+                    if truck.value == "rule"
+                    else _to_source(
+                        policy_selection(truck, truck_step), truck_step.value
+                    ),
                 ),
                 version.value.strip(),
                 path(stations),
@@ -273,13 +380,23 @@ def deployment_workspace(models: Path, drive, region: str, output: Path):
                 approval.value,
                 path(neighbors) if neighbors.value.strip() else None,
             )
-            packages = await run.io_bound(saved_packages, output, region)
+        except Exception as exc:  # noqa: BLE001 - 화면에서 파일·모델 검증 실패를 표시한다.
+            status.set_text(f"패키지 생성 실패 · {exc}")
+        else:
+            packages[target.name] = target
             package_picker.set_options(list(packages), value=target.name)
             check_slot.set_value(at.replace(tzinfo=None).isoformat())
             status.set_text("패키지 생성 완료 · " + show_coverage(coverage))
+            saved_path.set_text(str(target))
             ui.notify(f"{place} {target.name} 패키지를 저장했어요.", type="positive")
-        except Exception as exc:  # noqa: BLE001 - 화면에서 파일·모델 검증 실패를 표시한다.
-            status.set_text(f"패키지 생성 실패 · {exc}")
+            try:
+                refreshed = await run.io_bound(saved_packages, output, region)
+            except (OSError, ValueError) as exc:
+                package_warning.set_text(f"저장된 패키지 목록 갱신 실패 · {exc}")
+            else:
+                packages = {**refreshed, target.name: target}
+                package_picker.set_options(list(packages), value=target.name)
+                package_warning.set_text("")
         finally:
             set_busy(False)
             if pending:
@@ -312,6 +429,9 @@ def deployment_workspace(models: Path, drive, region: str, output: Path):
                 reload_button = ui.button(
                     "목록 새로고침", icon="refresh", on_click=refresh
                 ).props("flat")
+            catalog_status = ui.label("모델 목록을 불러오는 중이에요.").classes(
+                "subtle"
+            )
             forecast = model_picker("수요 예측 · 모델 C 120분")
             mileage = model_picker("마일리지 · E0-A")
             mileage_step = (
@@ -328,8 +448,12 @@ def deployment_workspace(models: Path, drive, region: str, output: Path):
             detail = ui.column().classes("w-full gap-1")
             excluded = ui.column().classes("w-full")
             forecast.on_value_change(lambda: show_details())
-            mileage.on_value_change(lambda: on_pick(mileage, mileage_step))
-            truck.on_value_change(lambda: on_pick(truck, truck_step))
+            mileage.on_value_change(lambda: on_pick("mileage", mileage, mileage_step))
+            truck.on_value_change(lambda: on_pick("truck", truck, truck_step))
+            mileage_step.on_value_change(
+                partial(load_step, "mileage", mileage, mileage_step)
+            )
+            truck_step.on_value_change(partial(load_step, "truck", truck, truck_step))
             for step in (mileage_step, truck_step):
                 step.set_visibility(False)
 
@@ -361,10 +485,9 @@ def deployment_workspace(models: Path, drive, region: str, output: Path):
                     spinner = ui.spinner().classes("text-primary")
                     spinner.set_visibility(False)
                 status = (
-                    ui.label("모델 목록을 불러오는 중이에요.")
-                    .classes("subtle break-words")
-                    .props('role="status"')
+                    ui.label("").classes("subtle break-words").props('role="status"')
                 )
+                saved_path = ui.label("").classes("subtle break-all")
             with ui.element("section").classes("dashboard-card"):
                 workspace_heading("저장된 배포 패키지", "fact_check")
                 ui.label(str(output / region)).classes("subtle break-all")
@@ -381,4 +504,6 @@ def deployment_workspace(models: Path, drive, region: str, output: Path):
                     check_button = ui.button(
                         "재검증", icon="fact_check", on_click=verify
                     ).props("outline")
+                package_warning = ui.label("").classes("subtle").props('role="status"')
+    update_controls()
     return refresh
