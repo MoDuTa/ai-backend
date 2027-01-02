@@ -97,6 +97,14 @@
 
 **[합성 검증] 8단계 평가·재생**　[두 주 검사](../../../tests/rebalancing/test_tashu_evaluation.py)의 지점 두 곳과 고정 판단으로 3정책 기본·전체 이월·한도 대조 112행과 6정책 기본·결합 후보 민감도 308행을 독립 실행해 임시 폴더의 비교표·CSV·재생 근거를 대조한다. 표본 부족으로 보류하는 사례다. [보정 검사](../../../tests/rebalancing/test_calibrate.py)는 합성 일별 실적에서 승인액과 실주행의 최댓값이 다른 경우 및 상한·편성 변경을 확인한다. 실제 C 보정값, 학습 가중치의 효과와 독립 시험 결과는 미측정이다.
 
+**[합성 검증] 9단계 지역 간 회귀·연동**　기준 커밋 `9df5674a`와 전용 워크트리에서 [같은 입력](../../../tests/rebalancing/test_legacy_policy_parity.py)을 사용했다. 재고 0·4·9대, 고정 가중치와 통계에서 관측·마스크·정규화·결정·보상의 지역별 결과 해시가 각각 일치했다. 대전 v002는 [형식 3 복원](../../../tests/rebalancing/test_tashu_recovery.py) 후 로컬 split-v2 계산을 대조했다. [합성 요청](../../../tests/test_tashu_split.py)에서 겨울 01시 대여 지급 제한과 반납 지급, 05시 재개, 차량 편성과 업무 중 대수, 03시 50분 게시와 1초 지연의 적용일 차이를 확인했다. 모의 정상 C와 장애 대체를 구분했다. 실제 운영 묶음, 운영 DB·실차와 Java 배차, 학습 완료 모델의 현장 성능은 확인하지 않았다.
+
+**[합성 검증] #168 최종 대조**　[월말 검산](../../../tests/rebalancing/test_tashu_evaluation.py)에서 2026-01-31 E0-A(U0)·T(U2) 모두 B 실행 뒤 C의 입력이 다르다고 거절되는 현상을 재현했다. 월별 게시 근거를 고정한 뒤 임시 폴더에 B·C 검산을 등록하고 같은 입력으로 재조회했다. [학습 화면 검사](../../../tests/test_rl_workspace.py)에서는 실제 작업자를 대역으로 바꾸고 대전 K·TRK-01·I02 전달과 서울 설정 분리를 확인했다. 비교 화면에서 T·DJ-A·C·요인별 대조·한도 쌍을 고르면 504건으로 표시되고 해당 조건이 전달됐다. 504건은 실행 예상량이다.
+
+두 주 검사는 고정 예측·모델과 합성 검산 기록을 사용해 화면의 실행 함수부터 공통 비교·저장·재조회·재생까지 연결한다. [대체 주간 검사](../../../tests/rebalancing/test_date_split_workflow.py)는 임시 판본에서 달력만 남은 비교표 거절과 조건표가 있는 비교표의 대체일 유지를 구분한다. 재현 명령은 `python -B -m pytest -q tests/rebalancing/test_tashu_evaluation.py tests/rebalancing/test_date_split_workflow.py::test_replacement_registration_to_comparison_without_training tests/test_rl_workspace.py::test_calendar_previews_roles_and_passes_only_training_days`이다. 실제 선정표·모델의 연속 실행과 운영 승인은 포함하지 않는다.
+
+**[합성 검증] 커밋 전 회귀**　[구판 대조](../../../tests/rebalancing/test_legacy_policy_parity.py)에서 서울 24·28열과 대전 구판 24열, 양 지역 T 57열의 CPU 복원 전후 정규화와 결정이 일치했다. [복원 검사](../../../tests/rebalancing/test_tashu_recovery.py)에서 다른 텐서 자료형의 자동 변환, 학습일별 K 불일치와 잘못된 단계 기록을 재현하고 거절을 확인했다. [평가 검사](../../../tests/rebalancing/test_tashu_evaluation.py)는 01시 월·일 잔액을 바꾼 기록, 원본과 달리 작업 시간을 60초 늘려 요약과 CSV를 다시 만든 기록을 거절한다. 모델 학습과 실제 운영 묶음 검증은 포함하지 않는다.
+
 
 [대전 신규 환경](../plan.md#대전-독립형-사전-실험과-채택)용 빈 기록표다. 먼저 R 확보율·예외 승인 근거 또는 CAP 비교, 원래 충돌·I00/I02 검산, 선정 편성·배차 서명, 새 C 상한과 U0·U2 검산의 실행 ID를 연결한다. [적격 학습일](../training-strategy.md#10과-10-1-날짜-보호)과 제외 근거, 정책별 실제 순회 단계, 원장 판본과 자정·01시 잔액 검산 근거를 보존한다. 3조합·6조합·민감도·전체 이월·독립 시험은 조건별로 분리하고 해당 조합만 기록한다. 아래 ‘—’는 구조적 비대상이며 미측정과 구별한다.
 

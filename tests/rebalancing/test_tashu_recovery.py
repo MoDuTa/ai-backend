@@ -493,6 +493,90 @@ def test_ledger_contract_and_missing_evidence(tmp_path, truck):
             )
 
 
+@pytest.mark.parametrize("truck", [False, True])
+def test_local_split_restored_policy_and_mask(tmp_path, truck):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from ai_backend.api.independent_input import Inputs
+    from ai_backend.inference.split import mileage_results
+    from ai_backend.inference.split_truck import TashuComparison, truck_results
+    from ai_backend.rebalancing.contracts.independent import MileageView
+    from ai_backend.rebalancing.observations import encode_mileage, encode_observation
+
+    run, _, _, original, _, _ = save_sample(tmp_path, truck, 13)
+    loaded, manifest = load_recorded_policy(run.run_id, region="daejeon")
+    spec = manifest["spec"]
+    config = TashuComparison.from_spec(spec)
+    assert config.schedule.name == "TRK-02" and config.cadence.value == "R1"
+    with pytest.raises(ValueError, match="배차"):
+        TashuComparison.from_spec(
+            {**spec, "dispatch": {**spec["dispatch"], "cadence": "R4"}}
+        )
+    sim = build(FIRST.date(), 42, truck=truck)
+    for _ in range(42):
+        sim.step()
+    state = sim.observe()
+    assert state.snapshot.at.hour == 8
+    inputs = Inputs(state.snapshot, {}, {}, {k: k for k in LAYOUT.station_ids})
+    rt = SimpleNamespace(
+        region="daejeon",
+        offer_network=state.offer_network,
+        average=sim._predictor,
+        calendar_years={FIRST.year},
+        mileage=loaded,
+        truck=None,
+    )
+    config.check(rt, inputs)
+    if truck:
+        rt.truck = Mock(wraps=loaded.interventions)
+        query = SimpleNamespace(
+            tenant_id="002",
+            bundle_version="local",
+            base_time=state.snapshot.at,
+            plan_type="FULL_PLAN",
+            request_id="test",
+            policy_seq=1,
+        )
+        results = truck_results(query, rt, inputs, operating=config)
+        assert rt.truck.call_count == 1
+        served = rt.truck.call_args.args[0]
+        assert (
+            served.rostered_trucks == state.rostered_trucks
+            and served.dispatch_due == state.dispatch_due
+        )
+        assert served.ranges == state.ranges and served.projections == state.projections
+        a, b = (
+            encode_observation(s, layout=LAYOUT, state_width=57)
+            for s in (state.truck_input(), served)
+        )
+        expected = original.interventions(state.truck_input())
+        assert expected == loaded.interventions(served)
+        assert {k for k, r in results.items() if r[0] == "T"} == set(expected)
+    else:
+        model = Mock(width=24)
+        model.offers.side_effect = loaded.offers
+        rt.mileage = model
+        rows = mileage_results(rt, inputs, operating=config)
+        training = MileageView.from_input(state)
+        served = model.offers.call_args.args[0]
+        a, b = (encode_mileage(v, LAYOUT) for v in (training, served))
+        for key, offer in original.offers(training).items():
+            policy, reason, value, _ = rows[key]
+            assert (policy, reason) == ("E0-A", None)
+            assert (value.rental_mileage, value.return_mileage) == (
+                offer.rental_points,
+                offer.return_points,
+            )
+    np.testing.assert_array_equal(a.joined(), b.joined())
+    np.testing.assert_array_equal(original.space.masks(a), loaded.space.masks(b))
+    assert torch.equal(
+        original.normalize(torch.tensor(a.joined())),
+        loaded.normalize(torch.tensor(b.joined())),
+    )
+    np.testing.assert_array_equal(original.predict(a), loaded.predict(b))
+
+
 @pytest.mark.parametrize("width", [24, 28, 57])
 def test_legacy_tensor_contract_before_restore(width):
     from ai_backend.rebalancing.policy_checkpoints import _restore_policy, _stats

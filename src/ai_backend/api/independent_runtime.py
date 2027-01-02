@@ -153,7 +153,7 @@ class IndependentResponse(WireModel):
     stations: list[StationResult]
 
 
-def _forecast(inputs, model, full, runtime, *, historical=False):
+def _forecast(inputs, model, full, runtime, *, historical=False, operating=None):
     """서비스용 모델과 규칙용 과거 평균의 장애가 서로 전파되지 않게 한다."""
     snapshot = inputs.snapshot
     provider = (lambda _: inputs.bands) if historical and not full else None
@@ -172,6 +172,8 @@ def _forecast(inputs, model, full, runtime, *, historical=False):
             }
             # 과거 평균으로 만드는 트럭 계획만 대상이다. 중간 회차는 전달된 계획을 우선한다.
             settings = independent_inventory(runtime.region) if historical else {}
+            if operating and historical:
+                settings["tashu_conflict"] = operating.conflict
             counts = None
             if historical and runtime.region == "seoul":
                 keys = {c.center_id for c in snapshot.centers}
@@ -182,6 +184,9 @@ def _forecast(inputs, model, full, runtime, *, historical=False):
                 ready,
                 full_plan=full,
                 rostered_trucks=counts,
+                internal_120m=bool(
+                    operating and getattr(model, "internal_120m", False)
+                ),
                 region=runtime.region,
                 offer_network=runtime.offer_network,
             )
@@ -237,7 +242,11 @@ def _truck(request, inputs, state, station, intervention, goal, use_truck):
     )
     direction, target = "NONE", None
     schedule = REGIONAL_SHIFTS[state.region]
-    on_shift = schedule is None or schedule.operating(request.base_time)
+    on_shift = (
+        state.dispatch_open
+        if state.tashu_operating
+        else schedule is None or schedule.operating(request.base_time)
+    )
     if on_shift and need.delivery:
         direction, target = "DELIVERY", station.inventory + need.delivery
     elif on_shift and need.pickup:

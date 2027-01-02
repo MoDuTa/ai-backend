@@ -170,10 +170,16 @@ def forecast_results(runtime, inputs):
     return results
 
 
-def mileage_results(runtime, inputs):
+def mileage_results(runtime, inputs, *, operating=None):
+    if operating:
+        operating.check(runtime, inputs)
     offers = {}
     state = PolicyInput(
-        inputs.snapshot, {}, region=runtime.region, offer_network=runtime.offer_network
+        inputs.snapshot,
+        {},
+        region=runtime.region,
+        offer_network=runtime.offer_network,
+        tashu_operating=operating is not None,
     )
     if runtime.mileage is not None and state.snapshot.at.year in runtime.calendar_years:
         try:
@@ -194,6 +200,15 @@ def mileage_results(runtime, inputs):
                 )
             elif width == E0A_WIDTH:
                 offers = dict(runtime.mileage.offers(MileageView.from_input(state)))
+                if operating:
+                    from ai_backend.rebalancing.engine.operating import rental_allowed
+
+                    if not rental_allowed(state.snapshot.at):
+                        offers = {
+                            k: v
+                            for k, v in offers.items()
+                            if isinstance(v, Mileage) and not v.rental_points
+                        }
         except Exception as exc:  # noqa: BLE001
             logging.getLogger(__name__).warning(
                 "마일리지 정책 실패 (%s)", type(exc).__name__
@@ -201,10 +216,12 @@ def mileage_results(runtime, inputs):
     fallback = {}
     if any(not isinstance(offers.get(key), Mileage) for key in inputs.service_ids):
         historical, error = _forecast(
-            inputs, runtime.average, True, runtime, historical=True
+            inputs, runtime.average, True, runtime, historical=True, operating=operating
         )
         if not error:
-            fallback = ForecastMileage().decide(historical)
+            fallback = ForecastMileage().decide(
+                operating.bind(historical) if operating else historical
+            )
     results = {}
     for key, service in inputs.service_ids.items():
         offer = offers.get(key)

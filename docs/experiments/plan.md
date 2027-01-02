@@ -641,7 +641,9 @@ M0~M6는 모두 LightGBM입니다. 입력을 고정한 뒤 필요하면 [다른 
 
 [비교표 검증](../../src/ai_backend/rebalancing/evaluation/independent_metrics.py)에서 기본 3·6정책과 민감도 부분 집합 모두 구별 합계와 전체, 오전·오후 합계와 피크 전체, 정책별 공통 분모와 이동 시간을 대조한다. B·T0도 공통 요청의 수와 원 모집단 대비 비율을 확인한다. 운영일 달력만 있고 비교 판본·조건표가 없는 기록은 구판으로 재해석하지 않는다. [주간 이월 검사](../../src/ai_backend/rebalancing/evaluation/tashu_comparison.py)는 정책별로 앞날 원장의 01시 마감과 다음 운영일의 월·일 한도 및 시작 잔액을 대조한다. 두 주 사이에는 잔액을 연결하지 않는다. 비교표와 CSV가 함께 잘못 집계될 수 있어 [재조회](../../src/ai_backend/rebalancing/evaluation/independent_comparison.py) 시 144회 완주·수불, 실제 거리와 작업 시간, 자료 확보율, 승인액과 주 마지막 미결 건수·금액을 일별 원본 보고서와 다시 맞춘다.
 
-**먼저 해소할 구판 제약**　`8d76c6bc` 기준이다. 다음 검사는 판본별로 유지하고 신규 환경의 조건을 전달하는 경로를 함께 바꾼다.
+**[구현] 9단계 검증 범위**　[구판 대조](../../tests/rebalancing/test_legacy_policy_parity.py)는 변경 전 `9df5674a`와 같은 합성 상태에서 서울 24·28열, 대전 구판 24열과 양 지역 T 57열·공동 F 77열의 입력, 마스크, 정규화, 고정 가중치 결정과 보상 항목을 대조한다. [대전 분리 추론](../inference/architecture.md#신규-대전-학습과-추론의-동등성-검사)은 로컬 복원과 현행 배포 허용 범위를 구별한다. [재생](../../src/ai_backend/rebalancing/evaluation/recording.py)은 날짜표·정책·지급 상대와 매 회차의 지점·구성·사유를 확인한다. 구판 사건 재생 허용 규칙을 v002로 확장하지 않는다. [지역별 결과와 한계](reports/daejeon-rl.md#독립형-최종-비교-기록)를 함께 확인한다.
+
+**구판과 대조하는 항목**　`8d76c6bc` 기준으로 발견한 제약이다. 서울과 대전 구판의 재현 조건을 유지하면서 운영일 판본을 따로 검사한다.
 
 - [학습 환경](../../src/ai_backend/rebalancing/gym_env.py), [하루 실행](../../src/ai_backend/rebalancing/evaluation/day.py), [평가 수집](../../src/ai_backend/rebalancing/evaluation/independent_metrics.py), [실행 전 검사](../../src/ai_backend/rebalancing/evaluation/preflight.py)와 B·C 검산은 자정 시작·첫 마감을 전제한다. [엔진](../../src/ai_backend/rebalancing/engine/core.py)의 날짜 변경 시 보관한 원장만으로 01시 종료를 판정할 수 없다. 시작·마감·종료·인계를 같은 운영일 기준으로 계산하고 달력일 처리와 분리한다.
 - [기존 지역 설정](../../src/ai_backend/rebalancing/regions.py), [차량 공급](../../src/ai_backend/rebalancing/fieldops/supply.py), [자원 대조](../../src/ai_backend/rebalancing/resource_scenario.py)의 `mock-1` 1대·평균 좌표·K=10·균등 3/5/7대 검사는 구형 실행에 한정한다. 신규 실행은 외삼동 위치·선정 편성·지점별 K·초기화 모드를 확인한다. 전체 이월 둘째 날부터 자기 전날 종료 상태를 검사한다. [근무표](../../src/ai_backend/rebalancing/fieldops/shifts.py)는 신규 대전의 익일 종료·휴게·인계를 지원한다.
