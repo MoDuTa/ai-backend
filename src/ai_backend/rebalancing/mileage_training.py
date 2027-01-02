@@ -278,7 +278,9 @@ def _finish_step(env, model, city, sample, transition, prefix=None):
 def _collect(env, model, rng, prefix=None):
     city = env.current
     sample = _sample(model, city, rng)
-    return _finish_step(env, model, city, sample, env.step(sample[0]), prefix)
+    transition = env.simulate_step(sample[0], training=True)
+    env.after_step(city, transition)
+    return _finish_step(env, model, city, sample, transition, prefix)
 
 
 def _parallel_rollout(env, model, rng, count, executor, measure):
@@ -296,7 +298,7 @@ def _parallel_rollout(env, model, rng, count, executor, measure):
                 cities = [lane.current for lane in lanes]
                 actions = [_sample(model, city, rng) for city in cities]
                 futures = [
-                    executor.submit(lane.simulate_step, action[0])
+                    executor.submit(lane.simulate_step, action[0], training=True)
                     for lane, action in zip(lanes, actions, strict=True)
                 ]
                 for lane, city, action, future, history in zip(

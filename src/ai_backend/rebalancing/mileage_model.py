@@ -47,7 +47,7 @@ class ActiveRows:
         active = city.active
         mask = space.masks(city).reshape(-1, space.width)
         return cls(
-            torch.from_numpy(city.joined()[active]).to(device),
+            torch.from_numpy(city.joined(active_only=True)).to(device),
             torch.from_numpy(city.center_index[active]).to(
                 device=device, dtype=torch.long
             ),

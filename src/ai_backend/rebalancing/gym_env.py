@@ -318,7 +318,7 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
     def after_step(self, city, result) -> None:
         """UI의 진행 집계는 두 병렬 환경에서도 수집 스레드에서 호출한다."""
 
-    def simulate_step(self, action: np.ndarray):
+    def simulate_step(self, action: np.ndarray, *, training: bool = False):
         current = self.current
         actions, blocked = self.space.decode_masked(current, action)
         assert self._engine is not None
@@ -344,12 +344,16 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         truncated = not terminated and self._steps == self._max_steps
         # 하루 끝에는 다음 날 예측을 조회하지 않는다. 조기 중단에는 가치 추정용 관측을 남긴다.
         city = None if terminated else self._observe(self._engine)
-        observation = (
-            np.zeros(self.observation_space.shape, dtype=np.float32)
-            if city is None
-            else city.joined()
-        )
-        info = self._info(city, blocked)
+        if training:
+            observation = None
+            info = {"day": self._day.isoformat(), "blocked_actions": blocked}
+        else:
+            observation = (
+                np.zeros(self.observation_space.shape, dtype=np.float32)
+                if city is None
+                else city.joined()
+            )
+            info = self._info(city, blocked)
         # 월 잔액은 진행 화면에서만 읽는다. 정책에 전달되는 info에도 싣지 않는다.
         self.last_monthly_remaining = (
             result.closing_budget.remaining if result.closing_budget else None
@@ -364,16 +368,18 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
             info["seoul_requests"] = bisect_left(
                 trips, end, key=start_key
             ) - bisect_left(trips, end - STEP, key=start_key)
-        info["decision_active"] = int(current.active.sum())
-        if self.space is ActionSpace.TRUCK:
-            free = (
-                self.space.masks(current).reshape(-1, self.space.width).sum(axis=1) > 1
-            )
-            info["truck_choices"] = int(free.sum())
-            info["truck_forced"] = info["decision_active"] - info["truck_choices"]
-            info["truck_delegated"] = int(
-                (current.active & current.truck_delegate).sum()
-            )
+        if not training:
+            info["decision_active"] = int(current.active.sum())
+            if self.space is ActionSpace.TRUCK:
+                free = (
+                    self.space.masks(current).reshape(-1, self.space.width).sum(axis=1)
+                    > 1
+                )
+                info["truck_choices"] = int(free.sum())
+                info["truck_forced"] = info["decision_active"] - info["truck_choices"]
+                info["truck_delegated"] = int(
+                    (current.active & current.truck_delegate).sum()
+                )
         reward = result.reward
         work = TruckWork.from_result(result)
         if terminated:
@@ -397,13 +403,14 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
             )
         info["seoul"] = asdict(reward.seoul)
         info["truck_work"] = asdict(work)
-        if self.space is ActionSpace.TRUCK:
+        if not training and self.space is ActionSpace.TRUCK:
             info["truck_loss_terms"] = reward.seoul.losses(
                 weights=self.experiment.weights
             )
-        info["by_center"] = {
-            key: asdict(terms) for key, terms in reward.by_center.items()
-        }
+        if not training:
+            info["by_center"] = {
+                key: asdict(terms) for key, terms in reward.by_center.items()
+            }
         if truncated:
             self._truncated_city = city
         else:

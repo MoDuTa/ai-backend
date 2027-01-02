@@ -945,14 +945,14 @@ def test_parallel_episodes_resume_with_same_date_and_rng_state(run, monkeypatch)
     original = RebalancingEnv.simulate_step
     barrier = Barrier(2, timeout=10)
 
-    def simulate(env, action):
+    def simulate(env, action, **options):
         # 수집이 실제로 두 CPU 작업을 동시에 제출하는지 확인한다.
         if env._max_steps == 2 and env._steps < 2:
             from threading import current_thread
 
             if current_thread().name.startswith("ThreadPoolExecutor"):
                 barrier.wait()
-        return original(env, action)
+        return original(env, action, **options)
 
     monkeypatch.setattr(RebalancingEnv, "simulate_step", simulate)
     parallel = replace(SETTINGS, rollout_steps=4, parallel_envs=2)
@@ -1019,3 +1019,27 @@ def test_bf16_resume_uses_fp32_checkpoint_weights(run):
         p.dtype == torch.float32 and torch.isfinite(p).all() for p in model.parameters()
     )
     assert load_policy(run.run_id, device="cpu").mean.device.type == "cpu"
+
+
+@pytest.mark.parametrize("limit", [2, 144])
+def test_lightweight_training_step_preserves_observations_and_terminal_reward(limit):
+    full, lightweight = environment(limit=limit), environment(limit=limit)
+    full.reset(seed=42)
+    lightweight.reset(seed=42)
+    for _ in range(limit):
+        city = lightweight.current
+        np.testing.assert_array_equal(
+            city.joined(active_only=True), city.joined()[city.active]
+        )
+        action = np.zeros(len(city.active), dtype=np.int64)
+        _, reward, done, cut, info = full.step(action)
+        obs, value, terminal, truncated, training = lightweight.simulate_step(
+            action, training=True
+        )
+        assert obs is None
+        assert (reward, done, cut) == (value, terminal, truncated)
+        assert all(info[key] == item for key, item in training.items())
+        if not (terminal or truncated):
+            np.testing.assert_array_equal(
+                full.current.joined(), lightweight.current.joined()
+            )

@@ -340,18 +340,23 @@ class CityObservation:
             len(COLUMNS) if self.training_rows is None else self.training_rows.shape[1]
         )
 
-    def joined(self) -> np.ndarray:
+    def joined(self, *, active_only: bool = False) -> np.ndarray:
         """센터가 없는 -1 인덱스로 마지막 센터를 잘못 읽지 않는다."""
         if self.training_rows is not None:
-            return self.training_rows.copy()
+            return (
+                self.training_rows[self.active]
+                if active_only
+                else self.training_rows.copy()
+            )
+        center_rows = self.centers[self.center_index[self.active]]
+        if active_only:
+            return np.concatenate((self.stations[self.active], center_rows), axis=1)
         rows = np.zeros(
             (len(self.stations), len(STATION_COLUMNS) + len(CENTER_COLUMNS)),
             dtype=np.float32,
         )
         rows[:, : len(STATION_COLUMNS)] = self.stations
-        rows[self.active, len(STATION_COLUMNS) :] = self.centers[
-            self.center_index[self.active]
-        ]
+        rows[self.active, len(STATION_COLUMNS) :] = center_rows
         return rows
 
 
