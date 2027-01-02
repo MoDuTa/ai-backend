@@ -190,6 +190,7 @@ class SimulationEngine:
         opening: Opening | None = None,
         settlement_minutes: int = DEFAULT_SETTLEMENT_MINUTES,
         operating_day: TashuDay | None = None,
+        capacity_evidence: dict[str, str] | None = None,
         midnight_snapshot: NetworkSnapshot | None = None,
         midnight_plan: MidnightPlan | None = None,
         midnight_input_id: str | None = None,
@@ -204,6 +205,7 @@ class SimulationEngine:
         self._window = CutoffWindow(initial, self._opening) if lead_minutes else None
         self._first = initial.at
         self.operating_day = operating_day
+        self._capacity_evidence = dict(capacity_evidence or {})
         self.operating_end = None
         self.boundary_audit = None
         self._end_ledger = None
@@ -620,6 +622,11 @@ class SimulationEngine:
                     if fleet is not None
                     else None,
                     "operating_basis_sha256": operating_basis(snapshot.stations),
+                    **(
+                        {"capacity_evidence": dict(self._capacity_evidence)}
+                        if self._capacity_evidence
+                        else {}
+                    ),
                     "operating_day": {
                         "start": self._first.isoformat(),
                         "end": self.operating_end.isoformat(),

@@ -32,6 +32,7 @@ class CityDay:
     recent_quality: dict = field(default_factory=dict)
     opening: Opening | None = None
     region: str = "seoul"
+    capacity_evidence: dict[str, str] | None = None
 
     def engine(
         self,
@@ -90,6 +91,7 @@ class CityDay:
             offer_options=offers,
             missing_locations=self.initial.by_station.keys() - self.locations.keys(),
             response=replace(response, region=self.region),
+            capacity_evidence=self.capacity_evidence,
             **components,
         )
 

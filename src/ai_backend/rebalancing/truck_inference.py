@@ -142,7 +142,9 @@ class TruckInference:
             )
             check_training(other["spec"])
             if split.calendar:
-                from .engine.operating import training_basis
+                from .engine.operating import capacity_months, training_basis
+
+                capacity_months(spec["inputs"]["days"], other["spec"]["inputs"]["days"])
 
                 if training_basis(spec["inputs"]["days"]) != training_basis(
                     other["spec"]["inputs"]["days"]

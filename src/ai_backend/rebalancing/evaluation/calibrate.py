@@ -15,7 +15,7 @@ from ..date_split import DateRole
 from ..date_split_sharing import verify_registered_split
 from ..day_cache import DayCache
 from ..engine.budget import _encoded, _publish_once
-from ..engine.operating import TashuDay
+from ..engine.operating import TashuDay, capacity_basis
 from ..experiment_settings import Experiment
 from ..fieldops.routing_settings import TASHU_DISPATCH
 from ..fieldops.supply import verify_tashu_routes
@@ -84,7 +84,7 @@ def budget_evidence(day, budget, *, seoul_u2=False):
 
 def basis(signature):
     return {
-        "capacity_sha256": signature["operating_basis_sha256"],
+        "capacity_sha256": capacity_basis(signature),
         "conflict": signature["operating_day"]["conflict"],
         "roster": signature["routes"]["schedule"]["roster"],
         "dispatch": "T08/R1/fixed",
@@ -168,6 +168,11 @@ def measure_day(
             "split": split.identity(),
             "input_sha256": sha256(_encoded(signature)).hexdigest(),
             **({"basis": basis(signature)} if split.calendar else {}),
+            **(
+                {"capacity_evidence": signature["capacity_evidence"]}
+                if "capacity_evidence" in signature
+                else {}
+            ),
         }
         suffix = "seoul-u2-v1" if region == "seoul" else "v1"
         if split.calendar:
@@ -237,6 +242,11 @@ def summarize(split, samples):
                 "input_sha256": identity["input_sha256"],
                 "approved_points": result["terms"]["approved_points"],
                 **({"basis": identity["basis"]} if split.calendar else {}),
+                **(
+                    {"capacity_evidence": identity["capacity_evidence"]}
+                    if "capacity_evidence" in identity
+                    else {}
+                ),
                 "distance_km": result["terms"]["distance_km"],
                 "budget_exhausted": result["budget"]["exhausted_at"] is not None,
                 "rental_attempts": result["first_rental"]["attempts"],
@@ -255,6 +265,18 @@ def summarize(split, samples):
 def _limits(rows, calendar):
     if calendar:
         setting = rows[0].get("basis", {})
+        months = {}
+        if any("capacity_evidence" in row for row in rows):
+            for row in rows:
+                item = row.get("capacity_evidence")
+                month = row["day"][:7]
+                if (
+                    not item
+                    or item["month"] != month
+                    or item["plan"] != setting["capacity_sha256"]
+                    or months.setdefault(month, item) != item
+                ):
+                    raise ValueError("보정 월의 기준판 또는 K가 다릅니다.")
         if (
             setting.get("roster") not in ("TRK-01", "TRK-02")
             or setting.get("conflict") not in ("I00", "I02")

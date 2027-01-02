@@ -113,14 +113,52 @@ class TashuDay:
         }
 
 
+def capacity_basis(signature):
+    """구판은 단일 구성 해시, 월별 입력은 선정표 전체 해시로 판본을 비교한다."""
+    import re
+
+    actual = signature["operating_basis_sha256"]
+    if "capacity_evidence" not in signature:
+        return actual
+    item = signature["capacity_evidence"]
+    if (
+        not isinstance(item, dict)
+        or set(item) != {"month", "plan", "stations", "snapshot"}
+        or item["month"] != signature["operating_day"]["start"][:7]
+        or item["stations"] != actual
+        or any(
+            not isinstance(item[k], str) or not re.fullmatch("[a-f0-9]{64}", item[k])
+            for k in ("plan", "stations", "snapshot")
+        )
+    ):
+        raise ValueError("대전 편성·충돌 조건·K의 월별 기준판이 다릅니다.")
+    return item["plan"]
+
+
+def capacity_months(*groups):
+    """같은 운영 월에는 학습·검산·비교에서 같은 기준판만 허용한다."""
+    months = {}
+    for days in groups:
+        for day, row in days.items():
+            if "capacity_evidence" in row:
+                capacity_basis(row)
+                item = row["capacity_evidence"]
+                key = str(day)[:7]
+                if item["month"] != key or months.setdefault(key, item) != item:
+                    raise ValueError("대전 같은 월의 기준판 또는 K가 다릅니다.")
+    return months
+
+
 def training_basis(days):
-    """모든 학습일과 검산일에 한 가지 편성·충돌 처리·지점별 K를 적용한다."""
+    """모든 학습일과 검산일에 한 가지 편성·충돌 처리·K 선정표를 적용한다."""
     try:
+        capacity_months(days)
         basis = {
             (
                 r["routes"]["schedule"]["roster"],
                 r["operating_day"]["conflict"],
-                r["operating_basis_sha256"],
+                capacity_basis(r),
+                "capacity_evidence" in r,
             )
             for r in days.values()
         }
@@ -128,7 +166,7 @@ def training_basis(days):
         raise ValueError("대전 운영일의 편성·충돌 조건·K 근거가 없습니다.") from exc
     if len(basis) != 1:
         raise ValueError("학습 편성·충돌 조건·K가 혼합됐습니다.")
-    roster, conflict, digest = basis.pop()
+    roster, conflict, digest, _ = basis.pop()
     if (
         roster not in ("TRK-01", "TRK-02")
         or conflict not in ("I00", "I02")

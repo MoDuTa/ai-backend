@@ -41,9 +41,10 @@ class RegionalInputs:
             raise ValueError("대전 01시 날짜표가 필요합니다.")
         if not capacities:
             raise ValueError("대전 01시 입력에는 전 지점의 선정된 K가 필요합니다.")
+        table = _capacity_table(capacities)
         return replace(
             self,
-            load_day=partial(load_operating_day, capacities=dict(capacities), dj=dj),
+            load_day=partial(load_operating_day, capacities=table, dj=dj),
         )
 
     def datasets(self, drive: Path) -> Path:
@@ -52,7 +53,37 @@ class RegionalInputs:
         return self.training_sets(drive)
 
 
-def parse_tashu_capacities(raw: str) -> dict[str, int]:
+def _capacity_table(values):
+    """고정 외부 번호 표와 운영 월별 내부 ID 표를 혼합하지 않는다."""
+    import re
+
+    def checked(rows):
+        if (
+            not isinstance(rows, dict)
+            or not rows
+            or any(
+                not isinstance(key, str)
+                or not key.strip()
+                or key != key.strip()
+                or type(k) is not int
+                or k <= 0
+                for key, k in rows.items()
+            )
+        ):
+            raise ValueError("대전 K 표에는 지점 ID와 양의 정수만 사용하세요.")
+        return dict(rows)
+
+    if isinstance(values, dict) and any(isinstance(v, dict) for v in values.values()):
+        if any(
+            not isinstance(m, str) or not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", m)
+            for m in values
+        ):
+            raise ValueError("월별 K 표는 운영 월(YYYY-MM)과 내부 ID로 지정하세요.")
+        return {m: checked(rows) for m, rows in values.items()}
+    return checked(values)
+
+
+def parse_tashu_capacities(raw: str) -> dict[str, int] | dict[str, dict[str, int]]:
     """보정 CLI와 화면의 선정표에서 중복 지점이나 암묵적인 형 변환을 허용하지 않는다."""
     import json
 
@@ -66,16 +97,7 @@ def parse_tashu_capacities(raw: str) -> dict[str, int]:
         values = json.loads(raw or "", object_pairs_hook=unique)
     except (json.JSONDecodeError, TypeError) as exc:
         raise ValueError("대전 지점별 K를 JSON 객체로 입력하세요.") from exc
-    if (
-        not isinstance(values, dict)
-        or not values
-        or any(
-            not key.strip() or key != key.strip() or type(k) is not int or k <= 0
-            for key, k in values.items()
-        )
-    ):
-        raise ValueError("대전 K 표에는 지점 번호와 양의 정수만 사용하세요.")
-    return values
+    return _capacity_table(values)
 
 
 def average_for_split(inputs, split, drive, day):

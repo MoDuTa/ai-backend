@@ -90,6 +90,16 @@ def test_rule_and_fallback_are_distinct(hour, stock, expected):
     assert reply.stations[0].mileage.reason == "NO_MILEAGE_POLICY"
 
 
+def test_local_tashu_uses_operating_month_for_capacity():
+    runtime, _, inputs, config = case(at=AT.replace(day=1, hour=0))
+    month = (inputs.snapshot.at - timedelta(hours=1)).strftime("%Y-%m")
+    replace(config, basis={month: config.basis}).check(runtime, inputs)
+    with pytest.raises(ValueError, match="기준판"):
+        replace(
+            config, basis={inputs.snapshot.at.strftime("%Y-%m"): config.basis}
+        ).check(runtime, inputs)
+
+
 def test_calendar_only_on_explicit_local_paths():
     rt, _, inputs, c = case(at=AT.replace(hour=1), stock=12)
     rt.mileage.offers.return_value = {SOURCE: Mileage.RENTAL_200}

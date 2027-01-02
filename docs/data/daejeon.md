@@ -88,6 +88,8 @@
 
 ### 독립형 정책의 입력 경계
 
+**지점별 K와 내부 ID**　[전월 대여소 기준판](../../src/ai_backend/simulation/daejeon.py)의 위치·제외 조건과 운행 월 번호 검사를 통과한 지점만 사용한다. 지점 수가 같아도 ID 집합은 달라질 수 있다. [운영일 K 선택](../../src/ai_backend/rebalancing/adapters/daejeon.py)은 D가 속한 월의 표를 전월 기준판의 `model_station_id`와 일대일로 대조한다. 외부 번호 `station_no`는 운행 연결과 시뮬레이션에 쓴다. 신규 지점은 기준판에 들어온 월부터 K가 필요하다. 제외 지점과 번호 재사용으로 동일성이 확인되지 않은 지점은 해당 월 표에서 뺀다. 새 내부 ID로 편입된 지점은 같은 외부 번호의 과거 K를 승계하지 않는다. [입력 예시](../platform/guide.md#대전-v002-월별-k-표)
+
 **운영일 운행 입력**　[신규 타슈 로더](../../src/ai_backend/rebalancing/adapters/daejeon.py)는 D의 전월 기준판에 두 날짜의 운행을 연결한다. D 01시 전 출발해 01시 이후 또는 정각에 끝나는 운행은 이월 후보로 구분한다. D 01시 이상 D+1 01시 미만의 신규 출발만 요청으로 두며, 동절기 영업 제한은 출발 시각에 적용한다. 연속일에는 직전 모의 운행을 이어받는다. 원본 운행에서 00:58 관측 재고를 만들지 않는다. 지점별 K가 기준판 전체와 맞지 않으면 실행을 중단한다. [합성 ZIP 경계 검사](../../tests/test_tashu_replay.py)에서는 두 날짜의 01시 정각을 따로 대조한다.
 
 **04 · 과거 평균과 최근 거래**　`[설계결정]` 위 V4를 [기존 B v2 생성기](../../src/ai_backend/preprocessing/daejeon_profile_b.py)에서 재사용한다. V4의 비교일 56일과 B v2의 적용 월 직전 최대 56일 평균은 서로 다른 계산이다. [프로필 검사](../../src/ai_backend/features/daejeon_context.py)와 [강화학습 어댑터](../../src/ai_backend/rebalancing/adapters/daejeon_average.py)에서 `rental_profile_b_v2`의 대상 월·지역·지점 키·방향·근거 마감·생성 기록·해시를 대조한다. `daejeon_v4_month_end_v1`과 `known_at_month_start`, 예측기 `tashu-b-v2-56d-avg-v1`을 구분한다.

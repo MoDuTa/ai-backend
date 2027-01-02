@@ -92,17 +92,64 @@ def load_experiment_day(drive: Path, day: date, cache: Path) -> CityDay:
         return replace(data, recent_quality=recent.summary(points.index))
 
 
+def operating_capacities(day, points, model_ids, capacities):
+    """운영일 시작 월에 고정한 전월 기준판으로 K와 실행 근거를 만든다."""
+    import json
+    from hashlib import sha256
+
+    from ..engine.operating import operating_basis
+    from ..regions import TASHU_DEPOT, _capacity_table
+
+    def digest(obj):
+        return sha256(
+            json.dumps(obj, sort_keys=True, allow_nan=False).encode()
+        ).hexdigest()
+
+    month = day.strftime("%Y-%m")
+    table = _capacity_table(capacities)
+    if (
+        set(model_ids) != set(points.index)
+        or len(set(model_ids.values())) != len(model_ids)
+        or any(not isinstance(k, str) or not k.strip() for k in model_ids.values())
+    ):
+        raise ValueError("대전 전월 기준판 내부 ID가 누락 또는 중복됐습니다.")
+    if isinstance(next(iter(table.values())), dict):
+        rows = table.get(month)
+        if not rows or set(rows) != set(model_ids.values()):
+            raise ValueError(
+                f"{month} 대전 전체 지점의 내부 ID별 선정된 K가 필요합니다."
+            )
+        selected = {key: rows[value] for key, value in model_ids.items()}
+        plan = digest(["monthly-id-v1", table])
+    else:
+        if set(table) != set(points.index):
+            raise ValueError("대전 전체 지점의 선정된 K가 필요합니다.")
+        selected = table
+        # 외부 번호가 같아도 내부 ID가 바뀌면 같은 고정 표로 간주하지 않는다.
+        plan = digest(["fixed-v1", table, model_ids])
+    locations = sorted(
+        (key, model_ids[key], float(row.latitude), float(row.longitude))
+        for key, row in points.iterrows()
+    )
+    return selected, {
+        "month": month,
+        "plan": plan,
+        "snapshot": digest([month, locations]),
+        "stations": operating_basis(
+            StationState(key, TASHU_DEPOT, size, 0, True)
+            for key, size in selected.items()
+        ),
+    }
+
+
 def load_operating_day(drive, day, cache, *, capacities, dj=5, opening=None):
     """고정한 전월 기준판으로 D 01시~D+1 01시를 읽는다. K는 외부 선정값만 받는다."""
     if type(dj) is not int or dj not in (3, 5, 7):
         raise ValueError("DJ-A/B/C 재고가 필요합니다.")
     snapshot, points = daejeon.stations(drive, day)
-    if (
-        not capacities
-        or set(capacities) != set(points.index)
-        or any(type(k) is not int or k <= 0 for k in capacities.values())
-    ):
-        raise ValueError("대전 전체 지점의 선정된 K가 필요합니다.")
+    capacities, evidence = operating_capacities(
+        day, points, snapshot.model_ids, capacities
+    )
     start = (day - EPOCH).days * DAY + 3600
     stop = start + DAY
     months = {}
@@ -158,6 +205,7 @@ def load_operating_day(drive, day, cache, *, capacities, dj=5, opening=None):
         districts=points.district.dropna().to_dict(),
         return_limit=ReturnLimit.UNLIMITED,
         opening=opening,
+        capacity_evidence=evidence,
     )
 
 

@@ -27,7 +27,7 @@ class TashuComparison:
     schedule: TashuSchedule
     cadence: DispatchCadence
     conflict: str
-    basis: str
+    basis: str | dict[str, str]
 
     @classmethod
     def from_spec(cls, spec):
@@ -49,17 +49,20 @@ class TashuComparison:
             or settings.routing.split_mode != "fixed"
         ):
             raise ValueError("대전 운영일의 T08 고정 분할을 확인하세요.")
-        values = {
-            (
-                verify_tashu_routes(row["routes"], day),
-                row["operating_day"]["conflict"],
-                row["operating_basis_sha256"],
-            )
-            for day, row in spec["inputs"]["days"].items()
-        }
+        from ai_backend.rebalancing.engine.operating import (
+            capacity_months,
+            training_basis,
+        )
+
+        days = spec["inputs"]["days"]
+        _, conflict, basis = training_basis(days)
+        months = capacity_months(days)
+        if months:
+            basis = {m: item["stations"] for m, item in months.items()}
+        values = {verify_tashu_routes(row["routes"], day) for day, row in days.items()}
         if len(values) != 1:
             raise ValueError("대전 학습일의 편성·충돌·지점별 K가 다릅니다.")
-        schedule, conflict, basis = values.pop()
+        schedule = values.pop()
         if schedule.name == "TRK-03" or conflict not in ("I00", "I02"):
             raise ValueError("대전 선정 편성·충돌 조건을 확인하세요.")
         return cls(schedule, settings.cadence, conflict, basis)
@@ -78,7 +81,13 @@ class TashuComparison:
             s.center_id != TASHU_DEPOT for s in inputs.snapshot.stations
         ):
             raise ValueError("대전 기준판 매핑·센터·K를 확인하세요.")
-        if operating_basis(inputs.snapshot.stations) != self.basis:
+        expected = self.basis
+        if isinstance(expected, dict):
+            from datetime import timedelta
+
+            month = (inputs.snapshot.at - timedelta(hours=1)).strftime("%Y-%m")
+            expected = expected.get(month)
+        if operating_basis(inputs.snapshot.stations) != expected:
             raise ValueError("학습 지점·센터·K와 적용 기준판이 다릅니다.")
 
     def bind(self, state):

@@ -298,20 +298,10 @@ def _check_signals(results, criteria):
 
 def _check_operating(inputs, results):
     histories = {r["operating_day"]["history"] for r in inputs.values()}
-    if (
-        len(histories) != 1
-        or len(
-            {
-                (
-                    r["operating_day"]["conflict"],
-                    r["routes"]["schedule"]["roster"],
-                    r["operating_basis_sha256"],
-                )
-                for r in inputs.values()
-            }
-        )
-        != 1
-    ):
+    from ..engine.operating import training_basis
+
+    training_basis(inputs)
+    if len(histories) != 1:
         raise ValueError("대전 검산 원장·충돌·편성이 섞였습니다.")
     from ..fieldops.supply import verify_tashu_routes
 
@@ -336,6 +326,7 @@ def check_paired_ledgers(mileage, truck):
             a["operating_day"]["history"] != "U0"
             or b["operating_day"]["history"] != "U2"
             or a["operating_day"]["conflict"] != b["operating_day"]["conflict"]
+            or a.get("capacity_evidence") != b.get("capacity_evidence")
             or any(
                 a[k] != b[k]
                 for k in (

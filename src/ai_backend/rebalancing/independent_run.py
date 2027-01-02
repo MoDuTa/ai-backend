@@ -408,12 +408,19 @@ class IndependentDays:
 
                     report = json.loads((folder / "criteria-c-v1.json").read_bytes())
                     check_report(split, report)
-                    if any(
-                        basis(self.engine(d, request.seed).input_signature())
-                        != report["days"][0]["basis"]
-                        for d in days
-                    ):
-                        raise ValueError("대전 보정과 검산의 선정 조건이 다릅니다.")
+                    months = {
+                        row["day"][:7]: row.get("capacity_evidence")
+                        for row in report["days"]
+                    }
+                    for d in days:
+                        signature = self.engine(d, request.seed).input_signature()
+                        month = d.strftime("%Y-%m")
+                        if (
+                            basis(signature) != report["days"][0]["basis"]
+                            or month in months
+                            and signature.get("capacity_evidence") != months[month]
+                        ):
+                            raise ValueError("대전 보정과 검산의 선정 조건이 다릅니다.")
                     if Criteria(**report["criteria"]) != criteria:
                         raise ValueError("판정표와 보정 근거가 다릅니다.")
             else:

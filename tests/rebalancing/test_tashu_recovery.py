@@ -357,6 +357,36 @@ def test_same_next_observation_action_update_and_spending(tmp_path, truck, n):
     )
 
 
+def test_monthly_capacity_plan_and_snapshot_checks():
+    from ai_backend.rebalancing.engine.operating import training_basis
+    from ai_backend.rebalancing.evaluation.calibrate import basis
+
+    def signature(day, digest):
+        return {
+            "routes": {"schedule": {"roster": "TRK-01"}},
+            "operating_day": {"start": day + "T01:00:00+09:00", "conflict": "I00"},
+            "operating_basis_sha256": digest,
+            "capacity_evidence": {
+                "month": day[:7],
+                "plan": "a" * 64,
+                "snapshot": "c" * 64,
+                "stations": digest,
+            },
+        }
+
+    a = signature("2026-01-02", "1" * 64)
+    b = signature("2026-08-01", "2" * 64)
+    days = {"2026-01-02": a, "2026-08-01": b}
+    assert training_basis(days) == ("TRK-01", "I00", "a" * 64)
+    assert basis(a) == basis(b)
+    with pytest.raises(ValueError, match="같은 월"):
+        training_basis({**days, "2026-01-03": signature("2026-01-03", "2" * 64)})
+    b["capacity_evidence"]["plan"] = "b" * 64
+    with pytest.raises(ValueError, match="혼합"):
+        training_basis(days)
+    assert basis(a) != basis(b)
+
+
 def test_mixed_schema_and_dispatch_rejected(tmp_path):
     _, _, spec, _ = setup_run(tmp_path, True)
     for invalid in [

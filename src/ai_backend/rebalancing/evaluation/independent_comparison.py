@@ -21,6 +21,7 @@ from ..date_split import FORMAL_STARTS, DateRole, comparison_dates, registered_i
 from ..date_split_sharing import verify_registered_split
 from ..day_cache import DayCache
 from ..engine.budget import KST
+from ..engine.operating import capacity_basis, capacity_months
 from ..experiment_settings import Experiment
 from ..fieldops.dispatch_checkpoint import (
     dispatch_record,
@@ -238,9 +239,10 @@ def _play(
     exposure = tashu.Exposure(engine.snapshot) if operating else None
     if operating:
         signature["districts_sha256"] = _digest(data.districts)
-        if (
-            meta.get("operating_basis")
-            and signature["operating_basis_sha256"] != meta["operating_basis"]
+        if meta.get("operating_basis") and (
+            capacity_basis(signature) != meta["operating_basis"]
+            or signature.get("capacity_evidence")
+            != meta.get("capacity_months", {}).get(str(day)[:7])
         ):
             raise ValueError("학습과 비교의 대전 K·지점·센터 구성이 다릅니다.")
     if (
@@ -885,6 +887,7 @@ def read_batch(region, key, *, verify=True):
                             "code_sha256",
                             "preflight_sha256",
                             "truck_preflight_sha256",
+                            "capacity_months",
                             "input_version",
                             "mapping_version",
                         )
@@ -892,8 +895,9 @@ def read_batch(region, key, *, verify=True):
                     or record.get("previous_replay") != row["previous_replay"]
                     or record["previous_hash"]
                     != inputs_by_id.get(row["previous_replay"])
-                    or record["signature"]["operating_basis_sha256"]
-                    != batch["operating_basis"]
+                    or capacity_basis(record["signature"]) != batch["operating_basis"]
+                    or record["signature"].get("capacity_evidence")
+                    != batch.get("capacity_months", {}).get(row["day"][:7])
                     or record.get("model_steps") != batch["model_steps"]
                     or record["policy"].get("run_id") != row["model_id"]
                     or (
@@ -1268,6 +1272,7 @@ def compare_independent(
     if split.calendar:
         from ..engine.operating import training_basis
 
+        months = capacity_months(spec["inputs"]["days"], reg["inputs"])
         basis = training_basis(spec["inputs"]["days"])
         if basis != training_basis(reg["inputs"]):
             raise ValueError("학습과 검산의 편성·충돌 조건·K가 다릅니다.")
@@ -1376,6 +1381,21 @@ def compare_independent(
                     history=model.width == 28,
                 )
                 data = audit.load_day(inputs, drive, day, area.directory("cache"))
+                if split.calendar:
+                    item = data.capacity_evidence
+                    month = day.strftime("%Y-%m")
+                    if item is not None:
+                        if (
+                            item["plan"] != operating_basis
+                            or item["month"] != month
+                            or months.setdefault(month, item) != item
+                        ):
+                            raise ValueError(
+                                "학습과 비교의 월별 기준판 또는 K가 다릅니다."
+                            )
+                        meta.setdefault("capacity_months", {})[month] = item
+                    elif months:
+                        raise ValueError("비교 월별 K 근거가 없습니다.")
                 audit.inspect(data, selected=forecast)
                 originals.add(day, data, forecast)
         if episode_days is not None:

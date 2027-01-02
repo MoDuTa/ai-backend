@@ -192,6 +192,12 @@
 
 원본과 분석 코드, 표본 분모·실행 ID·데이터 판본을 확보해 재현하고 [기존 CAP 후보](../plan.md#추가-지원-미확정-후보)와 산식이 일치하는지 확인해야 합니다. 이 예비 결과는 CAP-01·06·07 사전 비교를 대신할 수 없습니다. 정식 측정표와 최종 성능 판정에서 제외합니다.
 
+## 월별 기준판 교체 합성 검수
+
+[리뷰](https://github.com/MoDuTa/ai-backend/pull/177#pullrequestreview-6589849853)에서 두 검증 주간에 지점 수는 같아도 ID가 달라진다는 문제가 제기됐다. 실제 대여소 자료는 이 검수에서 다시 읽지 않았다.
+
+[두 주 비교](../../../tests/rebalancing/test_tashu_evaluation.py)의 `test_two_weeks[True]`는 1월 A·B에서 8월 A·C로 바꾸고, 신규 C에만 K=12를 적용했다. 두 주의 선정표 해시는 같고 월별 기준판 및 적용 K 해시는 달랐다. 합성 정책으로 14일 × 조건별 정책 합계 22개 = 308정책·일을 저장한 뒤 비교표를 다시 열고 재생 근거를 대조했다. 각 주의 첫날에는 직전 재생을 연결하지 않았다. [입력 검사](../../../tests/test_tashu_replay.py)와 [학습 근거 검사](../../../tests/rebalancing/test_tashu_recovery.py)에서는 월·ID 누락, 같은 번호의 내부 ID 변경, 같은 월의 지점 구성 불일치와 다른 선정표 혼용을 구분한다. K 선정이나 정책 성능에 대한 결론은 내리지 않는다.
+
 ## C1과 P11 A 대조
 
 [PR #177](https://github.com/MoDuTa/ai-backend/pull/177)에서 기존 구현 `27274a35`와 `develop`의 `4712ea67`을 통합해 [P11 A 판정표](../../simulation/rebalancing.md#대전-규칙-c의-지급-기준)를 [합성 입력 18건](../../../tests/rebalancing/test_tashu_independent.py)과 대조했다. 재현 명령은 `python -m pytest -q tests/rebalancing/test_tashu_independent.py::test_tashu_c1_matches_p11_a`다.

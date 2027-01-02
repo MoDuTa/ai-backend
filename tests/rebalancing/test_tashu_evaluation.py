@@ -131,6 +131,48 @@ def test_two_weeks(tmp_path, monkeypatch, truck):
 
     publish_date_split(tmp_path, split)
     training = selected(split)[0]
+    # 두 주의 지점 수는 같고 두 번째 주에 B가 빠지고 C가 들어온다.
+    import json
+
+    import pandas as pd
+
+    table = (
+        {
+            str(d)[:7]: {"id-A": 10, "id-C": 12}
+            if d in days[7:]
+            else {"id-A": 10, "id-B": 10}
+            for d in (training, *days)
+        }
+        if truck
+        else {"A": 10, "B": 10}
+    )
+
+    def load_day(root, day, cache, *, capacities, dj):
+        assert capacities == table and dj == 5
+        raw = city(day)
+        if not truck:
+            return raw
+        other = "C" if day in days[7:] else "B"
+        locations = {"A": raw.locations["A"], other: raw.locations["B"]}
+        points = pd.DataFrame.from_dict(
+            locations, orient="index", columns=["latitude", "longitude"]
+        )
+        sizes, evidence = daejeon.operating_capacities(
+            day, points, {k: "id-" + k for k in locations}, capacities
+        )
+        stations = tuple(
+            replace(s, station_no=k, capacity=sizes[k])
+            for s, k in zip(raw.initial.stations, locations, strict=True)
+        )
+        return replace(
+            raw,
+            locations=locations,
+            capacity_evidence=evidence,
+            initial=replace(raw.initial, stations=stations),
+            districts={"A": "동구", other: "서구"},
+            trips=tuple(replace(t, destination=other) for t in raw.trips),
+        )
+
     opts = (
         {
             **OPTIONS,
@@ -168,7 +210,9 @@ def test_two_weeks(tmp_path, monkeypatch, truck):
             training=True,
             training_policy="E0-A",
         )
-        learner.add(training, city(training), FIXED)
+        learner.add(
+            training, load_day(tmp_path, training, None, capacities=table, dj=5), FIXED
+        )
         train_input = learner.engine(training, seed, "C").input_signature()
     inputs = {str(training): train_input}
     criteria = asdict(runner.Criteria(1000, 0.8, 0.9, 0.8, 10, 1, 10000, 100))
@@ -204,10 +248,6 @@ def test_two_weeks(tmp_path, monkeypatch, truck):
             "input_sha256": "d" * 64,
             "inputs": {str(training): row},
         }
-
-    def load_day(root, day, cache, *, capacities, dj):
-        assert capacities == {"A": 10, "B": 10} and dj == 5
-        return city(day)
 
     monkeypatch.setattr(daejeon, "load_operating_day", load_day)
     from ai_backend.rebalancing import regions
@@ -262,13 +302,18 @@ def test_two_weeks(tmp_path, monkeypatch, truck):
         SimpleQueue(),
         truck=reference,
         models_dir=tmp_path / "custom-models",
-        capacity_json='{"A":10,"B":10}',
+        capacity_json=json.dumps(table),
         carry_mode=opts["carry_mode"],
         candidate=opts["candidate"],
         budget_pair=opts["budget_pair"],
     )
     saved = runner.read_batch(REGION, key)
     assert saved["options"] == opts and saved["cases"] == cases
+    if truck:
+        jan, aug = (saved["capacity_months"][str(d)[:7]] for d in (days[0], days[7]))
+        assert jan["plan"] == aug["plan"] == saved["operating_basis"]
+        assert jan["snapshot"] != aug["snapshot"]
+        assert jan["stations"] != aug["stations"]
     batch = saved
     rows = saved["rows"]
     assert len(rows) == 14 * (22 if truck else 8)
@@ -593,6 +638,10 @@ def test_month_end_registration(tmp_path, monkeypatch, policy):
         '{"A":0}',
         '{" A":10}',
         '{"A":1.5}',
+        '{"2026-13":{"a":10}}',
+        '{"2026-01":{"a":10,"a":12}}',
+        '{"2026-01":{"a":0}}',
+        '{"2026-01":{"a":10},"2026-08":10}',
     ],
 )
 def test_tashu_capacity_rejected(bad):
