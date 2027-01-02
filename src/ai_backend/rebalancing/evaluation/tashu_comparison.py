@@ -14,6 +14,7 @@ from .independent_metrics import (
     SERVICE,
     _metrics,
     _validate,
+    check_service_counts,
     common_matrix,
     weekly_boundaries_match,
 )
@@ -142,20 +143,37 @@ def matched_rows(groups, cases, carry):
     return rows.values()
 
 
+def _check_matched(rows, conditions, policies, key):
+    """같은 운영일의 정책·조건 전체가 동일한 교집합을 사용해야 한다."""
+    series = [rows[c, p] for c in conditions for p in policies]
+    for daily in zip(*series, strict=True):
+        sizes = set()
+        for row in daily:
+            matched = row.get("matched")
+            bucket = matched.get(key) if isinstance(matched, dict) else None
+            check_service_counts(bucket)
+            if set(bucket) != set(SERVICE) or any(
+                bucket[field] > row["full"][direction]["original"]
+                for field, direction in (
+                    ("rental_attempts", "rental"),
+                    ("return_attempts", "return"),
+                    ("requests", "rental"),
+                )
+            ):
+                raise ValueError("공통 표본의 항목 또는 원 요청 수가 잘못되었습니다.")
+            sizes.add(tuple(bucket[k] for k in SERVICE[::2]))
+        if len(sizes) != 1:
+            raise ValueError("조건·정책 간 운영일별 공통 분모가 다릅니다.")
+
+
 def _direction(rows, label, pair):
     key = "/".join((label, *pair))
+    _check_matched(rows, ("baseline", label), pair, key)
     changes = []
-    counts = []
     enough = True
     for condition in ("baseline", label):
         a, b = ([r["matched"][key] for r in rows[condition, p]] for p in pair)
-        for x, y in zip(a, b, strict=True):
-            if any(x[n] != y[n] for n in SERVICE[::2]):
-                raise ValueError("조건 간 동일 쌍의 공통 분모가 다릅니다.")
         denominators = {k: sum(r[k] for r in a) for k in SERVICE[::2]}
-        if counts and counts[0] != denominators:
-            raise ValueError("조건 간 원 요청 교집합이 다릅니다.")
-        counts.append(denominators)
         differences = {}
         for n, f in zip(SERVICE[::2], SERVICE[1::2], strict=True):
             original = "return" if n == "return_attempts" else "rental"
@@ -173,7 +191,7 @@ def _direction(rows, label, pair):
         changes.append(differences)
     return {
         "enough": enough,
-        "common": counts[0],
+        "common": denominators,
         "reversed": [k for k, v in changes[0].items() if v * changes[1][k] < 0],
         "changes": changes,
     }
@@ -260,13 +278,9 @@ def _budget_comparison(rows, cases):
         off, on = (
             ("baseline", label) if cases[label]["daily_budget"] else (label, "baseline")
         )
+        _check_matched(rows, (off, on), cases[label]["policies"], "limits")
         for name in cases[label]["policies"]:
             for a, b in zip(rows[off, name], rows[on, name], strict=True):
-                if any(
-                    a["matched"]["limits"][k] != b["matched"]["limits"][k]
-                    for k in SERVICE[::2]
-                ):
-                    raise ValueError("일 한도 비교의 공통 요청이 다릅니다.")
                 comparisons.append(
                     {
                         "day": a["day"],

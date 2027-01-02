@@ -707,3 +707,64 @@ def test_operating_selector(tmp_path, monkeypatch):
             )
 
     asyncio.run(check())
+
+
+def _matched_day(day, key, n):
+    return {
+        "day": day,
+        "matched": {
+            key: {
+                "requests": n,
+                "abandonments": 0,
+                "rental_attempts": n,
+                "rental_failures": 0,
+                "return_attempts": n,
+                "return_failures": 0,
+            }
+        },
+        "full": {d: {"original": 1200} for d in ("rental", "return")},
+        "approved_points": 0,
+        "distance_m": 0,
+        "potential_points": 0,
+        "remaining_after_settlement": 1000,
+        "exhausted_at": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "fault", ["day_shift", "negative", "bool", "overflow", "above_original"]
+)
+def test_matched_direction_rejects_invalid_daily_sample(fault):
+    key = "full/C/E0-A"
+    pair = ("C", "E0-A")
+    rows = {
+        (case, p): [_matched_day(i, key, 1000) for i in range(2)]
+        for case in ("baseline", "full")
+        for p in pair
+    }
+    if fault == "day_shift":
+        for p in pair:
+            for i, n in enumerate((999, 1001)):
+                rows["full", p][i]["matched"][key]["rental_attempts"] = n
+    elif fault == "above_original":
+        for series in rows.values():
+            series[0]["matched"][key]["rental_attempts"] = 1201
+    else:
+        rows["full", "C"][0]["matched"][key]["rental_failures"] = {
+            "negative": -1,
+            "bool": True,
+            "overflow": 1001,
+        }[fault]
+    with pytest.raises(ValueError, match="공통"):
+        tc._direction(rows, "full", pair)
+
+
+def test_budget_pair_requires_same_sample_across_policies():
+    cases = tc.schedule(**OPTIONS)
+    rows = {
+        (case, p): [_matched_day(1, "limits", 999 if p == "B" else 1000)]
+        for case in ("baseline", "limit_on")
+        for p in cases["baseline"]["policies"]
+    }
+    with pytest.raises(ValueError, match="공통"):
+        tc._budget_comparison(rows, cases)

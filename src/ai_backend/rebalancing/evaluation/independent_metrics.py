@@ -646,6 +646,18 @@ def _delta(base, model):
     }
 
 
+def check_service_counts(bucket):
+    if (
+        not isinstance(bucket, dict)
+        or any(type(bucket.get(k)) is not int or bucket[k] < 0 for k in SERVICE)
+        or any(
+            bucket[n] > bucket[d]
+            for d, n in zip(SERVICE[::2], SERVICE[1::2], strict=True)
+        )
+    ):
+        raise ValueError("공통 분모 또는 실패 건수가 올바르지 않습니다.")
+
+
 def _validate(rows, expected, policies, *, operating=False):
     if (
         not expected
@@ -678,11 +690,7 @@ def _validate(rows, expected, policies, *, operating=False):
             buckets.extend(districts[name] for name in DISTRICTS)
             buckets.extend((peaks["am"], peaks["pm"]))
         for bucket in buckets:
-            if any(type(bucket[k]) is not int or bucket[k] < 0 for k in SERVICE) or any(
-                bucket[n] > bucket[d]
-                for d, n in zip(SERVICE[::2], SERVICE[1::2], strict=True)
-            ):
-                raise ValueError("공통 분모 또는 실패 건수가 올바르지 않습니다.")
+            check_service_counts(bucket)
         if any(type(row[k]) is not int or row[k] < 0 for k in COST):
             raise ValueError("비용 입력은 음이 아닌 정수여야 합니다.")
         coverage = (row["data_coverage"], row["full"]["application_rate"])
