@@ -43,12 +43,31 @@ def budget_evidence(day, budget, *, seoul_u2=False):
     """독립일의 가정과 원장 결과를 검산한다. 공유 판정표 v1의 형식은 보존한다."""
     limit = budget["limit"]
     spent = limit * (day.day - 1) // monthrange(day.year, day.month)[1]
-    if seoul_u2:
+    operating = budget.get("period") == "operating-day-v1"
+    if seoul_u2 or operating:
         spent -= spent % 100
-    if budget["opening_remaining"] != limit - spent:
+    opening = budget["opening_remaining"]
+    if operating:
+        if (
+            budget["calendar_days"][0]["date"] != day.isoformat()
+            or budget["midnight_spent"] != spent
+            or not 0 <= opening <= limit - spent
+        ):
+            raise ValueError("대전 U2 자정·01시 기초 잔액이 다릅니다.")
+    elif opening != limit - spent:
         raise ValueError(f"{day} 경과일 비례 기초 잔액과 다릅니다.")
     return {
-        "opening_mode": "elapsed_days_100" if seoul_u2 else "elapsed_days",
+        "opening_mode": "tashu-u2-01h"
+        if operating
+        else ("elapsed_days_100" if seoul_u2 else "elapsed_days"),
+        **(
+            {
+                "midnight_remaining": limit - spent,
+                "preparation_spent": limit - spent - opening,
+            }
+            if operating
+            else {}
+        ),
         "limit": limit,
         "opening_remaining": budget["opening_remaining"],
         "closing_remaining": budget["closing_remaining"],

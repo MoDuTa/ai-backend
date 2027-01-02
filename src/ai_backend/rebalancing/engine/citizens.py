@@ -55,7 +55,7 @@ class Sensitivity:
 
 
 M0 = Sensitivity()
-M1 = Sensitivity(0.002, 0.004)  # 서울 반납 비교용, κ=1 가정
+M1 = Sensitivity(0.002, 0.004)  # 반납지 선택 기울기, κ=1 가정
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +113,7 @@ class CitizenChoice:
     draw: float | None
     original_nominal: int = 0
     offered_nominal: int = 0
+    retry_draw: float | None = None
 
     @property
     def incremental_points(self) -> float:
@@ -195,8 +196,20 @@ class CitizenResponse:
     return_sensitivity: Sensitivity = M0
     maximize_utility: bool = False
     response_multiplier: float = 1.0
-    # 독립형 서울만 명시적으로 사용한다. 기존 재현 및 타 지역은 설정을 유지한다.
     retry_profile: str | None = None
+    tashu_operating: bool = False
+
+    def for_operating_day(self):
+        if self.tashu_operating:
+            return self
+        return replace(
+            self,
+            tashu_operating=True,
+            rental_sensitivity=M0,
+            return_sensitivity=M1,
+            maximize_utility=True,
+            retry_profile="distance_v1",
+        )
 
     def __post_init__(self):
         if (
@@ -204,9 +217,21 @@ class CitizenResponse:
             or self.response_multiplier not in RESPONSE_MULTIPLIERS
         ):
             raise ValueError("시민 반응 배율은 0·0.5·1 중 하나입니다.")
-        if self.retry_profile is not None and (
-            self.region != "seoul"
-            or self.retry_profile not in ("nearby", "distance_v1", "half_v1", "off")
+        if self.tashu_operating and (
+            self.region != "daejeon"
+            or self.retry_profile not in ("nearby", "distance_v1")
+            or not self.maximize_utility
+            or self.rental_sensitivity != M0
+            or self.return_sensitivity not in (M0, M1)
+        ):
+            raise ValueError("대전 운영일 시민 반응 판본을 확인하세요.")
+        if (
+            self.retry_profile is not None
+            and not self.tashu_operating
+            and (
+                self.region != "seoul"
+                or self.retry_profile not in ("nearby", "distance_v1", "half_v1", "off")
+            )
         ):
             raise ValueError("서울 대여 재탐색 조건을 확인하세요.")
         if type(self.seed) is not int or (
@@ -234,6 +259,7 @@ class CitizenResponse:
             "rental": asdict(self.rental_sensitivity),
             "return": asdict(self.return_sensitivity),
             "maximize_utility": self.maximize_utility,
+            **({"tashu_operating": "D-1"} if self.tashu_operating else {}),
             **({"retry_profile": self.retry_profile} if self.retry_profile else {}),
             **(
                 {"response_multiplier": float(self.response_multiplier)}

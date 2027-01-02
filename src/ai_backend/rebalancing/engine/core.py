@@ -48,6 +48,13 @@ from .mileage import (
     policy_points,
 )
 from .network import EMPTY_WORK, Interval, ReturnLimit, with_work
+from .operating import (
+    MidnightPlan,
+    TashuDay,
+    available_offers,
+    operating_basis,
+    rental_allowed,
+)
 from .rewards import (
     EXCESS_PERCENT,
     RewardState,
@@ -182,6 +189,10 @@ class SimulationEngine:
         lead_minutes: int = 0,
         opening: Opening | None = None,
         settlement_minutes: int = DEFAULT_SETTLEMENT_MINUTES,
+        operating_day: TashuDay | None = None,
+        midnight_snapshot: NetworkSnapshot | None = None,
+        midnight_plan: MidnightPlan | None = None,
+        midnight_input_id: str | None = None,
     ) -> None:
         check_lead(lead_minutes)
         if initial.lead_minutes:
@@ -192,6 +203,10 @@ class SimulationEngine:
         self._opening = opening or Opening()
         self._window = CutoffWindow(initial, self._opening) if lead_minutes else None
         self._first = initial.at
+        self.operating_day = operating_day
+        self.operating_end = None
+        self.boundary_audit = None
+        self._end_ledger = None
         if (
             type(settlement_minutes) is not int
             or not 10 <= settlement_minutes < 1440
@@ -232,6 +247,8 @@ class SimulationEngine:
                         )
                     )
             initial = replace(initial, stations=tuple(rows))
+        if operating_day:
+            trips = (trip for trip in trips if rental_allowed(trip.start))
         self._queue = EventQueue(trips)
         # Fleet은 외부 출발 건을 반납 큐로 옮긴다. 그 전에 정렬·중복 제거된 전체 입력을 고정한다.
         self._input_trips = tuple(self._queue.trips)
@@ -266,7 +283,13 @@ class SimulationEngine:
             raise ValueError("서울 C0 전용 원장만 이어갈 수 있습니다.")
         if mileage_limits is None:
             mileage_limits = SEOUL_LIMITS if campaign else MileageLimits()
-        response = response or CitizenResponse()
+        response = response or CitizenResponse(
+            region="daejeon" if operating_day else "seoul"
+        )
+        if operating_day:
+            response = response.for_operating_day()
+        elif response.tashu_operating:
+            raise ValueError("대전 신규 시민 반응에는 01시 운영일이 필요합니다.")
         self._reward_state = RewardState(
             walks=walk_opening.restore(initial) if walk_opening is not None else []
         )
@@ -278,7 +301,29 @@ class SimulationEngine:
         ):
             raise ValueError("이미 거래된 운행에 이월 대여 예약이 있습니다.")
         self._region = response.region
-        self._excess_percent = EXCESS_PERCENT[response.region]
+        if operating_day:
+            self.operating_end = operating_day.end(
+                initial,
+                self._region,
+                lead_minutes,
+                self.return_limit,
+                settlement_minutes,
+            )
+            if any(
+                t.start < initial.at or t.start >= self.operating_end
+                for t in self._input_trips
+            ):
+                raise ValueError("다음 운영일의 신규 요청이 포함됐습니다.")
+            if any(
+                s.capacity != initial.by_station[s.station_no].capacity
+                or s.operating != initial.by_station[s.station_no].operating
+                for s in self._opening.stations
+            ):
+                raise ValueError("대전 첫 관측의 기준판 또는 K가 다릅니다.")
+            if seoul_compromise or (safety_stock, spare_capacity) != (2, 2):
+                raise ValueError("대전 재고 판본과 안전 재고를 확인하세요.")
+            shorten_ranges = False
+        self._excess_percent = 200 if operating_day else EXCESS_PERCENT[response.region]
         ledger_type = SeoulLedger if campaign else MileageLedger
         self._ledger = ledger_type(
             initial.at,
@@ -295,7 +340,10 @@ class SimulationEngine:
             seoul=seoul_mileage,
             region=response.region,
             **({"campaign": policy} if campaign else {}),
+            **({"operating": True} if operating_day else {}),
         )
+        if operating_day and mileage_opening and operating_day.mode == "independent":
+            self._ledger.assumptions["history"] = mileage_opening.tashu_history
         if (
             mileage_limits.show_available
             or mileage_limits.city_monthly is not None
@@ -338,7 +386,45 @@ class SimulationEngine:
             operating_ranges,
             shorten_ranges=shorten_ranges,
             seoul_compromise=seoul_compromise,
+            tashu_conflict=operating_day.conflict if operating_day else None,
         )
+        self.plan_source = None
+        if midnight_plan is not None:
+            if (
+                not operating_day
+                or operating_day.preparing
+                or not isinstance(midnight_plan, MidnightPlan)
+            ):
+                raise ValueError("대전 01시 저장 계획의 판본이 다릅니다.")
+            if midnight_plan.restore(
+                initial, midnight_input_id, operating_day.conflict, self._planner
+            ):
+                self.plan_source = {
+                    "saved": midnight_plan.plan_id,
+                    "input": midnight_input_id,
+                }
+        if midnight_snapshot is not None and not self.plan_source:
+            self.plan_source = {"reconstructed": midnight_input_id}
+            if (
+                not operating_day
+                or operating_day.preparing
+                or predictor is None
+                or midnight_snapshot.at != initial.at - timedelta(hours=1)
+                or midnight_snapshot.lead_minutes != 2
+                or {
+                    (s.station_no, s.center_id, s.capacity)
+                    for s in midnight_snapshot.stations
+                }
+                != {(s.station_no, s.center_id, s.capacity) for s in initial.stations}
+            ):
+                raise ValueError("자정 전체 계획의 시각·기준판이 다릅니다.")
+            self._planner.observe(
+                midnight_snapshot,
+                predictor.predict(midnight_snapshot, full_plan=True),
+                full_plan=True,
+                region=self._region,
+            )
+            self._planner.stats.clear()
         if policy is not None and independent_policy is not None:
             raise ValueError("공동 정책과 독립 정책을 동시에 실행할 수 없습니다.")
         self._policy = policy
@@ -415,6 +501,13 @@ class SimulationEngine:
         return self._settlement
 
     @property
+    def citizen_audit(self):
+        return {
+            kind.name.lower(): dict(counts)
+            for kind, counts in self._fleet.citizen_audit.items()
+        }
+
+    @property
     def retry_profile(self) -> str | None:
         return self._fleet.response.retry_profile
 
@@ -434,6 +527,69 @@ class SimulationEngine:
     def observation_cutoff(self) -> datetime:
         return self.snapshot.at - timedelta(minutes=self.lead_minutes)
 
+    def training_signature(self):
+        row = self.input_signature()
+        if self.operating_day:
+            from .citizens import EMPTY_RETRY_BANDS, EMPTY_RETRY_RADIUS_M
+
+            settings = self.mileage_assumptions
+            row["training_ledger"] = {
+                k: settings[k]
+                for k in (
+                    "riders",
+                    "pool_size",
+                    "seed",
+                    "tashu_history",
+                    "eligibility",
+                    "opening_city_source",
+                )
+            }
+            row["training_response"] = {
+                "radius_m": EMPTY_RETRY_RADIUS_M,
+                "bands": list(EMPTY_RETRY_BANDS),
+                "draw": "blake2b-day-attempt-v1",
+            }
+        return row
+
+    def replay_proof(self):
+        """재생한 운영일의 숨은 상태를 검증한다. 원장 원문과 이용자 키는 내보내지 않는다."""
+        from hashlib import sha256
+
+        def digest(*values):
+            h = sha256()
+            for value in values:
+                h.update(repr(value).encode() + b"\n")
+            return h.hexdigest()
+
+        if not self.operating_day or self._vehicles is None:
+            raise ValueError("대전 운영일 배차 상태가 필요합니다.")
+        fleet = self._vehicles
+        return {
+            "ledger": self._ledger.input_digest(),
+            "citizens": digest(
+                self.walk_opening,
+                sorted(self.in_transit.items()),
+                sorted(self.held.items()),
+                sorted(self.pending_choices.items()),
+                sorted(
+                    self._reward_state.retries.items(), key=lambda pair: repr(pair[0])
+                ),
+            ),
+            "inventory": digest(
+                self.snapshot.stations,
+                self.snapshot.centers,
+                sorted(self.observe().range_plans.items()),
+                self.balance,
+            ),
+            "fleet": digest(
+                fleet.input_signature(),
+                sorted((k, t.work_until) for k, t in fleet.trucks.items()),
+                fleet.events,
+                sorted(fleet.metrics.items()),
+                fleet.pending_visits(),
+            ),
+        }
+
     def input_signature(self, *, include_opening_evidence: bool = False) -> dict:
         """학습 재개 전 초기 상태와 실제 운행·배차 입력을 대조한다. 원본 행은 남기지 않는다."""
         from hashlib import sha256
@@ -450,6 +606,35 @@ class SimulationEngine:
         return {
             "lead_minutes": self.lead_minutes,
             "settlement_minutes": self._settlement_minutes,
+            **(
+                {
+                    "fleet_basis_sha256": digest(
+                        (
+                            sorted(fleet.depots.items()),
+                            sorted(fleet.locations.items()),
+                            sorted(
+                                (key, t.center_id) for key, t in fleet.trucks.items()
+                            ),
+                        )
+                    )
+                    if fleet is not None
+                    else None,
+                    "operating_basis_sha256": operating_basis(snapshot.stations),
+                    "operating_day": {
+                        "start": self._first.isoformat(),
+                        "end": self.operating_end.isoformat(),
+                        "block": self.operating_day.block,
+                        "mode": self.operating_day.mode,
+                        "dj": self.operating_day.dj,
+                        "conflict": self.operating_day.conflict,
+                        "terminal": self.operating_day.terminal,
+                        "history": self.mileage_assumptions["history"],
+                        "midnight_plan": self.plan_source,
+                    },
+                }
+                if self.operating_day
+                else {}
+            ),
             "excess_percent": self.excess_percent,
             # 기존 E/F 체크포인트의 입력 식별값은 유지한다.
             **(
@@ -463,6 +648,11 @@ class SimulationEngine:
                     self._opening.received_at,
                     self._opening.assumed_receipt,
                     sorted(self._opening.covered),
+                    *(
+                        (sorted(self._opening.observed_slots),)
+                        if self._opening.observed_slots is not None
+                        else ()
+                    ),
                     *self._opening.stations,
                     *self._opening.centers,
                     *self._opening.trades,
@@ -485,7 +675,12 @@ class SimulationEngine:
             "predictor": type(self._predictor).__qualname__,
             "forecast_inference": getattr(self._predictor, "inference_mode", None),
             "forecast_model": getattr(self._predictor, "metadata", {}).get("model"),
-            "profiles_sha256": getattr(self._predictor, "profiles_sha256", None),
+            # B 실행 후 새 달이 열려도 C·학습·재개는 같은 게시 근거를 사용한다.
+            # 실제 전망 값은 각 마감이 지난 뒤에만 예측기가 읽는다.
+            "profiles_sha256": self._predictor.training_profiles_sha256()
+            if self.operating_day
+            and hasattr(self._predictor, "training_profiles_sha256")
+            else getattr(self._predictor, "profiles_sha256", None),
             "initial_forecast_sha256": digest(sorted(observation.forecasts.items())),
             "initial_ranges_sha256": digest(sorted(observation.ranges.items())),
             "inventory": [self._planner.safety_stock, self._planner.spare_capacity],
@@ -533,7 +728,9 @@ class SimulationEngine:
     def _capture_cutoff(self, interval: Interval, stop: datetime) -> None:
         assert self._window is not None
         self._window.capture(interval, stop)
-        if self._seoul_working_loads:
+        if self._seoul_working_loads or (
+            self.operating_day and self._vehicles is not None
+        ):
             # 실제 잔고·실행 가능성 검사는 계속 전체 보유 차량으로 한다.
             assert self._vehicles is not None
             self._window.snapshot = replace(
@@ -596,6 +793,8 @@ class SimulationEngine:
         at = self.snapshot.at
         if self._observation is not None:
             return self._observed_full
+        if self.operating_day:
+            return at == planning_period(at)
         if at == planning_period(at):
             return True
         if (
@@ -611,6 +810,8 @@ class SimulationEngine:
     def observe(self) -> PolicyInput:
         """현재 구간의 사건을 처리하기 전에 전역 상태를 한 번만 예측한다."""
         self._ensure_usable()
+        if self.operating_end and self.snapshot.at >= self.operating_end:
+            raise ValueError("운영일 종료 후 새 판단을 할 수 없습니다.")
         if self._observation is None:
             at = self.snapshot.at
             window = self._window
@@ -650,6 +851,8 @@ class SimulationEngine:
                 complete_routes=self._vehicles is not None
                 and (not window or at != self._first),
             )
+            if self.operating_day:
+                self._observation = replace(self._observation, tashu_operating=True)
             if window and at == self._first:
                 self._recover = full_plan and not self._observation.projections
         return self._observation
@@ -678,6 +881,11 @@ class SimulationEngine:
                 self._policy.decide(observation) if self._policy is not None else {}
             )
         decision = PolicyDecision(observation, actions)
+        if self.operating_day and not rental_allowed(observation.snapshot.at):
+            decision = replace(
+                decision,
+                actions=available_offers(observation.snapshot.at, decision.actions),
+            )
         if self._midpoint_dispatch and any(
             a.intervention is not None for a in actions.values()
         ):
@@ -752,11 +960,20 @@ class SimulationEngine:
 
         # 아직 시도하지 못한 우회는 미결로 남긴다. 실제 도착 때에만 결과를 판정한다.
         midnight_pending = ()
-        if stop.date() != self.snapshot.at.date():
+        if (
+            stop == self.operating_end
+            if self.operating_day
+            else stop.date() != self.snapshot.at.date()
+        ):
             midnight_pending = tuple(
                 move
                 for move in self._fleet.pending.values()
-                if not move.retry and move.at.date() == self.snapshot.at.date()
+                if not move.retry
+                and (
+                    move.at >= self._first
+                    if self.operating_day
+                    else move.at.date() == self.snapshot.at.date()
+                )
             )
         reward = score_interval(
             plan.decision.observation,
@@ -777,9 +994,13 @@ class SimulationEngine:
         # 23:50 구간의 승인 결과는 다음 날 일 한도 초기화 전에 고정한다.
         closing_budget = self.budget
         self._midnight_ledger = (
-            self.mileage_state if stop.date() != self.snapshot.at.date() else None
+            self.mileage_state
+            if not self.operating_day and stop.date() != self.snapshot.at.date()
+            else None
         )
         self._ledger.advance(stop)
+        if stop == self.operating_end:
+            self._end_ledger = self.mileage_state
         self._snapshot = updated
         self._observation = None
         self._plan = None
@@ -851,14 +1072,27 @@ class SimulationEngine:
         )
 
     def settle_day(self) -> DaySettlement:
-        """마지막 자정에서만 호출한다. 재호출해도 지급·차량 사건을 재실행하지 않는다."""
+        """블록 마지막 운영일 종료 직후 한 번만 지급·차량 사건을 처리한다."""
         if self._settlement is not None:
             return self._settlement
         self._ensure_usable()
-        if self._midnight_ledger is None or self._observation is not None:
-            raise ValueError("마지막 자정 도달 직후에만 종료 정산을 할 수 있습니다.")
+        if self.operating_day:
+            if (
+                not self.operating_day.terminal
+                or self.operating_day.preparing
+                or self._end_ledger is None
+                or self.snapshot.at != self.operating_end
+            ):
+                raise ValueError("마지막 운영일 01시 직후에만 정산할 수 있습니다.")
+            closing_ledger = self._end_ledger
+        else:
+            if self._midnight_ledger is None or self._observation is not None:
+                raise ValueError(
+                    "마지막 자정 도달 직후에만 종료 정산을 할 수 있습니다."
+                )
+            closing_ledger = self._midnight_ledger
         with self._mutating(), self.measure("settlement"):
-            midnight = self._closing_state(self._midnight_ledger)
+            boundary = self._closing_state(closing_ledger)
             start = self.snapshot.at
             stop = start + timedelta(minutes=self._settlement_minutes)
             interval = Interval(self.snapshot, self.return_limit)
@@ -890,14 +1124,16 @@ class SimulationEngine:
             self._balance = self._fleet.measure(self.snapshot)
             self._ledger.advance(stop)
             self._settlement = DaySettlement(
-                midnight,
+                boundary,
                 self._closing_state(self.mileage_state),
                 reward,
                 tuple(results),
                 tuple(payments),
                 tuple(completed),
             )
-            if self._region == "seoul" and self._seoul_working_loads:
+            if self.operating_day or (
+                self._region == "seoul" and self._seoul_working_loads
+            ):
                 from .settlement import check_seoul_settlement
 
                 check_seoul_settlement(
