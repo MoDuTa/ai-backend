@@ -901,6 +901,89 @@ def test_operating_checkpoint_is_excluded_from_deployment(tmp_path, truck):
     assert not export.exists()
 
 
+@pytest.mark.parametrize("truck", [False, True])
+def test_operating_package_cannot_replace_active_s3_release(tmp_path, memory_s3, truck):
+    from io import BytesIO
+
+    from ai_backend.inference.deployment import build_deployment_package
+    from ai_backend.inference.s3_deployment import S3Deployment
+    from ai_backend.inference.split_demo import demo_files
+    from ai_backend.rebalancing.policy_checkpoints import _stats
+
+    at = FIRST.replace(hour=8)
+    files = demo_files("002", "daejeon", at, with_truck=truck)
+    prefix = "models/daejeon"
+    old_release = json.loads(files.pop(f"{prefix}/active.json"))
+    old_release.update(synthetic=False, version="v001")
+
+    def package(release, objects):
+        version = release["version"]
+        inputs = {}
+        for key, raw in objects.items():
+            source = tmp_path / "inputs" / version / key
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_bytes(raw)
+            inputs[key] = source
+        return build_deployment_package(
+            tmp_path / "out",
+            "daejeon",
+            version,
+            inputs,
+            release={key: value for key, value in release.items() if key != "approved"},
+            approval_reference="합성 검증",
+        )
+
+    client = memory_s3(at - timedelta(days=2))
+    service = S3Deployment(client, "test-only", current_slot=lambda: at)
+    old_package = package(old_release, files)
+    service.upload(old_package)
+    assert service.activate(old_package, service.read_pointer("daejeon"), at) == "v001"
+    before = service.read_pointer("daejeon")
+
+    run, env, _, model = setup_run(tmp_path, truck)
+    spec = replace(run, purpose="main").prepare(env, SETTINGS, 42, False)
+    with BytesIO() as output:
+        torch.save(model.state_dict(), output)
+        weights = output.getvalue()
+    record = {
+        "schema": 3,
+        "local_only": False,
+        "steps": 144,
+        "spec": spec,
+        "updates": [{"actions": [1, 0, 0], "forced_actions": 0}],
+        "normalization": _stats(model),
+        "sha256": {"policy.pt": sha256(weights).hexdigest()},
+    }
+    check_checkpoint(record, "daejeon", "main")
+    body = json.dumps(record).encode()
+    kind = "truck" if truck else "mileage"
+    policy = f"{prefix}/policy/{kind}/v002"
+    unsupported = {
+        **old_release,
+        "version": "v002",
+        kind: {"version": "v002", "sha256": sha256(body).hexdigest()},
+    }
+    # 과거에 보관됐거나 외부에서 제공된 파일 묶음을 가정한다.
+    rejected = package(
+        unsupported,
+        {**files, f"{policy}/manifest.json": body, f"{policy}/policy.pt": weights},
+    )
+    service.upload(rejected)
+    assert service.read_pointer("daejeon") == before
+    client.objects[f"{prefix}/releases/v002/active.json"] = (
+        json.dumps(unsupported).encode(),
+        None,
+    )
+    uploaded = dict(client.objects)
+    with pytest.raises(ValueError, match="대전 v002 운영일 정책"):
+        service.activate(rejected, before, at)
+    assert client.objects == uploaded
+    with pytest.raises(ValueError, match="대전 v002 운영일 정책"):
+        service.rollback("v002", before, at)
+    assert client.objects == uploaded
+    assert service.read_pointer("daejeon") == before
+
+
 def test_cache_requires_matching_optional_evidence(tmp_path):
     from ai_backend.rebalancing.normalization_cache import _digest
 
