@@ -218,9 +218,9 @@ class IndependentPolicy:
             return run(self.mileage, view, Mileage)
 
         def dispatch():
-            if self.truck is None:
+            if self.truck is None or not state.allow_truck_call:
                 return {}, None
-            return run(self.truck, state, TruckIntervention)
+            return run(self.truck, state.truck_input(), TruckIntervention)
 
         if self.truck_first:
             interventions, truck_error = dispatch()

@@ -544,6 +544,8 @@ uv run --locked --env-file .env python -m ai_backend.rebalancing.date_split_shar
 
 일 한도는 평가에서만 켠다. 신규 대전의 일별 표와 CSV는 01시부터 자정 전까지와 다음 달력일의 00시 이후를 분리한다. 두 번째 구간에는 최종일 추가 정산이 포함된다. 일 한도, 기초 잔액, 승인액, 마감 잔액, 100P 미만 최초 시각, 일 한도 거절 건수를 각 처리일에서 확인한다. [시민 반응과 재탐색](../simulation/rebalancing.md#대전-시민-반응과-재탐색)의 후보 제외·거절·출발·거리별 도착 기록은 일별 보고서의 `citizens` 아래 방향별 `audit`에 있다.
 
+**5단계 적용 범위**　대전 v002를 선택하면 학습 화면은 T08 고정 분할과 [신규 근무표](../simulation/rebalancing.md#대전-트럭-근무와-개입)의 정기 회차 수를 표시한다. 기본 주기는 R1이다. [공통 일별 실행기](../../src/ai_backend/rebalancing/independent_run.py)에 운영일 날짜표를 넘기면 기본 편성은 TRK-02다. 규칙 C의 편성 대조에는 `resources=TashuResources("daejeon", tashu_roster="TRK-01")`처럼 [자원 조건](../../src/ai_backend/rebalancing/resource_scenario.py)을 지정한다. R02·R1 대조는 개발용 규칙 C에 한정한다. 이월 중 편성·거점·배차 조건을 변경할 수 없다. 실자료 실행과 학습 재개·비교 화면 전체의 검증은 남아 있다.
+
 
 - `8d76c6bc` 기준 일반 비교 **11**, 자원 진단 `resource-v3`, [여섯 정책 비교](#여섯-정책-비교) `policy-matrix-v4`다. 인계 시점 10·`resource-v2`·`policy-matrix-v3`와 이전 안내의 `policy-matrix-v1`은 과거 기록이다. 옛 결과에 새 지표를 소급하지 않는다. 체크포인트 형식 3, [정책별 실행 판본](../models/reinforcement.md#대전-독립형-정책-계약), 대전 V4 결측 판정은 각각 독립적으로 검사한다.
 - 날짜표·기준선·판정표·모델·정규화·운영환경과 배차 서명을 먼저 대조한다. [신규 대전 기본값](../simulation/rebalancing.md#대전-트럭-근무와-개입)은 `DispatchSettings("T08", "R1", split_mode="fixed")`다. 지역 공통 기본값을 바꾸지 않고 신규 실행에 명시한다. 두 정책 중 하나라도 실제 배차 조건이 다르면 결합하지 않는다. R02·차량 여력 기반은 [전환 대조](../experiments/plan.md#대전-t08-전환-검산)와 기존 결과 재현용이다. 화면·CLI·학습·검증이 같은 설정을 전달하고 지도는 저장한 사건·경로로 재생한다. 정기·긴급·기존 작업 유지 회차와 정책 판단 수를 따로 대조한다. 신규 대전에서 `mock-1` 1대·24시간 또는 K=10 고정 검사를 발견하면 구판 선택 여부부터 확인한다. K=10 자체는 CAP-01에서 유효하다. [구판 검사와 새 환경의 차이](../experiments/plan.md#대전-독립형-구현과-회귀-검증)를 확인하고 판본 검사를 생략하지 않는다.

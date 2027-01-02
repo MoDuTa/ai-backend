@@ -53,7 +53,33 @@ def routed_engine(
     **components,
 ):
     """하루 평가와 학습 환경의 초기 차량·차고지 조건을 동일하게 구성한다."""
+    operating = components.get("operating_day") is not None
+    if operating:
+        from ..fieldops.routing_settings import TASHU_DISPATCH
+
+        if fleet_plan is None:
+            fleet_plan = FleetPlan.tashu(data)
+        if dispatch is None and routing_preset is None and routing_override is None:
+            dispatch = TASHU_DISPATCH
+        if (
+            experiment.speed_kmh != 20
+            or experiment.service_seconds != 60
+            or components.get("midpoint_dispatch")
+            or seoul_depot is not None
+        ):
+            raise ValueError("대전 운영일은 20km/h·60초·10분 회차를 사용합니다.")
+    if bool(fleet_plan and fleet_plan.tashu_roster) != operating:
+        raise ValueError("대전 운영일과 외삼동 편성은 함께 지정하세요.")
     dispatch = _dispatch_settings(dispatch, routing_preset, routing_override)
+    if operating and not (
+        dispatch.routing_preset == "T08"
+        or (
+            dispatch.routing_preset == "R02"
+            and dispatch.cadence == "R1"
+            and isinstance(components.get("policy"), ForecastMileage)
+        )
+    ):
+        raise ValueError("대전 운영일 배차 설정을 확인하세요.")
     if components.get("midpoint_dispatch") and dispatch.cadence != DispatchCadence.R1:
         raise ValueError("5분 중간 점검은 기본 10분 배차에서만 지원합니다.")
     if fleet_plan is not None:
@@ -134,6 +160,12 @@ def routed_day(
     **components,
 ):
     before = perf_counter()
+    if components.get("operating_day") and not any(
+        (dispatch, routing_preset, routing_override)
+    ):
+        from ..fieldops.routing_settings import TASHU_DISPATCH
+
+        dispatch = TASHU_DISPATCH
     dispatch = _dispatch_settings(dispatch, routing_preset, routing_override)
     engine, fleet = routed_engine(
         data,

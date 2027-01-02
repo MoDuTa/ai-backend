@@ -151,6 +151,8 @@ T의 기본 학습 손실은 실패·포기 각 1, 고갈 분 0.002, 과잉 분 
 
 #### T 관측과 허용 행동의 공통 기준
 
+**[구현] 대전 운영일 배차**　[근무표](../simulation/rebalancing.md#대전-트럭-근무와-개입)와 2분 전 마감의 업무 중 차량 수를 분리한다. 06:58 업무 중 0대, 07시 편성 4대이면 57열에는 편성 4대를 넣고 T는 위임한다. 공통 배차기는 실제 07시 여력을 확인한다. [규칙 지급과 T0](../../src/ai_backend/rebalancing/truck_inference.py), [학습 지급과 T](../../src/ai_backend/rebalancing/joint_policy.py)는 같은 호출 조건을 쓴다. R5 사이 회차에는 지급 판단을 이어 가고 긴급 출동은 FieldOps가 판단한다. [합성 검사](../../tests/rebalancing/test_tashu_independent.py)에서 관측·마스크·결정과 가치의 독립성을 확인했다.
+
 `[설계결정]` [관측 생성](../../src/ai_backend/rebalancing/observations.py), [마스크와 해독](../../src/ai_backend/rebalancing/joint_policy.py), [현장 목표 계산](../../src/ai_backend/rebalancing/fieldops/goals.py)에 같은 기준을 적용한다. 순서대로 검사하고 첫 제외 사유와 관측 근거를 남긴다.
 
 1. [08의 차량 기준](../simulation/rebalancing.md#대전-독립형-운영일)에 따라 근무·휴게·정기 회차 및 편성을 먼저 확인한다. 실제 판단 기회에서 필요한 재고·전망·유효 범위·센터 현황·기배정 정보가 미확인이면 보류한다. 확인된 업무 중 차량 0대, 고갈·긴급 수거, 기존 배정·진행·도착 보호 등은 규칙에 위임한다. 위임된 지점의 내부 자리표시를 0% 개입으로 보내지 않는다.

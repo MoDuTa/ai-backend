@@ -627,6 +627,8 @@ M0~M6는 모두 LightGBM입니다. 입력을 고정한 뒤 필요하면 [다른 
 
 **12 · 구현 인계**　[00 차이표와 정책 계약](../models/reinforcement.md#대전-독립형-정책-계약) → [입력](../data/daejeon.md#독립형-정책의-입력-경계) → [상태 전이](../simulation/rebalancing.md#대전-독립형-운영일) → [학습](training-strategy.md#대전-독립형-학습과-재개) → [판정](#대전-독립형-사전-실험과-채택) 순으로 읽는다. 다음은 구현 때 확장할 경로와 인수 조건이다. 경로 기준은 [소스](../../src/ai_backend/rebalancing)와 [테스트](../../tests/rebalancing)다. 기존 테스트 파일명은 참고 위치이며 신규 조건 통과 기록은 아니다.
 
+**[구현] 5단계 검증 범위**　[외삼동 합성 검사](../../tests/rebalancing/test_tashu_dispatch.py)는 144회 상태 전이 중 R1~R5의 정기 회차, 자정의 동일 차량·근무조, 15시 중첩과 16시 보호 작업, 휴게와 복귀 시한, R5 긴급과 T 호출 분리, 부분 갱신의 기존 작업 보존을 확인한다. [규칙 C 편성 선정](#trk-허용선과-판정표)은 별도다. TRK-02는 개발 기준이고 TRK-03은 공급 확대 진단에만 쓴다.
+
 **먼저 해소할 구판 제약**　`8d76c6bc` 기준이다. 다음 검사는 판본별로 유지하고 신규 환경의 조건을 전달하는 경로를 함께 바꾼다.
 
 - [학습 환경](../../src/ai_backend/rebalancing/gym_env.py), [하루 실행](../../src/ai_backend/rebalancing/evaluation/day.py), [평가 수집](../../src/ai_backend/rebalancing/evaluation/independent_metrics.py), [실행 전 검사](../../src/ai_backend/rebalancing/evaluation/preflight.py)와 B·C 검산은 자정 시작·첫 마감을 전제한다. [엔진](../../src/ai_backend/rebalancing/engine/core.py)의 날짜 변경 시 보관한 원장만으로 01시 종료를 판정할 수 없다. 시작·마감·종료·인계를 같은 운영일 기준으로 계산하고 달력일 처리와 분리한다.

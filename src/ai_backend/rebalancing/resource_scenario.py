@@ -6,7 +6,8 @@ from datetime import date
 from ai_backend.features.regions import DAEJEON, SEOUL
 
 from .engine.citizens import M0, M1, RESPONSE_MULTIPLIERS, CitizenResponse
-from .fieldops.supply import STAFFING_PERCENTS, seoul_supply
+from .fieldops.shifts import tashu_schedule
+from .fieldops.supply import STAFFING_PERCENTS, seoul_supply, verify_tashu_routes
 
 RESOURCE_SCHEMA = "resource-v3"
 # 수락률·편성을 동시에 변화시키지 않도록 서울 재탐색 대조군은 별도 실험으로 둔다.
@@ -61,6 +62,10 @@ class ResourceScenario:
     tashu_roster = None
 
     def __post_init__(self):
+        if self.tashu_roster is not None:
+            if self.region != DAEJEON:
+                raise ValueError("TRK 편성은 대전 전용입니다.")
+            tashu_schedule(self.tashu_roster)
         if not isinstance(self.behavior, str) or (
             self.behavior not in BEHAVIORS
             and not (self.region == DAEJEON and self.behavior in TASHU_BEHAVIORS)
@@ -126,12 +131,15 @@ class ResourceScenario:
         roster = (
             f"편성 {self.staffing_percent}%"
             if self.region == SEOUL
-            else "모의 차량 1대"
+            else self.tashu_roster or "모의 차량 1대"
         )
         suffix = (
             ""
             if self.behavior == "regional"
-            else " · " + response_label(self.region, self.behavior)
+            else " · "
+            + response_label(
+                self.region, self.behavior, operating=self.behavior not in BEHAVIORS
+            )
         )
         return f"{roster} · 수락 {self.response_multiplier:g}배{suffix}"
 
@@ -140,13 +148,19 @@ class ResourceScenario:
         keys = {"region", "staffing_percent", "response_multiplier"}
         if not legacy:
             keys.add("behavior")
+            if isinstance(settings, dict) and settings.get("tashu_roster") is not None:
+                keys.add("tashu_roster")
         if (
             not isinstance(settings, dict)
             or set(settings) != keys
             or settings["region"] != region
         ):
             raise ValueError("운영 자원 실험 설정과 지역을 확인하세요.")
-        return cls(**settings)
+        return (
+            TashuResources(**settings)
+            if "tashu_roster" in settings
+            else cls(**settings)
+        )
 
     def verify(self, day, signature, *, legacy=False):
         """실행한 엔진의 입력을 대조하고 예정 편성의 최대 가용 대수를 반환한다."""
@@ -157,7 +171,7 @@ class ResourceScenario:
                 region=self.region, response_multiplier=self.response_multiplier
             )
             if legacy
-            else self.response(0)
+            else self.response(0, operating=bool(signature.get("operating_day")))
         )
         if (
             fleet["region"] != self.region
@@ -168,6 +182,13 @@ class ResourceScenario:
         ):
             raise ValueError("운영 자원 설정과 실제 시뮬레이션 입력이 다릅니다.")
         if self.region == DAEJEON:
+            if signature.get("operating_day"):
+                if legacy:
+                    raise ValueError("구판 자원 조건을 대전 운영일에 쓸 수 없습니다.")
+                schedule = verify_tashu_routes(
+                    signature["routes"], day, roster=self.tashu_roster or "TRK-02"
+                )
+                return min(11, 2 * schedule.morning.drivers)
             if (
                 fleet["owned"] != {"mock-1": 1}
                 or fleet["schedules"]
@@ -188,11 +209,20 @@ class ResourceScenario:
         return sum(v.morning + v.afternoon for v in expected.values())
 
 
+@dataclass(frozen=True, slots=True)
+class TashuResources(ResourceScenario):
+    """대전 운영일에서 TRK 편성을 명시한 경우에만 저장한다."""
+
+    tashu_roster: str = "TRK-02"
+
+
 def comparison_scenarios(
     target: ResourceScenario, sweep: str = "selected", *, operating=False
 ):
     """화면의 건수와 실제 검증에 같은 조건 목록을 사용한다."""
     region = target.region
+    if target.tashu_roster and not operating:
+        raise ValueError("TRK 편성은 대전 운영일 전용입니다.")
     baseline = replace(
         target, staffing_percent=100, response_multiplier=1.0, behavior="regional"
     )
@@ -246,4 +276,11 @@ def comparison_scenarios(
         )
     else:
         raise ValueError("이 지역에서 사용할 수 없는 정책 비교 조건입니다.")
+    if target.tashu_roster:
+        cases = tuple(
+            replace(
+                baseline, behavior=c.behavior, response_multiplier=c.response_multiplier
+            )
+            for c in cases
+        )
     return tuple(dict.fromkeys(cases))

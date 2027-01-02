@@ -47,6 +47,9 @@ class Truck:
         None  # 보호 작업·복귀 중에는 이전 기사의 마감을 유지한다.
     )
 
+    # 휴게 전 상하차 완료 시각. 구판 차량의 입력 해시(repr)는 그대로 둔다.
+    work_until: datetime | None = field(default=None, repr=False)
+
     def __post_init__(self):
         _identifier(self.truck_id)
         _identifier(self.center_id)
@@ -113,6 +116,8 @@ def within_shift(
             visit, left_on_first, visits[i - 1].station_no if i else None
         )
         home = settings.travel(settings.distance(destination, depot))
+        if truck.work_until and seconds > (truck.work_until - at).total_seconds():
+            return visits[:i]
         if seconds + home > left:
             return visits[:i]
         position = destination
@@ -189,12 +194,15 @@ def solve(
     locked = {}
     tail = {}
     previous_ids = set()
+    owners = {}
     for k, truck in enumerate(trucks):
         old = previous[truck.truck_id]
         head = old if full else old[: settings.next_visits]
         tail[truck.truck_id] = old[len(head) :]
         if head and (head[0].started or head[0].imminent):
             locked[k] = head[0]
+        if not full and truck.work_until is not None:
+            owners.update((v.visit_id, k) for v in head)
         visits.extend(head)
         previous_ids.update(v.visit_id for v in head)
     if not visits:
@@ -212,6 +220,7 @@ def solve(
     visits.sort(
         key=lambda v: (
             v.visit_id not in locked_owner,
+            v.visit_id not in owners,
             priority(v),
             v.visit_id not in previous_ids,
             nearest[v.station_no],
@@ -221,13 +230,20 @@ def solve(
     )
     cap = settings.candidate_limit_for(full)
     limit = len(visits) if cap is None else max(len(locked_owner), cap)
+    limit = max(limit, len(owners.keys() | locked_owner.keys()))
     nodes = visits[:limit]
     # 빈 트럭 앞에 배치 후보만 남거나 만차 앞에 수거 후보만 남지 않게 한다.
     # 다른 차량에 고정된 첫 방문은 이 차량의 출발 후보로 셀 수 없다.
     for truck in trucks:
 
         def can_start(v, t=truck):
+            if v.visit_id in owners and trucks[owners[v.visit_id]] is not t:
+                return False
             if locked_owner.get(v.visit_id, t.truck_id) != t.truck_id:
+                return False
+            if t.work_until and not within_shift(
+                t, (v,), at, locations, depot, settings
+            ):
                 return False
             return t.skipped_until.get(v.station_no, at) <= at and bool(
                 feasible_prefix(t, (v,))
@@ -305,6 +321,16 @@ def solve(
         if truck.duty_end is not None:
             remaining = int((truck.duty_end - at).total_seconds())
             seconds.CumulVar(model.End(k)).SetMax(max(0, remaining))
+    # 휴게는 마지막 작업까지, 복귀는 위 seconds 차원에서 별도로 제한한다.
+    if any(t.work_until and t.work_until != t.duty_end for t in trucks):
+        work = [row[:-1] + [services[i]] for i, row in enumerate(durations)]
+        model.AddDimension(model.RegisterTransitMatrix(work), 0, 7200, True, "work")
+        dimension = model.GetDimensionOrDie("work")
+        for k, t in enumerate(trucks):
+            if t.work_until:
+                dimension.CumulVar(model.End(k)).SetMax(
+                    max(0, int((t.work_until - at).total_seconds()))
+                )
     model.AddConstantDimension(
         1, len(nodes) + 1 if full else settings.next_visits + 1, True, "legs"
     )
@@ -319,7 +345,10 @@ def solve(
         penalty = penalties[priority(visit)] * units(visit)
         if visit.visit_id in previous_ids:
             penalty += settings.previous_visit_penalty
-        model.AddDisjunction([idx], penalty)
+        if visit.visit_id in owners:
+            model.VehicleVar(idx).SetValue(owners[visit.visit_id])
+        else:
+            model.AddDisjunction([idx], penalty)
         for k, truck in enumerate(trucks):
             if truck.skipped_until.get(visit.station_no, at) > at:
                 model.VehicleVar(idx).RemoveValue(k)

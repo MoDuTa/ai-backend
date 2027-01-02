@@ -23,7 +23,8 @@ class _RuleWithTruck:
     def evaluate(self, state):
         offers = (NoMileage() if self.unpaid else ForecastMileage()).decide(state)
         return SeparateDecision(
-            {k: a.mileage for k, a in offers.items()}, self.interventions(state)
+            {k: a.mileage for k, a in offers.items()},
+            self.interventions(state.truck_input()) if state.allow_truck_call else {},
         )
 
 
