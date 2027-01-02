@@ -1,0 +1,130 @@
+"""로컬 배포 화면이 만드는 패키지를 실제 분리 API 로더로 검증한다."""
+
+import json
+from dataclasses import replace
+from datetime import date, timedelta
+from hashlib import sha256
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from test_inference_package import _forecast_candidate, digest, write_record
+from test_split_bundle import AT
+
+from ai_backend.inference.deployment import verify_deployment_package
+from ai_backend.inference.split_demo import demo_files
+from ai_backend.inference.split_package import (
+    BundleInputs,
+    ModelSource,
+    build_split_bundle,
+    release_at,
+)
+
+
+def candidate_inputs(tmp_path, region, tenant, *, truck=True):
+    source, run = _forecast_candidate(tmp_path, "slot_10min")
+    number = "101" if region == "seoul" else "ST0003"
+    run.update(region=region, category_values={"station_no": [number]})
+    write_record(source, run)
+    files = demo_files(tenant, region, AT, with_truck=truck)
+    root = f"models/{region}/"
+    active = json.loads(files[root + "active.json"])
+    stage = tmp_path / "inputs"
+    for key, raw in files.items():
+        path = stage / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+
+    def policy(kind, ver):
+        folder = tmp_path / kind / "step-000000144"
+        folder.mkdir(parents=True)
+        key = root + f"policy/{kind}/{ver}/"
+        manifest = json.loads(files[key + "manifest.json"])
+        row = {"steps": 144, "actions": [1, 0, 0], "forced_actions": 0}
+        manifest.update(
+            local_only=True, run_id=kind, updates=[row], operator_name="private"
+        )
+        manifest["spec"]["inputs"]["days"]["2025-01-02"]["source_path"] = "private"
+        raw = json.dumps(manifest).encode()
+        checksum = sha256(raw).hexdigest()
+        (folder / "manifest.json").write_bytes(raw)
+        (folder / "policy.pt").write_bytes(files[key + "policy.pt"])
+        (folder / "resume.pt").write_bytes(b"resume")
+        (folder / "COMPLETE").write_text(checksum, encoding="ascii")
+        return ModelSource(folder, checksum)
+
+    features = stage / "features.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "sourceStationId": [number],
+                "predictionAt": [AT],
+                "availableAt": [AT - timedelta(minutes=3)],
+                "slot_10min": [48],
+                "station_no": [number],
+            }
+        ).replace_schema_metadata(
+            {
+                "region": region,
+                "run_id": run["run_id"],
+                "local_only": "false",
+            }
+        ),
+        features,
+    )
+    day = date.fromisoformat(active["stations"]["day"])
+    return BundleInputs(
+        ModelSource(source, digest(source / "manifest.json")),
+        policy("mileage", "e"),
+        stage / f"stations/{tenant}/{day}.csv",
+        day,
+        features,
+        stage / root / "forecast/a/average.parquet",
+        {AT.year: stage / root / f"calendar/h/{AT.year}.json"},
+        active["centerMap"],
+        AT,
+        "검토 이슈 #1",
+        policy("truck", "t") if truck else None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("region", "tenant", "truck"), [("seoul", "001", True), ("daejeon", "002", False)]
+)
+def test_build_and_restore(tmp_path, region, tenant, truck):
+    inputs = candidate_inputs(tmp_path, region, tenant, truck=truck)
+    output = tmp_path / "deployments"
+    folder, coverage = build_split_bundle(output, region, "test-001", inputs)
+    assert folder == output / region / "test-001"
+    assert coverage == {"mapped": 1, "forecast": 1, "average": 1, "unmapped": 0}
+    manifest = verify_deployment_package(folder)
+    assert manifest.release["tenantId"] == tenant
+    assert manifest.approval_reference == "검토 이슈 #1"
+    assert "approved" not in manifest.release
+    assert not any(f.key.endswith(("active.json", "resume.pt")) for f in manifest.files)
+    policy = folder / "files" / f"models/{region}/policy/mileage/test-001/manifest.json"
+    assert "private" not in policy.read_text(encoding="utf-8")
+    release, checked = release_at(folder, inputs.slot)
+    assert (release.truck != "RULE") == truck
+    assert checked == coverage
+    with pytest.raises(FileExistsError):
+        build_split_bundle(output, region, "test-001", inputs)
+    policy.write_bytes(b"bad")
+    with pytest.raises(ValueError, match="SHA-256"):
+        release_at(folder, inputs.slot)
+
+
+def test_failed_build_keeps_output_clear(tmp_path):
+    inputs = candidate_inputs(tmp_path, "seoul", "001")
+    output = tmp_path / "deployments"
+    with pytest.raises(ValueError, match="명세가 변경"):
+        build_split_bundle(
+            output,
+            "seoul",
+            "test-001",
+            replace(
+                inputs,
+                forecast=replace(inputs.forecast, manifest_sha256="0" * 64),
+            ),
+        )
+    assert list(output.iterdir()) == []

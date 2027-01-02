@@ -200,6 +200,7 @@ def build_package(
     *,
     split_features: Path | None = None,
     neighbors: Path | None = None,
+    expected_manifest: str | None = None,
 ) -> Path:
     """output_dir 아래에 S3와 동일한 상대 경로를 만든다. 판본은 재사용하지 않는다."""
     if region not in REGIONS or kind not in PREFIXES:
@@ -225,6 +226,8 @@ def build_package(
     raw = manifest.read_bytes()
     record = json.loads(raw)
     digest = sha256(raw).hexdigest()
+    if expected_manifest is not None and digest != expected_manifest:
+        raise ValueError("선택한 원본 모델 명세가 변경되었습니다. 다시 조회하세요.")
     if not isinstance(record, dict):
         raise TypeError("모델 명세는 JSON 객체여야 합니다.")
     if record.get("local_only") is not False:

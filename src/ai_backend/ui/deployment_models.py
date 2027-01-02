@@ -47,6 +47,7 @@ class DeploymentCandidate:
     blocked_reason: str | None
     steps: int | None = None
     available_steps: tuple[int, ...] = ()
+    manifest_sha256: str = ""
 
     @property
     def status(self) -> str:
@@ -84,6 +85,7 @@ def _forecast_candidate(run: ModelRun) -> DeploymentCandidate:
     folder = run.artifact_dir
     reason = None
     weights = ()
+    digest = ""
     try:
         if run.manifest.get("region") != run.region:
             raise ValueError("학습 명세에 지역이 필요합니다.")
@@ -93,9 +95,8 @@ def _forecast_candidate(run: ModelRun) -> DeploymentCandidate:
         marker = folder / "COMPLETE"
         if not direct_path(folder, manifest) or not direct_path(folder, marker):
             raise ValueError("모델 명세 또는 완료 표시 경로 오류")
-        if marker.exists() and marker.read_text(encoding="ascii").strip() != checksum(
-            manifest
-        ):
+        digest = checksum(manifest)
+        if marker.exists() and marker.read_text(encoding="ascii").strip() != digest:
             raise ValueError("모델 명세의 완료 체크섬 불일치")
         weights = tuple(
             (path, run.manifest["model_sha256"][target])
@@ -132,6 +133,7 @@ def _forecast_candidate(run: ModelRun) -> DeploymentCandidate:
         metrics=metrics,
         weights=weights,
         blocked_reason=reason,
+        manifest_sha256=digest,
     )
 
 
@@ -194,6 +196,7 @@ def policy_candidate(
         blocked_reason=reason,
         steps=saved.steps,
         available_steps=available,
+        manifest_sha256=checksum(folder / "manifest.json"),
     )
 
 

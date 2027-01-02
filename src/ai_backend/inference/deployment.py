@@ -7,7 +7,7 @@ from os import fstat
 from pathlib import Path
 from shutil import copyfile
 from tempfile import TemporaryDirectory
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -85,12 +85,23 @@ class DeploymentManifest(BaseModel):
     tenant_id: str
     version: str
     files: Annotated[tuple[DeploymentFile, ...], Field(min_length=1)]
+    release: dict[str, Any] | None = None
+    approval_reference: str | None = None
 
     @model_validator(mode="after")
     def check_keys(self) -> Self:
         validate_deployment_version(self.version)
         if TENANT_REGIONS.get(self.tenant_id) != self.region:
             raise ValueError("배포 패키지의 지역과 지자체 번호가 다릅니다.")
+        if self.release is not None and (
+            self.release.get("format") != self.format
+            or self.release.get("region") != self.region
+            or self.release.get("tenantId") != self.tenant_id
+            or self.release.get("version") != self.version
+            or "approved" in self.release
+            or not self.approval_reference
+        ):
+            raise ValueError("배포안의 지역·판본 또는 검토 근거를 확인하세요.")
         keys = set()
         for entry in self.files:
             _validate_object_key(self.region, self.tenant_id, entry.key)
@@ -116,7 +127,13 @@ def _file_record(root: Path, key: str) -> DeploymentFile:
 
 
 def build_deployment_package(
-    output: Path, region: str, version: str, files: Mapping[str, Path]
+    output: Path,
+    region: str,
+    version: str,
+    files: Mapping[str, Path],
+    *,
+    release: dict | None = None,
+    approval_reference: str | None = None,
 ) -> Path:
     """준비된 운영 파일을 output/<지역>/<판본>에 스냅샷으로 저장한다."""
     tenant_id = next(
@@ -148,6 +165,8 @@ def build_deployment_package(
             tenant_id=tenant_id,
             version=version,
             files=tuple(_file_record(stage, key) for key in sorted(files)),
+            release=release,
+            approval_reference=approval_reference,
         )
         raw = (manifest.model_dump_json(indent=2) + "\n").encode("utf-8")
         (stage / "deployment.json").write_bytes(raw)

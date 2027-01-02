@@ -189,13 +189,11 @@ def _stations(read: Reader, release: Release, cutoff: datetime, supported):
     return stations, network, latest_change, frozenset()
 
 
-def verify_offer(model, release: Release, stations):
-    probe = release.probe
-    ref = stations[probe.station_id]
+def probe_offer(model, region, ref, at):
     row = MileageStation(
         ref.source_id, ref.center_id, True, 1, ref.capacity, (Usage(0, 0),) * 3, ()
     )
-    view = MileageView(release.region, probe.at, probe.at - LEAD, (row,))
+    view = MileageView(region, at, at - LEAD, (row,))
     if model.width == HISTORY_WIDTH:
         from ai_backend.rebalancing.contracts.independent import HistoricalMileageView
 
@@ -203,7 +201,14 @@ def verify_offer(model, release: Release, stations):
         view = HistoricalMileageView(
             view.region, view.at, view.cutoff, view.stations, ()
         )
-    if model.offers(view)[ref.source_id].value != probe.expected:
+    return model.offers(view)[ref.source_id].value
+
+
+def verify_offer(model, release: Release, stations):
+    probe = release.probe
+    if probe_offer(
+        model, release.region, stations[probe.station_id], probe.at
+    ) != probe.expected:
         raise ValueError("배포 전 로컬 추론 결과와 다릅니다.")
 
 
