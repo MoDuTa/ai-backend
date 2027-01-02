@@ -290,6 +290,7 @@ def rl_workspace(
             seoul_balanced_t=region == "seoul"
             and policy.value == "T"
             and bool(balanced_t.value),
+            amp_bf16=bool(amp_bf16.value) and not precompute,
             parallel_envs=2
             if parallel_envs.value and independent and not precompute
             else 1,
@@ -479,6 +480,9 @@ def rl_workspace(
         balanced_t.set_enabled(not running)
         parallel_envs.set_visibility(policy.value in ("E0-A", "T"))
         parallel_envs.set_enabled(not running)
+        amp_bf16.set_enabled(not running and device.value != "cpu")
+        if device.value == "cpu":
+            amp_bf16.set_value(False)
         for elem in (predictor, load_models):
             elem.set_enabled(not running and not independent)
         dates.set_enabled(not running)
@@ -579,6 +583,7 @@ def rl_workspace(
             mileage_history.set_value(False)
             balanced_t.set_value(False)
             parallel_envs.set_value(False)
+            amp_bf16.set_value(False)
             policy.set_options(
                 {k: POLICIES[k] for k in ("E", "E0-A", "T")}
                 if area.mileage_only
@@ -841,6 +846,10 @@ def rl_workspace(
                     .mark("rl-seoul-balanced")
                 )
                 balanced_t.set_visibility(False)
+                amp_bf16 = ui.checkbox(
+                    "GPU BF16 혼합 정밀도 · PPO 신경망 갱신 (새 학습)"
+                ).props("dense")
+                device.on_value_change(lambda: controls())
                 parallel_envs = (
                     ui.checkbox("시뮬레이션 환경 2개 병렬 (새 학습 · 288단계 배수)")
                     .props("dense")

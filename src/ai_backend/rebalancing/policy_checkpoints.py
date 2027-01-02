@@ -245,6 +245,8 @@ class CheckpointRun:
             spec["ppo"].pop("seoul_balanced_t", None)
         if spec["ppo"]["parallel_envs"] == 1:
             del spec["ppo"]["parallel_envs"]
+        if not spec["ppo"]["amp_bf16"]:
+            del spec["ppo"]["amp_bf16"]
         spec["dispatch"] = dispatch_record(spec["inputs"]["days"], self.dispatch)
         if kind in ("E0-A", "T"):
             spec["independent"] = self.independent or {}

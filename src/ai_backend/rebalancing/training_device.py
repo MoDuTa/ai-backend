@@ -30,6 +30,17 @@ def resolve_device(requested: str) -> str:
     return "cpu"
 
 
+def check_bf16(device: str) -> None:
+    if device == "cuda":
+        import torch
+
+        if torch.cuda.is_bf16_supported(including_emulation=False):
+            return
+    raise ValueError(
+        "BF16 혼합 정밀도는 하드웨어 BF16 연산을 지원하는 CUDA GPU가 필요합니다."
+    )
+
+
 def device_label(device: str) -> str:
     if device == "cuda":
         import torch

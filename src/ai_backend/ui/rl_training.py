@@ -282,7 +282,11 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
     )
     from ai_backend.rebalancing.policy_checkpoints import CheckpointRun, _code_hash
     from ai_backend.rebalancing.resume_compatibility import normalize_resume_code
-    from ai_backend.rebalancing.training_device import device_label, resolve_device
+    from ai_backend.rebalancing.training_device import (
+        check_bf16,
+        device_label,
+        resolve_device,
+    )
     from ai_backend.rebalancing.version import state_width_for
 
     region = get_region(request.region)
@@ -290,7 +294,9 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
     days = request.days
     saved = None
     settings = PPOSettings(
-        seoul_balanced_t=request.seoul_balanced_t, parallel_envs=request.parallel_envs
+        seoul_balanced_t=request.seoul_balanced_t,
+        parallel_envs=request.parallel_envs,
+        amp_bf16=request.amp_bf16,
     )
     if request.completed:
         with measure("resume_manifest"):
@@ -299,6 +305,8 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
             raise ValueError("저장 단계가 바뀌었습니다. 목록을 새로고침하세요.")
     report(stage="학습 장치 확인")
     device = resolve_device(request.device)
+    if request.amp_bf16:
+        check_bf16(device)
     report(device_label=device_label(device))
     if timing:
         timing.info.update(

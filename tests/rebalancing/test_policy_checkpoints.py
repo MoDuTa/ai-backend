@@ -973,3 +973,49 @@ def test_parallel_episodes_resume_with_same_date_and_rng_state(run, monkeypatch)
     assert [row.truncated for row in actual] == [2, 2]
     for name, tensor in expected.state_dict().items():
         torch.testing.assert_close(tensor, restored.state_dict()[name], rtol=0, atol=0)
+
+
+def test_bf16_requires_cuda_and_leaves_checkpoint_absent(run):
+    with pytest.raises(ValueError, match="BF16"):
+        train_mileage(
+            environment(),
+            steps=3,
+            settings=replace(SETTINGS, amp_bf16=True),
+            checkpoint=run,
+            device="cpu",
+        )
+    assert not ROOT.exists()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not torch.cuda.is_bf16_supported(including_emulation=False),
+    reason="BF16을 지원하는 실제 CUDA 장치 필요",
+)
+def test_bf16_resume_uses_fp32_checkpoint_weights(run):
+    settings = replace(SETTINGS, amp_bf16=True)
+    train_mileage(
+        environment(), steps=3, settings=settings, checkpoint=run, device="cuda"
+    )
+    with pytest.raises(ValueError, match="ppo"):
+        train_mileage(
+            environment(),
+            steps=6,
+            settings=SETTINGS,
+            checkpoint=run,
+            device="cuda",
+            resume=True,
+        )
+    model, reports = train_mileage(
+        environment(),
+        steps=6,
+        settings=settings,
+        checkpoint=run,
+        device="cuda",
+        resume=True,
+    )
+    assert len(reports) == 2
+    assert all(
+        p.dtype == torch.float32 and torch.isfinite(p).all() for p in model.parameters()
+    )
+    assert load_policy(run.run_id, device="cpu").mean.device.type == "cpu"

@@ -35,7 +35,7 @@ from .ppo_objective import (
     normalized_entropy,
     summarize_kl,
 )
-from .training_device import resolve_device
+from .training_device import check_bf16, resolve_device
 
 
 @dataclass(frozen=True)
@@ -51,8 +51,11 @@ class PPOSettings:
     target_kl: float | None = None
     seoul_balanced_t: bool = False
     parallel_envs: int = 1
+    amp_bf16: bool = False
 
     def __post_init__(self):
+        if type(self.amp_bf16) is not bool:
+            raise ValueError("BF16 혼합 정밀도 설정은 참 또는 거짓이어야 합니다.")
         if type(self.parallel_envs) is not int or self.parallel_envs not in (1, 2):
             raise ValueError("병렬 학습 환경은 1개 또는 2개입니다.")
         if type(self.seoul_balanced_t) is not bool:
@@ -484,6 +487,12 @@ def _epoch_order(sizes: list[int], rng: torch.Generator, balanced: bool) -> list
     return [positions[j] if j in positions else next(other) for j in range(n)]
 
 
+def _network_precision(model: StationPolicy, settings: PPOSettings):
+    if settings.amp_bf16:
+        return torch.autocast(device_type=model.mean.device.type, dtype=torch.bfloat16)
+    return nullcontext()
+
+
 def _diagnostic_mean(values: list[Tensor]) -> float:
     return torch.cat(values).double().mean().item()
 
@@ -526,9 +535,9 @@ def _update(
                     empty_batches += 1
                 elif not update_actor:
                     skipped_batches += 1
-            critic_values = (
-                model.batch_values([steps[i].rows for i in batch]) - targets[batch]
-            ).square()
+            with _network_precision(model, settings):
+                values = model.batch_values([steps[i].rows for i in batch])
+            critic_values = (values - targets[batch]).square()
             loss = 0.5 * critic_values.mean()
             actor_batch = [i for i in batch if sizes[i]] if update_actor else []
             if actor_batch:
@@ -540,7 +549,9 @@ def _update(
                 ).repeat_interleave(lengths, output_size=sum(choice_counts))
                 mask = torch.cat([masks[i] for i in actor_batch])
                 allowed = torch.cat([row.allowed for row in rows])[mask]
-                logs = model.batch_log_probs(rows)[mask]
+                with _network_precision(model, settings):
+                    logs = model.batch_log_probs(rows)
+                logs = logs[mask]
                 actions = torch.cat([steps[i].actions for i in actor_batch])[mask]
                 old = torch.cat([steps[i].old_log_probs for i in actor_batch])[mask]
                 delta = logs.gather(1, actions[:, None]).squeeze(1) - old
@@ -739,6 +750,8 @@ def _train[T: StationPolicy](
             "병렬 환경은 2일 이상, 규칙 지급, 완전한 PPO 수집 구간이 필요합니다."
         )
     device = resolve_device(device)
+    if settings.amp_bf16:
+        check_bf16(device)
     rng = torch.Generator().manual_seed(seed)
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(seed)

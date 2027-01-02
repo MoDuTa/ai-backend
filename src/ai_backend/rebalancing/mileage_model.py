@@ -210,7 +210,8 @@ class StationPolicy(nn.Module):
         allowed = torch.cat([row.allowed for row in rows])
         n = len(self.layout.center_ids)
         centers = torch.cat([row.centers + i * n for i, row in enumerate(rows)])
-        encoded = self.encoder(self.normalize(features))
+        # 센터 집계는 BF16 모드에서도 관측의 FP32 정밀도로 유지한다.
+        encoded = self.encoder(self.normalize(features)).to(features.dtype)
         totals = encoded.new_zeros((len(rows) * n, encoded.shape[1])).index_add(
             0, centers, encoded
         )
