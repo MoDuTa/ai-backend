@@ -41,7 +41,13 @@ def publication_panel(region, selected_package):
     def set_busy(value):
         nonlocal busy
         busy = value
-        for button in (query_button, upload_button, activate_button, rollback_button):
+        for button in (
+            query_button,
+            upload_button,
+            activate_button,
+            rollback_button,
+            recovery_button,
+        ):
             button.set_enabled(not value)
         progress.set_visibility(value)
 
@@ -78,7 +84,7 @@ def publication_panel(region, selected_package):
         finally:
             set_busy(False)
 
-    async def change(expected, target, *, rollback):
+    async def change(expected, target, *, rollback, recovery):
         nonlocal pointer
         if busy:
             return
@@ -93,6 +99,8 @@ def publication_panel(region, selected_package):
             with connect_deployment(bucket) as service:
                 if rollback:
                     return service.rollback(target, expected, slot)
+                if recovery:
+                    return service.activate(target, expected, slot, recovery=True)
                 return service.activate(target, expected, slot)
 
         try:
@@ -106,7 +114,7 @@ def publication_panel(region, selected_package):
             prior.set_options([], value=None)
             set_busy(False)
 
-    def confirm(*, rollback):
+    def confirm(*, rollback=False, recovery=False):
         if busy:
             return
         if pointer is None:
@@ -119,10 +127,12 @@ def publication_panel(region, selected_package):
             return
         version = target if rollback else target.name
         action = "이전 판본으로 복원" if rollback else "운영 판본 전환"
+        if recovery:
+            action = "손상 판본 복구"
 
         async def proceed():
             dialog.close()
-            await change(expected, target, rollback=rollback)
+            await change(expected, target, rollback=rollback, recovery=recovery)
 
         with ui.dialog() as dialog, ui.card().classes("dashboard-card"):
             ui.label(action).classes("text-lg font-semibold")
@@ -131,6 +141,11 @@ def publication_panel(region, selected_package):
             ui.label("다음 추론 회차에서 사용할 운영 판본을 변경합니다.").classes(
                 "subtle"
             )
+            if recovery:
+                ui.label(
+                    "현재 판본을 읽을 수 없을 때만 사용합니다. 현재 판본과 제공 범위를 "
+                    "비교할 수 없으므로 운영 대여소와 후보를 확인한 뒤 진행하세요."
+                ).classes("text-warning")
             with ui.row().classes("justify-end w-full"):
                 ui.button("취소", on_click=dialog.close).props("flat")
                 ui.button(action, on_click=proceed).mark("deployment-confirm").props(
@@ -159,7 +174,12 @@ def publication_panel(region, selected_package):
             activate_button = ui.button(
                 "운영 판본 전환",
                 icon="swap_horiz",
-                on_click=lambda: confirm(rollback=False),
+                on_click=lambda: confirm(),
+            ).props("outline")
+            recovery_button = ui.button(
+                "손상 판본 복구",
+                icon="healing",
+                on_click=lambda: confirm(recovery=True),
             ).props("outline")
         with ui.row().classes("w-full items-center"):
             prior = (

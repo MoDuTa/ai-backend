@@ -23,6 +23,10 @@ class DeploymentConflict(ValueError):
     """판본이나 활성 포인터를 다른 사용자가 변경했다."""
 
 
+class ActiveReleaseUnavailable(ValueError):
+    """활성 판본의 자료가 손상됐거나 없어 제공 범위를 확인할 수 없다."""
+
+
 def _status(exc):
     response = getattr(exc, "response", {})
     return response.get("ResponseMetadata", {}).get("HTTPStatusCode")
@@ -253,7 +257,7 @@ class S3Deployment:
         return release.version
 
     def _validate_remote(
-        self, release, slot, previous: ActivePointer, *, reverting=False
+        self, release, slot, previous: ActivePointer, *, reverting=False, recovery=False
     ):
         from ai_backend.api.independent_artifacts import (
             LEAD,
@@ -298,17 +302,39 @@ class S3Deployment:
         model = operating(release)
         if model.missing_at(slot):
             raise ValueError("현재 회차에 필요한 추론 입력이 빠져 있습니다.")
-        if previous.raw and not reverting:
-            approved = Release.model_validate_json(previous.raw)
-            if approved == release:
-                return
+        if previous.raw is None:
+            if recovery:
+                raise ValueError("복구할 활성 판본이 없습니다. 일반 전환을 사용하세요.")
+            return
+        approved = Release.model_validate_json(previous.raw)
+        if approved == release:
+            if recovery:
+                raise ValueError("복구에는 새 판본 번호로 게시한 패키지가 필요합니다.")
+            return
+        try:
             old = operating(approved)
-            if not _preserves_coverage(old, model, slot):
-                raise ValueError(
-                    "후보가 기존 판본의 대여소별 예측·배차 범위를 줄입니다."
-                )
+        except Exception as exc:
+            if not isinstance(exc, ValueError) and _status(exc) != 404:
+                raise
+            if recovery:
+                # 후보 자체의 파일, 검산 및 현재 회차 준비 검사를 이미 마쳤다.
+                return
+            raise ActiveReleaseUnavailable(
+                "현재 판본을 읽을 수 없어 제공 범위를 비교하지 못했습니다. "
+                "현재 회차용 승인 패키지로 손상 판본 복구를 진행하세요."
+            ) from exc
+        if recovery:
+            raise ValueError(
+                "현재 판본의 범위를 비교할 수 있습니다. 일반 전환을 사용하세요."
+            )
+        if reverting and old.stations != model.stations:
+            raise ValueError("복원 판본의 대여소 기준이 현재 판본과 다릅니다.")
+        if not _preserves_coverage(old, model, slot):
+            raise ValueError("후보가 기존 판본의 대여소별 예측·배차 범위를 줄입니다.")
 
-    def activate(self, folder: Path, expected: ActivePointer, slot: datetime) -> str:
+    def activate(
+        self, folder: Path, expected: ActivePointer, slot: datetime, *, recovery=False
+    ) -> str:
         """선정한 로컬 판본과 게시 사본을 대조한 뒤 활성 포인터를 전환한다."""
         release, _ = release_at(folder, slot)
         if release.region != expected.region:
@@ -321,16 +347,18 @@ class S3Deployment:
         for item in local.files:
             if not self._matches(item):
                 raise ValueError(f"게시된 배포 파일이 누락됐습니다 · {item.key}")
-        self._validate_remote(release, slot, expected)
+        self._validate_remote(release, slot, expected, recovery=recovery)
         document = _json(
             release.model_dump(by_alias=True, exclude_none=True, mode="json")
         )
         archive = _archive_key(expected.region, release.version)
-        self._matches(
+        archived = self._matches(
             DeploymentFile(
                 key=archive, size=len(document), sha256=sha256(document).hexdigest()
             )
         )
+        if recovery and archived:
+            raise ValueError("복구에는 새 판본 번호로 게시한 패키지가 필요합니다.")
         return self._switch(expected, release, document, slot)
 
     def rollback(self, version: str, expected: ActivePointer, slot: datetime) -> str:
