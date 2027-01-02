@@ -444,6 +444,20 @@ def test_month_end_key_without_early_forecast(tmp_path):
     assert not p.evidence and not p.decisions
 
 
+@pytest.mark.parametrize("truck", [False, True])
+def test_validation_step_checks_policy_file(tmp_path, truck):
+    from ai_backend.ui.rl_runs import read_step
+
+    run, *_ = save_sample(tmp_path, truck, 1)
+    folder = get_region(run.region).run_path(run.run_id)
+    model = read_step(folder, 1, region=run.region, verify_policy=True)
+    assert model.policy == ("T" if truck else "E0-A")
+    policy = folder / "step-000000001" / "policy.pt"
+    policy.write_bytes(policy.read_bytes() + b"corrupt")
+    with pytest.raises(ValueError, match="체크섬 불일치: policy.pt"):
+        read_step(folder, 1, region=run.region, verify_policy=True)
+
+
 def test_resume_conditions_and_evaluation_hash(tmp_path):
     run, _, spec, model, opt, rng = save_sample(tmp_path, False, 13)
     _, other, _, _ = setup_run(tmp_path, resume=True)

@@ -314,6 +314,7 @@ def test_two_weeks(tmp_path, monkeypatch, truck):
         assert jan["plan"] == aug["plan"] == saved["operating_basis"]
         assert jan["snapshot"] != aug["snapshot"]
         assert jan["stations"] != aug["stations"]
+        _check_validation_points(monkeypatch, key, saved, spec, truck_spec)
     batch = saved
     rows = saved["rows"]
     assert len(rows) == 14 * (22 if truck else 8)
@@ -415,6 +416,32 @@ def test_two_weeks(tmp_path, monkeypatch, truck):
         )
         with pytest.raises(ValueError, match="운영 근거"):
             runner.read_batch(REGION, key)
+
+
+def _check_validation_points(monkeypatch, key, saved, spec, truck_spec):
+    from ai_backend.ui import rl_trends
+    from ai_backend.ui.rl_runs import SavedRun
+
+    # 위 합성 모델의 저장 단계만 대역으로 제공하고 비교표와 재생은 실제로 읽는다.
+    for run_id, config, checksum in (
+        ("synthetic", spec, "a" * 64),
+        ("truck", truck_spec, "b" * 64),
+    ):
+        model = SavedRun(run_id, 1, dict(config, region=REGION), [], checksum, 0)
+
+        def read_checkpoint(folder, step, *, region, verify_policy, current=model):
+            assert verify_policy and region == REGION
+            assert folder.name == current.run_id and step == current.steps
+            return current
+
+        monkeypatch.setattr(rl_trends, "read_step", read_checkpoint)
+        rows, skipped = rl_trends.validation_points(model)
+        assert skipped == 0 and len(rows) == 1
+        row = rows[0]
+        assert (row["id"], row["kind"], row["case"]) == (key, "6정책", "baseline")
+        metrics = saved["reports"]["baseline"]["metrics"][model.policy]
+        assert row["km"] == metrics["distance_m"] / 1000
+        assert row["approved_points"] == metrics["approved_points"]
 
 
 def test_direction_and_tie():
