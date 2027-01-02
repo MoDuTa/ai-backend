@@ -2,10 +2,10 @@
 
 import json
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
-from .engine.budget import load_plan
+from .engine.budget import KST, load_plan
 from .engine.inventory import independent_inventory
 from .engine.mileage import TRAINING_BUDGET_MODE, TrainingLimits, planned_limits
 from .engine.seoul_campaign import SEOUL_LIMITS, SeoulCampaign
@@ -17,7 +17,11 @@ from .evaluation.independent_preflight import (
     run_independent_preflight,
 )
 from .evaluation.p68 import Criteria
-from .fieldops.routing_settings import DEFAULT_DISPATCH, DispatchSettings
+from .fieldops.routing_settings import (
+    DEFAULT_DISPATCH,
+    TASHU_DISPATCH,
+    DispatchSettings,
+)
 from .fieldops.supply import FleetPlan, seoul_fleet_path
 from .joint_policy import IndependentPolicy
 from .mileage_rules import RULES, SeoulRule
@@ -57,18 +61,55 @@ class IndependentDays:
         store,
         experiment,
         *,
-        supply=80,
+        supply=None,
         delay=0,
         resources: ResourceScenario | None = None,
         training=False,
-        dispatch: DispatchSettings = DEFAULT_DISPATCH,
+        training_policy=None,
+        dispatch: DispatchSettings | None = None,
         campaign: SeoulCampaign | None = None,
         daily_budget: bool = False,
+        date_split=None,
+        conflict="I00",
     ):
+        self.date_split = date_split
+        if conflict not in ("I00", "I02") or (
+            conflict != "I00" and not (date_split and date_split.calendar)
+        ):
+            raise ValueError("대전 운영일의 충돌 판본을 확인하세요.")
+        self.conflict = conflict
+        if date_split is not None and date_split.region != area.id:
+            raise ValueError("운영 지역과 날짜표가 다릅니다.")
         self.root = Path(drive) / "config" / "rebalancing"
         self.area = area
         self.experiment = experiment
-        self.dispatch = dispatch
+        operating = bool(date_split and date_split.calendar)
+        if supply is None:
+            supply = 100 if operating else 80
+        self.dispatch = dispatch or (TASHU_DISPATCH if operating else DEFAULT_DISPATCH)
+        if resources and resources.tashu_roster and not operating:
+            raise ValueError("TRK 편성에는 대전 운영일 날짜표가 필요합니다.")
+        if (
+            resources
+            and resources.tashu_roster == "TRK-03"
+            and (training or training_policy is not None)
+        ):
+            raise ValueError("TRK-03은 공급 확대 진단용입니다.")
+        if operating and (
+            supply != 100
+            or delay
+            or (
+                self.dispatch.routing_preset != "T08"
+                and not (
+                    purpose == "development"
+                    and not training
+                    and training_policy is None
+                    and self.dispatch.routing_preset == "R02"
+                    and self.dispatch.cadence == "R1"
+                )
+            )
+        ):
+            raise ValueError("대전 운영일은 T08 고정 분할과 TRK 편성을 사용하세요.")
         self.store = store
         self.purpose = purpose
         self.supply = supply
@@ -81,6 +122,7 @@ class IndependentDays:
                 "운영 자원 진단은 같은 지역의 기본 배차 조건에서 실행하세요."
             )
         self.fleets = {}
+        self.opening_plans = {}
         # 독립일 종료 정산은 다음 날 자정부터 24시간 미만이다. 월말에는
         # 제한 예산 평가에서만 다음 달 표를 미리 읽고 검증 조건에 기록한다.
         days = tuple(days)
@@ -89,7 +131,14 @@ class IndependentDays:
         ):
             raise ValueError("C0는 서울 지정일 하루 평가 전용입니다.")
         self.campaign = campaign
-        if type(daily_budget) is not bool or (daily_budget and training):
+        if training_policy is not None and (
+            training_policy not in ("T", "E0-A")
+            or training != (training_policy == "E0-A")
+        ):
+            raise ValueError("독립 정책과 학습 원장이 다릅니다.")
+        if type(daily_budget) is not bool or (
+            daily_budget and (training or training_policy is not None)
+        ):
             raise ValueError("지자체 일일 한도는 비교 평가 전용입니다.")
         self.daily_budget = daily_budget
         months = {
@@ -114,9 +163,36 @@ class IndependentDays:
         if campaign is not None and campaign.holiday != (campaign.day in self.holidays):
             raise ValueError("서울 C0 명단의 공휴일 여부가 다릅니다.")
 
-    def add(self, day, raw, forecast):
+    def add(
+        self,
+        day,
+        raw,
+        forecast,
+        *,
+        midnight_snapshot=None,
+        midnight_plan=None,
+        midnight_input_id=None,
+    ):
+        if any(
+            x is not None for x in (midnight_snapshot, midnight_plan, midnight_input_id)
+        ):
+            if not self.date_split or not self.date_split.calendar:
+                raise ValueError("대전 01시 전용 계획입니다.")
+            self.opening_plans[day] = {
+                "midnight_snapshot": midnight_snapshot,
+                "midnight_plan": midnight_plan,
+                "midnight_input_id": midnight_input_id,
+            }
         if raw.region != self.area.id:
             raise ValueError("입력 지역이 선택한 지역과 다릅니다.")
+        if (
+            self.date_split
+            and self.date_split.calendar
+            and (raw.initial.at != datetime.combine(day, time(1), KST))
+        ):
+            raise ValueError(
+                "신규 대전은 01시 운영일 입력이 필요합니다. 자정 구판을 사용할 수 없습니다."
+            )
         if self.area.id == SEOUL:
             from .evaluation.seoul_horizon import check_inputs
 
@@ -130,7 +206,15 @@ class IndependentDays:
             else:
                 fleet = FleetPlan.from_manifest(raw, path, **params)
         else:
-            fleet = FleetPlan.daejeon(raw)
+            if self.date_split and self.date_split.calendar:
+                fleet = FleetPlan.tashu(
+                    raw,
+                    self.resources.tashu_roster
+                    if self.resources and self.resources.tashu_roster
+                    else "TRK-02",
+                )
+            else:
+                fleet = FleetPlan.daejeon(raw)
         self.store.add(day, fleet.prepare(raw), forecast)
         self.fleets[day] = fleet
 
@@ -147,6 +231,7 @@ class IndependentDays:
         carry=None,
         continuation=None,
         comparison_campaign=None,
+        operating=None,
     ):
         if comparison_campaign is not None and (
             self.area.id != SEOUL
@@ -172,6 +257,31 @@ class IndependentDays:
             raise ValueError("C0는 해당 날짜의 서울 명단과 독립일 평가가 필요합니다.")
         data, forecast = self.store.get(day)
         options = independent_inventory(self.area.id)
+        if self.date_split and self.date_split.calendar:
+            from .engine.operating import TashuDay
+            from .evaluation.seoul_continuity import TashuContinuation
+
+            if self.dispatch.routing_preset == "R02" and policy != "C":
+                raise ValueError("대전 운영일 R02는 규칙 C 전환 대조 전용입니다.")
+            if operating is None:
+                operating = TashuDay(str(day), policy or "rule", conflict=self.conflict)
+            if (
+                operating.preparing
+                or operating.policy != (policy or "rule")
+                or carry is not None
+                or (
+                    continuation is not None
+                    and not isinstance(continuation, TashuContinuation)
+                )
+            ):
+                raise ValueError("대전 정책과 운영일·이월 설정을 확인하세요.")
+            if continuation is None:
+                options.update(self.opening_plans.get(day, {}))
+                initial, _ = operating.adjust(data.initial, first=True)
+                data = replace(data, initial=initial)
+            options.update(shorten_ranges=False, operating_day=operating)
+        elif operating is not None:
+            raise ValueError("대전 운영일 날짜표가 필요합니다.")
         if self.area.id == SEOUL:
             options["seoul_working_loads"] = True
             # C0에는 지자체 월 배정액이 없어 U2 대신 가상 월 누계 U1을 쓴다.
@@ -180,8 +290,14 @@ class IndependentDays:
                 history="U1" if policy == "C0" else history
             )
         if continuation is not None:
-            if self.area.id != SEOUL or self.training or carry is not None:
-                raise ValueError("서울 연속 검증 전용입니다.")
+            if (
+                (self.area.id != SEOUL and operating is None)
+                or (self.training and not (operating and continuation.source.preparing))
+                or carry is not None
+            ):
+                raise ValueError(
+                    "연속 검증 또는 대전 초기 준비 상태에만 이월할 수 있습니다."
+                )
             carry = continuation.carry
             options["continuation"] = continuation
         if carry is not None:
@@ -248,18 +364,29 @@ class IndependentDays:
             experiment=self.experiment,
             dispatch=self.dispatch,
             fleet_plan=self.fleets[day],
-            response=(self.resources or ResourceScenario(self.area.id)).response(seed),
+            response=(self.resources or ResourceScenario(self.area.id)).response(
+                seed, operating=operating is not None
+            ),
             mileage_seed=seed,
             mileage_limits=limits,
             **options,
         )
+        if operating and continuation is not None:
+            data = replace(data, initial=engine.snapshot, opening=None)
         return engine, fleet, data
 
     def register(self, request, progress, saved):
         if self.training != (request.policy == "E0-A"):
             raise ValueError("학습용 원장에서만 기준선을 등록할 수 있습니다.")
+        from .date_split import load_registered_split
+
+        split = load_registered_split(self.area.id, request.split_version)
+        if self.date_split != split and (split.calendar or self.date_split is not None):
+            raise ValueError("검산과 학습의 날짜표가 다릅니다.")
+        split.require_training_days(request.days)
         path = preregistration(self.area, request.run_id)
         main = self.purpose == "main"
+        days = diagnostic_days(request.days) if main else request.days[:1]
         if saved:
             report = load_independent_preflight(
                 path,
@@ -268,16 +395,37 @@ class IndependentDays:
                 require_main=main,
             )
         else:
-            criteria_path = self.root / self.area.id / "criteria.json"
+            folder = self.root / self.area.id
+            if split.calendar:
+                folder /= split.version
+            criteria_path = folder / "criteria.json"
             if main or criteria_path.exists():
                 criteria = Criteria(
                     **json.loads(criteria_path.read_text(encoding="utf-8-sig"))
                 )
+                if split.calendar:
+                    from .evaluation.calibrate import basis, check_report
+
+                    report = json.loads((folder / "criteria-c-v1.json").read_bytes())
+                    check_report(split, report)
+                    months = {
+                        row["day"][:7]: row.get("capacity_evidence")
+                        for row in report["days"]
+                    }
+                    for d in days:
+                        signature = self.engine(d, request.seed).input_signature()
+                        month = d.strftime("%Y-%m")
+                        if (
+                            basis(signature) != report["days"][0]["basis"]
+                            or month in months
+                            and signature.get("capacity_evidence") != months[month]
+                        ):
+                            raise ValueError("대전 보정과 검산의 선정 조건이 다릅니다.")
+                    if Criteria(**report["criteria"]) != criteria:
+                        raise ValueError("판정표와 보정 근거가 다릅니다.")
             else:
                 # 개발용으로 숫자 형식만 검사한다. 채택 판정에는 사용할 수 없다.
                 criteria = Criteria(1, 1, 1, 1, 0, 0, 0, 0)
-            # 첫 달만 검산하지 않도록 선택한 학습 기간 전체에 걸쳐 날짜를 분산한다.
-            days = diagnostic_days(request.days) if main else request.days[:1]
             report = run_independent_preflight(
                 self.engine,
                 days,
@@ -286,13 +434,15 @@ class IndependentDays:
                 criteria=criteria,
                 registration=path,
                 purpose=self.purpose,
-                historical=main,
+                historical=main and not split.calendar,
+                split_version=split.version,
                 progress=progress,
             )
         if (
             report["purpose"] != self.purpose
             or report["seed"] != request.seed
-            or report["split"]["version"] != request.split_version
+            or report["split"] != split.identity()
+            or (split.calendar and set(report["inputs"]) != {str(d) for d in days})
         ):
             raise ValueError("진단 시드·용도·날짜표를 확인하세요.")
         for key, expected in report["inputs"].items():

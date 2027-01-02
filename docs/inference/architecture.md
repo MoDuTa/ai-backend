@@ -447,7 +447,7 @@ uv run python -m ai_backend.inference.package --kind forecast --region seoul --v
 
 두 지역의 E0-A 24열과 T 57열, 서울 전용 E0-A 28열은 각자 학습한 관측 순서·정규화 통계·행동 규칙으로 복원한다. E0-A와 T의 학습 실행 ID나 학습 단계가 같을 필요는 없다. 지역과 본 학습 판본, 적용 가능한 달력과 배차 조건을 각각 확인한다. 기존 E/F나 개발용·로컬 전용 체크포인트는 그대로 배포할 수 없다. 모델 채택과 공유 승인은 이 검사로 대체하지 않는다.
 
-PyTorch가 텐서 자료형을 암묵적으로 바꾸면 로딩 자체는 성공해도 정책 점수가 달라질 수 있다. [운영 복원기](../../src/ai_backend/api/independent_artifacts.py)는 `policy.pt`를 CPU에 읽고 이름·크기·자료형을 대조한 뒤 학습과 같은 가중치·통계 검사를 적용한다. 운영에서는 평가 모드로 행동을 결정하며 재개용 옵티마이저와 난수 상태를 읽지 않는다. [합성 체크포인트 대조](../../tests/test_split_policy_compatibility.py)에서는 학습과 서버가 같은 재고에서 선택한 지급액·트럭 목표와 고갈 시 규칙 위임을 비교한다. 실제 채택 후보별 검산은 게시 전에 따로 수행한다.
+PyTorch가 텐서 자료형을 암묵적으로 바꾸면 로딩 자체는 성공해도 정책 점수가 달라질 수 있다. [운영 복원기](../../src/ai_backend/api/independent_artifacts.py)는 해시와 크기를 확인한 `policy.pt`에서 CPU로 가중치만 읽는다. 로컬과 운영이 같은 [복원 함수](../../src/ai_backend/rebalancing/policy_checkpoints.py)를 사용해 텐서를 복사하기 전에 이름·크기·자료형·저장 형식을 대조하고 [통계와 갱신 이력](../experiments/training-strategy.md)의 유효성을 검사한다. 운영에서는 평가 모드로 행동을 결정하며 재개용 옵티마이저와 난수 상태를 읽지 않는다. [합성 체크포인트 대조](../../tests/test_split_policy_compatibility.py)에서는 학습과 서버가 같은 재고에서 선택한 지급액·트럭 목표와 고갈 시 규칙 위임을 비교한다. 실제 채택 후보별 검산은 게시 전에 따로 수행한다.
 
 ### 배포 후보 조회
 
@@ -493,11 +493,15 @@ PyTorch가 텐서 자료형을 암묵적으로 바꾸면 로딩 자체는 성공
 
 #### 신규 대전 학습과 추론의 동등성 검사
 
-`[설계결정]` 같은 지점·시각·관측·계획과 버전의 로컬 정책, 저장 후 복원, split-v2 출력을 비교한다. 아래는 **운영 전 구현·검증 조건**이며 현행 서버의 보장 범위와 구분한다.
+`[구현·합성 검증]` 대전 v002는 구판 대전과 정책 열 수가 같아도 근무표·K·재고 충돌 처리·계절별 허용 행동이 다르다. [로컬 대조](../../src/ai_backend/inference/split_truck.py)의 `TashuComparison.from_spec`은 검증된 체크포인트에서 날짜표·T08 고정 분할·배차 주기와 일별 근무표를 대조한다. 같은 전체 지점의 센터·K·운영 여부가 학습 서명과 일치하고 반납 상한이 없는 후보망을 사용할 때 [분리 지급 계산](../../src/ai_backend/inference/split.py)과 트럭 계산에 이 설정을 명시한다. [복원 검사](../../tests/rebalancing/test_tashu_recovery.py)에서는 같은 08시 합성 상태의 관측·마스크·정규화·결정적 행동을 대조한다.
+
+대전 구판 T의 `truck-dispatch-v1` 마스크는 매 회차 배차를 전제로 한다. 모든 학습일이 R1인 경우에만 복원한다. 서울과 대전 v002에는 이 예외를 적용하지 않는다.
+
+기존 배포 명세는 신규 운영일의 지점별 K와 근무표·후보망을 한 묶음으로 보장하지 않는다. [운영 로더](../../src/ai_backend/api/independent_artifacts.py)는 대전 운영일 판본의 E0-A와 T를 현행 묶음으로 활성화하지 않는다. 대전 구판의 모의 1대와 거치대 반납 제한, 서울의 기존 주기 복원은 유지한다. 이 대조 경로를 요청 필드로 노출하지 않는다. [합성 연동 검사](../../tests/test_tashu_split.py)는 기준판 변경과 마감·대체·위임을 검사한다. 실제 승인 묶음과 컨테이너, Java FieldOps와의 공동 검산은 아래 조건에 따라 별도 진행한다.
 
 | 대조 항목 | 현행 경로와 전환 조건 |
 |---|---|
-| T 배차 복원 | [모델 로더](../../src/ai_backend/api/independent_artifacts.py)는 서울 T에만 [주기 복원](../../src/ai_backend/inference/split_truck.py)을 적용한다. 신규 T는 양 지역 모두 저장한 `spec.dispatch`에서 주기를 복원하고 해당 지역의 근무표와 결합한다. 신규 대전은 [T08·R1·고정 분할](../simulation/rebalancing.md#대전-트럭-근무와-개입)을 FieldOps 실행 조건과 배포 전에 대조한다. T는 개입률만 정하며 작업 분할을 지시하지 않는다. 복원 불가·불일치 시 해당 모델 전환을 보류한다. R4로 학습한 T를 매 10분 개입으로 바꾸지 않는다. |
+| T 배차 복원 | 현행 운영 로더는 서울 T에만 주기 복원을 적용한다. 신규 대전 로컬 대조는 `spec.dispatch`의 주기를 외삼동 편성과 결합한다. 신규 대전은 [T08·R1·고정 분할](../simulation/rebalancing.md#대전-트럭-근무와-개입)을 FieldOps 실행 조건과 배포 전에 대조한다. T는 개입률만 정하며 작업 분할을 지시하지 않는다. 복원 불가·불일치 시 해당 모델 전환을 보류한다. R4로 학습한 T를 매 10분 개입으로 바꾸지 않는다. |
 | 차량·계획 | 57번째 열은 적용 시각의 편성이다. 마감 시점 `activeTruckCount`와 적재·여유가 학습의 업무 중 차량 집합과 같은 의미인지 백엔드와 대조한다. 확인된 0대 위임과 입력 누락을 구별한다. [중복 행동과 이전 계획의 불균형 표시](../models/reinforcement.md#t-관측과-허용-행동의-공통-기준)를 검사한다. K·충돌 처리와 배차 주기는 선정 판본과 맞춘다. 재사용한 `currentPlan`에는 최초 충돌 표시를 추정하지 않는다. 새 K가 충돌 판단을 바꾸면 [충돌 검산](../experiments/plan.md#대전-cap-예외와-재고-충돌-선정)부터 영향을 확인한다. |
 | FieldOps 동등성 | 같은 차량·재고·잔량·시각으로 [Java T08 설정](https://github.com/MoDuTa/backend/blob/fddc64739a8dac174f39dddc0b6e8474abe87477/services/field-ops/src/main/java/com/moduta/fieldops/infra/solver/RouteSolverProperties.java#L9-L29)과 Python의 전체·부분 후보, 보호 방문, 배정·미배정량, 복귀와 수불을 대조한다. 프리셋 이름만으로 같은 동작을 보장하지 않는다. |
 | 고장 적재와 센터 하차 | Java는 [기존 고장 적재의 중간 센터 하차](https://github.com/MoDuTa/backend/blob/fddc64739a8dac174f39dddc0b6e8474abe87477/services/field-ops/src/main/java/com/moduta/fieldops/infra/solver/OrToolsRouteSolver.java#L178-L225)를 기본 허용한다. 현재 AI 탐색에는 같은 선택 노드가 없다. 공동 검산에서만 해당 옵션을 끄고 먼저 대조한다. 고장 적재가 있는 사례는 운영 설정을 켜고 잔여 용량·노선·복귀 차이를 따로 확인한다. 이 대조를 위해 새 고장 발생 모형을 추가하지 않는다. 실제 노선 확정과 저장까지 확인한 뒤 운영 동등성을 판단한다. 중대한 차이는 전환을 보류하고 협의한다. |

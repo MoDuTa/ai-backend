@@ -1,7 +1,7 @@
 """첫 회차에 쓸 전날 거래를 두 지역의 사건 시각으로 읽는다. 시간별 재고는 보간하지 않는다."""
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import time, timedelta
 
 from ai_backend.simulation import DAY, EPOCH, MissingTripMonth
 
@@ -10,7 +10,30 @@ from ..engine.cutoff import LEAD
 from ..regions import DAEJEON, SEOUL
 
 
+def operating_opening(at, evidence: Opening | None) -> Opening:
+    """01시 판단용 수신 근거만 전달한다. 운행 파일과 합성 재고로 소급하지 않는다."""
+    if at.utcoffset() != timedelta(hours=9) or at.time() != time(1):
+        raise ValueError("대전 첫 정책은 KST 01시입니다.")
+    cutoff = at - LEAD
+    if evidence is None or evidence.assumed_receipt:
+        return Opening(observed_slots=frozenset())
+    if evidence.observed_slots is not None and evidence.covered:
+        raise ValueError("대전 수집 근거를 지점 또는 구간 중 하나로 지정하세요.")
+    slots = evidence.observed_slots
+    if slots is None:
+        slots = frozenset((key, i) for key in evidence.covered for i in range(7))
+    if evidence.observed_at != cutoff or evidence.received_at != cutoff:
+        evidence = replace(
+            evidence, stations=(), centers=(), observed_at=None, received_at=None
+        )
+    return replace(evidence, covered=frozenset(), observed_slots=slots)
+
+
 def with_opening(data, drive, cache, region, lead_minutes, historical=False):
+    if region == DAEJEON and data.initial.at.time() == time(1):
+        if lead_minutes != 2:
+            raise ValueError("대전 01시 판단은 00:58 마감이 필요합니다.")
+        return replace(data, opening=operating_opening(data.initial.at, data.opening))
     if not lead_minutes or data.opening is not None:
         return data
     at = data.initial.at

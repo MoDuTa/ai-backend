@@ -38,7 +38,7 @@ from ai_backend.rebalancing.mileage_model import MileageModel
 from ai_backend.rebalancing.observations import HISTORY_WIDTH, SlotLayout
 from ai_backend.rebalancing.policy_checkpoints import _restore_policy
 from ai_backend.rebalancing.predictors import HistoricalAveragePredictor
-from ai_backend.rebalancing.version import check_checkpoint
+from ai_backend.rebalancing.version import check_checkpoint, has_truck_choices
 
 from .independent import IndependentRuntime
 from .independent_input import LEAD, REGIONS, StationRef
@@ -250,24 +250,17 @@ def _calendar(read: Reader, release: Release) -> frozenset[date]:
     return frozenset(days)
 
 
+def _check_service_checkpoint(manifest, region):
+    check_checkpoint(manifest, region, "main")
+    # 기존 배포 명세는 대전 운영일 K·편성·시민 후보망을 지정할 수 없다.
+    if manifest["spec"]["execution"].get("calendar"):
+        raise ValueError("대전 운영일 정책을 기존 운영 묶음으로 전환할 수 없습니다.")
+
+
 def _restore_deployed_policy(read, root, manifest, model):
     """학습 통계와 정책 가중치만 CPU에 복원한다. 잘못된 자료형의 암묵적 변환을 막는다."""
     raw = _verified(read, root + "/policy.pt", manifest["sha256"]["policy.pt"], 8 * MIB)
     state = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
-    expected = model.state_dict()
-    if (
-        not isinstance(state, dict)
-        or state.keys() != expected.keys()
-        or any(
-            not isinstance(value, torch.Tensor)
-            or value.dtype != expected[key].dtype
-            or value.shape != expected[key].shape
-            or value.layout != torch.strided
-            or value.device.type != "cpu"
-            for key, value in state.items()
-        )
-    ):
-        raise ValueError("PPO 가중치의 이름·자료형·크기가 정책 구조와 다릅니다.")
     _restore_policy(model, manifest, state)
     model.eval().requires_grad_(False)
 
@@ -279,7 +272,7 @@ def _mileage(read: Reader, release: Release):
         _verified(read, root + "/manifest.json", ref.sha256, 16 * MIB)
     )
     split = release.format == "split-v2"
-    check_checkpoint(manifest, release.region, "main")
+    _check_service_checkpoint(manifest, release.region)
     spec = manifest["spec"]
     policy = spec["policy"]
     width = len(policy["columns"])
@@ -288,7 +281,7 @@ def _mileage(read: Reader, release: Release):
     layout = SlotLayout(tuple(policy["station_ids"]), tuple(policy["center_ids"]))
     if (
         manifest.get("local_only") is not False
-        or type(manifest["steps"]) is not int
+        or type(manifest.get("steps")) is not int
         or manifest["steps"] <= 0
         or policy_spec(layout, ActionSpace.MILEAGE, width) != policy
     ):
@@ -511,7 +504,7 @@ def _truck_policy(read, release):
     manifest = json.loads(
         _verified(read, root + "/manifest.json", ref.sha256, 16 * MIB)
     )
-    check_checkpoint(manifest, release.region, "main")
+    _check_service_checkpoint(manifest, release.region)
     policy = manifest["spec"]["policy"]
     layout = SlotLayout(tuple(policy["station_ids"]), tuple(policy["center_ids"]))
     if (
@@ -519,9 +512,9 @@ def _truck_policy(read, release):
         # 운영 배차는 과거 평균 전용이다. 모델 C 회고 실험을 묵시적으로 전환하지 않는다.
         or manifest["spec"]["predictor_version"].startswith("model-c:")
         or manifest.get("local_only") is not False
-        or type(manifest["steps"]) is not int
+        or type(manifest.get("steps")) is not int
         or manifest["steps"] <= 0
-        or not any(sum(r["actions"]) > r["forced_actions"] for r in manifest["updates"])
+        or not has_truck_choices(manifest.get("updates"))
     ):
         raise ValueError("트럭 정책 판본·학습 이력·게시 조건을 확인하세요.")
     check_deployment_campaign(manifest["spec"])

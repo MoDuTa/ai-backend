@@ -13,7 +13,10 @@ from uuid import uuid4
 import psutil
 from nicegui import run
 
-from ai_backend.rebalancing.regions import get_region
+from ai_backend.rebalancing.regions import (
+    TASHU_INPUT_VERSION,
+    get_region,
+)
 
 from .rl_runs import RunRequest, prediction_models, read_latest
 from .rl_worker import TrainingPaused as _Paused
@@ -91,11 +94,11 @@ class PolicyJob:
         with self._lock:
             self._status = replace(self._status, **values)
 
-    def start(self, slot, drive: Path, request: RunRequest):
+    def start(self, slot, drive: Path, request: RunRequest, **options):
         queued_at = perf_counter()
         task = slot.start_task(
             f"{request.region}-rl",
-            lambda: run.io_bound(self._execute, drive, request, queued_at),
+            lambda: run.io_bound(self._execute, drive, request, queued_at, **options),
         )
         if task is None:
             return None
@@ -106,11 +109,11 @@ class PolicyJob:
             )
         return task
 
-    def _execute(self, drive, request, queued_at=None):
+    def _execute(self, drive, request, queued_at=None, **options):
         try:
             timing = {"queued_at": queued_at} if request.policy in ("E0-A", "T") else {}
             self.report(stage="학습 프로세스 시작")
-            run_worker(drive, request, self.report, self._stop, **timing)
+            run_worker(drive, request, self.report, self._stop, **timing, **options)
         except _Paused:
             if request.precompute_only:
                 stage = "사전 계산 중단"
@@ -243,7 +246,16 @@ def _prepare(drive, request, report, region, inputs, store, audit):
 
 
 def train_region(
-    drive, request, report, stop, *, queued_at=None, check_precompute=None
+    drive,
+    request,
+    report,
+    stop,
+    *,
+    queued_at=None,
+    check_precompute=None,
+    capacities=None,
+    roster=None,
+    conflict="I00",
 ):
     """입력 준비 실패, 일시 중단, 정상 완료 때 모두 이번 실행의 캐시를 해제한다."""
     from ai_backend.rebalancing.day_cache import DayCache
@@ -255,14 +267,37 @@ def train_region(
         diagnostics = TrainingDiagnostics(request, queued_at=queued_at)
     with diagnostics as timing, DayCache(request.days) as store:
         try:
-            _train(drive, request, report, stop, store, timing, check_precompute)
+            _train(
+                drive,
+                request,
+                report,
+                stop,
+                store,
+                timing,
+                check_precompute,
+                capacities=capacities,
+                roster=roster,
+                conflict=conflict,
+            )
         except _Paused:
             if timing:
                 timing.info["paused"] = True
             raise
 
 
-def _train(drive, request, report, stop, store, timing=None, check_precompute=None):
+def _train(
+    drive,
+    request,
+    report,
+    stop,
+    store,
+    timing=None,
+    check_precompute=None,
+    *,
+    capacities=None,
+    roster=None,
+    conflict="I00",
+):
     import ortools
     import torch
 
@@ -311,6 +346,11 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
     if request.split_id is not None and request.split_id != identity["split_id"]:
         raise ValueError("선택 후 공유 날짜표가 바뀌었습니다. 날짜표를 새로고침하세요.")
     split.require_training_days(days)
+    if split.calendar:
+        from ai_backend.rebalancing.date_split import DateRole
+        from ai_backend.rebalancing.evaluation.periods import check_operating_dates
+
+        check_operating_dates(split, days, DateRole.TRAIN)
     if saved:
         if (
             request.policy == "T"
@@ -349,9 +389,11 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
             )
         settings = PPOSettings(**saved.spec["ppo"])
     inputs = region.inputs()
+    if split.calendar:
+        inputs = inputs.for_operating_day(split, capacities)
     checkpoint = CheckpointRun(
         request.run_id,
-        region.input_version,
+        TASHU_INPUT_VERSION if split.calendar else region.input_version,
         f"model-c:{request.model_id}" if request.model_id else inputs.average_version,
         region.mapping_version,
         region.id,
@@ -362,6 +404,17 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
     )
     independent = request.policy in ("E0-A", "T")
     partner = None
+    resources = None
+    if roster is not None or conflict != "I00":
+        from ai_backend.rebalancing.resource_scenario import TashuResources
+
+        if (
+            not split.calendar
+            or not independent
+            or roster not in (None, "TRK-01", "TRK-02")
+        ):
+            raise ValueError("대전 운영일 선정 편성·충돌 설정을 확인하세요.")
+        resources = TashuResources(region.id, tashu_roster=roster or "TRK-02")
     with Preflight(
         region,
         days,
@@ -371,6 +424,7 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
         lead_minutes=request.experiment.lead_minutes,
         historical=independent and request.purpose == "main",
     ) as audit:
+        audit.report["date_split"] = identity
         if not independent:
             _prepare(drive, request, report, region, inputs, store, audit)
         else:
@@ -405,6 +459,10 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
                     store,
                     request.experiment,
                     training=request.policy == "E0-A",
+                    training_policy=request.policy,
+                    resources=resources,
+                    conflict=conflict,
+                    date_split=split,
                     dispatch=request.dispatch,
                 )
             if request.mileage_partner is not None:
@@ -478,6 +536,7 @@ def _train(drive, request, report, stop, store, timing=None, check_precompute=No
                                 region.id,
                                 day,
                                 "training",
+                                split=split,
                                 history=partner is not None
                                 and partner.policy.historical_mileage,
                             )

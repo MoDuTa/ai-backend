@@ -66,7 +66,13 @@ def _sum_slots(slots: list[Demand | None], start: int, count: int) -> Demand | N
 class HistoricalAveragePredictor:
     """하루 동안 재사용할 대여소별 10분 평균. 입력 행은 번호, ISO 요일, 칸 번호, 수요 순이다."""
 
-    def __init__(self, day: date, rows: Iterable[tuple[str, int, int, Demand]]) -> None:
+    def __init__(
+        self,
+        day: date,
+        rows: Iterable[tuple[str, int, int, Demand]],
+        *,
+        next_day_slots=NEXT_DAY_SLOTS,
+    ) -> None:
         self.day = day
         today = day.isoweekday()
         tomorrow = (day + timedelta(days=1)).isoweekday()
@@ -74,12 +80,12 @@ class HistoricalAveragePredictor:
         for number, weekday, slot, demand in rows:
             if not 1 <= weekday <= 7 or not 0 <= slot < SLOTS_PER_DAY:
                 raise ValueError(f"잘못된 요일 또는 10분 칸: {weekday}, {slot}")
-            if weekday == tomorrow and slot < NEXT_DAY_SLOTS:
+            if weekday == tomorrow and slot < next_day_slots:
                 slot += SLOTS_PER_DAY
             elif weekday != today:
                 continue
             if number not in self._profiles:
-                self._profiles[number] = [None] * (SLOTS_PER_DAY + NEXT_DAY_SLOTS)
+                self._profiles[number] = [None] * (SLOTS_PER_DAY + next_day_slots)
             profile = self._profiles[number]
             if profile[slot] is not None:
                 raise ValueError(
@@ -91,15 +97,19 @@ class HistoricalAveragePredictor:
         """실제 예측을 144번 반복하지 않고 연속된 6칸과 전체 계획의 12칸을 센다."""
         # 월초 첫 마감만 전월에 걸친다. 이후 칸의 연속성은 그대로 유지한다.
         skip_first = self.day.day == 1 and lead_minutes > 0
+        return self.covered_range(stations, int(skip_first), SLOTS_PER_DAY)
+
+    def covered_range(self, stations, start, stop):
+        """[start, stop) 판단의 완전한 전망만 센다. 전체 계획은 자정 격자다."""
         short = full = 0
         for key in stations:
             consecutive = 0
             for end, value in enumerate(self._profiles.get(key, ()), 1):
                 consecutive = 0 if value is None else consecutive + 1
-                if consecutive >= 6 and end <= SLOTS_PER_DAY + 5:
-                    short += int(not skip_first or end != 6)
-                if consecutive >= 12 and end % 12 == 0:
-                    full += int(not skip_first or end != 12)
+                if consecutive >= 6 and start <= end - 6 < stop:
+                    short += 1
+                if consecutive >= 12 and end % 12 == 0 and start <= end - 12 < stop:
+                    full += 1
         return short, full
 
     @property
@@ -123,6 +133,10 @@ class HistoricalAveragePredictor:
         if snapshot.observation_cutoff.month != self.day.month:
             return {}
         start = snapshot.at.hour * 6 + snapshot.at.minute // 10
+        return self.forecasts_at(snapshot, start, full_plan=full_plan)
+
+    def forecasts_at(self, snapshot, start, *, full_plan):
+        """어댑터가 마감 월을 검증한 뒤 기준일 자정부터의 칸 번호로 조회한다."""
         forecasts = {}
         for station in snapshot.stations:
             slots = self._profiles.get(station.station_no)

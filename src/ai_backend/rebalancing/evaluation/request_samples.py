@@ -15,6 +15,9 @@ UNSEEN, PENDING, UNKNOWN, SUCCESS, FAILED = range(5)
 PAIRS = ("BA", "CB", "DC", "ED", "FD", "GD", "FE", "GE", "FG")
 
 
+DISTRICTS = ("동구", "중구", "서구", "유성구", "대덕구", "unknown")
+
+
 class RequestIndex:
     """이월은 반납만, 외부 경계는 도시 내 방향만 원본 분모에 포함한다."""
 
@@ -41,6 +44,7 @@ class RequestIndex:
                     self.group[kind][i] = codes[
                         stations[station].center_id or "unknown"
                     ]
+        self.original = None
         # 재시도 도착 시각은 오늘이지만 최초 대여는 전날 집계됐다.
         # 오늘의 대여 분모에서만 빼고, 실제 도착 사건과 이후 반납은 유지한다.
         self.carried_rental_retries = set()
@@ -49,6 +53,28 @@ class RequestIndex:
             if self.group[RENT][i] >= 0:
                 self.carried_rental_retries.add(i)
                 self.group[RENT][i] = -1
+
+    def locate(self, trips, originals, districts):
+        """권역은 원 출발지·예정 반납지로만 붙인다. 시각과 장소는 유도 결과에서 가져오지 않는다."""
+        codes = {d: i for i, d in enumerate(DISTRICTS)}
+        self.original = {
+            kind: np.zeros((len(self.index), 3), dtype=np.int64)
+            for kind in DIRECTIONS.values()
+        }
+        for trip in trips:
+            source = originals.get(trip.trip_id, trip)
+            for kind, station, at in (
+                (RENT, source.origin, source.start),
+                (RETURN, source.destination, source.end),
+            ):
+                district = str(districts.get(station, "unknown")).split()[-1:] or [
+                    "unknown"
+                ]
+                self.original[kind][self.index[trip.trip_id]] = (
+                    codes.get(district[-1], codes["unknown"]),
+                    at.hour,
+                    int(at.timestamp() * 1000000),
+                )
 
 
 def _count(mask):

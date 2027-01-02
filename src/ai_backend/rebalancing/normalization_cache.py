@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile
 
 import numpy as np
 
+from .date_split import check_calendar_inputs
 from .engine.budget import _publish_once
 
 logger = logging.getLogger(__name__)
@@ -23,6 +24,7 @@ def _digest(value) -> str:
 
 
 def _identity(spec: dict) -> str:
+    check_calendar_inputs(spec)
     # 검산 결과는 실행별 기록이다. 실제 입력은 inputs에 모든 학습일별로 들어 있다.
     inputs = {k: v for k, v in spec.items() if k not in ("run_id", "ppo", "threads")}
     if "independent" in inputs:
@@ -54,15 +56,28 @@ def _read(path: Path, selection: str) -> dict:
         or not isinstance(record.get("stats"), dict)
     ):
         raise ValueError("통계 판본 또는 체크섬 불일치")
-    return record["stats"]
+    return record
 
 
-def _restore(model, stats: dict) -> None:
+def numeric_statistics(stats) -> bool:
+    # NumPy 혼합 배열의 True → 1 변환과 JSON 비교의 False == 0을 모두 막는다.
+    if not isinstance(stats, dict):
+        return False
+    for name, raw in stats.items():
+        allowed = (int,) if name.endswith("count") else (int, float)
+        if any(
+            type(x) not in allowed for x in (raw if isinstance(raw, list) else [raw])
+        ):
+            return False
+    return True
+
+
+def _restore(model, stats: dict, *, tashu=False, optional_missing=None) -> None:
     """전부 검증한 다음 한 번에 복사한다. 외부 파일을 torch.load로 열지 않는다."""
     import torch
 
     buffers = model.normalization_buffers()
-    if stats.keys() != buffers.keys():
+    if not numeric_statistics(stats) or stats.keys() != buffers.keys():
         raise ValueError("통계 항목 오류")
     values = {}
     for name, target in buffers.items():
@@ -81,9 +96,28 @@ def _restore(model, stats: dict) -> None:
         values[name] = value
     if not values["valid_count"][0] or values["reward_scale"] < 1:
         raise ValueError("유효 표본 또는 보상 통계 오류")
+    model.check_training_coverage(tashu=tashu, stats=values)
+    if tashu and optional_missing != coverage_notes(
+        model, counts=values["valid_count"].tolist()
+    ):
+        raise ValueError("대전 정규화 선택 열 근거가 다릅니다.")
     for key, value in values.items():
         buffers[key].copy_(value)
-    model.check_training_coverage()
+
+
+def coverage_notes(model, *, counts=None):
+    if model.width != 24:
+        return {}
+    if counts is None:
+        counts = model.valid_count.tolist()
+    return {
+        name: {
+            "count": 0,
+            "reason": "no_neighbors" if not counts[19] else "missing_neighbor_usage",
+        }
+        for name, count in zip(model.columns[19:], counts[19:], strict=True)
+        if not count
+    }
 
 
 def _folder(root: Path, selection: str) -> Path:
@@ -151,6 +185,19 @@ class NormalizationCache:
     def prepare(self, model, spec, calculate: Callable):
         self._check_precompute()
         key = _identity(spec)
+        tashu = bool(spec.get("execution", {}).get("calendar"))
+        if tashu:
+            from .version import CHECKPOINT_SCHEMA, check_checkpoint
+
+            check_checkpoint(
+                {"schema": CHECKPOINT_SCHEMA, "spec": spec}, spec["region"]
+            )
+            if (
+                list(model.columns) != spec["policy"]["columns"]
+                or list(model.layout.station_ids) != spec["policy"]["station_ids"]
+                or list(model.layout.center_ids) != spec["policy"]["center_ids"]
+            ):
+                raise ValueError("대전 정규화 모델 열 또는 지점 순서가 다릅니다.")
         source = "새로 계산"
         for name, root in (("로컬", self.local), ("Drive", self.drive)):
             if root is None:
@@ -159,7 +206,16 @@ class NormalizationCache:
                 path = _folder(root, self.selection) / f"{key}.json"
                 if not path.exists():
                     continue
-                _restore(model, _read(path, self.selection))
+                record = _read(path, self.selection)
+                if tashu:
+                    _restore(
+                        model,
+                        record["stats"],
+                        tashu=True,
+                        optional_missing=record.get("optional_missing"),
+                    )
+                else:
+                    _restore(model, record["stats"])
             except _INVALID:
                 logger.warning(
                     "%s 표준화 캐시를 사용할 수 없습니다.", name, exc_info=True
@@ -170,13 +226,14 @@ class NormalizationCache:
         else:
             self._check_precompute()
             calculate()
-            model.check_training_coverage()
+            model.check_training_coverage(tashu=tashu)
 
         self._check_precompute()
         record = {
             "schema": SCHEMA,
             "selection": self.selection,
             "identity": key,
+            **({"optional_missing": coverage_notes(model)} if tashu else {}),
             "stats": {k: v.tolist() for k, v in model.normalization_buffers().items()},
         }
         record["sha256"] = _digest(record)

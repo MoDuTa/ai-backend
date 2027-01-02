@@ -424,8 +424,18 @@ def truck_model_source(
     return source
 
 
-def truck_forecast(source, inputs, drive, region, day, usage, *, history=False):
+def truck_forecast(
+    source, inputs, drive, region, day, usage, *, split=None, history=False
+):
     """모델 C에서 누락된 입력을 과거 평균으로 대체하지 않는다."""
+    if split is not None and split.calendar:
+        from ..regions import average_for_split
+        from .holdout import record_usage
+
+        if source is not None:
+            raise ValueError("대전 01시 운영일은 과거 평균 B v2를 사용하세요.")
+        record_usage(split.usage_days(day), usage, region)
+        return average_for_split(inputs, split, drive, day)
     if source is None:
         from .holdout import record_usage
 

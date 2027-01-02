@@ -4,7 +4,7 @@ from calendar import monthrange
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from hashlib import blake2b, sha256
 from math import isfinite
 
@@ -12,7 +12,7 @@ from ..contracts import CityBudget, StationAction
 from ..contracts.state import _count, _identifier
 from .budget import BudgetPlan
 from .events import EventKind, EventResult, Outcome, _check_time
-from .seoul_mileage import SeoulMileage
+from .seoul_mileage import SeoulMileage, distribute_opening
 
 DEFAULT_MONTHLY_BUDGET = 900_000  # 실험용 고정 월액. 이전 30,000P × 30일
 MIN_POINTS = 10
@@ -226,10 +226,45 @@ class MileageState:
     limits: MileageLimits | None = None
     seoul: SeoulMileage | None = None
     city_day_opening_spent: int | None = None
+    tashu_history: str | None = None
+    # 개인 반납일과 도시 처리일이 달랐던 승인 키만 연결한다. 금액은 paid에서 읽는다.
+    delayed: Mapping[tuple[str, EventKind], tuple[date, date]] = field(
+        default_factory=dict
+    )
+
+    def delayed_total(self, *, monthly=False):
+        today = self.at.date()
+        total = 0
+        for key, (returned, processed) in self.delayed.items():
+            if (
+                key not in self.paid
+                or not returned < processed <= today
+                or not self.tashu_history
+            ):
+                raise ValueError("지연 승인 키와 귀속일이 다릅니다.")
+            if monthly:
+                period = today.replace(day=1)
+                include = returned < period <= processed
+            else:
+                include = processed == today
+            if include:
+                total += self.paid[key][1]
+        return total
 
     def to_dict(self) -> dict:
         return {
             "version": 2,
+            **(
+                {
+                    "delayed": [
+                        [k, kind.name, r.isoformat(), p.isoformat()]
+                        for (k, kind), (r, p) in sorted(self.delayed.items())
+                    ]
+                }
+                if self.delayed
+                else {}
+            ),
+            **({"tashu_history": self.tashu_history} if self.tashu_history else {}),
             **({"seoul": asdict(self.seoul)} if self.seoul else {}),
             "at": self.at.isoformat(),
             "monthly": dict(self.monthly),
@@ -286,6 +321,12 @@ class MileageState:
             )
             for key, c in data["pending"].items()
         }
+        delayed = {}
+        for key, kind, returned, processed in data.get("delayed", ()):
+            pair = key, EventKind[kind]
+            if pair in delayed or pair not in paid or not data.get("tashu_history"):
+                raise ValueError("지연 승인 근거가 중복되거나 누락됐습니다.")
+            delayed[pair] = date.fromisoformat(returned), date.fromisoformat(processed)
         synthetic = data["synthetic_riders"]
         return cls(
             datetime.fromisoformat(data["at"]),
@@ -302,6 +343,8 @@ class MileageState:
             _restore_limits(data["limits"]) if data["limits"] else None,
             SeoulMileage(**data["seoul"]) if "seoul" in data else None,
             data.get("city_day_opening_spent"),
+            data.get("tashu_history"),
+            delayed,
         )
 
 
@@ -324,8 +367,36 @@ class MileageLedger:
         pool_size: int = 50_000,
         seoul: SeoulMileage | None = None,
         region: str = "seoul",
+        operating: bool = False,
     ):
         _check_time(at)
+        self._tashu_history = None
+        if operating:
+            if (
+                region != "daejeon"
+                or seoul
+                or rider_ids is not None
+                or pool_size != 50_000
+                or not isinstance(limits, (TrainingLimits, PlannedLimits))
+                or (limits.per_trip, limits.daily, limits.monthly) != (300, 600, 6000)
+                or limits.region != region
+                or limits.month != at.strftime("%Y-%m")
+                or limits.allocation_pending
+            ):
+                raise ValueError(
+                    "대전 운영일의 지역·월 배정과 합성 이용자 설정을 확인하세요."
+                )
+            self._tashu_history = "U0" if isinstance(limits, TrainingLimits) else "U2"
+            if opening is not None and (
+                opening.region != region
+                or opening.limits != limits
+                or opening.synthetic_riders != (seed, pool_size)
+                or sum(opening.monthly.values()) + opening.delayed_total(monthly=True)
+                != opening.city_spent
+            ):
+                raise ValueError("대전 원장 복원 근거 또는 개인별 월 합계가 다릅니다.")
+        if opening is not None and opening.tashu_history != self._tashu_history:
+            raise ValueError("대전 운영일 원장 판본이 다릅니다.")
         if seoul is not None:
             if region != "seoul" or rider_ids is not None:
                 raise ValueError(
@@ -369,7 +440,9 @@ class MileageLedger:
                 * (at.day - 1)
                 // monthrange(at.year, at.month)[1]
             )
-            if seoul:
+            if operating:
+                history = self._tashu_history
+            elif seoul:
                 history = seoul.history
             if history == "U0":
                 monthly = {}
@@ -378,7 +451,11 @@ class MileageLedger:
                     raise ValueError("서울 U2·U3에 월 배정액이 필요합니다.")
                 remainder = spent % 100
                 spent -= remainder
-                monthly = seoul.opening(seed, at, spent, upper)
+                monthly = (
+                    distribute_opening(region, seed, at, spent, upper, pool_size)
+                    if operating
+                    else seoul.opening(seed, at, spent, upper)
+                )
             else:
                 monthly = {
                     rider: 100
@@ -386,7 +463,7 @@ class MileageLedger:
                     for rider in set(self._riders.values())
                 }
             opening = MileageState(at, monthly, city_spent=spent, seoul=seoul)
-        elif seoul:
+        elif seoul or operating:
             history = "U4"
         _check_time(opening.at)
         if opening.at != at or opening.region not in (None, region):
@@ -401,6 +478,7 @@ class MileageLedger:
         self._monthly = Counter(opening.monthly)
         self._daily = Counter(opening.daily)
         self._paid = dict(opening.paid)
+        self._delayed = dict(opening.delayed)
         self._city = opening.city_spent
         self._potential = opening.city_potential
         self._pending = dict(opening.pending)
@@ -418,6 +496,14 @@ class MileageLedger:
                 raise ValueError("자정 집행액이 현재 월 집행액을 초과합니다.")
             # 복원 시 당일 집행액이 한도를 넘었으면 CityBudget에서 거부한다.
             _ = self.daily_budget
+            if (
+                operating
+                and self._city - self._day_opening
+                != sum(self._daily.values()) + opening.delayed_total()
+            ):
+                raise ValueError(
+                    "대전 자정 이후 개인 일 합계와 도시 집행액이 다릅니다."
+                )
         elif self._day_opening is not None:
             raise ValueError("일일 한도 설정과 저장한 자정 집행액이 다릅니다.")
         self._missing_departures = 0
@@ -427,6 +513,7 @@ class MileageLedger:
             "region": region,
             "riders": "synthetic_hash" if rider_ids is None else "provided",
             **({"seoul": asdict(seoul)} if seoul else {}),
+            **({"tashu_history": self._tashu_history} if operating else {}),
             "pool_size": pool_size if rider_ids is None else None,
             "seed": seed if rider_ids is None or synthetic else None,
             "history": history,
@@ -435,7 +522,7 @@ class MileageLedger:
                     "opening_rounding_points": remainder,
                     "opening_personal_total": sum(opening.monthly.values()),
                 }
-                if seoul
+                if seoul or operating
                 else {}
             ),
             "synthetic_max": upper * 100 if synthetic else None,
@@ -449,7 +536,9 @@ class MileageLedger:
             "opening_city_monthly": self._city,
             "opening_city_source": "elapsed_days" if synthetic else "provided",
             "eligibility": (
-                f"simulated_{seoul.late}"
+                "tashu_5_to_60_minutes_inclusive"
+                if operating
+                else f"simulated_{seoul.late}"
                 if seoul and seoul.late != "L0"
                 else "normal_member_on_time_assumed"
             ),
@@ -532,6 +621,14 @@ class MileageLedger:
         _check_time(at)
         if at < self.at:
             raise ValueError("지급 시각을 거꾸로 이동할 수 없습니다.")
+        if (
+            at.date() != self.at.date()
+            and self._tashu_history
+            and isinstance(self.limits, PlannedLimits)
+            and at.strftime("%Y-%m") != self.limits.month
+            and self.limits.for_month(at.strftime("%Y-%m")).allocation_pending
+        ):
+            raise ValueError("대전 운영일 다음 달 배정이 없습니다.")
         if at.date() != self.at.date():
             # 미결 반납에 필요한 과거 한도만 보관한다. 대여만 한 운행은 반납일에 귀속된다.
             needed = {
@@ -549,6 +646,8 @@ class MileageLedger:
                 self._city = self._potential = 0
                 if isinstance(self.limits, PlannedLimits):
                     self.limits = self.limits.for_month(at.strftime("%Y-%m"))
+                elif self._tashu_history:
+                    self.limits = replace(self.limits, month=at.strftime("%Y-%m"))
             if self._day_opening is not None:
                 self._day_opening = self._city
         self.at = at
@@ -605,6 +704,8 @@ class MileageLedger:
             self.limits,
             self._seoul,
             self._day_opening,
+            self._tashu_history,
+            self._delayed.copy(),
         )
 
     def quote(
@@ -775,6 +876,10 @@ class MileageLedger:
         if last.at - first.at < timedelta(minutes=minimum_minutes):
             reason = "short_trip"
         elif (
+            self._tashu_history
+            and not reason
+            and last.at - first.at > timedelta(minutes=60)
+        ) or (
             self._seoul and not reason and self._seoul.assumed_late(last.at - first.at)
         ):
             reason = "late"
@@ -811,6 +916,8 @@ class MileageLedger:
                     why = "approved"
             if award:
                 self._paid[key, kind] = rider, award
+                if self._tashu_history and date != today:
+                    self._delayed[key, kind] = last.at.date(), self.at.date()
                 daily[rider] += award
                 monthly[rider] += award
                 self._city += award

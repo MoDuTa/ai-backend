@@ -121,11 +121,13 @@ def summary(key, region=SEOUL):
     return entry
 
 
-def history(region=SEOUL):
+def history(region=SEOUL, *, separate_independent=False):
     entries = []
     errors = 0
     if batches(region).exists():
         for folder in batches(region).iterdir():
+            if separate_independent and folder.name == "independent":
+                continue
             if folder.name.startswith("."):
                 continue
             try:
@@ -197,14 +199,26 @@ def blockers(entry):
     return reasons
 
 
-def exclusion_reasons(region, excluded):
+def exclusion_reasons(region, excluded, *, include_independent=False):
     """독립 시험을 열지 않고 팀이 전달한 제외일과 이 PC의 사용 목적을 합친다."""
     from collections import defaultdict
 
     used = defaultdict(set)
     for day in excluded:
         used[day.isoformat()].add("팀 제외일")
-    records, errors = history(region)
+    records, errors = history(region, separate_independent=include_independent)
+    if include_independent:
+        directory = batches(region) / "independent"
+        if directory.exists():
+            from .independent_comparison import read_batch
+
+            if directory.resolve() != directory:
+                raise ValueError("독립 비교 기록의 경로를 확인하세요.")
+            for folder in directory.iterdir():
+                if not folder.name.startswith("."):
+                    batch = read_batch(region, folder.name, verify=False)
+                    for row in batch["rows"]:
+                        used[row["day"]].add("일괄 검증")
     if errors:
         raise ValueError(
             "읽을 수 없는 일괄 기록이 있어 미사용 여부를 확인할 수 없습니다."

@@ -14,9 +14,9 @@ from typing import TYPE_CHECKING
 from ai_backend.features.regions import DAEJEON, SEOUL
 
 from ..contracts import CenterState
-from ..regions import TASHU_RACKS
+from ..regions import TASHU_DEPOT, TASHU_FLEET_VERSION, TASHU_GATE, TASHU_RACKS
 from .routing_settings import CAPACITY, Point
-from .shifts import Schedule, Shift
+from .shifts import Schedule, Shift, tashu_schedule
 
 if TYPE_CHECKING:
     from ..adapters.base import CityDay
@@ -147,6 +147,35 @@ def _digest(value) -> str:
     ).hexdigest()
 
 
+def verify_tashu_routes(routes, day, *, roster=None, calibration=False):
+    """저장된 편성·근무표와 실제 적용된 배차 조건을 함께 대조한다."""
+    from .routing_settings import TASHU_DISPATCH, DispatchCadence
+
+    fleet = routes.get("schedule") if isinstance(routes, dict) else None
+    if not isinstance(fleet, dict) or not fleet:
+        raise ValueError("외삼동 근무표가 없습니다.")
+    schedule = tashu_schedule(fleet.get("roster"))
+    if (
+        fleet.get("region") != DAEJEON
+        or fleet.get("day") != day
+        or fleet.get("source") != TASHU_FLEET_VERSION
+        or fleet.get("version") != TASHU_FLEET_VERSION
+        or fleet.get("simulated") is not True
+        or (roster is not None and schedule.name != roster)
+        or fleet.get("gate") != list(TASHU_GATE)
+        or fleet.get("depots_sha256") != _digest(((TASHU_DEPOT, TASHU_GATE),))
+        or fleet.get("owned") != {TASHU_DEPOT: 11}
+        or fleet.get("schedules") != {TASHU_DEPOT: asdict(schedule)}
+        or fleet.get("supply_percent") is not None
+        or fleet.get("delay_percent") != 0
+        or routes.get("routing") != TASHU_DISPATCH.routing.input_signature()
+        or routes.get("cadence", "R1") not in tuple(DispatchCadence)
+        or (calibration and routes.get("cadence", "R1") != "R1")
+    ):
+        raise ValueError("외삼동 모의 차량·근무 편성 또는 배차가 다릅니다.")
+    return schedule
+
+
 def _point(point: Point) -> Point:
     if not isinstance(point, (list, tuple)) or len(point) != 2:
         raise ValueError("위도와 경도 한 쌍이 필요합니다.")
@@ -201,6 +230,7 @@ class FleetPlan:
     delay_percent: int = 0
     daejeon_trucks: int = 1
     staffing_percent: int = 100
+    tashu_roster: str | None = None
 
     def __post_init__(self):
         if (
@@ -231,6 +261,15 @@ class FleetPlan:
             staffed_slots(
                 self.day, self.supply_percent, staffing_percent=self.staffing_percent
             )
+        if self.tashu_roster is not None:
+            tashu_schedule(self.tashu_roster)
+            if (
+                self.region != DAEJEON
+                or self.daejeon_trucks != 11
+                or self.depots != ((TASHU_DEPOT, TASHU_GATE),)
+                or self.source != TASHU_FLEET_VERSION
+            ):
+                raise ValueError("대전 외삼동 거점과 보유 차량 수를 확인하세요.")
         expected = set(self.owned)
         groups = dict(self.station_centers)
         if (
@@ -248,12 +287,14 @@ class FleetPlan:
     @property
     def owned(self) -> dict[str, int]:
         if self.region == DAEJEON:
-            return {"mock-1": self.daejeon_trucks}
+            return {TASHU_DEPOT if self.tashu_roster else "mock-1": self.daejeon_trucks}
         return dict(zip(SEOUL_CENTERS, _allocate(137, _ALL), strict=True))
 
     @property
     def schedules(self) -> dict[str, Schedule]:
         if self.region == DAEJEON:
+            if self.tashu_roster:
+                return {TASHU_DEPOT: tashu_schedule(self.tashu_roster)}
             return {}  # 기존 대전의 24시간 모의 배차
         return {
             k: v.schedule()
@@ -265,7 +306,14 @@ class FleetPlan:
     @property
     def signature(self) -> dict:
         return {
-            "version": "regional-supply-v1",
+            "version": TASHU_FLEET_VERSION
+            if self.tashu_roster
+            else "regional-supply-v1",
+            **(
+                {"roster": self.tashu_roster, "gate": list(TASHU_GATE)}
+                if self.tashu_roster
+                else {}
+            ),
             # 기존 체크포인트와 기본 편성의 입력 해시를 유지한다.
             **(
                 {"staffing_percent": self.staffing_percent}
@@ -381,6 +429,31 @@ class FleetPlan:
         return plan
 
     @classmethod
+    def tashu(cls, data: "CityDay", roster="TRK-02") -> "FleetPlan":
+        day = data.initial.at.date()
+        plan = cls(
+            data.region,
+            day,
+            day,
+            day,
+            TASHU_FLEET_VERSION,
+            True,
+            ((TASHU_DEPOT, TASHU_GATE),),
+            tuple(
+                sorted(
+                    (s.station_no, TASHU_DEPOT)
+                    for s in data.initial.stations
+                    if s.operating
+                )
+            ),
+            _digest(_locations(data)),
+            daejeon_trucks=11,
+            tashu_roster=roster,
+        )
+        plan._check(data)
+        return plan
+
+    @classmethod
     def daejeon(cls, data: "CityDay", *, trucks: int = 1) -> "FleetPlan":
         if data.region != DAEJEON:
             raise ValueError("대전 차량 입력은 대전 데이터에만 연결하세요.")
@@ -445,6 +518,14 @@ class FleetPlan:
         if {zone[k] for k in active} != set(self.owned):
             raise ValueError("담당표에 운영 대여소가 없는 센터가 있습니다.")
         if self.region == DAEJEON:
+            if self.tashu_roster:
+                if set(zone) != active or any(
+                    s.capacity <= 0 or s.inventory is None
+                    for s in data.initial.stations
+                    if s.operating
+                ):
+                    raise ValueError("외삼동 관할과 대전 지점별 K·재고를 확인하세요.")
+                return
             stocks = {s.inventory for s in data.initial.stations if s.operating}
             if (
                 len(stocks) != 1

@@ -80,10 +80,83 @@ def _exclude_registered_tests(split: DateSplit, days: Collection[date]) -> None:
         )
 
 
+def check_operating_dates(split: DateSplit, days, role: DateRole, *, missing=None):
+    """시작일 역할 외에 실제 준비·운행·정산 자료와 다른 용도의 사용 이력을 확인한다."""
+    _check_role(split, days, role)
+    if not split.calendar:
+        return
+    if role == DateRole.VALIDATION and not set(days) <= set(split.comparison_days()):
+        raise PeriodConflict("승인된 두 주 이외의 검증일입니다.", days=days)
+    if role == DateRole.TEST:
+        raise PeriodConflict(
+            "대전 독립 시험은 미사용 기간과 종료 정산 근거 확정 전까지 봉인합니다."
+        )
+    conflicts = operating_conflicts(split, days, role, missing=missing)
+    if conflicts:
+        raise PeriodConflict(
+            " / ".join(f"{d} · {why}" for d, why in sorted(conflicts.items())),
+            days=sorted(conflicts),
+        )
+
+
+def operating_conflicts(split, days, role, *, missing=None):
+    from .holdout import check_unused, exclusion_reasons
+
+    used = exclusion_reasons(split.region, (), include_independent=True)
+    allowed = (
+        {"training", "정책 학습", "로컬 학습"}
+        if role == DateRole.TRAIN
+        else {"validation", "일괄 검증", "재생"}
+    )
+    # 전날 23:58의 과거 관측과 당일~익일의 실적·정산은 구분한다.
+    touched = {d for day in days for d in split.usage_days(day)}
+    check_unused(touched, split.region)
+    conflicts = {}
+    for start in days:
+        for d in split.usage_days(start):
+            reasons = set(used.get(str(d), ())) - allowed
+            if reasons:
+                conflicts[start] = f"{d} 사용 이력 · {', '.join(sorted(reasons))}"
+        for d in (start - timedelta(days=1), start, start + timedelta(days=1)):
+            if missing and d in missing:
+                conflicts[start] = f"{d} 입력 미비 · {missing[d]}"
+    return conflicts
+
+
+def selection_dates(drive: Path, identity: dict, days, *, missing=None):
+    """CAP·I00/I02·TRK가 공유할 대전 사전 실험 날짜와 판본 근거를 만든다."""
+    from ..date_split_sharing import verify_registered_split
+    from ..regions import DAEJEON
+
+    if (
+        not isinstance(identity, dict)
+        or not identity.get("calendar")
+        or not identity.get("version")
+    ):
+        raise PeriodConflict("사전 실험에 대전 01시 날짜표가 필요합니다.")
+    split = verify_registered_split(drive, DAEJEON, identity["version"])
+    if split.identity() != identity:
+        raise PeriodConflict("사전 실험 날짜표 내용이 다릅니다.")
+    days = tuple(days)
+    check_operating_dates(split, days, DateRole.TRAIN, missing=missing)
+    if (
+        len(days) != 14
+        or len({d.weekday() < 5 for d in days}) != 2
+        or len({d.month in (1, 2) for d in days}) != 2
+    ):
+        raise PeriodConflict(
+            "사전 실험은 동절기·비동절기·평일·주말을 포함한 14일이 필요합니다."
+        )
+    return {"split": split.identity(), "days": [str(d) for d in sorted(days)]}
+
+
 def check_routing_days(
     split: DateSplit, days: Collection[date], purpose: str, policy: str
 ) -> None:
     """배차 비교 계획과 개별 실행에서 같은 등록일만 허용한다."""
+    if split.calendar and purpose == DEVELOPMENT and policy == "rule":
+        _check_role(split, days, DateRole.TRAIN)
+        return
     if purpose != DEVELOPMENT or policy != "rule":
         _check_role(split, days, DateRole.VALIDATION)
         return
@@ -98,21 +171,34 @@ def check_routing_days(
 
 
 def check_baseline_validation(
-    drive: Path, region: str, day: date, purpose: str, *, routing_rule: bool = False
+    drive: Path,
+    region: str,
+    day: date,
+    purpose: str,
+    *,
+    routing_rule: bool = False,
+    split_version: str = "v001",
 ) -> dict | None:
     """규칙·미지급 정책에는 체크포인트가 없으므로 지역 기본 날짜표를 쓴다."""
     from ..date_split_sharing import ROOT, verify_registered_split
 
-    registered = load_registered_split(region)
+    registered = load_registered_split(region, split_version)
     if routing_rule:
         check_routing_days(registered, (day,), purpose, "rule")
     folder = drive / ROOT / region / registered.version
-    if purpose == DEVELOPMENT and not folder.exists():
+    if not registered.calendar and purpose == DEVELOPMENT and not folder.exists():
         # 날짜표를 게시하기 전의 자유 개발도 독립 시험일을 소모할 수 없다.
         _exclude_registered_tests(registered, (day,))
         return None
     split = verify_registered_split(drive, region, registered.version)
-    if not routing_rule:
+    if split.calendar:
+        role = (
+            DateRole.TRAIN
+            if routing_rule and purpose == DEVELOPMENT
+            else DateRole.VALIDATION
+        )
+        check_operating_dates(split, (day,), role)
+    elif not routing_rule:
         _check_role(split, (day,), DateRole.VALIDATION)
     return split.identity()
 
@@ -131,6 +217,8 @@ def check_policy_evaluation(
         raise InsufficientInput("저장 정책에 학습일이 없습니다.")
     check_policy_dates(training_days, validation_days, test_days)
     if "date_split" not in spec:
+        if (spec.get("execution") or {}).get("calendar"):
+            raise PeriodConflict("신규 실행의 날짜표가 없습니다.")
         # 구판은 순차 검증만 허용한다. 시험일 확인 없이 예약·개봉하지 않는다.
         if test_days:
             raise PeriodConflict(
@@ -158,13 +246,15 @@ def check_policy_evaluation(
     split = verify_registered_split(drive, region, identity["version"])
     if split.identity() != identity:
         raise PeriodConflict("공유 날짜표가 저장 정책의 판본 또는 내용과 다릅니다.")
-    _check_role(
+    if (spec.get("execution") or {}).get("calendar") != split.calendar:
+        raise PeriodConflict("날짜표와 정책 달력이 다릅니다.")
+    check_operating_dates(
         split, tuple(date.fromisoformat(day) for day in training_days), DateRole.TRAIN
     )
     if validation_days:
-        _check_role(split, validation_days, DateRole.VALIDATION)
+        check_operating_dates(split, validation_days, DateRole.VALIDATION)
     if test_days:
-        _check_role(split, test_days, DateRole.TEST)
+        check_operating_dates(split, test_days, DateRole.TEST)
     return identity
 
 

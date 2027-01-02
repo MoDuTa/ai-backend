@@ -429,3 +429,26 @@ def test_replay_checks_actual_candidate_rule_and_directional_slopes():
             )
     signature["citizen_response"] = CitizenResponse(region="daejeon").settings()
     assert scenario.verify(day, signature, legacy=True) == 1
+
+
+def test_operating_calendar_rejects_midnight_and_invalid_dates_before_simulation(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+
+    def run(day):
+        return run_independent_preflight(
+            lambda *args: build(*args, region="daejeon"),
+            [day],
+            17,
+            region="daejeon",
+            criteria=CRITERIA,
+            registration=tmp_path / "report.json",
+            split_version="v002",
+        )
+
+    with pytest.raises(ValueError, match="직전일"):
+        run(date(2026, 8, 31))
+    with pytest.raises(ValueError, match="초기 재고 시각"):
+        run(date(2026, 1, 2))
+    assert not (tmp_path / "report.json").exists()
