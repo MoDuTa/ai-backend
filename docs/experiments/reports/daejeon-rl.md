@@ -66,6 +66,8 @@
 
 날짜 관련 합성 검사는 저장소에서 `python -m pytest tests/rebalancing/test_date_split*.py tests/rebalancing/test_training_date_guard.py tests/rebalancing/test_calibrate.py tests/rebalancing/test_independent_preflight.py tests/rebalancing/test_independent_metrics.py -k "not shared_calendar_training_validation_and_condition_comparison"`으로 재현한다. 실제 학습 갱신이 들어가는 기존 통합 사례는 제외했다. 비교표 날짜 재조회와 집계를 검사했으며 신규 01시 운행·실제 학습 재개·재생 화면·성능 판정은 미검증이다.
 
+**[실험결과] #168 2단계 합성 검사**　기준 `9df5674a`의 1·2단계 작업본에서 `python -m pytest tests/rebalancing/test_daejeon_operating_inputs.py tests/rebalancing/test_cutoff.py tests/rebalancing/test_predictors.py tests/rebalancing/test_recent_history.py tests/test_daejeon_rental_profile.py tests/test_daejeon_rental_status.py`로 재현한다. 임시 B v2와 합성 사건에서 V4 세 상태, 00:58 마감·지연 수신, 00:50의 120분 전망과 마지막 칸 누락, 연말과 윤일, 시설 규격 불일치와 미연결분을 확인했다. 144회 판단 중 대여 가능 칸은 일반일 144, 동절기 114, 11월 말 138, 2월 말 120이었다. 실자료 가용 시각·시설 확보율, 실제 요청 차단과 지급, 01시 초기화·이월·정산, 학습과 독립 시험은 확인하지 않았다.
+
 
 [대전 신규 환경](../plan.md#대전-독립형-사전-실험과-채택)용 빈 기록표다. 먼저 R 확보율·예외 승인 근거 또는 CAP 비교, 원래 충돌·I00/I02 검산, 선정 편성·배차 서명, 새 C 상한과 U0·U2 검산의 실행 ID를 연결한다. [적격 학습일](../training-strategy.md#10과-10-1-날짜-보호)과 제외 근거, 정책별 실제 순회 단계, 원장 판본과 자정·01시 잔액 검산 근거를 보존한다. 3조합·6조합·민감도·전체 이월·독립 시험은 조건별로 분리하고 해당 조합만 기록한다. 아래 ‘—’는 구조적 비대상이며 미측정과 구별한다.
 

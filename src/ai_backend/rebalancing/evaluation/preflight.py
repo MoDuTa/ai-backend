@@ -6,7 +6,7 @@ from datetime import time, timedelta
 from uuid import uuid4
 
 from ..contracts.state import check_lead
-from ..engine.cutoff import Opening, opening_issues
+from ..engine.cutoff import CutoffWindow, Opening, opening_issues
 from ..predictors import HistoricalAveragePredictor
 from ..regions import DAEJEON
 from .periods import (
@@ -28,11 +28,12 @@ def coverage(data, region):
     total = data.unmapped_local_trips
     judged = 0
     boundary = 0
-    day = data.initial.at.date()
+    start = data.initial.at
+    stop = start + timedelta(days=1)
     # 어댑터는 한 운행을 한 건으로 변환한다. 출발·도착 양쪽 미확인도 한 번만 센다.
     for trip in data.trips:
         if (
-            trip.start.date() != day
+            not start <= trip.start < stop
             or trip.origin in data.external
             or trip.destination in data.external
         ):
@@ -82,8 +83,6 @@ def forecast_coverage(data, predictor, *, lead_minutes=0):
             # 별도 슬롯 정보가 없는 대역도 정책과 동일한 마감을 지킨다.
             visible = data.initial
             if lead_minutes:
-                from ..engine.cutoff import CutoffWindow
-
                 visible = CutoffWindow(visible, data.opening or Opening()).snapshot
             slots = [predictor.predict(visible, full_plan=True)] * 144
         short = sum(len(ready.intersection(slot)) for slot in slots)
@@ -165,8 +164,10 @@ class Preflight:
     def load_day(self, inputs, drive, day, cache):
         from ..adapters.opening import with_opening
 
+        data = inputs.load_day(drive, day, cache)
+        self._check_start(data)
         return with_opening(
-            inputs.load_day(drive, day, cache),
+            data,
             drive,
             cache,
             self.report["region"],
@@ -174,13 +175,44 @@ class Preflight:
             self.historical,
         )
 
+    def _check_start(self, data):
+        from ..date_split import DAEJEON_CALENDAR
+
+        at = data.initial.at.astimezone(KST)
+        calendar = (self.report.get("date_split") or {}).get("calendar")
+        if calendar:
+            if (
+                calendar != DAEJEON_CALENDAR
+                or self.report["region"] != DAEJEON
+                or data.region != DAEJEON
+                or self.lead_minutes != 2
+                or at.time() != time(1)
+                or at.date().isoformat() != self.current["day"]
+            ):
+                raise PeriodConflict("대전 01시 초기 상태와 00:58 마감이 필요합니다.")
+            if not data.initial.stations or any(
+                s.inventory is None for s in data.initial.stations
+            ):
+                raise InsufficientInput("대전 01시 초기 재고 미확인")
+        elif at.date().isoformat() != self.current["day"] or at.time() != time():
+            raise PeriodConflict("초기 재고의 자정 기준일이 다릅니다.")
+        return bool(calendar)
+
     def inspect(self, data, **predictors):
         row = self.current
         at = data.initial.at.astimezone(KST)
-        if at.date().isoformat() != row["day"] or at.time() != time():
-            raise PeriodConflict("초기 재고의 자정 기준일이 다릅니다.")
+        operating = self._check_start(data)
         row.update(coverage(data, self.report["region"]))
         opening = data.opening or Opening(assumed_receipt=True)
+        if operating:
+            from ..adapters.opening import operating_opening
+
+            opening = operating_opening(at, data.opening)
+            visible = CutoffWindow(data.initial, opening).snapshot
+            row["previous_hour"] = _ratio(
+                sum(None not in s.recent_counts for s in visible.stations),
+                len(visible.stations),
+            )
         cutoff = at - timedelta(minutes=self.lead_minutes)
         row["observation"] = {
             "first_cutoff": cutoff.isoformat(),
@@ -200,16 +232,34 @@ class Preflight:
             missing.append(
                 "적용 직전 관측은 개발 전용입니다. 본 실험은 2분 선행 관측이 필요합니다."
             )
-        if self.lead_minutes:
+        if operating:
+            evidence = row["observation"]
+            evidence["defer_first"] = not evidence["first_stock_count"]
+            evidence["mode"] = (
+                "defer_0058" if evidence["defer_first"] else "timestamped"
+            )
+        elif self.lead_minutes:
             missing.extend(
                 opening_issues(row["observation"], cutoff, historical=self.historical)
             )
         for name, predictor in predictors.items():
             if getattr(predictor, "day", at.date()) != at.date():
                 raise PeriodConflict("예측 자료의 기준일이 다릅니다.")
+            if operating:
+                from ..adapters.daejeon_average import OperatingAverage
+
+                if not isinstance(predictor, OperatingAverage):
+                    raise PeriodConflict(
+                        "01시 운영일에는 대전 B v2 운영일 예측기가 필요합니다."
+                    )
             forecast = forecast_coverage(
                 data, predictor, lead_minutes=self.lead_minutes
             )
+            if operating:
+                forecast["profiles"] = dict(predictor.evidence)
+                forecast["pending_month_slots"] = (
+                    5 if (at + timedelta(days=1)).day == 1 else 0
+                )
             row["forecasts"][name] = forecast
             meta = getattr(predictor, "metadata", {})
             if "inference" in meta:
@@ -226,7 +276,10 @@ class Preflight:
                 forecast["dataset_id"] = meta["dataset_id"]
                 missing.extend(meta["feature_period"]["missing"])
             if not forecast["full_120m"]["count"]:
-                missing.append(f"{name} 전체 계획 예측 없음")
+                if operating:
+                    row["forecast_warning"] = f"{name} 전체 계획 보류"
+                else:
+                    missing.append(f"{name} 전체 계획 예측 없음")
         samples = row["measured"] or row["synthetic"]
         if not samples["trips"]["count"]:
             missing.append("양 끝 재고가 확인되는 당일 운행 없음")
@@ -241,6 +294,8 @@ class Preflight:
             or self.report.get("model_missing")
             or row["missing_history_months"]
             or row.get("history_warning")
+            or row["observation"].get("defer_first")
+            or row.get("forecast_warning")
             else "ready"
         )
         self.current = None

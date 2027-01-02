@@ -41,7 +41,19 @@ class CityDay:
         **components,
     ) -> SimulationEngine:
         # 이웃 관측, 무상 재탐색, 마일리지 제안은 서로 독립적이다. 같은 반경이면 계산을 공유한다.
-        response = components.pop("response", None) or CitizenResponse()
+        response = components.pop("response", None) or CitizenResponse(
+            region=self.region if components.get("operating_day") else "seoul"
+        )
+        if components.get("operating_day"):
+            response = response.for_operating_day()
+            expected = (
+                EMPTY_RETRY_RADIUS_M
+                if response.retry_profile == "distance_v1"
+                else RADIUS_M
+            )
+            if neighbor_radius_m != RADIUS_M or radius_m not in (None, expected):
+                raise ValueError("대전 관측·재탐색 반경이 판본과 다릅니다.")
+            radius_m = expected
         if radius_m is None:
             radius_m = EMPTY_RETRY_RADIUS_M if response.retry_profile else RADIUS_M
         options = return_options(self.locations, radius_m)
