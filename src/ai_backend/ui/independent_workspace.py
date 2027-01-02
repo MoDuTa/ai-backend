@@ -31,6 +31,7 @@ from ai_backend.rebalancing.resource_scenario import (
     comparison_scenarios,
 )
 
+from .replay_actions import replay_actions
 from .rl_dispatch import dispatch_label
 from .rl_runs import list_runs
 
@@ -641,6 +642,7 @@ def _details(batch, open_saved):
         await open_saved(pick.value)
 
     ui.button("선택한 하루 지도 재생", icon="map", on_click=replay)
+    replay_actions(batch, pick)
 
 
 def _execute(
@@ -1139,6 +1141,8 @@ def independent_workspace(
 def _matrix_report(batch):
     from ai_backend.rebalancing.evaluation.policy_analysis import pairs_csv
 
+    from .policy_dashboard import policy_dashboard
+
     truck = batch["truck_model"]
     forecast = batch.get("forecast", {})
     analysis = batch["analysis"]
@@ -1156,6 +1160,7 @@ def _matrix_report(batch):
         f"E0-A {batch['model_id']} ({batch['model_steps']:,}단계) · T {truck['run_id']} ({truck['steps']:,}단계) · T 학습 당시 지급 {truck['training_partner']['policy']} · 시드 {batch['seed']}"
     )
     ui.label(batch["batch_id"]).classes("font-mono select-all subtle")
+    policy_dashboard(batch)
 
     def delta(x):
         return "미산출" if x is None else f"{x:+.3f}"

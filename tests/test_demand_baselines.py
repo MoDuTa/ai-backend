@@ -1,5 +1,6 @@
 import hashlib
 import json
+from copy import deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -10,9 +11,15 @@ import pyarrow.parquet as pq
 import pytest
 
 from ai_backend.preprocessing.publication import PENDING
+from ai_backend.training.build_targets import RECORDED_TARGET_BASIS
 from ai_backend.training.demand_baselines import demand_history
+from ai_backend.training.evaluation_context import (
+    FLOW_SCORING_VERSION,
+    comparison_context_from_references,
+)
 from ai_backend.training.model_c_metrics import ScoringFeatures, evaluate_months
-from ai_backend.training.model_catalog import read_report
+from ai_backend.training.model_catalog import ModelRun, read_report
+from ai_backend.training.model_trends import timeline
 from ai_backend.training.prediction_horizons import PredictionHorizon
 
 
@@ -228,6 +235,8 @@ def test_common_demand_samples_use_full_past_windows_and_station_identity(
         assert report["demand_comparison"]["inputs"][month]["rekey_manifest"] == (
             hashlib.sha256(source.read_bytes()).hexdigest()
         )
+    for key in ("version", "inputs"):
+        assert restored["demand_comparison"][key] == report["demand_comparison"][key]
     assert baseline["rental_0_30"]["methods"]["model"]["samples"] == 1
     assert baseline["rental_0_30"]["methods"]["model"]["candidate_samples"] == 2
     assert baseline["rental_0_30"]["methods"]["historical_mean"]["mae"] == 6
@@ -235,6 +244,145 @@ def test_common_demand_samples_use_full_past_windows_and_station_identity(
     assert baseline["rental_0_60"]["methods"]["historical_mean"]["mae"] == 12
     assert baseline["rental_0_120"]["methods"]["historical_mean"]["mae"] == 24
     assert baseline["return_0_120"]["methods"]["historical_mean"]["mae"] == 36
+
+
+def test_paired_trend_checks_the_saved_history_behind_identical_baseline_scores(
+    tmp_path,
+):
+    horizon = PredictionHorizon(30)
+    month, history_month = "2025-03", "2025-02"
+    staged = tmp_path / "eval.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "station_no": ["1", "2"],
+                "prediction_at_kst": [datetime(2025, 3, 3, 8)] * 2,
+                "prediction": [1, 3],
+                **{key: [1, 1] for key in horizon.target_columns},
+            }
+        ),
+        staged,
+    )
+    files = {month: staged}
+    scoring = ScoringFeatures(
+        "x.prediction",
+        "",
+        1,
+        lambda batch: {key: batch["prediction"].to_numpy() for key in horizon.targets},
+    )
+
+    def evaluate(station):
+        pq.write_table(
+            pa.table(
+                {
+                    "station_no": [station] * 3,
+                    "bucket_start_kst": [
+                        datetime(2025, 2, 3, 8, m) for m in (0, 10, 20)
+                    ],
+                    "rental_count": [0] * 3,
+                    "return_count": [0] * 3,
+                }
+            ),
+            tmp_path / f"{history_month}.parquet",
+        )
+        with duckdb.connect() as db:
+            return evaluate_months(
+                db,
+                files,
+                files,
+                (month,),
+                scoring,
+                None,
+                rental_dir=tmp_path,
+                include_inventory=False,
+                demand_region="seoul",
+                horizon=horizon,
+            )
+
+    def save_run(day, report):
+        run_id = f"run-202612{day:02d}-110000-lightgbm"
+        folder = tmp_path / run_id
+        folder.mkdir()
+        references = [
+            {
+                "context": "validation",
+                "name": f"features-base/{month}",
+                "sha256": hashlib.sha256(staged.read_bytes()).hexdigest(),
+            }
+        ]
+        context = comparison_context_from_references(
+            region="seoul",
+            profile="features-base",
+            target_basis=RECORDED_TARGET_BASIS,
+            evaluation_kind="training_validation",
+            references=references,
+        )
+        manifest = {
+            "run_id": run_id,
+            "region": context["region"],
+            "profile": context["profile"],
+            "target_basis": context["target_basis"],
+            "evaluation_kind": context["evaluation_kind"],
+            "scoring_version": FLOW_SCORING_VERSION,
+            "datasets": references,
+            "validation_months": [month],
+            "max_minutes": horizon.max_minutes,
+        }
+        (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        path = folder / "metrics.json"
+        path.write_text(
+            json.dumps(
+                {
+                    **report,
+                    "evaluation_kind": context["evaluation_kind"],
+                    "comparison_context": context,
+                },
+                allow_nan=False,
+            ),
+            encoding="utf-8",
+        )
+        model = ModelRun(
+            folder,
+            "로컬",
+            "lightgbm",
+            "features-base",
+            ("prediction",),
+            (history_month,),
+            (month,),
+            {},
+            manifest,
+        )
+        return model, read_report(path, model.profile)
+
+    first = evaluate("1")
+    second = evaluate("2")  # The same baseline score now covers a different station.
+    old_version = deepcopy(first)
+    old_version["demand_comparison"]["version"] = "recorded_56d_v3"
+    legacy = deepcopy(second)
+    legacy["demand_comparison"].pop("inputs")
+    invalid = deepcopy(second)
+    invalid["demand_comparison"]["inputs"][month][history_month] = "incomplete"
+    records = [
+        save_run(day, report)
+        for day, report in enumerate(
+            (first, first, second, old_version, legacy, invalid), 1
+        )
+    ]
+    for flow in ("rental", "return"):
+        for metric in ("mae", "rmse"):
+            a, repeat, b, earlier, old, malformed = timeline(
+                records, "seoul", flow, 30, metric, paired=True
+            )
+            assert (a.score, b.score) == (0, 2)
+            assert a.samples == b.samples == 1
+            assert a.baseline == b.baseline == 1
+            assert a.cohort and a.cohort == repeat.cohort
+            assert len({a.cohort, b.cohort, earlier.cohort}) == 3
+            assert b.cohort and earlier.cohort
+            assert old.score == malformed.score == 2
+            assert old.cohort is None and malformed.cohort is None
+    unpaired = timeline(records, "seoul", "rental", 30, "mae")
+    assert unpaired[0].cohort and len({point.cohort for point in unpaired}) == 1
 
 
 def test_history_window_includes_exact_start_and_exact_cutoff(tmp_path):
