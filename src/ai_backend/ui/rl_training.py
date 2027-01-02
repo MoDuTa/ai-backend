@@ -1,7 +1,7 @@
 """지역별 정책 학습을 별도 프로세스로 실행하고 대시보드에 최근 상태를 보관한다."""
 
 import logging
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from importlib.util import find_spec
 from pathlib import Path
@@ -13,6 +13,7 @@ from uuid import uuid4
 import psutil
 from nicegui import run
 
+from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.rebalancing.regions import get_region
 
 from .rl_runs import RunRequest, prediction_models, read_latest
@@ -61,7 +62,7 @@ def run_worker(drive, request, report, stop, **options):
 
 
 class PolicyJob:
-    """대시보드의 학습 실행 슬롯을 공유한다. 화면 새로고침과 무관하게 실행한다."""
+    """한 지역의 학습 상태와 중단 요청을 보관한다."""
 
     def __init__(self):
         self._lock = Lock()
@@ -93,8 +94,8 @@ class PolicyJob:
 
     def start(self, slot, drive: Path, request: RunRequest):
         queued_at = perf_counter()
-        task = slot.start_task(
-            f"{request.region}-rl",
+        task = slot.start_policy_task(
+            request.region,
             lambda: run.io_bound(self._execute, drive, request, queued_at),
         )
         if task is None:
@@ -253,7 +254,21 @@ def train_region(
         from ai_backend.rebalancing.training_diagnostics import TrainingDiagnostics
 
         diagnostics = TrainingDiagnostics(request, queued_at=queued_at)
-    with diagnostics as timing, DayCache(request.days) as store:
+    with ExitStack() as run_resources:
+        if not request.precompute_only:
+            folder = get_region(request.region).run_path(request.run_id)
+            folder.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                lock = folder.with_name(f".{folder.name}.lock")
+                if lock.resolve() != lock:
+                    raise ValueError("정책 학습 잠금에 외부 연결을 사용할 수 없습니다.")
+                run_resources.enter_context(output_lock(lock))
+            except FileExistsError as exc:
+                raise ValueError(
+                    "같은 지역·실행 ID로 정책 학습이 이미 진행 중입니다."
+                ) from exc
+        timing = run_resources.enter_context(diagnostics)
+        store = run_resources.enter_context(DayCache(request.days))
         try:
             _train(drive, request, report, stop, store, timing, check_precompute)
         except _Paused:
