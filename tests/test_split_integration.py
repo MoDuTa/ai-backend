@@ -4,6 +4,7 @@ import json
 from datetime import timedelta
 from hashlib import sha256
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -27,10 +28,13 @@ def city_files(folder, tenant, algorithm):
     folder.mkdir()
     if algorithm == "lightgbm":
         source, record = _forecast_candidate(folder, "rental_last_10m")
+        model = None
         record["category_values"]["station_no"] = [station]
         static = {"station_no": [station]}
     else:
-        source, _, _ = other_forecast_candidate(folder, algorithm, "rental_last_10m")
+        source, model, _ = other_forecast_candidate(
+            folder, algorithm, "rental_last_10m"
+        )
         record = json.loads((source / "manifest.json").read_bytes())
         static = {}
     record["region"] = region
@@ -61,11 +65,28 @@ def city_files(folder, tenant, algorithm):
         "sha256": digest(path / "manifest.json"),
     }
     files[key] = json.dumps(pointer).encode()
-    return files
+    return files, model
+
+
+def expected_totals(algorithm, model, rentals):
+    if algorithm == "lightgbm":
+        # 테스트용 여섯 구간 모델의 정답은 순서대로 1~6이다.
+        return {"rental": (1, 4, 9), "return": (2, 6, 12)}
+
+    # 나머지 후보는 여섯 타깃에 같은 모델을 저장한다. 요청값과 0건을 구별해야 한다.
+    data = np.array([[rentals[0]], [0]], dtype=float)
+    if algorithm == "xgboost":
+        import xgboost
+
+        data = xgboost.DMatrix(data, feature_names=["rental_last_10m"], nthread=1)
+    first, zero = model.predict(data)
+    assert first != pytest.approx(zero)
+    totals = (first, 2 * first, 3 * first)
+    return {"rental": totals, "return": totals}
 
 
 def test_station_mismatch_keeps_active_model(tmp_path):
-    files = city_files(tmp_path / "001", "001", "lightgbm")
+    files, _ = city_files(tmp_path / "001", "001", "lightgbm")
     now = AT - timedelta(minutes=10)
     resolver = BundleResolver(
         lambda name, limit: files[name], split=True, clock=lambda: now
@@ -111,9 +132,11 @@ def test_station_mismatch_keeps_active_model(tmp_path):
 def test_two_cities_with_different_models(tmp_path, monkeypatch, seoul, daejeon):
     now = AT - timedelta(minutes=10)
     files = {}
+    models = {}
     algorithms = {"001": seoul, "002": daejeon}
     for tenant, algo in algorithms.items():
-        files.update(city_files(tmp_path / tenant, tenant, algo))
+        city, models[tenant] = city_files(tmp_path / tenant, tenant, algo)
+        files.update(city)
         monkeypatch.setenv(
             "MODUTA_AI_TOKEN_SHA256_" + tenant,
             sha256(headers(tenant)["X-Internal-Token"].encode()).hexdigest(),
@@ -141,10 +164,13 @@ def test_two_cities_with_different_models(tmp_path, monkeypatch, seoul, daejeon)
                 ("mileage", "E0-A", "e"),
                 ("truck", "T", "t"),
             ):
+                request = sample(tenant, kind)
+                if kind == "forecast":
+                    request["stations"][0]["rentals"] = [8, 11, 14]
                 response = client.post(
                     f"/api/v2/tenants/{tenant}/{kind}",
                     headers=headers(tenant),
-                    json=sample(tenant, kind),
+                    json=request,
                 )
                 assert response.status_code == 200, response.text
                 result = response.json()["stations"][0][kind]
@@ -153,12 +179,10 @@ def test_two_cities_with_different_models(tmp_path, monkeypatch, seoul, daejeon)
                 if kind == "forecast":
                     totals = result["value"]
                     assert set(totals) == {"30", "60", "120"}
-                    first = totals["30"]["rental"]
-                    expected = (
-                        (1, 4, 9)
-                        if algo == "lightgbm"
-                        else (first, 2 * first, 3 * first)
+                    expected = expected_totals(
+                        algo, models[tenant], request["stations"][0]["rentals"]
                     )
-                    assert [
-                        totals[h]["rental"] for h in ("30", "60", "120")
-                    ] == pytest.approx(expected)
+                    for direction, values in expected.items():
+                        assert [
+                            totals[h][direction] for h in ("30", "60", "120")
+                        ] == pytest.approx(values)

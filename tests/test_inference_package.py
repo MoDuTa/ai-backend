@@ -57,7 +57,7 @@ def forecast(tmp_path):
     return _forecast_candidate(tmp_path, "slot_10min")
 
 
-def _forecast_candidate(tmp_path, column):
+def _forecast_candidate(tmp_path, column, *, training=None):
     folder = tmp_path / "후보" / "artifacts"
     folder.mkdir(parents=True)
     record = {
@@ -74,10 +74,13 @@ def _forecast_candidate(tmp_path, column):
         "models": {},
         "model_sha256": {},
     }
+    if training is None:
+        training = np.arange(20, dtype=float).reshape(10, 2), np.zeros(10)
+    features, labels = training
     for i, target in enumerate(PredictionHorizon(120).targets):
         data = lgb.Dataset(
-            np.arange(20, dtype=float).reshape(10, 2),
-            label=np.full(10, i + 1),
+            features,
+            label=labels + i + 1,
             feature_name=record["feature_columns"],
         )
         model = lgb.train(

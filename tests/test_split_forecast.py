@@ -22,6 +22,8 @@ from ai_backend.api.independent_artifacts import Ref, _Forecast
 from ai_backend.inference.artifacts import LIVE_FORMAT
 from ai_backend.inference.package import build_package
 from ai_backend.inference.split_forecast import TARGETS, encode_static
+from ai_backend.rebalancing.contracts import NetworkSnapshot, StationState, Usage
+from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.model_artifacts import write_model
 
 
@@ -31,7 +33,9 @@ def load(root, path, region="daejeon"):
         region=region, forecast=ref, format="split-v2", probe=SimpleNamespace(at=AT)
     )
     return _Forecast(
-        lambda k, limit: (root / k).read_bytes(), release, {"ST0003", "ST0004", "101"}
+        lambda k, limit: (root / k).read_bytes(),
+        release,
+        {"ST0003", "ST0004", "101", "3"},
     )
 
 
@@ -259,6 +263,67 @@ def test_live_inputs_checked_before_publication(tmp_path, problem):
     model = load(tmp_path, build(), "seoul")
     assert model.predictor.static["station_no"].to_pylist() == [1]
     assert model.dynamic.selected == {"sd_rental_sum_30m": 0}
-    np.testing.assert_allclose(
-        model.predictor.predict(np.array([[4.0, np.nan]]), [0]), [[1, 2, 3, 4, 5, 6]]
+
+
+def test_mixed_features_follow_station_and_live_neighbor_usage(tmp_path):
+    # 각 대여소에서 이웃 실적 두 값을 모두 학습해 어느 한 열만으로는 정답을 맞힐 수 없다.
+    inputs = np.array([[0, 0], [8, 0], [0, 1], [8, 1]], dtype=float)
+    x = np.repeat(inputs, 40, axis=0)
+    source, record = _forecast_candidate(
+        tmp_path, "sd_rental_sum_30m", training=(x, x[:, 0] + 20 * x[:, 1])
     )
+    expected = np.column_stack(
+        [
+            load_lightgbm_model(source / record["models"][target]).predict(
+                inputs, num_threads=1
+            )
+            for target in TARGETS
+        ]
+    )
+    assert len(np.unique(expected[:, 0])) == 4
+    by_features = dict(zip(map(tuple, inputs), expected, strict=True))
+
+    # 피처 파일은 요청 순서의 역순이다. 학습 사전에서 003은 0, 101은 1이다.
+    rows = pa.table(
+        {
+            "sourceStationId": ["101", "3"],
+            "predictionAt": [AT] * 2,
+            "availableAt": [AT - timedelta(minutes=3)] * 2,
+            "station_no": ["101", "003"],
+        }
+    ).replace_schema_metadata(
+        {"region": "seoul", "run_id": "run-01", "local_only": "false"}
+    )
+    path = tmp_path / "rows.parquet"
+    pq.write_table(rows, path)
+    neighbors = tmp_path / "neighbors.json"
+    neighbors.write_text('{"sd":{"both":{"3":["101"],"101":["3"]}}}')
+    package = build_package(
+        source,
+        tmp_path,
+        "seoul",
+        "forecast",
+        "mixed",
+        split_features=path,
+        neighbors=neighbors,
+    )
+    restored = load(tmp_path, package, "seoul")
+
+    # 실적을 바꾸면 각 지점의 동적 열에는 상대 대여소의 실적이 들어간다.
+    for a, b in [(8, 0), (0, 8)]:
+        snapshot = NetworkSnapshot(
+            AT,
+            (
+                StationState("3", None, 20, 3, True, recent_30m=Usage(a, 0)),
+                StationState("101", None, 20, 3, True, recent_30m=Usage(b, 0)),
+            ),
+        )
+        forecasts = restored.predict(snapshot, full_plan=True)
+        for key, features in (("3", (b, 0)), ("101", (a, 1))):
+            f = forecasts[key]
+            actual = [
+                value
+                for demand in (f.first_30m, f.next_30m, f.last_60m)
+                for value in (demand.rentals, demand.returns)
+            ]
+            np.testing.assert_allclose(actual, by_features[features])
