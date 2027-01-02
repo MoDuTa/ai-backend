@@ -499,7 +499,12 @@ class _Forecast:
 def _truck_policy(read, release):
     if release.truck == "RULE":
         return None
-    from ai_backend.inference.split_truck import LoadedTruckPolicy, truck_model, truck_spec
+    from ai_backend.inference.split_truck import (
+        LoadedTruckPolicy,
+        check_deployment_campaign,
+        truck_model,
+        truck_spec,
+    )
 
     ref = release.truck
     root = f"models/{release.region}/policy/truck/{ref.version}"
@@ -519,6 +524,7 @@ def _truck_policy(read, release):
         or not any(sum(r["actions"]) > r["forced_actions"] for r in manifest["updates"])
     ):
         raise ValueError("트럭 정책 판본·학습 이력·게시 조건을 확인하세요.")
+    check_deployment_campaign(manifest["spec"])
     with torch.device("cpu"):
         model = truck_model(layout, _calendar(read, release))
     _restore_deployed_policy(read, root, manifest, model)

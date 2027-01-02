@@ -161,6 +161,10 @@ def _check_policy(saved: SavedRun) -> None:
         sum(row["actions"]) > row["forced_actions"] for row in saved.updates
     ):
         raise ValueError("T가 직접 선택한 행동 기록이 없습니다.")
+    if saved.policy == "T":
+        from ai_backend.inference.split_truck import check_deployment_campaign
+
+        check_deployment_campaign(saved.spec)
 
 
 def policy_candidate(

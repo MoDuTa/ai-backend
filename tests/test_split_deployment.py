@@ -30,7 +30,8 @@ from ai_backend.inference.split_package import (
 from ai_backend.inference.split_truck import truck_results
 from ai_backend.rebalancing import truck_partner
 from ai_backend.rebalancing.engine.seoul_campaign import SeoulCampaign
-from ai_backend.ui.deployment_models import list_deployment_models
+from ai_backend.rebalancing.regions import get_region
+from ai_backend.ui.deployment_models import list_deployment_models, policy_candidate
 from ai_backend.ui.deployment_workspace import _to_source
 
 
@@ -325,6 +326,57 @@ def test_build_and_restore_truck_with_seoul_campaign(tmp_path, monkeypatch):
     [day] = json.loads(deployed.read_bytes())["spec"]["inputs"]["days"].values()
     assert day["seoul_campaign"] == campaign
     assert "source_path" not in day
+    malformed = _repack_truck(
+        folder,
+        tmp_path / "old",
+        lambda spec: next(iter(spec["inputs"]["days"].values())).update(
+            seoul_campaign=None
+        ),
+    )
+    with pytest.raises(ValueError, match="C0 캠페인 근거"):
+        release_at(malformed, inputs.slot)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["null", "policy", "day", "source", "excess", "shortage", "digest", "missing"],
+)
+def test_c0_evidence(tmp_path, monkeypatch, fault):
+    monkeypatch.chdir(tmp_path)
+    inputs = candidate_inputs(tmp_path, "seoul", "001")
+    record = json.loads((inputs.truck.folder / "manifest.json").read_bytes())
+    spec = record["spec"]
+    spec["mileage_partner"] = {"policy": "C0"}
+    campaign_day = date(2025, 5, 2)
+    campaign = SeoulCampaign(
+        campaign_day, False, frozenset({"101"}), frozenset(), "synthetic"
+    ).signature()
+    if fault == "null":
+        campaign = None
+    elif fault == "missing":
+        campaign.pop("targets_sha256")
+    else:
+        key = "targets_sha256" if fault == "digest" else fault
+        campaign[key] = {
+            "policy": "unknown",
+            "day": "2025-05-03",
+            "source": " ",
+            "excess": -1,
+            "shortage": True,
+            "digest": "z" * 64,
+        }[fault]
+    old_day = next(iter(spec["inputs"]["days"].values()))
+    spec["inputs"]["days"] = {
+        campaign_day.isoformat(): {**old_day, "seoul_campaign": campaign}
+    }
+    inputs = replace(inputs, truck=_write_policy(inputs.truck, record))
+    local = get_region("seoul").run_path("truck") / inputs.truck.folder.name
+    copytree(inputs.truck.folder, local)
+    candidate = policy_candidate("seoul", "truck", 144)
+    assert candidate.blocked_reason and "C0 캠페인 근거" in candidate.blocked_reason
+    with pytest.raises(ValueError, match="C0 캠페인 근거"):
+        build_split_bundle(tmp_path / "out", "seoul", "r1", inputs)
+    assert not (tmp_path / "out" / "seoul" / "r1").exists()
 
 
 @pytest.mark.parametrize(("region", "tenant"), [("seoul", "001"), ("daejeon", "002")])

@@ -113,6 +113,9 @@ def _checkpoint_export(source: ModelSource, folder: Path, region: str, kind: str
                 if key in item["routes"]
             }
     if kind == "T":
+        from .split_truck import check_deployment_campaign
+
+        check_deployment_campaign(spec)
         compact["rewards"] = {"approved_points": spec["rewards"]["approved_points"]}
     updates = (
         [
