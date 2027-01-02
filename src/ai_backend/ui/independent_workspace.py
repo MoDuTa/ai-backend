@@ -657,6 +657,8 @@ def _execute(
     episode_days=None,
     campaign_source=None,
     daily_budget=False,
+    *,
+    models_dir: Path,
 ):
     from ai_backend.rebalancing.evaluation.independent_comparison import (
         compare_independent,
@@ -682,6 +684,7 @@ def _execute(
             resources=resources,
             truck=truck,
             sweep=sweep,
+            models_dir=models_dir,
             **({"campaign_source": campaign_source} if campaign_source else {}),
             **({"daily_budget": True} if daily_budget else {}),
             **({"episode_days": episode_days} if episode_days else {}),
@@ -691,7 +694,15 @@ def _execute(
         slot.release()
 
 
-def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
+def independent_workspace(
+    region,
+    get_drive,
+    open_saved,
+    slot,
+    refresh_saved,
+    *,
+    models_dir=Path("data/models"),
+):
     version = 0
     queue = SimpleQueue()
     stop = Event()
@@ -805,6 +816,13 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                         "": "T 제외",
                         **{
                             k: f"{k} · {r.steps:,}단계 · {_dispatch_label(r)} · {'개발' if r.spec['purpose'] == 'development' else '본 실험'}"
+                            + (
+                                " · 모델 C " + r.spec["predictor_version"][-8:]
+                                if r.spec.get("predictor_version", "").startswith(
+                                    "model-c:"
+                                )
+                                else " · 과거 평균"
+                            )
                             for k, r in trucks.items()
                         },
                     },
@@ -863,6 +881,7 @@ def independent_workspace(region, get_drive, open_saved, slot, refresh_saved):
                     length or None,
                     source,
                     daily_cap.value,
+                    models_dir=models_dir,
                 )
                 if key and length:
                     key = "episode-" + key
@@ -1121,9 +1140,16 @@ def _matrix_report(batch):
     from ai_backend.rebalancing.evaluation.policy_analysis import pairs_csv
 
     truck = batch["truck_model"]
+    forecast = batch.get("forecast", {})
     analysis = batch["analysis"]
     reference = ResourceScenario(batch["region"]).label
     ui.label("6개 정책 성능 분석 · 공식 채택 제외").classes("text-lg font-semibold")
+    if forecast.get("model"):
+        ui.label(
+            f"공통 배차 예측기 · 모델 C {forecast['algorithm']} · {forecast['model'][-8:]} · 회고 실험"
+        )
+    else:
+        ui.label("공통 배차 예측기 · 과거 평균")
     if dispatch := batch.get("dispatch"):
         ui.label(_dispatch_summary(dispatch))
     ui.label(
