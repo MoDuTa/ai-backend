@@ -36,6 +36,10 @@ def _json(data) -> bytes:
     return json.dumps(data, ensure_ascii=False, sort_keys=True).encode("utf-8")
 
 
+def _release_document(release) -> bytes:
+    return _json(release.model_dump(by_alias=True, exclude_none=True, mode="json"))
+
+
 def _checksum(digest: str) -> str:
     return b64encode(bytes.fromhex(digest)).decode("ascii")
 
@@ -210,10 +214,29 @@ class S3Deployment:
         ):
             raise ValueError("같은 지역의 운영 분리 API 묶음이 필요합니다.")
 
-    def _archive(self, region, release, raw):
-        # 공백이나 키 순서만 다른 JSON은 같은 판본으로 보존한다.
-        document = _json(json.loads(raw))
-        self._put_bytes(_archive_key(region, release.version), document)
+    def _check_archive(self, key, release) -> bool:
+        from ai_backend.api.independent_artifacts import Release
+
+        try:
+            raw, _ = self._get(key, POINTER_LIMIT)
+        except Exception as exc:
+            if _status(exc) == 404:
+                return False
+            raise
+        if Release.model_validate_json(raw) != release:
+            raise DeploymentConflict(f"다른 내용으로 보관된 승인 판본입니다 · {key}")
+        return True
+
+    def _archive(self, region, release):
+        key = _archive_key(region, release.version)
+        if self._check_archive(key, release):
+            return
+        try:
+            self._put_bytes(key, _release_document(release))
+        except DeploymentConflict:
+            # 구형 도구가 동시에 기본값을 생략해 저장해도 같은 승인 판본이다.
+            if not self._check_archive(key, release):
+                raise
 
     def _switch(self, expected: ActivePointer, release, document: bytes, slot) -> str:
         from ai_backend.api.independent_artifacts import Release
@@ -229,7 +252,7 @@ class S3Deployment:
                 return release.version
             if previous.version == release.version:
                 raise DeploymentConflict("같은 활성 판본 번호에 다른 내용이 있습니다.")
-            self._archive(expected.region, previous, current.raw)
+            self._archive(expected.region, previous)
         if len(document) > POINTER_LIMIT:
             raise ValueError("활성 묶음 명세가 너무 큽니다.")
         if self.current_slot and self.current_slot() != slot:
@@ -358,18 +381,12 @@ class S3Deployment:
             if not self._matches(item):
                 raise ValueError(f"게시된 배포 파일이 누락됐습니다 · {item.key}")
         self._validate_remote(release, slot, expected, recovery=recovery)
-        document = _json(
-            release.model_dump(by_alias=True, exclude_none=True, mode="json")
-        )
-        archive = _archive_key(expected.region, release.version)
-        archived = self._matches(
-            DeploymentFile(
-                key=archive, size=len(document), sha256=sha256(document).hexdigest()
-            )
+        archived = self._check_archive(
+            _archive_key(expected.region, release.version), release
         )
         if recovery and archived:
             raise ValueError("복구에는 새 판본 번호로 게시한 패키지가 필요합니다.")
-        return self._switch(expected, release, document, slot)
+        return self._switch(expected, release, _release_document(release), slot)
 
     def rollback(self, version: str, expected: ActivePointer, slot: datetime) -> str:
         """별도 보관한 승인 판본의 현재 복원 가능 상태를 확인한 뒤 전환한다."""

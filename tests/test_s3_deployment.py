@@ -1,5 +1,6 @@
 """S3의 조건부 쓰기와 분리 API 로딩을 테스트 버킷으로 검증한다."""
 
+import json
 from datetime import timedelta
 
 import pyarrow.parquet as pq
@@ -111,6 +112,38 @@ def test_switch_accepts_lost_response_when_pointer_matches(
     monkeypatch.setattr(client, "put_object", lose_response)
     assert publisher.activate(candidate, publisher.read_pointer(region), AT) == "two"
     assert publisher.read_pointer(region).version == "two"
+
+
+def test_legacy_archive_can_reactivate_without_rewriting_archive(tmp_path, memory_s3):
+    region, tenant = "seoul", "001"
+    inputs = candidate_inputs(tmp_path, region, tenant, truck=False)
+    output = tmp_path / "deployments"
+    one, _ = build_split_bundle(output, region, "one", inputs)
+    two, _ = build_split_bundle(output, region, "two", inputs)
+    client = memory_s3(AT - timedelta(days=2))
+    publisher = S3Deployment(client, "test-only")
+    publisher.upload(one)
+    publisher.activate(one, publisher.read_pointer(region), AT)
+    pointer_key = f"models/{region}/active.json"
+    old = json.loads(client.objects[pointer_key][0])
+    assert old.pop("synthetic") is False
+    legacy = json.dumps(old).encode()
+    archive_key = f"models/{region}/releases/one/active.json"
+    client.objects[pointer_key] = client.objects[archive_key] = (legacy, None)
+
+    publisher.upload(two)
+    publisher.activate(two, publisher.read_pointer(region), AT)
+    assert publisher.activate(one, publisher.read_pointer(region), AT) == "one"
+    assert client.objects[archive_key][0] == legacy
+
+    two_archive = f"models/{region}/releases/two/active.json"
+    changed = json.loads(client.objects[two_archive][0])
+    changed["average"]["sha256"] = "0" * 64
+    client.objects[two_archive] = (json.dumps(changed).encode(), None)
+    pointer = publisher.read_pointer(region)
+    with pytest.raises(DeploymentConflict, match="다른 내용으로 보관된"):
+        publisher.activate(two, pointer, AT)
+    assert publisher.read_pointer(region) == pointer
 
 
 def _resolver(client, clock):
