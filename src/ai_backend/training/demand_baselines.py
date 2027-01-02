@@ -1,6 +1,7 @@
 """Compare flow predictions against zero demand and preceding weeks' demand."""
 
 import json
+import re
 from contextlib import contextmanager
 from datetime import date, timedelta
 
@@ -17,6 +18,36 @@ from ai_backend.training.monthly_checkpoint import history_months
 
 METHODS = ("model", "zero_demand", "historical_mean")
 VERSION = "recorded_56d_v4"
+
+
+def saved_provenance(comparison: dict, monthly: dict, region: str) -> dict:
+    """Keep the calculation version and complete per-evaluation-month input hashes."""
+    version, inputs = comparison.get("version"), comparison.get("inputs")
+    if (
+        not isinstance(version, str)
+        or not version.strip()
+        or not isinstance(inputs, dict)
+        or not inputs
+        or inputs.keys() != monthly.keys()
+    ):
+        return {}
+    identity_files = (
+        {"identity", "identity_manifest", "rekey_manifest"}
+        if region == DAEJEON
+        else set()
+    )
+    for month, sources in inputs.items():
+        if not isinstance(sources, dict) or not identity_files <= sources.keys():
+            return {}
+        history = sources.keys() - identity_files
+        if not history or not history.issubset(history_months(month)):
+            return {}
+        if any(
+            not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+            for digest in sources.values()
+        ):
+            return {}
+    return {"version": version, "inputs": inputs}
 
 
 def matches_station_identity(features, digest):
