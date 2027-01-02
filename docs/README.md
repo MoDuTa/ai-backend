@@ -6,7 +6,7 @@
 
 ## 서울·대전 독립형 정책을 검토할 때
 
-1. [설계 결정표와 관측 24열](models/reinforcement.md#설계-결정표)에서 마일리지 E0-A와 선택 확장인 트럭 T의 입력 경계를 확인합니다.
+1. [설계 결정표](models/reinforcement.md#설계-결정표)에서 마일리지 E0-A와 독립 트럭 T의 입력과 역할을 확인합니다.
 2. [시뮬레이션 조건](simulation/rebalancing.md#독립형-환경)과 [검증일](experiments/training-strategy.md#독립형-검증일)을 맞춘 뒤 [구현 순서](experiments/plan.md#커밋-순서)와 [비교·채택 기준](experiments/plan.md#독립형-정책-비교)을 확인합니다.
 3. [분리 추론 API](inference/prediction-v2.md)는 기본 24열 E0-A와 57열 T를 사용합니다. [서울 28열 선택 실험](models/reinforcement.md#서울-과거-평균-28열)은 별도 판본입니다. [공통 실행기와 판본](inference/architecture.md#분리-api-전환-작업)에서 기존 v1 26열 계약과 구분합니다.
 
@@ -31,7 +31,7 @@
 | 데이터 | [서울 따릉이](data/seoul.md) · [대전 타슈](data/daejeon.md) | 원천·수록 기간·정제 방식·피처 키·결측 처리 변경 |
 | 모델 | [지도학습](models/supervised.md) · [강화학습](models/reinforcement.md) | 정답·알고리즘·관측·행동·보상·정규화 변경 |
 | 시뮬레이션 | [재배치 엔진과 배차](simulation/rebalancing.md) | 시민 반응·원장·차량·재고 가정 변경 |
-| 플랫폼 | [구조와 개발 기준](platform/architecture.md) · [실행 가이드](platform/guide.md) | 저장 경로·공유·재개·화면·명령 변경 |
+| 플랫폼 | [화면별 기능 명세](platform/feature-spec.md) · [구조와 개발 기준](platform/architecture.md) · [실행 가이드](platform/guide.md) | 화면 기능·지표·저장 경로·공유·재개·명령 변경 |
 | 평가 | [실험 및 평가 계획](experiments/plan.md) · [학습 전략과 월별 검증일](experiments/training-strategy.md) | 실험 전 비교군·기간·지표·판정 기준 확정 |
 | 추론 | [서버 아키텍처](inference/architecture.md) · [API 명세](inference/api.md) · [OpenAPI](inference/openapi.json) · [예시](inference/examples.json) | 계약이나 배포 방식 변경 |
 | 운영 | [모델 버전 이력](operations/model-versions.md) · [장애 대응](operations/runbook.md) | 승인·교체·롤백 또는 복구 절차 변경 |
@@ -92,8 +92,10 @@
 - 강화학습은 2026-12-29 독립형 설계를 우선합니다. 2026-12-24 v1 연동 검토본과 기존 E/F의 [지역별 제약](models/reinforcement.md#구현-범위와-미결-사항)은 재현용으로 남깁니다. 운영 승인과 측정 결과를 별도로 확인합니다.
 - 공개 수집 안내와 약관은 [website](../website/)에서 관리합니다. 원본·모델·인증 파일은 이 폴더에 저장하지 않습니다.
 
-## E0-A 구현과 인수 확인
+## 독립형 정책 구현과 인수 확인
 
 [학습 입력과 화면](platform/guide.md#독립-마일리지-실행) → [관측 및 행동](models/reinforcement.md#독립-마일리지-실행-경계) → [검증 및 재판정](experiments/plan.md#독립형-구현-검증과-인수) → [v2 계약](inference/api.md#독립형-정책-v2-구현-및-연동-확인) → [판본 전환·복구](operations/runbook.md#독립형-v2-추론-서버).
 
-구현 범위는 마일리지 E0-A와 규칙 배차다. 독립 트럭 T는 별도 학습 후보이며 조합 평가와 운영 배포는 남아 있다. 지역별 보고서에서 합성 입력 검증과 실제 운영 성과를 구분한다.
+서울·대전 모두 E0-A와 T를 독립적으로 학습할 수 있습니다. E0-A는 규칙 배차에서 마일리지 지급을 학습하고, T는 지급 상대를 고정한 채 트럭 개입률을 학습합니다. [독립 마일리지 학습](platform/guide.md#독립-마일리지-실행) · [독립 트럭 T 학습](platform/guide.md#독립-트럭-t-학습)
+
+시뮬레이션에서 T를 포함하면 같은 이용 요청으로 B·C·E0-A·T0·T·T+E0-A를 비교합니다. 두 지역의 합성 입력으로 14일 비교 실행과 저장 결과 재조회를 검증했습니다. 실자료 평가 결과와 운영 승인 상태는 해당 기록에서 확인합니다. [여섯 정책 비교](platform/guide.md#여섯-정책-비교) · [지역별 평가 결과](#평가-결과) · [운영 승인 이력](operations/model-versions.md#운영-승인-기록)
