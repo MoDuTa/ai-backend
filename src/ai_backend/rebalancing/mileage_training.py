@@ -218,7 +218,6 @@ def _calibrate(
             model.city_count,
         )
     model.reward_scale.fill_(max(1.0, sqrt(reward_squares / steps)))
-    model.check_training_coverage(tashu=tashu)
 
 
 @torch.no_grad()
@@ -686,6 +685,10 @@ def _train[T: StationPolicy](
                     return model.eval(), []
             else:
                 _calibrate(env, model, seed, spec=spec)
+                # 구판 77열도 빈 열을 진단할 수 있도록 계산과 학습 진입 검사를 분리한다.
+                model.check_training_coverage(
+                    tashu=bool(spec and spec["execution"].get("calendar"))
+                )
         env.reset(seed=seed)
     optimizer = torch.optim.Adam(model.parameters(), lr=settings.learning_rate)
     if resume:
